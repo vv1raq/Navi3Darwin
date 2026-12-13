@@ -92,7 +92,7 @@ static rdna3_core_t g_core;
 /* Core with a hand-made IP table: MP1 v13.0.<rev> at MP1_BASE (or a different MP1 version). */
 static void setup(uint8_t mp1_major, uint8_t mp1_rev, int with_mp1)
 {
-    rdna3_hal_t hal = { 0, cfg_r, cfg_w, bar, mr, mw, da, df, dly, 0, 0, 0, 0 };
+    rdna3_hal_t hal = { 0, cfg_r, cfg_w, bar, mr, mw, da, df, dly, 0, 0, 0, 0, 0, 0, 0 };
     g_msg = g_arg = 0; g_resp = RDNA3_SMU_RESP_OK;           /* idle: previous message answered */
     g_pending = g_countdown = g_wait = 0; g_gone = 0; g_msgs = g_delays = 0; g_arg_written = 0;
     g_reject_msg = g_reject_code = 0; g_bad_echo = 0;
@@ -103,7 +103,7 @@ static void setup(uint8_t mp1_major, uint8_t mp1_rev, int with_mp1)
 
     g_core.ip_valid = 1;
     g_core.ip_info.numIPs = 2;
-    memset(g_core.ip, 0, sizeof(g_core.ip[0]) * 2);
+    memset(g_core.ip, 0, sizeof(g_core.ip));
     g_core.ip[0].hwID = RDNA3_HWID_GC; g_core.ip[0].numBase = 1; g_core.ip[0].major = 11; g_core.ip[0].base[0] = 0x1260;
     if (with_mp1) {
         g_core.ip[1].hwID = RDNA3_HWID_MP1; g_core.ip[1].numBase = 1; g_core.ip[1].base[0] = MP1_BASE;

@@ -31,7 +31,7 @@ static void df(void* c, void* op) { (void)c; free(op); g_live_dma--; }
 
 int main(void)
 {
-    rdna3_hal_t hal = { 0, cfg_r, cfg_w, bar, mr, mw, da, df, 0, 0, 0, 0, 0 };
+    rdna3_hal_t hal = { 0, cfg_r, cfg_w, bar, mr, mw, da, df, 0, 0, 0, 0, 0, 0, 0, 0 };
     rdna3_core_t core;
     assert(rdna3_core_init(&core, &hal) == RDNA3_OK);
     assert(rdna3_core_probe(&core) == RDNA3_OK);
