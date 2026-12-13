@@ -39,7 +39,7 @@ Core work:
 **Prerequisites:** Xcode command-line tools, Lilu.kext, WhateverGreen.kext (for debugging).
 
 ```bash
-git clone https://github.com/<your-username>/Navi3Darwin.git
+git clone https://github.com/vv1raq/Navi3Darwin.git
 cd Navi3Darwin
 xcodebuild -scheme Navi3Darwin
 ```
