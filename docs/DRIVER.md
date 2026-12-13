@@ -5,16 +5,20 @@ AMD RDNA 3 (RX 7000, Navi 31/32/33) on macOS: a DriverKit extension plus a user-
 ## Layout
 | Path | Language | Purpose |
 |---|---|---|
-| `driver/core/` | **C** | Core: probe, MMIO BAR lookup, bounds-checked register access, DMA slot table. Talks to hardware through HAL callbacks and is testable on a host (`make test-c`). |
-| `driver/dext/` | C++ (.iig) | Thin DriverKit shim: HAL on top of `IOPCIDevice`/`IODMACommand`, plus the `IOUserClient`. DriverKit only allows C++, so the logic lives in the C core. |
-| `runtime/` | **Rust** | IOKit client (FFI), PM4 encoder, command-buffer builder, and the `rdna3ctl` tool. `make test-rust`. |
-| `driver/core/rdna3_discovery.{c,h}` | **C** | IP discovery: reads the firmware's IP discovery binary from VRAM and parses it into a table of IP blocks and register bases (`make test-c`). |
-| `driver/core/rdna3_smu.{c,h}` | **C** | SMU v13 (MP1) mailbox: read-only probe of the SMU firmware version, driver interface version and running feature mask (`make test-c`). |
-| `common/RDNA3Shared.h` | C | dext <-> user-space ABI (mirrored in `runtime/src/proto.rs`; `Info` is 72 bytes, `IPSummary` 32, `IPEntry` 72, `SMUInfo` 32, `GMCInfo` 88, all checked by tests). |
+| `driver/core/` | **C** | Device probe, BAR lookup, register access, DMA slots, IP discovery, Resizable BAR. |
+| `driver/smu/` | **C** | SMU v13 mailbox (read-only probe). |
+| `driver/gmc/` | **C** | Apertures, GART, GPUVM page tables, VMIDs, TLB flush. |
+| `driver/dext/` | C++ (.iig) | DriverKit shim: HAL on top of `IOPCIDevice`/`IODMACommand`, plus the `IOUserClient`. |
+| `common/RDNA3Shared.h` | C | dext <-> user-space ABI, mirrored in `runtime/src/proto.rs` (`Info` is 72 bytes, `IPSummary` 32, `IPEntry` 72, `SMUInfo` 32, `GMCInfo` 88, all checked by tests). |
+| `runtime/` | **Rust** | IOKit client, PM4 encoder, command-buffer builder, `rdna3ctl`. |
+| `tests/` | **C** | Host tests of the C code against mock hardware (`make test-c`). |
+| `tools/` | Python | `gen_gmc_regs.py` regenerates `rdna3_gmc_regs.h` from the Linux headers. |
+
+The C code has no DriverKit dependencies and reaches the hardware only through HAL callbacks, so it builds both into the dext and into the host tests.
 
 ## Build
 1. Xcode: New > Target > DriverKit Driver `RDNA3Driver`.
-2. Add `driver/core/rdna3_core.{c,h}`, `driver/core/rdna3_discovery.{c,h}`, `rdna3_smu.{c,h}`, `rdna3_rebar.{c,h}`, `rdna3_vm.{c,h}`, `rdna3_gmc.{c,h}`, `rdna3_gmc_regs.h`, `common/RDNA3Shared.h`, and everything in `driver/dext/`. Header Search Paths: `common`, `driver/core`.
+2. Add the `.c` and `.h` files from `driver/core/`, `driver/smu/`, `driver/gmc/`, `common/RDNA3Shared.h`, and everything in `driver/dext/`. Header Search Paths: `common`, `driver/core`, `driver/smu`, `driver/gmc`.
 3. Use the provided `Info.plist` and `.entitlements`. You need a provisioning profile with `com.apple.developer.driverkit.transport.pci` (granted by Apple).
 4. A host app using `SystemExtensions` activates the dext. For development: `systemextensionsctl developer on` and relaxed SIP/AMFI.
 5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `reg <hex>`).
@@ -45,7 +49,7 @@ Failure is not fatal: the driver still loads, `GetIPSummary` returns `kIOReturnN
 Verified: parser against synthetic binaries (including corrupt/truncated inputs), against a real `vega10_ip_discovery.bin` from linux-firmware (22 IPs, GC base 0x2000), and `load` against a mock GPU. **Not verified on real RDNA 3 hardware**: the register offsets and the VRAM read path are taken from the current amdgpu source and the live read has never run on a card.
 
 ## SMU v13
-The SMU (System Management Unit, MP1 in IP discovery) runs the power management firmware. Navi 31/32/33 use MP1 v13.0.x and talk to the driver through a three-register mailbox, implemented the way `smu_v13_0.c` / `smu_cmn.c` in amdgpu do it (`driver/core/rdna3_smu.{c,h}`).
+The SMU (System Management Unit, MP1 in IP discovery) runs the power management firmware. Navi 31/32/33 use MP1 v13.0.x and talk to the driver through a three-register mailbox, implemented the way `smu_v13_0.c` / `smu_cmn.c` in amdgpu do it (`driver/smu/rdna3_smu.{c,h}`).
 
 | Register (dword offset in the MP1 block) | Role |
 |---|---|
@@ -61,10 +65,10 @@ Only read-only messages exist in the code, and user space cannot send arbitrary 
 
 **It is a hardware write path, so it is opt-in.** The dext only probes when the `RDNA3Bringup` boolean in the IOKit personality (`Info.plist`, default `false`) is `true`; otherwise it logs `SMU probe skipped (read-only mode)`. DriverKit cannot read `boot-args`, which is why the switch is a personality property. `GetSMUInfo` returns `kIOReturnNotReady` when the probe did not run or failed. Look at the result with `rdna3ctl smu`, or in the log: `log stream --predicate 'eventMessage CONTAINS "RDNA3: SMU"'`.
 
-Verified: the mailbox protocol ordering, timeouts, rejections, degraded probes and every IP-discovery dependency against a mock MP1 (`driver/core/test_smu.c`, also clean under ASan/UBSan), and the `SMUInfo` ABI layout on both sides. **Not verified on real RDNA 3 hardware**: the register offsets, the message IDs and the `TestMessage` echo come from the amdgpu source, and the probe has never run on a card. The dext glue is not compiled either. Please attach the `rdna3ctl smu` output (and `rdna3ctl ip`) to bring-up issues.
+Verified: the mailbox protocol ordering, timeouts, rejections, degraded probes and every IP-discovery dependency against a mock MP1 (`tests/test_smu.c`, also clean under ASan/UBSan), and the `SMUInfo` ABI layout on both sides. **Not verified on real RDNA 3 hardware**: the register offsets, the message IDs and the `TestMessage` echo come from the amdgpu source, and the probe has never run on a card. The dext glue is not compiled either. Please attach the `rdna3ctl smu` output (and `rdna3ctl ip`) to bring-up issues.
 
 ## GMC and GPUVM
-`driver/core/rdna3_gmc.{c,h}`, `rdna3_vm.{c,h}`, `rdna3_rebar.{c,h}`. The sequence follows amdgpu `gmc_v11_0.c` and the `gfxhub_v3_0(_3)` / `mmhub_v3_0(_2)` files; register offsets (`rdna3_gmc_regs.h`) are generated from the amdgpu `asic_reg` headers and bases come from IP discovery. Supported: GC 11.0.0 / 11.0.2 / 11.0.3 with MMHUB 3.0.0 / 3.0.2; anything else is refused before the first write.
+`driver/gmc/rdna3_gmc.{c,h}`, `rdna3_vm.{c,h}`, `driver/core/rdna3_rebar.{c,h}`. The sequence follows amdgpu `gmc_v11_0.c` and the `gfxhub_v3_0(_3)` / `mmhub_v3_0(_2)` files; register offsets (`rdna3_gmc_regs.h`) are generated from the amdgpu `asic_reg` headers and bases come from IP discovery. Supported: GC 11.0.0 / 11.0.2 / 11.0.3 with MMHUB 3.0.0 / 3.0.2; anything else is refused before the first write.
 
 | GPU address range | Content |
 |---|---|

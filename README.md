@@ -8,7 +8,7 @@ Navi3Darwin is an independent, from-scratch driver project targeting AMD Radeon 
 
 Apple's native AMD driver stack ends at RDNA 2 (Navi 2x); RDNA 3 devices are not recognized or initialized by `AMDRadeonX6000`. This project implements its own kernel-mode and user-mode components to bring up RDNA 3 hardware on macOS.
 
-**Status: early bring-up.** The driver loads in read-only mode and performs no GPU initialization by default. Only when booted with the `rdna3-bringup` argument does it attempt firmware loading and register configuration. No graphics acceleration, no Metal, no display output.
+**Status: early bring-up.** The driver loads in read-only mode and performs no GPU initialization by default. Register configuration runs only when the `RDNA3Bringup` property is set; firmware loading is not implemented yet. No graphics acceleration, no Metal, no display output.
 
 ## Architecture
 
@@ -29,7 +29,7 @@ Core work:
 
 ## What Is Needed
 
-**Testers with RX 7000 series cards.** The code cannot be validated on real RDNA 3 hardware by the developer. If you have any RDNA 3 card (RX 7600 / 7700 XT / 7800 XT / 7900 XTX, etc.) and are willing to test `rdna3-bringup` mode in a Hackintosh environment, please open an issue with:
+**Testers with RX 7000 series cards.** The code cannot be validated on real RDNA 3 hardware by the developer. If you have any RDNA 3 card (RX 7600 / 7700 XT / 7800 XT / 7900 XTX, etc.) and are willing to test bring-up mode in a Hackintosh environment, please open an issue with:
 
 - Exact card model and PCI ID
 - macOS version
@@ -38,15 +38,15 @@ Core work:
 
 ## Build and Usage
 
-**Prerequisites:** Xcode command-line tools, Lilu.kext, WhateverGreen.kext (for debugging).
+Host tests (any system with a C compiler and Cargo):
 
 ```bash
 git clone https://github.com/vv1raq/Navi3Darwin.git
 cd Navi3Darwin
-xcodebuild -scheme Navi3Darwin
+make test
 ```
 
-Place the resulting kext in OpenCore's `Kexts/` directory and add `rdna3-bringup` to `boot-args` in `config.plist` to enable experimental initialization. Removing the argument restores read-only mode.
+The driver is a DriverKit extension, not a kext. There is no Xcode project in the repository yet; see [docs/DRIVER.md](docs/DRIVER.md#build) for how to create one. Hardware initialization is enabled by the `RDNA3Bringup` property in `driver/dext/Info.plist` (default `false`).
 
 ## Known Limitations
 
