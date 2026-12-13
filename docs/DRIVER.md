@@ -1,4 +1,4 @@
-# RDNA3Driver: base (stage 1)
+# RDNA3Driver: 
 
 AMD RDNA 3 (RX 7000, Navi 31/32/33) on macOS: a DriverKit extension plus a user-mode runtime.
 
