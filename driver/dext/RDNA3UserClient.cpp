@@ -110,6 +110,26 @@ static kern_return_t sGetGMCInfo(OSObject* t, void*, IOUserClientMethodArguments
     return a->structureOutput ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
+static kern_return_t sGetPSPInfo(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3PSPInfo info = {};
+    kern_return_t ret = D(t)->GetPSPInfo(&info);
+    if (ret != kIOReturnSuccess) return ret;
+    a->structureOutput = OSData::withBytes(&info, sizeof(info));
+    return a->structureOutput ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+static kern_return_t sLoadFirmware(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->LoadFirmware((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1]);
+}
+
+static kern_return_t sLoadFirmwareVram(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->LoadFirmwareVram((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1],
+                                  (uint64_t)a->scalarInput[2]);
+}
+
 static const IOUserClientMethodDispatch kMethods[kRDNA3SelectorCount] = {
     // function, version, checkCompletion, scalarIn, structIn, scalarOut, structOut
     { sGetInfo,  0, 0, 0, 0, 0, sizeof(RDNA3Info) },
@@ -121,6 +141,9 @@ static const IOUserClientMethodDispatch kMethods[kRDNA3SelectorCount] = {
     { sGetIPEntry,   0, 0, 1, 0, 0, sizeof(RDNA3IPEntry) },
     { sGetSMUInfo,   0, 0, 0, 0, 0, sizeof(RDNA3SMUInfo) },
     { sGetGMCInfo,   0, 0, 0, 0, 0, sizeof(RDNA3GMCInfo) },
+    { sGetPSPInfo,   0, 0, 0, 0, 0, sizeof(RDNA3PSPInfo) },
+    { sLoadFirmware, 0, 0, 2, 0, 0, 0 },
+    { sLoadFirmwareVram, 0, 0, 3, 0, 0, 0 },
 };
 
 kern_return_t RDNA3UserClient::ExternalMethod(uint64_t selector,

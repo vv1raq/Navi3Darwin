@@ -7,6 +7,7 @@
 #include "rdna3_core.h"
 #include "rdna3_discovery.h"
 #include "rdna3_gmc.h"
+#include "rdna3_psp.h"
 #include "rdna3_rebar.h"
 #include "rdna3_smu.h"
 
@@ -132,7 +133,12 @@ kern_return_t IMPL(RDNA3Driver, Start)
                         hDmaCpu };
     int rc = rdna3_core_init(&ivars->core, &hal);
     if (!rc) rc = rdna3_core_probe(&ivars->core);
-    if (rc) { LOG("probe failed %d", rc); return K(rc); }
+    if (rc) {
+        LOG("probe failed %d", rc);
+        if (ivars->opened) { ivars->pci->Close(this, 0); ivars->opened = false; }
+        OSSafeReleaseNULL(ivars->pci);
+        return K(rc);
+    }
 
     LOG("GPU %04x:%04x rev %02x, MMIO BAR %u",
         ivars->core.info.vendorID, ivars->core.info.deviceID,
@@ -147,16 +153,99 @@ kern_return_t IMPL(RDNA3Driver, Start)
 
     DiscoverIPs();
 
-    // The SMU mailbox is MP1 register writes, so it only runs in bring-up mode (see BringupRequested()).
-    if (BringupRequested()) {
-        ProbeSMU();
-        InitGMC();
+    // Read-only: MC base of VRAM and the BAR0-visible size. Needed to stage the SOS through
+    // BAR0 before the GMC is programmed (see LoadFirmwareVram()). Runs in every mode.
+    if (rdna3_gmc_probe_aperture(&ivars->core) == RDNA3_OK) {
+        LOG("VRAM aperture: fb_start 0x%llx, %llu MB BAR0 visible",
+            ivars->core.vram_fb_start, ivars->core.vram_visible >> 20);
     } else {
-        LOG("SMU probe and GMC setup skipped (read-only mode)");
+        LOG("VRAM aperture probe failed; firmware can only use the system DMA slot");
     }
 
-    // TODO (stage 2): PSP + firmware, doorbell BAR2, IH/RLC/CP, rings.
+    // Bring-up order: IP discovery -> PSP SOS -> GMC/SMU. The GMC and the SMU mailbox are not
+    // touched until the secure OS is running, because the firmware owns the GFXHUB/SMU state.
+    // If the VBIOS did not leave the SOS running, the rest is deferred until user space uploads
+    // psp_13_0_0_sos.bin through kRDNA3LoadFirmwareVram / kRDNA3LoadFirmware.
+    if (BringupRequested()) {
+        if (InitPSP()) {
+            InitGMC();
+            ProbeSMU();
+        } else {
+            LOG("PSP SOS is not running; upload psp_13_0_0_sos.bin with kRDNA3LoadFirmwareVram / "
+                "kRDNA3LoadFirmware; GMC/SMU bring-up deferred");
+        }
+    } else {
+        LOG("PSP, SMU and GMC skipped (read-only mode)");
+    }
+
+    // TODO (stage 3): doorbell BAR2, IH/RLC/CP, rings.
     return RegisterService();
+}
+
+// PSP status probe. Read-only: resolves MP0 from IP discovery and reads the mailbox/sign-of-life
+// registers. Returns true when the secure OS is already running. Runs before RegisterService(),
+// so it cannot race with user clients.
+bool RDNA3Driver::InitPSP()
+{
+    int rc = rdna3_psp_probe(&ivars->core);
+    if (rc) {
+        LOG("PSP probe failed: %d%s", rc,
+            (rc == RDNA3_E_NOENT) ? " (IP discovery did not find MP0)" : "");
+        return false;
+    }
+
+    const RDNA3PSPInfo& p = ivars->core.psp_info;
+    LOG("PSP: MP0 at 0x%x (dwords), C2PMSG_35=0x%08x, C2PMSG_81=0x%08x%s",
+        p.mp0Base, p.bootloader, p.status,
+        (p.flags & kRDNA3PSPFlagSosAlive) ? ", SOS alive" : ", SOS not loaded");
+    if (p.flags & kRDNA3PSPFlagSosAlive)
+        LOG("PSP: SOS firmware version 0x%08x", p.sosVersion);
+    return (p.flags & kRDNA3PSPFlagSosAlive) != 0;
+}
+
+// Boot the PSP secure OS from a DMA slot filled by user space. The slot must hold the complete
+// .bin file (psp_13_0_0_sos.bin) and be at least 2 MB so a 1 MB aligned window can be found.
+// After a successful boot the GMC and SMU stages that Start() deferred are run once.
+kern_return_t RDNA3Driver::LoadFirmware(uint32_t slot, uint32_t size)
+{
+    if (!BringupRequested()) return kIOReturnUnsupported;
+
+    int rc = rdna3_psp_load_slot(&ivars->core, slot, size);
+    if (rc) {
+        LOG("PSP firmware load failed: %d (slot %u, %u bytes)", rc, slot, size);
+        return K(rc);
+    }
+
+    const RDNA3PSPInfo& p = ivars->core.psp_info;
+    LOG("PSP: SOS booted from 0x%llx (%u bytes), version 0x%08x",
+        p.fwMcAddr, p.fwSize, p.sosVersion);
+
+    if (!ivars->gmc.ready) InitGMC();
+    if (!ivars->core.smu_valid) ProbeSMU();
+    return kIOReturnSuccess;
+}
+
+// Preferred firmware path: the host fills a DMA slot with the complete .bin, the dext copies the
+// validated SOS payload into VRAM through BAR0 at `vram_offset`, and boots from the matching MC
+// address. Requires the read-only aperture probe done in Start() to have succeeded.
+kern_return_t RDNA3Driver::LoadFirmwareVram(uint32_t slot, uint32_t size, uint64_t vramOffset)
+{
+    if (!BringupRequested()) return kIOReturnUnsupported;
+
+    int rc = rdna3_psp_load_vram(&ivars->core, slot, size, vramOffset);
+    if (rc) {
+        LOG("PSP VRAM firmware load failed: %d (slot %u, %u bytes, VRAM offset 0x%llx)",
+            rc, slot, size, vramOffset);
+        return K(rc);
+    }
+
+    const RDNA3PSPInfo& p = ivars->core.psp_info;
+    LOG("PSP: SOS booted from VRAM 0x%llx (MC 0x%llx, %u bytes), version 0x%08x",
+        vramOffset, p.fwMcAddr, p.fwSize, p.sosVersion);
+
+    if (!ivars->gmc.ready) InitGMC();
+    if (!ivars->core.smu_valid) ProbeSMU();
+    return kIOReturnSuccess;
 }
 
 // IP discovery. Not fatal: without it the driver still loads, it just cannot look up register bases.
@@ -289,5 +378,12 @@ kern_return_t RDNA3Driver::GetGMCInfo(void* out)
 {
     if (!ivars->gmc.ready) return kIOReturnNotReady;
     *(RDNA3GMCInfo*)out = ivars->gmc.info;
+    return kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::GetPSPInfo(void* out)
+{
+    if (!ivars->core.psp_valid) return kIOReturnNotReady;
+    *(RDNA3PSPInfo*)out = ivars->core.psp_info;
     return kIOReturnSuccess;
 }

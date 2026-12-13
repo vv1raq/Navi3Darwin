@@ -1,4 +1,4 @@
-//! Smoke-test tool:  rdna3ctl [info | ip | smu | gmc | reg <hex-offset>]
+//! Smoke-test tool:  rdna3ctl [info | ip | smu | gmc | psp | fw <file.bin> [vram-offset] | reg <hex-offset>]
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -52,6 +52,47 @@ fn main() {
         return;
     }
 
+    if args.get(1).map(String::as_str) == Some("psp") {
+        match dev.psp_info() {
+            Ok(p) => print_psp(&p),
+            Err(e) => {
+                eprintln!("error: {e} (the PSP probe needs IP discovery)");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("fw") {
+        let Some(path) = args.get(2) else {
+            eprintln!("usage: rdna3ctl fw <psp_13_0_0_sos.bin> [vram-offset]");
+            eprintln!("  with vram-offset (hex like 0x400000 or decimal) the payload is staged in");
+            eprintln!("  VRAM through BAR0; without it the dext uses a system DMA slot.");
+            std::process::exit(1);
+        };
+        let blob = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => { eprintln!("error: cannot read {path}: {e}"); std::process::exit(1); }
+        };
+        let vram = match args.get(3) {
+            Some(s) => match parse_num(s) {
+                Some(v) => Some(v),
+                None => { eprintln!("error: bad VRAM offset '{s}'"); std::process::exit(1); }
+            },
+            None => None,
+        };
+        let result = match vram {
+            Some(off) => dev.load_sos_vram(&blob, off).map(|_| format!("VRAM offset 0x{off:x}")),
+            None => dev.load_sos(&blob).map(|_| "system DMA slot".to_string()),
+        };
+        match result {
+            Ok(where_) => println!("loaded {} bytes from {path} ({where_})", blob.len()),
+            Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+        }
+        if let Ok(p) = dev.psp_info() { print_psp(&p); }
+        return;
+    }
+
     let info = dev.info().expect("GetInfo");
     println!("GPU {:04x}:{:04x} rev {:02x}, MMIO BAR {}", info.vendor_id, info.device_id, info.revision, info.mmio_bar_index);
     for i in 0..rdna3::proto::MAX_BARS {
@@ -66,6 +107,15 @@ fn main() {
     cb.write_data(buf.iova() + 0x1000, &[0xDEAD_BEEF]).acquire_mem(0).pad_to(8);
     let n = buf.upload(cb.as_dwords());
     println!("uploaded {n} dwords of PM4");
+}
+
+/// Parses a VRAM offset written as `0x...` (hex) or plain decimal.
+#[cfg(target_os = "macos")]
+fn parse_num(s: &str) -> Option<u64> {
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u64::from_str_radix(h, 16).ok(),
+        None => s.parse().ok(),
+    }
 }
 
 /// Prints the IP discovery table the way a tester would paste it into an issue.
@@ -109,6 +159,19 @@ fn print_gmc(g: &rdna3::proto::GmcInfo) {
     println!("  system aperture 0x{:012x} - 0x{:012x}", g.sys_aperture_low, g.sys_aperture_high);
     println!("  GART            0x{:012x} - 0x{:012x}", g.gart_start, g.gart_end);
     println!("  VMIDs available: {}", g.num_vmids);
+}
+
+#[cfg(target_os = "macos")]
+fn print_psp(p: &rdna3::proto::PspInfo) {
+    println!("PSP: MP0 at 0x{:x} (dwords), C2PMSG_35=0x{:08x}, C2PMSG_81=0x{:08x}",
+             p.mp0_base, p.bootloader, p.status);
+    println!("  secure OS: {}", if p.sos_alive() { "running" } else { "not loaded" });
+    if p.sos_alive() {
+        println!("  SOS version 0x{:08x}", p.sos_version);
+    }
+    if p.fw_loaded() {
+        println!("  booted by this driver from 0x{:x} ({} bytes)", p.fw_mc_addr, p.fw_size);
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

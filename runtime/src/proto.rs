@@ -20,6 +20,9 @@ pub enum Selector {
     GetIpEntry = 6,
     GetSmuInfo = 7,
     GetGmcInfo = 8,
+    GetPspInfo = 9,
+    LoadFirmware = 10,
+    LoadFirmwareVram = 11,
 }
 
 /// Mirrors `RDNA3Info` (72 bytes).
@@ -133,6 +136,37 @@ pub struct GmcInfo {
     pub num_vmids: u32,
 }
 
+/// `PspInfo::flags`
+pub const PSP_FLAG_VALID: u32 = 1 << 0;
+pub const PSP_FLAG_SOS_ALIVE: u32 = 1 << 1;
+pub const PSP_FLAG_FW_LOADED: u32 = 1 << 2;
+
+/// Mirrors `RDNA3PSPInfo` (32 bytes): MP0 / secure-OS boot state.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PspInfo {
+    /// GPU (MC) address the SOS was booted from, 1 MB aligned.
+    pub fw_mc_addr: u64,
+    /// MP0 register base from IP discovery, in dwords.
+    pub mp0_base: u32,
+    /// C2PMSG_58, valid when the SOS is alive.
+    pub sos_version: u32,
+    /// C2PMSG_81.
+    pub status: u32,
+    /// C2PMSG_35.
+    pub bootloader: u32,
+    /// SOS payload size in bytes.
+    pub fw_size: u32,
+    /// `PSP_FLAG_*`.
+    pub flags: u32,
+}
+
+impl PspInfo {
+    pub fn valid(&self) -> bool { self.flags & PSP_FLAG_VALID != 0 }
+    pub fn sos_alive(&self) -> bool { self.flags & PSP_FLAG_SOS_ALIVE != 0 }
+    pub fn fw_loaded(&self) -> bool { self.flags & PSP_FLAG_FW_LOADED != 0 }
+}
+
 /// Name of a hardware ID, per amdgpu's `soc15_hw_ip.h`.
 pub fn ip_name(hw_id: u16) -> &'static str {
     match hw_id {
@@ -188,6 +222,20 @@ mod tests {
         assert_eq!(core::mem::size_of::<GmcInfo>(), 88);
         assert_eq!(core::mem::align_of::<GmcInfo>(), 8);
         assert_eq!(Selector::GetGmcInfo as u32, 8);
+    }
+
+    #[test]
+    fn psp_layout_matches_c() {
+        assert_eq!(core::mem::size_of::<PspInfo>(), 32);
+        assert_eq!(core::mem::align_of::<PspInfo>(), 8);
+        assert_eq!(Selector::GetPspInfo as u32, 9);
+        assert_eq!(Selector::LoadFirmware as u32, 10);
+        assert_eq!(Selector::LoadFirmwareVram as u32, 11);
+
+        let mut p = PspInfo::default();
+        assert!(!p.valid() && !p.sos_alive() && !p.fw_loaded());
+        p.flags = PSP_FLAG_VALID | PSP_FLAG_SOS_ALIVE;
+        assert!(p.valid() && p.sos_alive() && !p.fw_loaded());
     }
 
     #[test]

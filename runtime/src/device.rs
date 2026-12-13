@@ -1,6 +1,6 @@
 //! Safe wrapper around the dext's IOUserClient.
 
-use crate::proto::{GmcInfo, Info, IpEntry, IpSummary, Selector, SmuInfo};
+use crate::proto::{GmcInfo, Info, IpEntry, IpSummary, PspInfo, Selector, SmuInfo};
 use crate::sys::*;
 use std::ffi::CString;
 use std::fmt;
@@ -11,6 +11,7 @@ use std::ptr;
 pub enum Error {
     DriverNotFound,
     Kern(i32),
+    FirmwareTooLarge,
 }
 
 impl fmt::Display for Error {
@@ -18,6 +19,7 @@ impl fmt::Display for Error {
         match self {
             Error::DriverNotFound => write!(f, "RDNA3Driver not found (is the dext loaded?)"),
             Error::Kern(k) => write!(f, "IOKit error 0x{:x}", *k as u32),
+            Error::FirmwareTooLarge => write!(f, "firmware image is larger than 2 MB"),
         }
     }
 }
@@ -121,6 +123,65 @@ impl Device {
         Ok(info)
     }
 
+    /// MP0 / PSP secure-OS state. Fails with `kIOReturnNotReady` if IP discovery did not find MP0.
+    pub fn psp_info(&self) -> Result<PspInfo, Error> {
+        let mut info = PspInfo::default();
+        let mut sz = std::mem::size_of::<PspInfo>();
+        check(unsafe {
+            IOConnectCallStructMethod(self.conn, Selector::GetPspInfo as u32, ptr::null(), 0,
+                                      &mut info as *mut PspInfo as *mut c_void, &mut sz)
+        })?;
+        Ok(info)
+    }
+
+    /// Boot the PSP SOS from the complete `.bin` already written into a DMA slot.
+    /// The slot must be at least 2 MB (see `load_sos`). Only works in bring-up mode.
+    pub fn load_firmware(&self, slot: u32, size: u32) -> Result<(), Error> {
+        let inp = [slot as u64, size as u64];
+        check(unsafe {
+            IOConnectCallScalarMethod(self.conn, Selector::LoadFirmware as u32,
+                                      inp.as_ptr(), 2, ptr::null_mut(), ptr::null_mut())
+        })
+    }
+
+    /// Upload a `psp_13_0_0_sos.bin` image and boot it. A 2 MB DMA buffer is allocated, filled
+    /// with the file, and passed to the dext, which validates it, compacts the SOS payload to a
+    /// 1 MB aligned address, and starts the PSP. Keep the returned buffer alive until the call
+    /// has completed (it is not needed afterwards).
+    pub fn load_sos(&self, blob: &[u8]) -> Result<DmaBuffer<'_>, Error> {
+        const SLOT_SIZE: usize = 2 * 1024 * 1024;
+        if blob.len() > SLOT_SIZE { return Err(Error::FirmwareTooLarge); }
+
+        let mut buf = self.alloc_dma(SLOT_SIZE)?;
+        buf.as_bytes_mut()[..blob.len()].copy_from_slice(blob);
+        buf.load_firmware(blob.len())?;
+        Ok(buf)
+    }
+
+    /// Boot the PSP SOS from the `.bin` in a DMA slot, copying the payload into VRAM through
+    /// BAR0 at `vram_offset` first. This is the hardware-safe path: the PSP reads real VRAM
+    /// instead of a system DMA IOVA. The dext requires the read-only aperture probe to have
+    /// succeeded and the resulting MC address (`fb_start + vram_offset`) to be 1 MB aligned.
+    pub fn load_firmware_vram(&self, slot: u32, size: u32, vram_offset: u64) -> Result<(), Error> {
+        let inp = [slot as u64, size as u64, vram_offset];
+        check(unsafe {
+            IOConnectCallScalarMethod(self.conn, Selector::LoadFirmwareVram as u32,
+                                      inp.as_ptr(), 3, ptr::null_mut(), ptr::null_mut())
+        })
+    }
+
+    /// Like `load_sos`, but stages the payload in VRAM at `vram_offset` through BAR0.
+    /// `vram_offset` is a VRAM offset (the BAR0 window offset), not an MC address.
+    pub fn load_sos_vram(&self, blob: &[u8], vram_offset: u64) -> Result<DmaBuffer<'_>, Error> {
+        const SLOT_SIZE: usize = 2 * 1024 * 1024;
+        if blob.len() > SLOT_SIZE { return Err(Error::FirmwareTooLarge); }
+
+        let mut buf = self.alloc_dma(SLOT_SIZE)?;
+        buf.as_bytes_mut()[..blob.len()].copy_from_slice(blob);
+        buf.load_firmware_vram(blob.len(), vram_offset)?;
+        Ok(buf)
+    }
+
     pub fn read_reg(&self, offset: u32) -> Result<u32, Error> {
         let inp = [offset as u64];
         let mut out = [0u64; 1];
@@ -185,6 +246,16 @@ impl DmaBuffer<'_> {
         assert!(dwords.len() <= dst.len(), "command buffer larger than DMA buffer");
         dst[..dwords.len()].copy_from_slice(dwords);
         dwords.len()
+    }
+
+    /// Boot the PSP SOS from the complete `.bin` held in this slot (at least 2 MB).
+    pub fn load_firmware(&self, size: usize) -> Result<(), Error> {
+        self.dev.load_firmware(self.slot, size as u32)
+    }
+
+    /// Boot the PSP SOS from this slot, staging the payload in VRAM at `vram_offset`.
+    pub fn load_firmware_vram(&self, size: usize, vram_offset: u64) -> Result<(), Error> {
+        self.dev.load_firmware_vram(self.slot, size as u32, vram_offset)
     }
 }
 
