@@ -9,14 +9,15 @@ AMD RDNA 3 (RX 7000, Navi 31/32/33) on macOS: a DriverKit extension plus a user-
 | `driver/dext/` | C++ (.iig) | Thin DriverKit shim: HAL on top of `IOPCIDevice`/`IODMACommand`, plus the `IOUserClient`. DriverKit only allows C++, so the logic lives in the C core. |
 | `runtime/` | **Rust** | IOKit client (FFI), PM4 encoder, command-buffer builder, and the `rdna3ctl` tool. `make test-rust`. |
 | `driver/core/rdna3_discovery.{c,h}` | **C** | IP discovery: reads the firmware's IP discovery binary from VRAM and parses it into a table of IP blocks and register bases (`make test-c`). |
-| `common/RDNA3Shared.h` | C | dext <-> user-space ABI (mirrored in `runtime/src/proto.rs`; `Info` is 72 bytes, `IPSummary` 32, `IPEntry` 72, all checked by tests). |
+| `driver/core/rdna3_smu.{c,h}` | **C** | SMU v13 (MP1) mailbox: read-only probe of the SMU firmware version, driver interface version and running feature mask (`make test-c`). |
+| `common/RDNA3Shared.h` | C | dext <-> user-space ABI (mirrored in `runtime/src/proto.rs`; `Info` is 72 bytes, `IPSummary` 32, `IPEntry` 72, `SMUInfo` 32, all checked by tests). |
 
 ## Build
 1. Xcode: New > Target > DriverKit Driver `RDNA3Driver`.
 2. Add `driver/core/rdna3_core.{c,h}`, `driver/core/rdna3_discovery.{c,h}`, `common/RDNA3Shared.h`, and everything in `driver/dext/`. Header Search Paths: `common`, `driver/core`.
 3. Use the provided `Info.plist` and `.entitlements`. You need a provisioning profile with `com.apple.developer.driverkit.transport.pci` (granted by Apple).
 4. A host app using `SystemExtensions` activates the dext. For development: `systemextensionsctl developer on` and relaxed SIP/AMFI.
-5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `reg <hex>`).
+5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `reg <hex>`).
 
 ## Verified / not verified
 - Verified on Linux: the C core (mock HAL), IP discovery (see below), and the Rust PM4/cmdbuf/proto modules.
@@ -43,7 +44,26 @@ Failure is not fatal: the driver still loads, `GetIPSummary` returns `kIOReturnN
 
 Verified: parser against synthetic binaries (including corrupt/truncated inputs), against a real `vega10_ip_discovery.bin` from linux-firmware (22 IPs, GC base 0x2000), and `load` against a mock GPU. **Not verified on real RDNA 3 hardware**: the register offsets and the VRAM read path are taken from the current amdgpu source and the live read has never run on a card.
 
+## SMU v13
+The SMU (System Management Unit, MP1 in IP discovery) runs the power management firmware. Navi 31/32/33 use MP1 v13.0.x and talk to the driver through a three-register mailbox, implemented the way `smu_v13_0.c` / `smu_cmn.c` in amdgpu do it (`driver/core/rdna3_smu.{c,h}`).
+
+| Register (dword offset in the MP1 block) | Role |
+|---|---|
+| `MP1_SMN_C2PMSG_66` (0x0282) | message, driver -> SMU |
+| `MP1_SMN_C2PMSG_82` (0x0292) | argument, and the result after the SMU answered |
+| `MP1_SMN_C2PMSG_90` (0x029a) | response, 0 while busy; `0x1` = OK, `0xfc` busy, `0xfd` prerequisite, `0xfe` unknown, `0xff` failed |
+
+1. The MP1 base address is **not** hard-coded: it is `base[0]` of MP1 instance 0 from IP discovery, so the probe needs discovery to have succeeded and MP1 to be v13 (`RDNA3_E_NOENT` / `RDNA3_E_UNSUPP` otherwise).
+2. One message: wait for a non-zero response (the previous message is done), write response = 0, argument, then the message, in that order; poll the response (up to 2000 polls, 1 ms apart); anything but `OK` is `RDNA3_E_REJECT`; then read the argument register. All ones means the device is gone (`RDNA3_E_NODEV`), no answer is `RDNA3_E_TIMEDOUT`.
+3. `rdna3_smu_probe()` sends `GetSmuVersion` and `GetDriverIfVersion` (mandatory), then `TestMessage` (expects `arg + 1`) and `GetRunningSmuFeatures{Low,High}` (best effort, only set flags). The result is cached in `rdna3_core_t::smu_info` and exposed read-only through `kRDNA3GetSMUInfo`. The firmware version is `[31:24] program, [23:16] major, [15:8] minor, [7:0] debug`.
+
+Only read-only messages exist in the code, and user space cannot send arbitrary SMU messages. Nothing changes clocks, power limits or SMU features. The mailbox is shared hardware state, so the probe runs once in `Start()` before `RegisterService()`; any later use has to serialise callers.
+
+**It is a hardware write path, so it is opt-in.** The dext only probes when the `RDNA3Bringup` boolean in the IOKit personality (`Info.plist`, default `false`) is `true`; otherwise it logs `SMU probe skipped (read-only mode)`. DriverKit cannot read `boot-args`, which is why the switch is a personality property. `GetSMUInfo` returns `kIOReturnNotReady` when the probe did not run or failed. Look at the result with `rdna3ctl smu`, or in the log: `log stream --predicate 'eventMessage CONTAINS "RDNA3: SMU"'`.
+
+Verified: the mailbox protocol ordering, timeouts, rejections, degraded probes and every IP-discovery dependency against a mock MP1 (`driver/core/test_smu.c`, also clean under ASan/UBSan), and the `SMUInfo` ABI layout on both sides. **Not verified on real RDNA 3 hardware**: the register offsets, the message IDs and the `TestMessage` echo come from the amdgpu source, and the probe has never run on a card. The dext glue is not compiled either. Please attach the `rdna3ctl smu` output (and `rdna3ctl ip`) to bring-up issues.
+
 ## Stage 2
-PSP + firmware (following `amdgpu` psp_v13), doorbell BAR2, GMC/IH/RLC/CP, rings, a submit selector, and a RADV-like runtime.
+PSP + firmware (following `amdgpu` psp_v13), SMU feature/clock control on top of the v13 mailbox, doorbell BAR2, GMC/IH/RLC/CP, rings, a submit selector, and a RADV-like runtime.
 
 Log: `log stream --predicate 'eventMessage CONTAINS "RDNA3"'`
