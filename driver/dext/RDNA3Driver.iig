@@ -16,6 +16,8 @@ public:
 
     // Internal API for RDNA3UserClient (not exposed over IPC)
     void DiscoverIPs() LOCALONLY;
+    bool BringupRequested() LOCALONLY;
+    void ProbeSMU() LOCALONLY;
     kern_return_t GetInfo(void* outInfo) LOCALONLY;
     kern_return_t ReadReg(uint32_t offset, uint32_t* value) LOCALONLY;
     kern_return_t WriteReg(uint32_t offset, uint32_t value) LOCALONLY;
@@ -23,6 +25,7 @@ public:
     kern_return_t FreeDMA(uint32_t slot) LOCALONLY;
     kern_return_t GetIPSummary(void* out) LOCALONLY;
     kern_return_t GetIPEntry(uint32_t index, void* out) LOCALONLY;
+    kern_return_t GetSMUInfo(void* out) LOCALONLY;
     kern_return_t CopyDMAMemory(uint32_t slot, IOMemoryDescriptor** mem) LOCALONLY;
 };
 

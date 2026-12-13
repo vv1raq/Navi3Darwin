@@ -6,6 +6,7 @@
 #include "RDNA3Driver.h"
 #include "rdna3_core.h"
 #include "rdna3_discovery.h"
+#include "rdna3_smu.h"
 
 #define LOG(fmt, ...) os_log(OS_LOG_DEFAULT, "RDNA3: " fmt, ##__VA_ARGS__)
 
@@ -79,6 +80,8 @@ static kern_return_t K(int rc)
         case RDNA3_E_NOMEM: return kIOReturnNoMemory;
         case RDNA3_E_NOSPC: return kIOReturnNoResources;
         case RDNA3_E_NOENT: return kIOReturnNotFound;
+        case RDNA3_E_TIMEDOUT: return kIOReturnTimeout;
+        case RDNA3_E_UNSUPP:   return kIOReturnUnsupported;
         default:            return kIOReturnIOError;
     }
 }
@@ -122,6 +125,10 @@ kern_return_t IMPL(RDNA3Driver, Start)
 
     DiscoverIPs();
 
+    // The SMU mailbox is MP1 register writes, so it only runs in bring-up mode (see BringupRequested()).
+    if (BringupRequested()) ProbeSMU();
+    else LOG("SMU probe skipped (read-only mode)");
+
     // TODO (stage 2): PSP + firmware, doorbell BAR2, GMC/IH/RLC/CP, rings.
     return RegisterService();
 }
@@ -145,6 +152,37 @@ void RDNA3Driver::DiscoverIPs()
         LOG("  %s(%u) #%u v%u.%u.%u base0=0x%x (%u base%s)", rdna3_ip_name(e.hwID), e.hwID, e.instance,
             e.major, e.minor, e.revision, e.numBase ? e.base[0] : 0, e.numBase, e.numBase == 1 ? "" : "s");
     }
+}
+
+// Bring-up mode is opt-in through the RDNA3Bringup boolean in the IOKit personality (Info.plist).
+// DriverKit cannot read boot-args, so this is the switch that gates every optional hardware write.
+bool RDNA3Driver::BringupRequested()
+{
+    OSDictionary* props = nullptr;
+    bool on = false;
+    if (CopyProperties(&props) == kIOReturnSuccess && props) {
+        OSBoolean* b = OSDynamicCast(OSBoolean, props->getObject("RDNA3Bringup"));
+        on = (b == kOSBooleanTrue);
+    }
+    OSSafeReleaseNULL(props);
+    return on;
+}
+
+// SMU v13 probe (read-only queries over the MP1 mailbox). Not fatal. Needs IP discovery, because the
+// MP1 register base comes from it. Runs before RegisterService(), so it cannot race with user clients.
+void RDNA3Driver::ProbeSMU()
+{
+    int rc = rdna3_smu_probe(&ivars->core);
+    if (rc) { LOG("SMU probe failed: %d", rc); return; }
+
+    const RDNA3SMUInfo& s = ivars->core.smu_info;
+    LOG("SMU: MP1 v%u.%u.%u at 0x%x, firmware %u.%u.%u (program %u), driver IF 0x%x%s",
+        s.mp1Major, s.mp1Minor, s.mp1Revision, s.mp1Base,
+        RDNA3_SMU_VER_MAJOR(s.smuVersion), RDNA3_SMU_VER_MINOR(s.smuVersion), RDNA3_SMU_VER_DEBUG(s.smuVersion),
+        RDNA3_SMU_VER_PROGRAM(s.smuVersion), s.driverIfVersion,
+        (s.flags & kRDNA3SMUFlagTestOK) ? "" : " (TestMessage did not echo)");
+    if (s.flags & kRDNA3SMUFlagFeaturesValid)
+        LOG("SMU: running features 0x%016llx", s.enabledFeatures);
 }
 
 kern_return_t IMPL(RDNA3Driver, Stop)
@@ -197,5 +235,12 @@ kern_return_t RDNA3Driver::GetIPEntry(uint32_t index, void* out)
     int rc = rdna3_ip_get(&ivars->core, index, &e);
     if (rc) return K(rc);
     *(RDNA3IPEntry*)out = *e;
+    return kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::GetSMUInfo(void* out)
+{
+    if (!ivars->core.smu_valid) return kIOReturnNotReady;
+    *(RDNA3SMUInfo*)out = ivars->core.smu_info;
     return kIOReturnSuccess;
 }

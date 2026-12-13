@@ -98,6 +98,15 @@ static kern_return_t sGetIPEntry(OSObject* t, void*, IOUserClientMethodArguments
     return a->structureOutput ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
+static kern_return_t sGetSMUInfo(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3SMUInfo info = {};
+    kern_return_t ret = D(t)->GetSMUInfo(&info);
+    if (ret != kIOReturnSuccess) return ret;
+    a->structureOutput = OSData::withBytes(&info, sizeof(info));
+    return a->structureOutput ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
 static const IOUserClientMethodDispatch kMethods[kRDNA3SelectorCount] = {
     // function, version, checkCompletion, scalarIn, structIn, scalarOut, structOut
     { sGetInfo,  0, 0, 0, 0, 0, sizeof(RDNA3Info) },
@@ -107,6 +116,7 @@ static const IOUserClientMethodDispatch kMethods[kRDNA3SelectorCount] = {
     { sFreeDMA,  0, 0, 1, 0, 0, 0 },
     { sGetIPSummary, 0, 0, 0, 0, 0, sizeof(RDNA3IPSummary) },
     { sGetIPEntry,   0, 0, 1, 0, 0, sizeof(RDNA3IPEntry) },
+    { sGetSMUInfo,   0, 0, 0, 0, 0, sizeof(RDNA3SMUInfo) },
 };
 
 kern_return_t RDNA3UserClient::ExternalMethod(uint64_t selector,
