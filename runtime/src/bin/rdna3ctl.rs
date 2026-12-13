@@ -1,4 +1,4 @@
-//! Smoke-test tool:  rdna3ctl [info | ip | reg <hex-offset>]
+//! Smoke-test tool:  rdna3ctl [info | ip | smu | reg <hex-offset>]
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -26,6 +26,17 @@ fn main() {
         match dev.ip_entries() {
             Ok((s, entries)) => print_ip_table(&s, &entries),
             Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+        }
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("smu") {
+        match dev.smu_info() {
+            Ok(s) => print_smu(&s),
+            Err(e) => {
+                eprintln!("error: {e} (the SMU probe only runs in bring-up mode and needs IP discovery)");
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -59,6 +70,20 @@ fn print_ip_table(s: &rdna3::proto::IpSummary, entries: &[rdna3::proto::IpEntry]
         let bases: Vec<String> = e.bases().iter().map(|b| format!("0x{b:x}")).collect();
         println!("  {:<10} #{} v{}.{}.{}  bases(dwords): [{}]",
                  ip_name(e.hw_id), e.instance, e.major, e.minor, e.revision, bases.join(", "));
+    }
+}
+
+/// Prints the SMU v13 probe results in a form that can be pasted into an issue.
+#[cfg(target_os = "macos")]
+fn print_smu(s: &rdna3::proto::SmuInfo) {
+    let (program, major, minor, debug) = s.version();
+    println!("SMU v13: MP1 v{}.{}.{} at 0x{:x} (dwords)", s.mp1_major, s.mp1_minor, s.mp1_revision, s.mp1_base);
+    println!("  firmware {major}.{minor}.{debug} (program {program}, raw 0x{:08x})", s.smu_version);
+    println!("  driver interface version 0x{:x}", s.driver_if_version);
+    println!("  test message: {}", if s.test_ok() { "ok" } else { "no echo" });
+    match s.features() {
+        Some(f) => println!("  running features: 0x{f:016x}"),
+        None => println!("  running features: unavailable"),
     }
 }
 

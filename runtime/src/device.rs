@@ -1,6 +1,6 @@
 //! Safe wrapper around the dext's IOUserClient.
 
-use crate::proto::{Info, IpEntry, IpSummary, Selector};
+use crate::proto::{Info, IpEntry, IpSummary, Selector, SmuInfo};
 use crate::sys::*;
 use std::ffi::CString;
 use std::fmt;
@@ -94,6 +94,19 @@ impl Device {
         let sum = self.ip_summary()?;
         let entries = (0..sum.num_ips as u32).map(|i| self.ip_entry(i)).collect::<Result<Vec<_>, _>>()?;
         Ok((sum, entries))
+    }
+
+    /// SMU v13 probe results (firmware version, driver interface version, running features).
+    /// Fails with `kIOReturnNotReady` if the dext did not run the probe (it only runs in bring-up
+    /// mode, `RDNA3Bringup` = true) or the probe failed.
+    pub fn smu_info(&self) -> Result<SmuInfo, Error> {
+        let mut info = SmuInfo::default();
+        let mut sz = std::mem::size_of::<SmuInfo>();
+        check(unsafe {
+            IOConnectCallStructMethod(self.conn, Selector::GetSmuInfo as u32, ptr::null(), 0,
+                                      &mut info as *mut SmuInfo as *mut c_void, &mut sz)
+        })?;
+        Ok(info)
     }
 
     pub fn read_reg(&self, offset: u32) -> Result<u32, Error> {

@@ -19,6 +19,7 @@ pub enum Selector {
     FreeDma = 4,
     GetIpSummary = 5,
     GetIpEntry = 6,
+    GetSmuInfo = 7,
 }
 
 /// Mirrors `RDNA3Info` (72 bytes).
@@ -73,6 +74,43 @@ impl IpEntry {
     }
 }
 
+/// `SmuInfo::flags`
+pub const SMU_FLAG_TEST_OK: u32 = 1 << 0;
+pub const SMU_FLAG_FEATURES_VALID: u32 = 1 << 1;
+
+/// Mirrors `RDNA3SMUInfo` (32 bytes): read-only SMU v13 probe results.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SmuInfo {
+    /// Running SMU feature mask (valid if `SMU_FLAG_FEATURES_VALID`).
+    pub enabled_features: u64,
+    /// Raw SMU firmware version: [31:24] program, [23:16] major, [15:8] minor, [7:0] debug.
+    pub smu_version: u32,
+    pub driver_if_version: u32,
+    /// MP1 register base in dwords.
+    pub mp1_base: u32,
+    pub flags: u32,
+    pub mp1_major: u8,
+    pub mp1_minor: u8,
+    pub mp1_revision: u8,
+    pub _pad: u8,
+    pub _reserved: u32,
+}
+
+impl SmuInfo {
+    /// SMU firmware version as `(program, major, minor, debug)`.
+    pub fn version(&self) -> (u8, u8, u8, u8) {
+        let v = self.smu_version;
+        ((v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8)
+    }
+    /// The SMU echoed `argument + 1` to the test message.
+    pub fn test_ok(&self) -> bool { self.flags & SMU_FLAG_TEST_OK != 0 }
+    /// `enabled_features` was read successfully.
+    pub fn features(&self) -> Option<u64> {
+        (self.flags & SMU_FLAG_FEATURES_VALID != 0).then_some(self.enabled_features)
+    }
+}
+
 /// Name of a hardware ID, per amdgpu's `soc15_hw_ip.h`.
 pub fn ip_name(hw_id: u16) -> &'static str {
     match hw_id {
@@ -114,6 +152,26 @@ mod tests {
         assert_eq!(Selector::FreeDma as u32, 4);
         assert_eq!(Selector::GetIpSummary as u32, 5);
         assert_eq!(Selector::GetIpEntry as u32, 6);
+    }
+
+    #[test]
+    fn smu_layout_matches_c() {
+        assert_eq!(core::mem::size_of::<SmuInfo>(), 32);
+        assert_eq!(core::mem::align_of::<SmuInfo>(), 8);
+        assert_eq!(Selector::GetSmuInfo as u32, 7);
+    }
+
+    #[test]
+    fn smu_version_and_flags() {
+        let mut i = SmuInfo::default();
+        i.smu_version = (1 << 24) | (78 << 16) | (10 << 8) | 3;
+        assert_eq!(i.version(), (1, 78, 10, 3));
+        assert!(!i.test_ok());
+        assert_eq!(i.features(), None);
+        i.flags = SMU_FLAG_TEST_OK | SMU_FLAG_FEATURES_VALID;
+        i.enabled_features = 0x2_00AB_CDEF;
+        assert!(i.test_ok());
+        assert_eq!(i.features(), Some(0x2_00AB_CDEF));
     }
 
     #[test]
