@@ -210,7 +210,7 @@ static uint8_t g_buf[RDNA3_DISCOVERY_BUF_SIZE];
 
 static void gpu_setup(const uint8_t* blob, uint32_t len, uint32_t vram_mb)
 {
-    rdna3_hal_t hal = { 0, cfg_r, cfg_w, bar, mr, mw, da, df, dly };
+    rdna3_hal_t hal = { 0, cfg_r, cfg_w, bar, mr, mw, da, df, dly, 0, 0, 0, 0 };
     g_memsize = vram_mb; g_c2p = 0x80000000u; g_s0 = g_s1 = g_s2 = 0; g_idx = g_hi = 0;
     g_blob = blob; g_blob_len = len; g_blob_pos = ((uint64_t)vram_mb << 20) - RDNA3_DISCOVERY_TMR_OFFSET;
     g_delays = 0; g_data_reads = 0;

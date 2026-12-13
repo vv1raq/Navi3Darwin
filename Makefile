@@ -10,6 +10,8 @@ test-c:
 	cc -std=c11 -Wall -Wextra -Werror -Icommon -Idriver/core \
 	   driver/core/rdna3_core.c driver/core/rdna3_discovery.c driver/core/rdna3_smu.c driver/core/test_smu.c \
 	   -o /tmp/rdna3_smu_test && /tmp/rdna3_smu_test
+	cc -std=c11 -Wall -Wextra -Werror -Icommon -Idriver/core \
+	   driver/core/rdna3_rebar.c driver/core/test_rebar.c -o /tmp/rdna3_rebar_test && /tmp/rdna3_rebar_test
 
 test-rust:
 	cd runtime && cargo test

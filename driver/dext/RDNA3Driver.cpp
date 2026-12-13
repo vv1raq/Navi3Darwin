@@ -6,6 +6,7 @@
 #include "RDNA3Driver.h"
 #include "rdna3_core.h"
 #include "rdna3_discovery.h"
+#include "rdna3_rebar.h"
 #include "rdna3_smu.h"
 
 #define LOG(fmt, ...) os_log(OS_LOG_DEFAULT, "RDNA3: " fmt, ##__VA_ARGS__)
@@ -24,6 +25,8 @@ struct RDNA3Driver_IVars {
 // ---------- HAL ----------
 static int hCfgRead16(void* c, uint16_t o, uint16_t* v)  { return ((IOPCIDevice*)c)->ConfigurationRead16(o, v) == kIOReturnSuccess ? 0 : -1; }
 static int hCfgWrite16(void* c, uint16_t o, uint16_t v)  { ((IOPCIDevice*)c)->ConfigurationWrite16(o, v); return 0; }
+static int hCfgRead32(void* c, uint16_t o, uint32_t* v)  { return ((IOPCIDevice*)c)->ConfigurationRead32(o, v) == kIOReturnSuccess ? 0 : -1; }
+static int hCfgWrite32(void* c, uint16_t o, uint32_t v)  { ((IOPCIDevice*)c)->ConfigurationWrite32(o, v); return 0; }
 static int hBarInfo(void* c, uint8_t i, uint8_t* idx, uint64_t* sz, uint8_t* t)
 {
     return ((IOPCIDevice*)c)->GetBARInfo(i, idx, sz, t) == kIOReturnSuccess ? 0 : -1;
@@ -114,7 +117,10 @@ kern_return_t IMPL(RDNA3Driver, Start)
     ivars->opened = true;
 
     rdna3_hal_t hal = { ivars->pci, hCfgRead16, hCfgWrite16, hBarInfo,
-                        hMmioRead32, hMmioWrite32, hDmaAlloc, hDmaFree, hDelayMs };
+                        hMmioRead32, hMmioWrite32, hDmaAlloc, hDmaFree, hDelayMs,
+                        hCfgRead32, hCfgWrite32,
+                        nullptr,        // bar_reassign: PCIDriverKit cannot move a BAR
+                        nullptr };
     int rc = rdna3_core_init(&ivars->core, &hal);
     if (!rc) rc = rdna3_core_probe(&ivars->core);
     if (rc) { LOG("probe failed %d", rc); return K(rc); }
@@ -122,6 +128,13 @@ kern_return_t IMPL(RDNA3Driver, Start)
     LOG("GPU %04x:%04x rev %02x, MMIO BAR %u",
         ivars->core.info.vendorID, ivars->core.info.deviceID,
         ivars->core.info.revision, ivars->core.mmio_bar);
+
+    rdna3_rebar_t rebar;
+    if (!rdna3_rebar_query(&ivars->core, &rebar))
+        LOG("BAR0: %llu MB, resizable (supported size mask 0x%x)",
+            1ull << rebar.current_code, rebar.supported);
+    else
+        LOG("BAR0: %llu MB, no resizable BAR capability", ivars->core.info.barSize[0] >> 20);
 
     DiscoverIPs();
 

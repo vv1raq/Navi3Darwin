@@ -43,6 +43,13 @@ typedef struct rdna3_hal {
     void (*dma_free)(void* ctx, void* opaque);
     /* Optional (may be NULL): sleep for at least ms milliseconds. */
     void (*delay_ms)(void* ctx, uint32_t ms);
+    /* Optional (may be NULL): 32-bit config space access, including extended space. */
+    int  (*cfg_read32)(void* ctx, uint16_t off, uint32_t* v);
+    int  (*cfg_write32)(void* ctx, uint16_t off, uint32_t v);
+    /* Optional: give a resized BAR a new address (see rdna3_rebar.h). */
+    int  (*bar_reassign)(void* ctx, uint8_t bar, uint64_t size);
+    /* Optional: CPU address of a dma_alloc() buffer. Required by GPUVM/GART. */
+    void* (*dma_cpu)(void* ctx, void* opaque);
 } rdna3_hal_t;
 
 typedef struct {
