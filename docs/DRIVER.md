@@ -10,14 +10,14 @@ AMD RDNA 3 (RX 7000, Navi 31/32/33) on macOS: a DriverKit extension plus a user-
 | `runtime/` | **Rust** | IOKit client (FFI), PM4 encoder, command-buffer builder, and the `rdna3ctl` tool. `make test-rust`. |
 | `driver/core/rdna3_discovery.{c,h}` | **C** | IP discovery: reads the firmware's IP discovery binary from VRAM and parses it into a table of IP blocks and register bases (`make test-c`). |
 | `driver/core/rdna3_smu.{c,h}` | **C** | SMU v13 (MP1) mailbox: read-only probe of the SMU firmware version, driver interface version and running feature mask (`make test-c`). |
-| `common/RDNA3Shared.h` | C | dext <-> user-space ABI (mirrored in `runtime/src/proto.rs`; `Info` is 72 bytes, `IPSummary` 32, `IPEntry` 72, `SMUInfo` 32, all checked by tests). |
+| `common/RDNA3Shared.h` | C | dext <-> user-space ABI (mirrored in `runtime/src/proto.rs`; `Info` is 72 bytes, `IPSummary` 32, `IPEntry` 72, `SMUInfo` 32, `GMCInfo` 88, all checked by tests). |
 
 ## Build
 1. Xcode: New > Target > DriverKit Driver `RDNA3Driver`.
-2. Add `driver/core/rdna3_core.{c,h}`, `driver/core/rdna3_discovery.{c,h}`, `common/RDNA3Shared.h`, and everything in `driver/dext/`. Header Search Paths: `common`, `driver/core`.
+2. Add `driver/core/rdna3_core.{c,h}`, `driver/core/rdna3_discovery.{c,h}`, `rdna3_smu.{c,h}`, `rdna3_rebar.{c,h}`, `rdna3_vm.{c,h}`, `rdna3_gmc.{c,h}`, `rdna3_gmc_regs.h`, `common/RDNA3Shared.h`, and everything in `driver/dext/`. Header Search Paths: `common`, `driver/core`.
 3. Use the provided `Info.plist` and `.entitlements`. You need a provisioning profile with `com.apple.developer.driverkit.transport.pci` (granted by Apple).
 4. A host app using `SystemExtensions` activates the dext. For development: `systemextensionsctl developer on` and relaxed SIP/AMFI.
-5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `reg <hex>`).
+5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `reg <hex>`).
 
 ## Verified / not verified
 - Verified on Linux: the C core (mock HAL), IP discovery (see below), and the Rust PM4/cmdbuf/proto modules.
@@ -63,7 +63,26 @@ Only read-only messages exist in the code, and user space cannot send arbitrary 
 
 Verified: the mailbox protocol ordering, timeouts, rejections, degraded probes and every IP-discovery dependency against a mock MP1 (`driver/core/test_smu.c`, also clean under ASan/UBSan), and the `SMUInfo` ABI layout on both sides. **Not verified on real RDNA 3 hardware**: the register offsets, the message IDs and the `TestMessage` echo come from the amdgpu source, and the probe has never run on a card. The dext glue is not compiled either. Please attach the `rdna3ctl smu` output (and `rdna3ctl ip`) to bring-up issues.
 
+## GMC and GPUVM
+`driver/core/rdna3_gmc.{c,h}`, `rdna3_vm.{c,h}`, `rdna3_rebar.{c,h}`. The sequence follows amdgpu `gmc_v11_0.c` and the `gfxhub_v3_0(_3)` / `mmhub_v3_0(_2)` files; register offsets (`rdna3_gmc_regs.h`) are generated from the amdgpu `asic_reg` headers and bases come from IP discovery. Supported: GC 11.0.0 / 11.0.2 / 11.0.3 with MMHUB 3.0.0 / 3.0.2; anything else is refused before the first write.
+
+| GPU address range | Content |
+|---|---|
+| `FB_LOCATION_BASE` + VRAM size | VRAM aperture, left where the firmware put it; also the system aperture |
+| AGP | disabled |
+| top of the lower 47 bits (512 MB) | GART: VMID 0, flat table |
+| VMID 1..7 | per-process 4-level, 4 KB page tables (VMID 8..15 are left to MES) |
+
+All page tables and the dummy (fault) page are in system memory. TLB invalidation uses engine 17 on both hubs, with the semaphore on MMHUB. Setup runs only with `RDNA3Bringup` = true; `rdna3ctl gmc` shows the result. User clients cannot create VMs or map memory yet.
+
+**Resizable BAR.** BAR0 and the ReBAR capability are read and logged, and `rdna3_gmc` reports how much VRAM the CPU can reach. `rdna3_rebar_resize()` exists and is tested, but needs a `bar_reassign` HAL callback: PCIDriverKit cannot move a BAR, so the dext does not resize. Enable Resizable BAR / Above 4G Decoding in the firmware setup.
+
+**Not verified on real hardware.** Tested only against a mock register file. In particular:
+- The default page for out-of-aperture accesses is a VRAM page 64 MB below the end of VRAM. Nothing confirms that the firmware leaves it free; override with `rdna3_gmc_config_t::scratch_vram_offset`.
+- The GFXHUB may be powered off until the PSP/RLC firmware is loaded; init then fails with `RDNA3_E_NODEV`.
+- CPU writes to the page tables assume coherent DMA memory (x86).
+
 ## Stage 2
-PSP + firmware (following `amdgpu` psp_v13), SMU feature/clock control on top of the v13 mailbox, doorbell BAR2, GMC/IH/RLC/CP, rings, a submit selector, and a RADV-like runtime.
+PSP + firmware (following `amdgpu` psp_v13), SMU feature/clock control on top of the v13 mailbox, doorbell BAR2, IH/RLC/CP, rings, a submit selector, and a RADV-like runtime.
 
 Log: `log stream --predicate 'eventMessage CONTAINS "RDNA3"'`
