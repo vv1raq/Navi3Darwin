@@ -1,0 +1,26 @@
+#ifndef RDNA3Driver_h
+#define RDNA3Driver_h
+
+#include <Availability.h>
+#include <DriverKit/IOService.iig>
+#include <DriverKit/IOMemoryDescriptor.iig>
+
+class RDNA3Driver : public IOService
+{
+public:
+    virtual bool init() override;
+    virtual void free() override;
+    virtual kern_return_t Start(IOService* provider) override;
+    virtual kern_return_t Stop(IOService* provider) override;
+    virtual kern_return_t NewUserClient(uint32_t type, IOUserClient** userClient) override;
+
+    // Внутренний API для RDNA3UserClient (не уходит в IPC)
+    kern_return_t GetInfo(void* outInfo) LOCALONLY;
+    kern_return_t ReadReg(uint32_t offset, uint32_t* value) LOCALONLY;
+    kern_return_t WriteReg(uint32_t offset, uint32_t value) LOCALONLY;
+    kern_return_t AllocDMA(uint64_t size, uint32_t* slot, uint64_t* iova) LOCALONLY;
+    kern_return_t FreeDMA(uint32_t slot) LOCALONLY;
+    kern_return_t CopyDMAMemory(uint32_t slot, IOMemoryDescriptor** mem) LOCALONLY;
+};
+
+#endif

@@ -1,0 +1,106 @@
+#include <os/log.h>
+#include <DriverKit/DriverKit.h>
+
+#include "RDNA3UserClient.h"
+#include "RDNA3Driver.h"
+#include "RDNA3Shared.h"
+
+struct RDNA3UserClient_IVars { RDNA3Driver* driver = nullptr; };
+
+bool RDNA3UserClient::init()
+{
+    if (!super::init()) return false;
+    ivars = IONewZero(RDNA3UserClient_IVars, 1);
+    return ivars != nullptr;
+}
+
+void RDNA3UserClient::free()
+{
+    IOSafeDeleteNULL(ivars, RDNA3UserClient_IVars, 1);
+    super::free();
+}
+
+kern_return_t IMPL(RDNA3UserClient, Start)
+{
+    kern_return_t ret = Start(provider, SUPERDISPATCH);
+    if (ret != kIOReturnSuccess) return ret;
+    ivars->driver = OSDynamicCast(RDNA3Driver, provider);
+    if (!ivars->driver) return kIOReturnBadArgument;
+    ivars->driver->retain();
+    return kIOReturnSuccess;
+}
+
+kern_return_t IMPL(RDNA3UserClient, Stop)
+{
+    OSSafeReleaseNULL(ivars->driver);
+    return Stop(provider, SUPERDISPATCH);
+}
+
+kern_return_t IMPL(RDNA3UserClient, ClientClose)
+{
+    return Terminate(0);
+}
+
+// ---------- методы ----------
+static RDNA3Driver* D(OSObject* t) { return ((RDNA3UserClient*)t)->ivars->driver; }
+
+static kern_return_t sGetInfo(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3Info info = {};
+    kern_return_t ret = D(t)->GetInfo(&info);
+    if (ret != kIOReturnSuccess) return ret;
+    a->structureOutput = OSData::withBytes(&info, sizeof(info));
+    return a->structureOutput ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+static kern_return_t sReadReg(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    uint32_t v = 0;
+    kern_return_t ret = D(t)->ReadReg((uint32_t)a->scalarInput[0], &v);
+    a->scalarOutput[0] = v;
+    return ret;
+}
+
+static kern_return_t sWriteReg(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    // ВНИМАНИЕ: отладочный метод. В релизе убрать или ограничить allowlist'ом.
+    return D(t)->WriteReg((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1]);
+}
+
+static kern_return_t sAllocDMA(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    uint32_t slot = 0; uint64_t iova = 0;
+    kern_return_t ret = D(t)->AllocDMA(a->scalarInput[0], &slot, &iova);
+    if (ret == kIOReturnSuccess) { a->scalarOutput[0] = slot; a->scalarOutput[1] = iova; }
+    return ret;
+}
+
+static kern_return_t sFreeDMA(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->FreeDMA((uint32_t)a->scalarInput[0]);
+}
+
+static const IOUserClientMethodDispatch kMethods[kRDNA3SelectorCount] = {
+    // function, version, checkCompletion, scalarIn, structIn, scalarOut, structOut
+    { sGetInfo,  0, 0, 0, 0, 0, sizeof(RDNA3Info) },
+    { sReadReg,  0, 0, 1, 0, 1, 0 },
+    { sWriteReg, 0, 0, 2, 0, 0, 0 },
+    { sAllocDMA, 0, 0, 1, 0, 2, 0 },
+    { sFreeDMA,  0, 0, 1, 0, 0, 0 },
+};
+
+kern_return_t RDNA3UserClient::ExternalMethod(uint64_t selector,
+                                              IOUserClientMethodArguments* arguments,
+                                              const IOUserClientMethodDispatch*,
+                                              OSObject*, void*)
+{
+    if (selector >= kRDNA3SelectorCount) return kIOReturnUnsupported;
+    return super::ExternalMethod(selector, arguments, &kMethods[selector], this, nullptr);
+}
+
+// IOConnectMapMemory64(conn, type=slot, ...) -> DMA-буфер в адресное пространство процесса
+kern_return_t IMPL(RDNA3UserClient, CopyClientMemoryForType)
+{
+    *options = 0;
+    return ivars->driver->CopyDMAMemory((uint32_t)type, memory);
+}

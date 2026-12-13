@@ -1,0 +1,15 @@
+[package]
+name = "rdna3-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "User-mode runtime for the RDNA 3 DriverKit driver: IOKit client, PM4 builder"
+
+[lib]
+name = "rdna3"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rdna3ctl"
+path = "src/bin/rdna3ctl.rs"
+
+[dependencies]
