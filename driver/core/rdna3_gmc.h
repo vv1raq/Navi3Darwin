@@ -1,0 +1,96 @@
+/* GMC (graphics memory controller) of Navi 3x: VRAM / system apertures, GART, VMIDs and
+ * TLB invalidation on the two VM hubs, GFXHUB (in GC) and MMHUB.
+ *
+ * Programming sequence follows amdgpu (gmc_v11_0.c, gfxhub_v3_0.c / v3_0_3.c,
+ * mmhub_v3_0.c / v3_0_2.c). Register bases come from IP discovery.
+ *
+ * GPU address space:
+ *     VRAM aperture   where the firmware put it (MC_VM_FB_LOCATION_BASE), not moved
+ *     AGP aperture    disabled
+ *     GART            top of the lower 47 bits, VMID 0, one flat table in system memory
+ *     VMID 1..7       per-process 4-level tables (rdna3_vm.h)
+ *
+ * Nothing here is thread safe: the caller serialises all calls on one rdna3_gmc_t. */
+#ifndef RDNA3_GMC_H
+#define RDNA3_GMC_H
+
+#include <stdint.h>
+#include "rdna3_core.h"
+#include "rdna3_discovery.h"
+#include "rdna3_gmc_regs.h"
+#include "rdna3_vm.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RDNA3_GART_DEFAULT_SIZE   (512ull << 20)
+#define RDNA3_GART_MAX_SIZE       (512ull << 20)
+#define RDNA3_GART_MAX_PAGES      (RDNA3_GART_MAX_SIZE / RDNA3_GPU_PAGE_SIZE)
+#define RDNA3_GMC_TOP             0x0000800000000000ull   /* GART ends right below */
+
+#define RDNA3_HUB_GFX     0u
+#define RDNA3_HUB_MM      1u
+#define RDNA3_NUM_HUBS    2u
+
+#define RDNA3_INV_ENGINE      17u     /* the invalidation engine amdgpu uses for CPU flushes */
+#define RDNA3_GMC_POLL_MAX    2000u
+/* Default VRAM page for accesses that miss every aperture, as distance from the end of
+ * VRAM. NOT verified against the firmware's reserved regions on real hardware. */
+#define RDNA3_GMC_SCRATCH_FROM_END   (64ull << 20)
+
+typedef struct {
+    uint64_t gart_size;              /* 0 = default; multiple of 2 MB, <= max */
+    uint64_t scratch_vram_offset;    /* 0 = vram_size - RDNA3_GMC_SCRATCH_FROM_END */
+} rdna3_gmc_config_t;
+
+typedef struct {
+    const rdna3_regdef_t* regs;      /* table matching the IP version */
+    uint32_t base[2];                /* register bases (dwords) by base index */
+} rdna3_hub_t;
+
+typedef struct {
+    uint8_t       ready;
+    RDNA3GMCInfo  info;
+    uint32_t      l2_cntl3_default[RDNA3_NUM_HUBS];
+    rdna3_hub_t   hub[RDNA3_NUM_HUBS];
+    uint64_t      scratch_pa;        /* default page of the system aperture */
+    rdna3_table_t dummy;             /* target of faulting accesses */
+    rdna3_table_t gart;              /* GART page table */
+    uint32_t      gart_pages;
+    uint32_t      gart_used[RDNA3_GART_MAX_PAGES / 32];
+    rdna3_vm_t    vm[RDNA3_VMID_COUNT];   /* index = VMID - RDNA3_VMID_FIRST */
+} rdna3_gmc_t;
+
+/* Needs IP discovery and hal.dma_cpu. Writes hardware registers: bring-up mode only.
+ * cfg may be NULL. `g` must be zeroed (or finished with rdna3_gmc_fini()). */
+int rdna3_gmc_init(rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_gmc_config_t* cfg);
+/* Disable translation on both hubs, then free the tables. If the hubs cannot be disabled
+ * the memory is deliberately kept (the GPU may still be reading it) and an error returned. */
+int rdna3_gmc_fini(rdna3_core_t* c, rdna3_gmc_t* g);
+
+/* Invalidate the TLBs of one VMID (0..15) on both hubs. */
+int rdna3_gmc_flush_tlb(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid);
+
+/* Map system pages (bus addresses) into the GART; returns the contiguous GPU address. */
+int rdna3_gart_map(rdna3_core_t* c, rdna3_gmc_t* g, const uint64_t* pages, uint32_t npages,
+                   uint64_t* gpu_addr);
+int rdna3_gart_unmap(rdna3_core_t* c, rdna3_gmc_t* g, uint64_t gpu_addr, uint32_t npages);
+
+/* VMIDs and their address spaces. */
+int rdna3_vm_create(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t* vmid);
+int rdna3_vm_destroy(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid);
+/* addr is a bus address with RDNA3_VM_SYSTEM, otherwise an offset into VRAM. */
+int rdna3_vm_map(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid, uint64_t va, uint64_t addr,
+                 uint64_t size, uint32_t flags);
+/* On a flush error the PTEs are already cleared but stale TLB entries may remain, so the
+ * memory behind the range must not be reused. */
+int rdna3_vm_unmap(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid, uint64_t va, uint64_t size);
+
+/* Is [offset, offset+size) of VRAM reachable by the CPU through BAR0? */
+int rdna3_gmc_vram_cpu_visible(const rdna3_gmc_t* g, uint64_t offset, uint64_t size);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

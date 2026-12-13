@@ -1,0 +1,546 @@
+#include "rdna3_gmc.h"
+#include <string.h>
+
+#define CNTL3_GC_11_0_0   0x80120007u
+#define CNTL3_DEFAULT     0x80100007u   /* GC 11.0.3 and MMHUB 3.0.x */
+#define CNTL4_DEFAULT     0x000000c1u
+#define CNTL5_DEFAULT     0x00003fe0u
+#define NUM_CONTEXTS      16u
+#define NUM_INV_ENGINES   18u
+#define VM_PAGES          (1ull << 36)  /* 48-bit space in 4 KB pages */
+
+#define FM(reg, f)          RDNA3_M_##reg##__##f
+#define FS(reg, f)          RDNA3_S_##reg##__##f
+#define SET(v, reg, f, x)   (v) = ((v) & ~FM(reg, f)) | (((uint32_t)(x) << FS(reg, f)) & FM(reg, f))
+#define LO(x)               ((uint32_t)(x))
+#define HI(x)               ((uint32_t)((x) >> 32))
+
+/* Register access with a sticky error, so that sequences read like the amdgpu ones. */
+typedef struct { rdna3_core_t* c; const rdna3_hub_t* h; int rc; } io_t;
+
+static uint32_t reg_off(const rdna3_hub_t* h, int r, uint32_t inst)
+{
+    return (h->base[h->regs[r].idx] + h->regs[r].off + inst) * 4;
+}
+
+static uint32_t rd(io_t* io, int r, uint32_t inst)
+{
+    uint32_t v = 0;
+    if (!io->rc) io->rc = rdna3_reg_read(io->c, reg_off(io->h, r, inst), &v);
+    return v;
+}
+
+static void wr(io_t* io, int r, uint32_t inst, uint32_t v)
+{
+    if (!io->rc) io->rc = rdna3_reg_write(io->c, reg_off(io->h, r, inst), v);
+}
+
+/* Distance between the per-context copies of a register. */
+static uint32_t stride(const rdna3_hub_t* h, int first, int second)
+{
+    return (uint32_t)(h->regs[second].off - h->regs[first].off);
+}
+
+static void set_root(io_t* io, uint32_t vmid, uint64_t root)
+{
+    uint32_t d = vmid * stride(io->h, HR_VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32,
+                               HR_VM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32);
+    wr(io, HR_VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32, d, LO(root));
+    wr(io, HR_VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32, d, HI(root));
+}
+
+/* ---------- hub programming ---------- */
+
+static void program_apertures(io_t* io, const rdna3_gmc_t* g)
+{
+    const RDNA3GMCInfo* i = &g->info;
+
+    set_root(io, 0, g->gart.iova | RDNA3_PTE_VALID | RDNA3_PTE_SYSTEM | RDNA3_PTE_SNOOPED);
+    wr(io, HR_VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32, 0, LO(i->gartStart >> 12));
+    wr(io, HR_VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32, 0, HI(i->gartStart >> 12));
+    wr(io, HR_VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32, 0, LO(i->gartEnd >> 12));
+    wr(io, HR_VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32, 0, HI(i->gartEnd >> 12));
+
+    /* AGP disabled: bottom above top. */
+    wr(io, HR_MC_VM_AGP_BASE, 0, 0);
+    wr(io, HR_MC_VM_AGP_BOT, 0, 0x00FFFFFFu);
+    wr(io, HR_MC_VM_AGP_TOP, 0, 0);
+
+    wr(io, HR_MC_VM_SYSTEM_APERTURE_LOW_ADDR, 0, (uint32_t)(i->sysApertureLow >> 18));
+    wr(io, HR_MC_VM_SYSTEM_APERTURE_HIGH_ADDR, 0, (uint32_t)(i->sysApertureHigh >> 18));
+    wr(io, HR_MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB, 0, (uint32_t)(g->scratch_pa >> 12));
+    wr(io, HR_MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_MSB, 0, (uint32_t)(g->scratch_pa >> 44));
+
+    wr(io, HR_VM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32, 0, (uint32_t)(g->dummy.iova >> 12));
+    wr(io, HR_VM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32, 0, (uint32_t)(g->dummy.iova >> 44));
+
+    uint32_t v = rd(io, HR_VM_L2_PROTECTION_FAULT_CNTL2, 0);
+    SET(v, VM_L2_PROTECTION_FAULT_CNTL2, ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY, 1);
+    SET(v, VM_L2_PROTECTION_FAULT_CNTL2, ENABLE_RETRY_FAULT_INTERRUPT, 1);
+    wr(io, HR_VM_L2_PROTECTION_FAULT_CNTL2, 0, v);
+}
+
+static void program_caches(io_t* io, uint32_t cntl3)
+{
+    uint32_t v = rd(io, HR_MC_VM_MX_L1_TLB_CNTL, 0);
+    SET(v, MC_VM_MX_L1_TLB_CNTL, ENABLE_L1_TLB, 1);
+    SET(v, MC_VM_MX_L1_TLB_CNTL, SYSTEM_ACCESS_MODE, 3);
+    SET(v, MC_VM_MX_L1_TLB_CNTL, ENABLE_ADVANCED_DRIVER_MODEL, 1);
+    SET(v, MC_VM_MX_L1_TLB_CNTL, SYSTEM_APERTURE_UNMAPPED_ACCESS, 0);
+    SET(v, MC_VM_MX_L1_TLB_CNTL, ECO_BITS, 0);
+    SET(v, MC_VM_MX_L1_TLB_CNTL, MTYPE, RDNA3_MTYPE_UC);
+    wr(io, HR_MC_VM_MX_L1_TLB_CNTL, 0, v);
+
+    v = rd(io, HR_VM_L2_CNTL, 0);
+    SET(v, VM_L2_CNTL, ENABLE_L2_CACHE, 1);
+    SET(v, VM_L2_CNTL, ENABLE_L2_FRAGMENT_PROCESSING, 0);
+    SET(v, VM_L2_CNTL, ENABLE_DEFAULT_PAGE_OUT_TO_SYSTEM_MEMORY, 1);
+    SET(v, VM_L2_CNTL, L2_PDE0_CACHE_TAG_GENERATION_MODE, 0);
+    SET(v, VM_L2_CNTL, PDE_FAULT_CLASSIFICATION, 0);
+    SET(v, VM_L2_CNTL, CONTEXT1_IDENTITY_ACCESS_MODE, 1);
+    SET(v, VM_L2_CNTL, IDENTITY_MODE_FRAGMENT_SIZE, 0);
+    wr(io, HR_VM_L2_CNTL, 0, v);
+
+    v = rd(io, HR_VM_L2_CNTL2, 0);
+    SET(v, VM_L2_CNTL2, INVALIDATE_ALL_L1_TLBS, 1);
+    SET(v, VM_L2_CNTL2, INVALIDATE_L2_CACHE, 1);
+    wr(io, HR_VM_L2_CNTL2, 0, v);
+
+    v = cntl3;
+    SET(v, VM_L2_CNTL3, BANK_SELECT, 12);
+    SET(v, VM_L2_CNTL3, L2_CACHE_BIGK_FRAGMENT_SIZE, 9);
+    wr(io, HR_VM_L2_CNTL3, 0, v);
+
+    v = CNTL4_DEFAULT;
+    SET(v, VM_L2_CNTL4, VMC_TAP_PDE_REQUEST_PHYSICAL, 0);
+    SET(v, VM_L2_CNTL4, VMC_TAP_PTE_REQUEST_PHYSICAL, 0);
+    wr(io, HR_VM_L2_CNTL4, 0, v);
+
+    v = CNTL5_DEFAULT;
+    SET(v, VM_L2_CNTL5, L2_CACHE_SMALLK_FRAGMENT_SIZE, 0);
+    wr(io, HR_VM_L2_CNTL5, 0, v);
+}
+
+static void program_contexts(io_t* io)
+{
+    const rdna3_hub_t* h = io->h;
+    uint32_t cd = stride(h, HR_VM_CONTEXT0_CNTL, HR_VM_CONTEXT1_CNTL);
+    uint32_t ad = stride(h, HR_VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32,
+                         HR_VM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32);
+
+    /* Context 0 (GART): flat table. */
+    uint32_t v = rd(io, HR_VM_CONTEXT0_CNTL, 0);
+    SET(v, VM_CONTEXT0_CNTL, ENABLE_CONTEXT, 1);
+    SET(v, VM_CONTEXT0_CNTL, PAGE_TABLE_DEPTH, 0);
+    SET(v, VM_CONTEXT0_CNTL, RETRY_PERMISSION_OR_INVALID_PAGE_FAULT, 0);
+    wr(io, HR_VM_CONTEXT0_CNTL, 0, v);
+
+    /* No identity-mapped aperture: low above high. */
+    wr(io, HR_VM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_LO32, 0, 0xFFFFFFFFu);
+    wr(io, HR_VM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_HI32, 0, 0x0000000Fu);
+    wr(io, HR_VM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_LO32, 0, 0);
+    wr(io, HR_VM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_HI32, 0, 0);
+    wr(io, HR_VM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_LO32, 0, 0);
+    wr(io, HR_VM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_HI32, 0, 0);
+
+    /* Contexts 1..15: four levels, faults go to the default page, no root yet. The
+     * CONTEXT0 field masks apply to every context. */
+    for (uint32_t n = 0; n < NUM_CONTEXTS - 1; n++) {
+        v = rd(io, HR_VM_CONTEXT1_CNTL, n * cd);
+        SET(v, VM_CONTEXT0_CNTL, ENABLE_CONTEXT, 1);
+        SET(v, VM_CONTEXT0_CNTL, PAGE_TABLE_DEPTH, 3);
+        SET(v, VM_CONTEXT0_CNTL, PAGE_TABLE_BLOCK_SIZE, 0);
+        SET(v, VM_CONTEXT0_CNTL, RETRY_PERMISSION_OR_INVALID_PAGE_FAULT, 0);
+        SET(v, VM_CONTEXT1_CNTL, RANGE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        SET(v, VM_CONTEXT1_CNTL, DUMMY_PAGE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        SET(v, VM_CONTEXT1_CNTL, PDE0_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        SET(v, VM_CONTEXT1_CNTL, VALID_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        SET(v, VM_CONTEXT1_CNTL, READ_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        SET(v, VM_CONTEXT1_CNTL, WRITE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        SET(v, VM_CONTEXT1_CNTL, EXECUTE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        wr(io, HR_VM_CONTEXT1_CNTL, n * cd, v);
+        set_root(io, n + 1, 0);
+        wr(io, HR_VM_CONTEXT1_PAGE_TABLE_START_ADDR_LO32, n * ad, 0);
+        wr(io, HR_VM_CONTEXT1_PAGE_TABLE_START_ADDR_LO32, n * ad + 1, 0);        /* HI32 */
+        wr(io, HR_VM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32, n * ad, LO(VM_PAGES - 1));
+        wr(io, HR_VM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32, n * ad + 1, HI(VM_PAGES - 1));
+    }
+
+    uint32_t ed = stride(h, HR_VM_INVALIDATE_ENG0_ADDR_RANGE_LO32,
+                         HR_VM_INVALIDATE_ENG1_ADDR_RANGE_LO32);
+    for (uint32_t e = 0; e < NUM_INV_ENGINES; e++) {
+        wr(io, HR_VM_INVALIDATE_ENG0_ADDR_RANGE_LO32, e * ed, 0xFFFFFFFFu);
+        wr(io, HR_VM_INVALIDATE_ENG0_ADDR_RANGE_HI32, e * ed, 0x1Fu);
+    }
+
+    v = rd(io, HR_VM_L2_PROTECTION_FAULT_CNTL, 0);
+#define FAULT_DEFAULT(f) SET(v, VM_L2_PROTECTION_FAULT_CNTL, f, 1)
+    FAULT_DEFAULT(RANGE_PROTECTION_FAULT_ENABLE_DEFAULT);
+    FAULT_DEFAULT(PDE0_PROTECTION_FAULT_ENABLE_DEFAULT);
+    FAULT_DEFAULT(PDE1_PROTECTION_FAULT_ENABLE_DEFAULT);
+    FAULT_DEFAULT(PDE2_PROTECTION_FAULT_ENABLE_DEFAULT);
+    FAULT_DEFAULT(TRANSLATE_FURTHER_PROTECTION_FAULT_ENABLE_DEFAULT);
+    FAULT_DEFAULT(NACK_PROTECTION_FAULT_ENABLE_DEFAULT);
+    FAULT_DEFAULT(DUMMY_PAGE_PROTECTION_FAULT_ENABLE_DEFAULT);
+    FAULT_DEFAULT(VALID_PROTECTION_FAULT_ENABLE_DEFAULT);
+    FAULT_DEFAULT(READ_PROTECTION_FAULT_ENABLE_DEFAULT);
+    FAULT_DEFAULT(WRITE_PROTECTION_FAULT_ENABLE_DEFAULT);
+    FAULT_DEFAULT(EXECUTE_PROTECTION_FAULT_ENABLE_DEFAULT);
+#undef FAULT_DEFAULT
+    SET(v, VM_L2_PROTECTION_FAULT_CNTL, CRASH_ON_NO_RETRY_FAULT, 0);
+    SET(v, VM_L2_PROTECTION_FAULT_CNTL, CRASH_ON_RETRY_FAULT, 0);
+    wr(io, HR_VM_L2_PROTECTION_FAULT_CNTL, 0, v);
+}
+
+/* ---------- TLB invalidation ---------- */
+
+static uint32_t inv_request(uint32_t vmid)
+{
+    uint32_t v = 0;
+    SET(v, VM_INVALIDATE_ENG0_REQ, PER_VMID_INVALIDATE_REQ, 1u << vmid);
+    SET(v, VM_INVALIDATE_ENG0_REQ, FLUSH_TYPE, 0);
+    SET(v, VM_INVALIDATE_ENG0_REQ, INVALIDATE_L2_PTES, 1);
+    SET(v, VM_INVALIDATE_ENG0_REQ, INVALIDATE_L2_PDE0, 1);
+    SET(v, VM_INVALIDATE_ENG0_REQ, INVALIDATE_L2_PDE1, 1);
+    SET(v, VM_INVALIDATE_ENG0_REQ, INVALIDATE_L2_PDE2, 1);
+    SET(v, VM_INVALIDATE_ENG0_REQ, INVALIDATE_L1_PTES, 1);
+    return v;
+}
+
+static int poll_bit(io_t* io, int r, uint32_t inst, uint32_t mask)
+{
+    for (uint32_t i = 0; i < RDNA3_GMC_POLL_MAX; i++) {
+        uint32_t v = rd(io, r, inst);
+        if (io->rc) return io->rc;
+        if (v == 0xFFFFFFFFu) return RDNA3_E_NODEV;
+        if (v & mask) return RDNA3_OK;
+        if (i >= 64 && io->c->hal.delay_ms) io->c->hal.delay_ms(io->c->hal.ctx, 1);
+    }
+    return RDNA3_E_TIMEDOUT;
+}
+
+static int flush_hub(rdna3_core_t* c, const rdna3_gmc_t* g, unsigned hub, uint32_t vmid)
+{
+    io_t io = { c, &g->hub[hub], 0 };
+    /* SEM, REQ and ACK of consecutive engines are one register apart. */
+    uint32_t e = RDNA3_INV_ENGINE * stride(io.h, HR_VM_INVALIDATE_ENG0_SEM, HR_VM_INVALIDATE_ENG1_SEM);
+    int sem = (hub == RDNA3_HUB_MM);    /* MMHUB only, as amdgpu does */
+    int rc;
+
+    /* A read returning 1 acquires the semaphore. */
+    if (sem && (rc = poll_bit(&io, HR_VM_INVALIDATE_ENG0_SEM, e, 1))) return rc;
+    wr(&io, HR_VM_INVALIDATE_ENG0_REQ, e, inv_request(vmid));
+    rc = io.rc ? io.rc : poll_bit(&io, HR_VM_INVALIDATE_ENG0_ACK, e, 1u << vmid);
+    if (sem) {
+        io.rc = 0;                      /* release even after an error */
+        wr(&io, HR_VM_INVALIDATE_ENG0_SEM, e, 0);
+        if (!rc) rc = io.rc;
+    }
+    return rc;
+}
+
+int rdna3_gmc_flush_tlb(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid)
+{
+    if (!c || !g || !g->ready || vmid >= NUM_CONTEXTS) return RDNA3_E_INVAL;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    int a = flush_hub(c, g, RDNA3_HUB_GFX, vmid);
+    int b = flush_hub(c, g, RDNA3_HUB_MM, vmid);
+    return a ? a : b;
+}
+
+/* ---------- init / fini ---------- */
+
+static int setup_hub(rdna3_core_t* c, rdna3_hub_t* h, const RDNA3IPEntry* ip,
+                     const rdna3_regdef_t* regs)
+{
+    h->regs = regs;
+    for (unsigned i = 0; i < 2; i++) h->base[i] = i < ip->numBase ? ip->base[i] : 0;
+    /* Check every register up front, so programming cannot stop halfway on a bad offset. */
+    for (int r = 0; r < HR_COUNT; r++) {
+        if (regs[r].idx >= 2 || regs[r].idx >= ip->numBase) return RDNA3_E_DATA;
+        /* 256 dwords of headroom for the per-context and per-engine copies. */
+        uint64_t end = ((uint64_t)h->base[regs[r].idx] + regs[r].off + 256) * 4;
+        if (end > c->mmio_size) return RDNA3_E_DATA;
+    }
+    return RDNA3_OK;
+}
+
+static uint32_t ip_version(const RDNA3IPEntry* e)
+{
+    return ((uint32_t)e->major << 16) | ((uint32_t)e->minor << 8) | e->revision;
+}
+
+static int identify(rdna3_core_t* c, rdna3_gmc_t* g)
+{
+    const RDNA3IPEntry *gc, *mm;
+    const rdna3_regdef_t *gr, *mr;
+    int rc;
+    if ((rc = rdna3_ip_find(c, RDNA3_HWID_GC, 0, &gc)) ||
+        (rc = rdna3_ip_find(c, RDNA3_HWID_MMHUB, 0, &mm)))
+        return rc;
+
+    g->info.gcVersion = ip_version(gc);
+    g->info.mmhubVersion = ip_version(mm);
+    g->l2_cntl3_default[RDNA3_HUB_MM] = CNTL3_DEFAULT;
+    g->l2_cntl3_default[RDNA3_HUB_GFX] = CNTL3_GC_11_0_0;
+
+    switch (g->info.gcVersion) {
+        case 0x0B0000: case 0x0B0002: gr = rdna3_regs_gc_11_0_0; break;
+        case 0x0B0003:
+            gr = rdna3_regs_gc_11_0_3;
+            g->l2_cntl3_default[RDNA3_HUB_GFX] = CNTL3_DEFAULT;
+            break;
+        default: return RDNA3_E_UNSUPP;
+    }
+    switch (g->info.mmhubVersion) {
+        case 0x030000: mr = rdna3_regs_mmhub_3_0_0; break;
+        case 0x030002: mr = rdna3_regs_mmhub_3_0_2; break;
+        default: return RDNA3_E_UNSUPP;
+    }
+    if ((rc = setup_hub(c, &g->hub[RDNA3_HUB_GFX], gc, gr))) return rc;
+    return setup_hub(c, &g->hub[RDNA3_HUB_MM], mm, mr);
+}
+
+/* Lay out the GPU address space around the VRAM aperture the firmware chose. */
+static int layout(rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_gmc_config_t* cfg)
+{
+    RDNA3GMCInfo* i = &g->info;
+    io_t mm = { c, &g->hub[RDNA3_HUB_MM], 0 }, gfx = { c, &g->hub[RDNA3_HUB_GFX], 0 };
+
+    uint32_t base = rd(&mm, HR_MC_VM_FB_LOCATION_BASE, 0);
+    uint32_t top = rd(&mm, HR_MC_VM_FB_LOCATION_TOP, 0);
+    uint32_t fbo = rd(&mm, HR_MC_VM_FB_OFFSET, 0);
+    uint32_t gbase = rd(&gfx, HR_MC_VM_FB_LOCATION_BASE, 0);
+    if (mm.rc || gfx.rc) return mm.rc ? mm.rc : gfx.rc;
+    /* All ones: the block is powered off or the device is gone. */
+    if (base == 0xFFFFFFFFu || top == 0xFFFFFFFFu || gbase == 0xFFFFFFFFu) return RDNA3_E_NODEV;
+
+    base &= FM(MC_VM_FB_LOCATION_BASE, FB_BASE);
+    top &= FM(MC_VM_FB_LOCATION_BASE, FB_BASE);
+    if (top < base) return RDNA3_E_DATA;
+
+    uint64_t gart = cfg && cfg->gart_size ? cfg->gart_size : RDNA3_GART_DEFAULT_SIZE;
+    if (gart > RDNA3_GART_MAX_SIZE || (gart & ((2ull << 20) - 1))) return RDNA3_E_INVAL;
+
+    i->vramSize = (uint64_t)c->ip_info.vramSizeMB << 20;
+    if (i->vramSize <= RDNA3_GMC_SCRATCH_FROM_END) return RDNA3_E_DATA;
+    i->fbStart = (uint64_t)base << 24;
+    i->fbEnd = i->fbStart + i->vramSize - 1;
+    i->fbOffset = (uint64_t)fbo << 24;
+    i->gartStart = RDNA3_GMC_TOP - gart;
+    i->gartEnd = RDNA3_GMC_TOP - 1;
+    if (i->fbEnd >= i->gartStart) return RDNA3_E_DATA;
+    i->sysApertureLow = i->fbStart;
+    i->sysApertureHigh = i->fbEnd;
+    i->visibleVramSize = c->info.barSize[0] < i->vramSize ? c->info.barSize[0] : i->vramSize;
+    if (c->info.barSize[0] >= i->vramSize) i->flags |= kRDNA3GMCFlagLargeBAR;
+    i->numVMIDs = RDNA3_VMID_COUNT;
+    g->gart_pages = (uint32_t)(gart / RDNA3_GPU_PAGE_SIZE);
+
+    uint64_t scratch = cfg && cfg->scratch_vram_offset ? cfg->scratch_vram_offset
+                                                       : i->vramSize - RDNA3_GMC_SCRATCH_FROM_END;
+    if ((scratch & (RDNA3_GPU_PAGE_SIZE - 1)) || scratch >= i->vramSize) return RDNA3_E_INVAL;
+    g->scratch_pa = i->fbOffset + scratch;
+    return RDNA3_OK;
+}
+
+static int disable_hub(rdna3_core_t* c, const rdna3_hub_t* h)
+{
+    io_t io = { c, h, 0 };
+    uint32_t cd = stride(h, HR_VM_CONTEXT0_CNTL, HR_VM_CONTEXT1_CNTL);
+    for (uint32_t n = 0; n < NUM_CONTEXTS; n++) wr(&io, HR_VM_CONTEXT0_CNTL, n * cd, 0);
+
+    uint32_t v = rd(&io, HR_MC_VM_MX_L1_TLB_CNTL, 0);
+    SET(v, MC_VM_MX_L1_TLB_CNTL, ENABLE_L1_TLB, 0);
+    SET(v, MC_VM_MX_L1_TLB_CNTL, ENABLE_ADVANCED_DRIVER_MODEL, 0);
+    wr(&io, HR_MC_VM_MX_L1_TLB_CNTL, 0, v);
+    v = rd(&io, HR_VM_L2_CNTL, 0);
+    SET(v, VM_L2_CNTL, ENABLE_L2_CACHE, 0);
+    wr(&io, HR_VM_L2_CNTL, 0, v);
+    wr(&io, HR_VM_L2_CNTL3, 0, 0);
+
+    /* Read back: a dead device would silently drop all of the above. */
+    v = rd(&io, HR_VM_CONTEXT0_CNTL, 0);
+    if (!io.rc && v != 0) io.rc = RDNA3_E_IO;
+    return io.rc;
+}
+
+static void free_memory(rdna3_core_t* c, rdna3_gmc_t* g)
+{
+    for (unsigned n = 0; n < RDNA3_VMID_COUNT; n++) rdna3_vm_pt_fini(c, &g->vm[n]);
+    rdna3_table_free(c, &g->gart);
+    rdna3_table_free(c, &g->dummy);
+}
+
+int rdna3_gmc_init(rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_gmc_config_t* cfg)
+{
+    int rc;
+    if (!c || !g || g->ready || g->gart.opaque) return RDNA3_E_INVAL;
+    if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
+    if (!c->ip_valid) return RDNA3_E_NOENT;
+    memset(g, 0, sizeof(*g));
+
+    if ((rc = identify(c, g)) || (rc = layout(c, g, cfg))) return rc;
+    if ((rc = rdna3_table_alloc(c, RDNA3_GPU_PAGE_SIZE, &g->dummy)) ||
+        (rc = rdna3_table_alloc(c, ((uint64_t)g->gart_pages * 8 + 4095) & ~4095ull, &g->gart))) {
+        free_memory(c, g);
+        return rc;
+    }
+
+    for (unsigned h = 0; h < RDNA3_NUM_HUBS && !rc; h++) {
+        io_t io = { c, &g->hub[h], 0 };
+        program_apertures(&io, g);
+        program_caches(&io, g->l2_cntl3_default[h]);
+        program_contexts(&io);
+        rc = io.rc;
+    }
+    if (!rc) {
+        g->ready = 1;
+        rc = rdna3_gmc_flush_tlb(c, g, 0);
+    }
+    if (rc) {
+        g->ready = 1;                       /* let fini() disable what was programmed */
+        (void)rdna3_gmc_fini(c, g);
+    }
+    return rc;
+}
+
+int rdna3_gmc_fini(rdna3_core_t* c, rdna3_gmc_t* g)
+{
+    if (!c || !g) return RDNA3_E_INVAL;
+    if (!g->ready) return RDNA3_OK;
+    int a = disable_hub(c, &g->hub[RDNA3_HUB_GFX]);
+    int b = disable_hub(c, &g->hub[RDNA3_HUB_MM]);
+    g->ready = 0;
+    if (a || b) return a ? a : b;       /* keep the memory, see the header */
+    free_memory(c, g);
+    return RDNA3_OK;
+}
+
+/* ---------- GART ---------- */
+
+static int gart_busy(const rdna3_gmc_t* g, uint32_t p) { return (g->gart_used[p / 32] >> (p % 32)) & 1u; }
+
+int rdna3_gart_map(rdna3_core_t* c, rdna3_gmc_t* g, const uint64_t* pages, uint32_t npages,
+                   uint64_t* gpu_addr)
+{
+    if (!c || !g || !g->ready || !pages || !npages || !gpu_addr) return RDNA3_E_INVAL;
+    for (uint32_t i = 0; i < npages; i++)
+        if (pages[i] & ~RDNA3_PTE_ADDR_MASK) return RDNA3_E_INVAL;
+
+    uint32_t run = 0, first = 0;            /* first fit */
+    for (uint32_t p = 0; p < g->gart_pages && run < npages; p++) {
+        if (gart_busy(g, p)) { run = 0; continue; }
+        if (!run++) first = p;
+    }
+    if (run < npages) return RDNA3_E_NOSPC;
+
+    const uint64_t bits = RDNA3_PTE_VALID | RDNA3_PTE_SYSTEM | RDNA3_PTE_SNOOPED |
+                          RDNA3_PTE_EXECUTABLE | RDNA3_PTE_READABLE | RDNA3_PTE_WRITEABLE |
+                          RDNA3_PTE_MTYPE(RDNA3_MTYPE_UC);
+    for (uint32_t i = 0; i < npages; i++) {
+        uint32_t p = first + i;
+        g->gart.cpu[p] = pages[i] | bits;
+        g->gart_used[p / 32] |= 1u << (p % 32);
+    }
+    int rc = rdna3_gmc_flush_tlb(c, g, 0);
+    if (rc) { (void)rdna3_gart_unmap(c, g, g->info.gartStart + first * RDNA3_GPU_PAGE_SIZE, npages); return rc; }
+    *gpu_addr = g->info.gartStart + first * RDNA3_GPU_PAGE_SIZE;
+    return RDNA3_OK;
+}
+
+int rdna3_gart_unmap(rdna3_core_t* c, rdna3_gmc_t* g, uint64_t gpu_addr, uint32_t npages)
+{
+    if (!c || !g || !g->ready || !npages || gpu_addr < g->info.gartStart ||
+        (gpu_addr & (RDNA3_GPU_PAGE_SIZE - 1)))
+        return RDNA3_E_INVAL;
+    uint64_t first = (gpu_addr - g->info.gartStart) / RDNA3_GPU_PAGE_SIZE;
+    if (first >= g->gart_pages || npages > g->gart_pages - first) return RDNA3_E_INVAL;
+    for (uint32_t i = 0; i < npages; i++)
+        if (!gart_busy(g, (uint32_t)first + i)) return RDNA3_E_NOENT;
+    for (uint32_t i = 0; i < npages; i++) {
+        uint32_t p = (uint32_t)first + i;
+        g->gart.cpu[p] = 0;
+        g->gart_used[p / 32] &= ~(1u << (p % 32));
+    }
+    return rdna3_gmc_flush_tlb(c, g, 0);
+}
+
+/* ---------- VMIDs ---------- */
+
+static rdna3_vm_t* vm_of(rdna3_gmc_t* g, uint32_t vmid)
+{
+    if (!g || !g->ready || vmid < RDNA3_VMID_FIRST || vmid >= RDNA3_VMID_FIRST + RDNA3_VMID_COUNT)
+        return 0;
+    rdna3_vm_t* vm = &g->vm[vmid - RDNA3_VMID_FIRST];
+    return vm->used ? vm : 0;
+}
+
+static int write_root(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid, uint64_t root)
+{
+    for (unsigned h = 0; h < RDNA3_NUM_HUBS; h++) {
+        io_t io = { c, &g->hub[h], 0 };
+        set_root(&io, vmid, root);
+        if (io.rc) return io.rc;
+    }
+    return rdna3_gmc_flush_tlb(c, g, vmid);
+}
+
+int rdna3_vm_create(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t* vmid)
+{
+    if (!c || !g || !g->ready || !vmid) return RDNA3_E_INVAL;
+    unsigned n = 0;
+    while (n < RDNA3_VMID_COUNT && g->vm[n].used) n++;
+    if (n == RDNA3_VMID_COUNT) return RDNA3_E_NOSPC;
+
+    int rc = rdna3_vm_pt_init(c, &g->vm[n]);
+    if (rc) return rc;
+    uint32_t id = RDNA3_VMID_FIRST + n;
+    rc = write_root(c, g, id, g->vm[n].tables[0].iova |
+                    RDNA3_PTE_VALID | RDNA3_PTE_SYSTEM | RDNA3_PTE_SNOOPED);
+    if (rc) {
+        /* Only reuse the memory if the hubs certainly let go of it. */
+        if (!write_root(c, g, id, 0)) rdna3_vm_pt_fini(c, &g->vm[n]);
+        return rc;
+    }
+    *vmid = id;
+    return RDNA3_OK;
+}
+
+int rdna3_vm_destroy(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid)
+{
+    rdna3_vm_t* vm = vm_of(g, vmid);
+    if (!c || !vm) return RDNA3_E_INVAL;
+    int rc = write_root(c, g, vmid, 0);
+    if (rc) return rc;                  /* VMID stays reserved, tables stay allocated */
+    rdna3_vm_pt_fini(c, vm);
+    return RDNA3_OK;
+}
+
+int rdna3_vm_map(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid, uint64_t va, uint64_t addr,
+                 uint64_t size, uint32_t flags)
+{
+    rdna3_vm_t* vm = vm_of(g, vmid);
+    if (!c || !vm) return RDNA3_E_INVAL;
+    if (!(flags & RDNA3_VM_SYSTEM)) {
+        if (addr >= g->info.vramSize || size > g->info.vramSize - addr) return RDNA3_E_INVAL;
+        addr += g->info.fbOffset;
+    }
+    int rc = rdna3_vm_pt_map(c, vm, va, addr, size, flags);
+    if (rc) return rc;
+    if ((rc = rdna3_gmc_flush_tlb(c, g, vmid))) (void)rdna3_vm_pt_unmap(vm, va, size);
+    return rc;
+}
+
+int rdna3_vm_unmap(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid, uint64_t va, uint64_t size)
+{
+    rdna3_vm_t* vm = vm_of(g, vmid);
+    if (!c || !vm) return RDNA3_E_INVAL;
+    int rc = rdna3_vm_pt_unmap(vm, va, size);
+    return rc ? rc : rdna3_gmc_flush_tlb(c, g, vmid);
+}
+
+int rdna3_gmc_vram_cpu_visible(const rdna3_gmc_t* g, uint64_t offset, uint64_t size)
+{
+    return g && size && offset < g->info.visibleVramSize && size <= g->info.visibleVramSize - offset;
+}

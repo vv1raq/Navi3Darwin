@@ -76,3 +76,20 @@ typedef struct {
     uint8_t  _pad;
     uint32_t _reserved;
 } RDNA3SMUInfo;
+
+// GMC / GPUVM state (see driver/core/rdna3_gmc.h). All addresses are GPU (MC) byte addresses
+// except fbOffset, which is the physical base of VRAM used in page table entries.
+enum { kRDNA3GMCFlagLargeBAR = 1u << 0 };   // BAR0 covers all of VRAM
+
+typedef struct {
+    uint64_t vramSize;
+    uint64_t visibleVramSize;   // VRAM reachable by the CPU through BAR0
+    uint64_t fbStart, fbEnd;    // VRAM aperture (inclusive end)
+    uint64_t fbOffset;
+    uint64_t gartStart, gartEnd;
+    uint64_t sysApertureLow, sysApertureHigh;   // system aperture (inclusive end)
+    uint32_t gcVersion;         // major << 16 | minor << 8 | revision
+    uint32_t mmhubVersion;
+    uint32_t flags;             // kRDNA3GMCFlag*
+    uint32_t numVMIDs;          // VMIDs available to the driver
+} RDNA3GMCInfo;
