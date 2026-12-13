@@ -1,25 +1,37 @@
-.PHONY: test test-c test-rust zip
+BUILD  := build
+INC    := -Icommon -Idriver/core -Idriver/smu -Idriver/gmc
+CFLAGS := -std=c11 -Wall -Wextra -Werror $(INC)
+
+CORE := driver/core/rdna3_core.c
+DISC := driver/core/rdna3_discovery.c
+HDRS := $(wildcard common/*.h driver/*/*.h)
+
+TESTS := core discovery smu rebar vm gmc
+SRCS_core      := $(CORE)
+SRCS_discovery := $(CORE) $(DISC)
+SRCS_smu       := $(CORE) $(DISC) driver/smu/rdna3_smu.c
+SRCS_rebar     := driver/core/rdna3_rebar.c
+SRCS_vm        := driver/gmc/rdna3_vm.c
+SRCS_gmc       := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_gmc.c
+
+.PHONY: test test-c test-rust zip clean
 test: test-c test-rust
 
-test-c:
-	cc -std=c11 -Wall -Wextra -Werror -Icommon -Idriver/core \
-	   driver/core/rdna3_core.c driver/core/test_core.c -o /tmp/rdna3_core_test && /tmp/rdna3_core_test
-	cc -std=c11 -Wall -Wextra -Werror -Icommon -Idriver/core \
-	   driver/core/rdna3_core.c driver/core/rdna3_discovery.c driver/core/test_discovery.c \
-	   -o /tmp/rdna3_discovery_test && /tmp/rdna3_discovery_test
-	cc -std=c11 -Wall -Wextra -Werror -Icommon -Idriver/core \
-	   driver/core/rdna3_core.c driver/core/rdna3_discovery.c driver/core/rdna3_smu.c driver/core/test_smu.c \
-	   -o /tmp/rdna3_smu_test && /tmp/rdna3_smu_test
-	cc -std=c11 -Wall -Wextra -Werror -Icommon -Idriver/core \
-	   driver/core/rdna3_rebar.c driver/core/test_rebar.c -o /tmp/rdna3_rebar_test && /tmp/rdna3_rebar_test
-	cc -std=c11 -Wall -Wextra -Werror -Icommon -Idriver/core \
-	   driver/core/rdna3_vm.c driver/core/test_vm.c -o /tmp/rdna3_vm_test && /tmp/rdna3_vm_test
-	cc -std=c11 -Wall -Wextra -Werror -Icommon -Idriver/core \
-	   driver/core/rdna3_core.c driver/core/rdna3_discovery.c driver/core/rdna3_vm.c \
-	   driver/core/rdna3_gmc.c driver/core/test_gmc.c -o /tmp/rdna3_gmc_test && /tmp/rdna3_gmc_test
+test-c: $(TESTS:%=$(BUILD)/test_%)
+	@set -e; for t in $^; do $$t; done
+
+.SECONDEXPANSION:
+$(BUILD)/test_%: tests/test_%.c $$(SRCS_$$*) $(HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) $(SRCS_$*) $< -o $@
+
+$(BUILD):
+	mkdir -p $@
 
 test-rust:
 	cd runtime && cargo test
 
-zip:
-	cd .. && zip -r RDNA3Driver.zip RDNA3Driver -x '*/target/*'
+zip: | $(BUILD)
+	git archive --format=zip --prefix=Navi3Darwin/ -o $(BUILD)/Navi3Darwin.zip HEAD
+
+clean:
+	rm -rf $(BUILD)

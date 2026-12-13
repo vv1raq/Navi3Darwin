@@ -60,7 +60,7 @@ typedef struct {
     uint32_t base[RDNA3_IP_MAX_BASES];   // register base, in dwords
 } RDNA3IPEntry;
 
-// SMU v13 (MP1 mailbox) probe results (see driver/core/rdna3_smu.h). Read-only data cached at
+// SMU v13 (MP1 mailbox) probe results (see driver/smu/rdna3_smu.h). Read-only data cached at
 // start; user space cannot send arbitrary SMU messages.
 enum { kRDNA3SMUFlagTestOK        = 1u << 0,   // TestMessage echoed argument + 1
        kRDNA3SMUFlagFeaturesValid = 1u << 1 }; // enabledFeatures was read successfully
@@ -78,7 +78,7 @@ typedef struct {
     uint32_t _reserved;
 } RDNA3SMUInfo;
 
-// GMC / GPUVM state (see driver/core/rdna3_gmc.h). All addresses are GPU (MC) byte addresses
+// GMC / GPUVM state (see driver/gmc/rdna3_gmc.h). All addresses are GPU (MC) byte addresses
 // except fbOffset, which is the physical base of VRAM used in page table entries.
 enum { kRDNA3GMCFlagLargeBAR = 1u << 0 };   // BAR0 covers all of VRAM
 
