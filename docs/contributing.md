@@ -1,0 +1,75 @@
+# Contributing to Navi3Darwin
+
+Experimental macOS driver for AMD RDNA 3 (Navi 31/32/33) GPUs.
+
+## Prerequisites
+
+- **C tests**: any system with a C compiler (the tests are plain C11, no macOS needed).
+- **Rust runtime**: Rust with the stable toolchain (`RUSTUP_TOOLCHAIN=stable cargo test`).
+- **DriverKit extension**: Xcode and the macOS SDK (not available in this environment).
+
+The C core has no DriverKit dependencies: it reaches the hardware only through HAL
+callbacks, so `make test-c` runs on Linux/WSL.
+
+## Getting started
+
+```bash
+git clone https://github.com/vv1raq/Navi3Darwin.git
+cd Navi3Darwin
+make test        # runs make test-c and cargo test
+```
+
+Individual targets:
+
+```bash
+make test-c      # host tests of the C core (core, discovery, smu, rebar, vm, gmc, psp, fw)
+cd runtime && RUSTUP_TOOLCHAIN=stable cargo test
+```
+
+## Layout
+
+| Path | Language | Purpose |
+|---|---|---|
+| `driver/core/` | C | Device probe, BAR lookup, register access, DMA slots, IP discovery, PSP secure-OS boot, firmware image validation |
+| `driver/smu/` | C | SMU v13 mailbox (read-only probe) |
+| `driver/gmc/` | C | Apertures, GART, GPUVM page tables, VMIDs, TLB flush |
+| `driver/dext/` | C++ (.iig) | DriverKit shim: HAL on top of `IOPCIDevice`/`IODMACommand`, plus the `IOUserClient` |
+| `common/RDNA3Shared.h` | C | dext <-> user-space ABI, mirrored in `runtime/src/proto.rs` |
+| `runtime/` | Rust | IOKit client, PM4 encoder, command-buffer builder, `rdna3ctl` |
+| `tests/` | C | Host tests of the C code against mock hardware |
+| `tools/` | Python | `gen_gmc_regs.py` regenerates `rdna3_gmc_regs.h` from the Linux headers |
+
+C headers and the shared ABI must stay in sync: the Rust `proto.rs` layout tests
+(`gmc_layout_matches_c`, `ip_layouts_match_c`, `psp_layout_matches_c`,
+`info_layout_matches_c`, `selectors_match_c`) fail when a struct or selector
+number drifts.
+
+## Style
+
+- C: `-std=c11 -Wall -Wextra -Werror`; keep it clean or the build breaks.
+- Line endings: LF.
+- Commit messages: short, lowercase area prefix, e.g.
+  `fw: parse generic firmware images (no SOS)`.
+
+## Adding a test
+
+Add `tests/test_<area>.c` following the existing mock-HAL pattern (see
+`tests/test_psp.c`, `tests/test_gmc.c`). Wire it into the `TESTS` list in the
+`Makefile`.
+
+## Firmware blobs
+
+Firmware blobs are **not** committed. They are read from
+[linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware) when a
+tester needs them; see [docs/DRIVER.md](DRIVER.md#firmware-catalog).
+
+## Documentation
+
+- [docs/DRIVER.md](DRIVER.md) — architecture, register/protocol notes, bring-up order.
+- [docs/security.md](security.md) — scope and safety rules for this driver.
+
+## Hardware bring-up
+
+The driver only initializes hardware when the `RDNA3Bringup` property in
+`driver/dext/Info.plist` is set. Report issues with the card model/PCI ID, macOS
+version, and `rdna3ctl` output.
