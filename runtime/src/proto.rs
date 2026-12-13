@@ -20,6 +20,7 @@ pub enum Selector {
     GetIpSummary = 5,
     GetIpEntry = 6,
     GetSmuInfo = 7,
+    GetGmcInfo = 8,
 }
 
 /// Mirrors `RDNA3Info` (72 bytes).
@@ -111,6 +112,28 @@ impl SmuInfo {
     }
 }
 
+/// `GmcInfo::flags`: BAR0 covers all of VRAM.
+pub const GMC_FLAG_LARGE_BAR: u32 = 1 << 0;
+
+/// Mirrors `RDNA3GMCInfo` (88 bytes): the GPU address space set up by the dext.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GmcInfo {
+    pub vram_size: u64,
+    pub visible_vram_size: u64,
+    pub fb_start: u64,
+    pub fb_end: u64,
+    pub fb_offset: u64,
+    pub gart_start: u64,
+    pub gart_end: u64,
+    pub sys_aperture_low: u64,
+    pub sys_aperture_high: u64,
+    pub gc_version: u32,
+    pub mmhub_version: u32,
+    pub flags: u32,
+    pub num_vmids: u32,
+}
+
 /// Name of a hardware ID, per amdgpu's `soc15_hw_ip.h`.
 pub fn ip_name(hw_id: u16) -> &'static str {
     match hw_id {
@@ -159,6 +182,13 @@ mod tests {
         assert_eq!(core::mem::size_of::<SmuInfo>(), 32);
         assert_eq!(core::mem::align_of::<SmuInfo>(), 8);
         assert_eq!(Selector::GetSmuInfo as u32, 7);
+    }
+
+    #[test]
+    fn gmc_layout_matches_c() {
+        assert_eq!(core::mem::size_of::<GmcInfo>(), 88);
+        assert_eq!(core::mem::align_of::<GmcInfo>(), 8);
+        assert_eq!(Selector::GetGmcInfo as u32, 8);
     }
 
     #[test]

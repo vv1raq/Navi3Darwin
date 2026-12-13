@@ -1,4 +1,4 @@
-//! Smoke-test tool:  rdna3ctl [info | ip | smu | reg <hex-offset>]
+//! Smoke-test tool:  rdna3ctl [info | ip | smu | gmc | reg <hex-offset>]
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -35,6 +35,17 @@ fn main() {
             Ok(s) => print_smu(&s),
             Err(e) => {
                 eprintln!("error: {e} (the SMU probe only runs in bring-up mode and needs IP discovery)");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("gmc") {
+        match dev.gmc_info() {
+            Ok(g) => print_gmc(&g),
+            Err(e) => {
+                eprintln!("error: {e} (the GMC is only set up in bring-up mode and needs IP discovery)");
                 std::process::exit(1);
             }
         }
@@ -85,6 +96,19 @@ fn print_smu(s: &rdna3::proto::SmuInfo) {
         Some(f) => println!("  running features: 0x{f:016x}"),
         None => println!("  running features: unavailable"),
     }
+}
+
+#[cfg(target_os = "macos")]
+fn print_gmc(g: &rdna3::proto::GmcInfo) {
+    let ver = |v: u32| format!("{}.{}.{}", v >> 16, (v >> 8) & 0xff, v & 0xff);
+    let large = g.flags & rdna3::proto::GMC_FLAG_LARGE_BAR != 0;
+    println!("GMC: GC {}, MMHUB {}", ver(g.gc_version), ver(g.mmhub_version));
+    println!("  VRAM {} MB, {} MB CPU visible{}", g.vram_size >> 20, g.visible_vram_size >> 20,
+             if large { " (large BAR)" } else { "" });
+    println!("  VRAM aperture   0x{:012x} - 0x{:012x} (physical base 0x{:x})", g.fb_start, g.fb_end, g.fb_offset);
+    println!("  system aperture 0x{:012x} - 0x{:012x}", g.sys_aperture_low, g.sys_aperture_high);
+    println!("  GART            0x{:012x} - 0x{:012x}", g.gart_start, g.gart_end);
+    println!("  VMIDs available: {}", g.num_vmids);
 }
 
 #[cfg(not(target_os = "macos"))]

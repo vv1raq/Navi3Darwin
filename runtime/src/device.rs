@@ -1,6 +1,6 @@
 //! Safe wrapper around the dext's IOUserClient.
 
-use crate::proto::{Info, IpEntry, IpSummary, Selector, SmuInfo};
+use crate::proto::{GmcInfo, Info, IpEntry, IpSummary, Selector, SmuInfo};
 use crate::sys::*;
 use std::ffi::CString;
 use std::fmt;
@@ -105,6 +105,18 @@ impl Device {
         check(unsafe {
             IOConnectCallStructMethod(self.conn, Selector::GetSmuInfo as u32, ptr::null(), 0,
                                       &mut info as *mut SmuInfo as *mut c_void, &mut sz)
+        })?;
+        Ok(info)
+    }
+
+    /// Apertures and GART set up by the dext. Fails with `kIOReturnNotReady` outside bring-up
+    /// mode or if GMC initialisation failed.
+    pub fn gmc_info(&self) -> Result<GmcInfo, Error> {
+        let mut info = GmcInfo::default();
+        let mut sz = std::mem::size_of::<GmcInfo>();
+        check(unsafe {
+            IOConnectCallStructMethod(self.conn, Selector::GetGmcInfo as u32, ptr::null(), 0,
+                                      &mut info as *mut GmcInfo as *mut c_void, &mut sz)
         })?;
         Ok(info)
     }
