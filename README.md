@@ -21,6 +21,7 @@ The driver is split into two independent components:
 Core work:
 
 - **PSP firmware loading** — stage RDNA 3 firmware blobs from `linux-firmware` into DMA memory and trigger PSP authentication/loading.
+- **IP discovery** — read the firmware's IP discovery table from VRAM and build the list of IP blocks (GC, SDMA, MMHUB, NBIO, MP0, ...) with their register bases. Printed to the log at start and by `rdna3ctl ip`.
 - **GC 11 register map** — establish an access layer for RDNA 3 graphics core registers as a foundation for command processor initialization.
 - **DCN 3.2 boot display** — attempt display controller initialization to obtain basic firmware framebuffer output (non-accelerated).
 - **Read-only default** — no hardware writes unless explicitly enabled.

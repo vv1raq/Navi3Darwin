@@ -15,11 +15,14 @@ public:
     virtual kern_return_t NewUserClient(uint32_t type, IOUserClient** userClient) override;
 
     // Internal API for RDNA3UserClient (not exposed over IPC)
+    void DiscoverIPs() LOCALONLY;
     kern_return_t GetInfo(void* outInfo) LOCALONLY;
     kern_return_t ReadReg(uint32_t offset, uint32_t* value) LOCALONLY;
     kern_return_t WriteReg(uint32_t offset, uint32_t value) LOCALONLY;
     kern_return_t AllocDMA(uint64_t size, uint32_t* slot, uint64_t* iova) LOCALONLY;
     kern_return_t FreeDMA(uint32_t slot) LOCALONLY;
+    kern_return_t GetIPSummary(void* out) LOCALONLY;
+    kern_return_t GetIPEntry(uint32_t index, void* out) LOCALONLY;
     kern_return_t CopyDMAMemory(uint32_t slot, IOMemoryDescriptor** mem) LOCALONLY;
 };
 

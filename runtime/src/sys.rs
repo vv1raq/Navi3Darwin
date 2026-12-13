@@ -20,6 +20,13 @@ extern "C" {
         input: *const u64, input_cnt: u32,
         output: *mut u64, output_cnt: *mut u32,
     ) -> KernReturn;
+    pub fn IOConnectCallMethod(
+        conn: MachPort, selector: u32,
+        input: *const u64, input_cnt: u32,
+        input_struct: *const c_void, input_struct_cnt: usize,
+        output: *mut u64, output_cnt: *mut u32,
+        output_struct: *mut c_void, output_struct_cnt: *mut usize,
+    ) -> KernReturn;
     pub fn IOConnectCallStructMethod(
         conn: MachPort, selector: u32,
         input: *const c_void, input_cnt: usize,

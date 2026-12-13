@@ -1,4 +1,4 @@
-//! Smoke-test tool:  rdna3ctl [info | reg <hex-offset>]
+//! Smoke-test tool:  rdna3ctl [info | ip | reg <hex-offset>]
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -22,6 +22,14 @@ fn main() {
         return;
     }
 
+    if args.get(1).map(String::as_str) == Some("ip") {
+        match dev.ip_entries() {
+            Ok((s, entries)) => print_ip_table(&s, &entries),
+            Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+        }
+        return;
+    }
+
     let info = dev.info().expect("GetInfo");
     println!("GPU {:04x}:{:04x} rev {:02x}, MMIO BAR {}", info.vendor_id, info.device_id, info.revision, info.mmio_bar_index);
     for i in 0..rdna3::proto::MAX_BARS {
@@ -36,6 +44,22 @@ fn main() {
     cb.write_data(buf.iova() + 0x1000, &[0xDEAD_BEEF]).acquire_mem(0).pad_to(8);
     let n = buf.upload(cb.as_dwords());
     println!("uploaded {n} dwords of PM4");
+}
+
+/// Prints the IP discovery table the way a tester would paste it into an issue.
+#[cfg(target_os = "macos")]
+fn print_ip_table(s: &rdna3::proto::IpSummary, entries: &[rdna3::proto::IpEntry]) {
+    use rdna3::proto::{ip_name, IP_FLAG_64BIT_BASE, IP_FLAG_TRUNCATED};
+    println!("VRAM {} MB, discovery binary at 0x{:x} ({} bytes, v{}.{}), IP table v{}, {} die(s)",
+             s.vram_size_mb, s.tmr_offset, s.binary_size, s.bin_ver_major, s.bin_ver_minor, s.table_version, s.num_dies);
+    println!("{} IP blocks{}{}", s.total_ips,
+             if s.flags & IP_FLAG_64BIT_BASE != 0 { ", 64-bit bases" } else { "" },
+             if s.flags & IP_FLAG_TRUNCATED != 0 { ", TRUNCATED (some IPs/bases not shown)" } else { "" });
+    for e in entries {
+        let bases: Vec<String> = e.bases().iter().map(|b| format!("0x{b:x}")).collect();
+        println!("  {:<10} #{} v{}.{}.{}  bases(dwords): [{}]",
+                 ip_name(e.hw_id), e.instance, e.major, e.minor, e.revision, bases.join(", "));
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

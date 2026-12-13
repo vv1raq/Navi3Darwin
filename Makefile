@@ -4,6 +4,9 @@ test: test-c test-rust
 test-c:
 	cc -std=c11 -Wall -Wextra -Werror -Icommon -Idriver/core \
 	   driver/core/rdna3_core.c driver/core/test_core.c -o /tmp/rdna3_core_test && /tmp/rdna3_core_test
+	cc -std=c11 -Wall -Wextra -Werror -Icommon -Idriver/core \
+	   driver/core/rdna3_core.c driver/core/rdna3_discovery.c driver/core/test_discovery.c \
+	   -o /tmp/rdna3_discovery_test && /tmp/rdna3_discovery_test
 
 test-rust:
 	cd runtime && cargo test

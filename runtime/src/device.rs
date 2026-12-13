@@ -1,6 +1,6 @@
 //! Safe wrapper around the dext's IOUserClient.
 
-use crate::proto::{Info, Selector};
+use crate::proto::{Info, IpEntry, IpSummary, Selector};
 use crate::sys::*;
 use std::ffi::CString;
 use std::fmt;
@@ -63,6 +63,37 @@ impl Device {
                                       &mut info as *mut Info as *mut c_void, &mut sz)
         })?;
         Ok(info)
+    }
+
+    /// What IP discovery found. Fails with `kIOReturnNotReady` if discovery did not succeed in the dext.
+    pub fn ip_summary(&self) -> Result<IpSummary, Error> {
+        let mut sum = IpSummary::default();
+        let mut sz = std::mem::size_of::<IpSummary>();
+        check(unsafe {
+            IOConnectCallStructMethod(self.conn, Selector::GetIpSummary as u32, ptr::null(), 0,
+                                      &mut sum as *mut IpSummary as *mut c_void, &mut sz)
+        })?;
+        Ok(sum)
+    }
+
+    /// One IP block from the discovery table, `index` < `IpSummary::num_ips`.
+    pub fn ip_entry(&self, index: u32) -> Result<IpEntry, Error> {
+        let inp = [index as u64];
+        let mut e = IpEntry::default();
+        let mut sz = std::mem::size_of::<IpEntry>();
+        check(unsafe {
+            IOConnectCallMethod(self.conn, Selector::GetIpEntry as u32, inp.as_ptr(), 1,
+                                ptr::null(), 0, ptr::null_mut(), ptr::null_mut(),
+                                &mut e as *mut IpEntry as *mut c_void, &mut sz)
+        })?;
+        Ok(e)
+    }
+
+    /// All IP blocks from the discovery table.
+    pub fn ip_entries(&self) -> Result<(IpSummary, Vec<IpEntry>), Error> {
+        let sum = self.ip_summary()?;
+        let entries = (0..sum.num_ips as u32).map(|i| self.ip_entry(i)).collect::<Result<Vec<_>, _>>()?;
+        Ok((sum, entries))
     }
 
     pub fn read_reg(&self, offset: u32) -> Result<u32, Error> {

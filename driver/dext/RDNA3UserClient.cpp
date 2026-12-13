@@ -80,6 +80,24 @@ static kern_return_t sFreeDMA(OSObject* t, void*, IOUserClientMethodArguments* a
     return D(t)->FreeDMA((uint32_t)a->scalarInput[0]);
 }
 
+static kern_return_t sGetIPSummary(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3IPSummary sum = {};
+    kern_return_t ret = D(t)->GetIPSummary(&sum);
+    if (ret != kIOReturnSuccess) return ret;
+    a->structureOutput = OSData::withBytes(&sum, sizeof(sum));
+    return a->structureOutput ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+static kern_return_t sGetIPEntry(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3IPEntry e = {};
+    kern_return_t ret = D(t)->GetIPEntry((uint32_t)a->scalarInput[0], &e);
+    if (ret != kIOReturnSuccess) return ret;
+    a->structureOutput = OSData::withBytes(&e, sizeof(e));
+    return a->structureOutput ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
 static const IOUserClientMethodDispatch kMethods[kRDNA3SelectorCount] = {
     // function, version, checkCompletion, scalarIn, structIn, scalarOut, structOut
     { sGetInfo,  0, 0, 0, 0, 0, sizeof(RDNA3Info) },
@@ -87,6 +105,8 @@ static const IOUserClientMethodDispatch kMethods[kRDNA3SelectorCount] = {
     { sWriteReg, 0, 0, 2, 0, 0, 0 },
     { sAllocDMA, 0, 0, 1, 0, 2, 0 },
     { sFreeDMA,  0, 0, 1, 0, 0, 0 },
+    { sGetIPSummary, 0, 0, 0, 0, 0, sizeof(RDNA3IPSummary) },
+    { sGetIPEntry,   0, 0, 1, 0, 0, sizeof(RDNA3IPEntry) },
 };
 
 kern_return_t RDNA3UserClient::ExternalMethod(uint64_t selector,

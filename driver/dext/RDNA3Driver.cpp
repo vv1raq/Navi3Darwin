@@ -5,6 +5,7 @@
 
 #include "RDNA3Driver.h"
 #include "rdna3_core.h"
+#include "rdna3_discovery.h"
 
 #define LOG(fmt, ...) os_log(OS_LOG_DEFAULT, "RDNA3: " fmt, ##__VA_ARGS__)
 
@@ -67,6 +68,8 @@ static void hDmaFree(void*, void* opaque)
     IODelete(o, DmaObj, 1);
 }
 
+static void hDelayMs(void*, uint32_t ms) { IOSleep(ms); }
+
 static kern_return_t K(int rc)
 {
     switch (rc) {
@@ -108,7 +111,7 @@ kern_return_t IMPL(RDNA3Driver, Start)
     ivars->opened = true;
 
     rdna3_hal_t hal = { ivars->pci, hCfgRead16, hCfgWrite16, hBarInfo,
-                        hMmioRead32, hMmioWrite32, hDmaAlloc, hDmaFree };
+                        hMmioRead32, hMmioWrite32, hDmaAlloc, hDmaFree, hDelayMs };
     int rc = rdna3_core_init(&ivars->core, &hal);
     if (!rc) rc = rdna3_core_probe(&ivars->core);
     if (rc) { LOG("probe failed %d", rc); return K(rc); }
@@ -117,8 +120,31 @@ kern_return_t IMPL(RDNA3Driver, Start)
         ivars->core.info.vendorID, ivars->core.info.deviceID,
         ivars->core.info.revision, ivars->core.mmio_bar);
 
+    DiscoverIPs();
+
     // TODO (stage 2): PSP + firmware, doorbell BAR2, GMC/IH/RLC/CP, rings.
     return RegisterService();
+}
+
+// IP discovery. Not fatal: without it the driver still loads, it just cannot look up register bases.
+// Runs before RegisterService(), so no user client can touch MM_INDEX/MM_DATA concurrently.
+void RDNA3Driver::DiscoverIPs()
+{
+    uint8_t* buf = IONewZero(uint8_t, RDNA3_DISCOVERY_BUF_SIZE);
+    if (!buf) { LOG("IP discovery: out of memory"); return; }
+    int rc = rdna3_discovery_load(&ivars->core, buf, RDNA3_DISCOVERY_BUF_SIZE);
+    IODelete(buf, uint8_t, RDNA3_DISCOVERY_BUF_SIZE);
+    if (rc) { LOG("IP discovery failed: %d", rc); return; }
+
+    const RDNA3IPSummary& s = ivars->core.ip_info;
+    LOG("IP discovery: %u MB VRAM, table at 0x%llx, binary v%u.%u, table v%u, %u die(s), %u IPs%s",
+        s.vramSizeMB, s.tmrOffset, s.binVerMajor, s.binVerMinor, s.tableVersion, s.numDies, s.totalIPs,
+        (s.flags & kRDNA3IPFlagTruncated) ? " (truncated)" : "");
+    for (uint32_t i = 0; i < s.numIPs; i++) {
+        const RDNA3IPEntry& e = ivars->core.ip[i];
+        LOG("  %s(%u) #%u v%u.%u.%u base0=0x%x (%u base%s)", rdna3_ip_name(e.hwID), e.hwID, e.instance,
+            e.major, e.minor, e.revision, e.numBase ? e.base[0] : 0, e.numBase, e.numBase == 1 ? "" : "s");
+    }
 }
 
 kern_return_t IMPL(RDNA3Driver, Stop)
@@ -155,5 +181,21 @@ kern_return_t RDNA3Driver::CopyDMAMemory(uint32_t slot, IOMemoryDescriptor** mem
     IOBufferMemoryDescriptor* m = ((DmaObj*)op)->mem;
     m->retain();
     *mem = m;
+    return kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::GetIPSummary(void* out)
+{
+    if (!ivars->core.ip_valid) return kIOReturnNotReady;
+    *(RDNA3IPSummary*)out = ivars->core.ip_info;
+    return kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::GetIPEntry(uint32_t index, void* out)
+{
+    const RDNA3IPEntry* e = nullptr;
+    int rc = rdna3_ip_get(&ivars->core, index, &e);
+    if (rc) return K(rc);
+    *(RDNA3IPEntry*)out = *e;
     return kIOReturnSuccess;
 }

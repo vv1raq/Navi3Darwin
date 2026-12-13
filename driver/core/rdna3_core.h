@@ -18,6 +18,7 @@ extern "C" {
 #define RDNA3_E_NOSPC  (-4)
 #define RDNA3_E_IO     (-5)
 #define RDNA3_E_NOENT  (-6)
+#define RDNA3_E_DATA   (-7)   /* malformed / corrupt data from the device */
 
 #define AMD_VENDOR_ID  0x1002
 
@@ -37,6 +38,8 @@ typedef struct rdna3_hal {
     /* Allocate a DMA buffer; opaque is a platform handle, iova is the address the GPU uses. */
     int  (*dma_alloc)(void* ctx, uint64_t size, void** opaque, uint64_t* iova);
     void (*dma_free)(void* ctx, void* opaque);
+    /* Optional (may be NULL): sleep for at least ms milliseconds. */
+    void (*delay_ms)(void* ctx, uint32_t ms);
 } rdna3_hal_t;
 
 typedef struct {
@@ -52,6 +55,9 @@ typedef struct rdna3_core {
     uint8_t          mmio_bar;      /* 0xFF = not found */
     uint64_t         mmio_size;
     rdna3_dma_slot_t dma[RDNA3_MAX_DMA];
+    uint8_t          ip_valid;      /* set once IP discovery has succeeded */
+    RDNA3IPSummary   ip_info;
+    RDNA3IPEntry     ip[RDNA3_MAX_IP];
 } rdna3_core_t;
 
 int  rdna3_is_supported(uint16_t vendor, uint16_t device);
