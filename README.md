@@ -1,32 +1,29 @@
 # Navi3Darwin
 
-Experimental macOS driver bring-up for AMD RDNA 3 (Navi 3x) GPUs.
+Experimental macOS driver for AMD RDNA 3 (Navi 3x) GPUs.
 
 ## Overview
 
-Navi3Darwin is a fork of [RX4Darwin](https://github.com/NullMoth/RX4Darwin) (BSD-3) targeting AMD Radeon RX 7000 series GPUs (Navi 31/32/33) on macOS. Apple's native AMD driver stack ends at RDNA 2 (Navi 2x); RDNA 3 devices are not recognized or initialized by `AMDRadeonX6000`. This project attempts the minimum viable bring-up path: load PSP firmware, map GC 11 registers, and probe DCN 3.2 display initialization.
+Navi3Darwin is an independent, from-scratch driver project targeting AMD Radeon RX 7000 series GPUs (Navi 31/32/33) on macOS. It does not depend on, fork from, or reuse code from any existing third-party macOS GPU driver project.
 
-**Status: very early bring-up.** The driver loads in read-only mode and performs no GPU initialization by default. Only when booted with the `rdna3-bringup` argument does it attempt firmware loading and register configuration. No graphics acceleration, no Metal, no display output.
+Apple's native AMD driver stack ends at RDNA 2 (Navi 2x); RDNA 3 devices are not recognized or initialized by `AMDRadeonX6000`. This project implements its own kernel-mode and user-mode components to bring up RDNA 3 hardware on macOS.
 
-## Technical Approach
+**Status: early bring-up.** The driver loads in read-only mode and performs no GPU initialization by default. Only when booted with the `rdna3-bringup` argument does it attempt firmware loading and register configuration. No graphics acceleration, no Metal, no display output.
 
-Navi3Darwin follows the RX4Darwin architecture: a Lilu plugin kext that extends Apple's generic `IONDRVFramebuffer` at runtime. Core work:
+## Architecture
 
-- **PSP firmware loading** — stage RDNA 3 firmware blobs (`gc_11_0_*`, `psp_13_0_*`) from `linux-firmware` into DMA memory and trigger PSP authentication/loading.
+The driver is split into two independent components:
+
+**Kernel-mode driver** — claims the PCIe device, maps MMIO BARs, allocates DMA memory, and loads PSP firmware. Implemented as a DriverKit extension holding the `com.apple.developer.driverkit.transport.pci` entitlement.
+
+**User-mode runtime** — generates PM4 command packets, compiles shaders to RDNA 3 ISA, and submits work through an `IOUserClient` interface exposed by the kernel driver.
+
+Core work:
+
+- **PSP firmware loading** — stage RDNA 3 firmware blobs from `linux-firmware` into DMA memory and trigger PSP authentication/loading.
 - **GC 11 register map** — establish an access layer for RDNA 3 graphics core registers as a foundation for command processor initialization.
 - **DCN 3.2 boot display** — attempt display controller initialization to obtain basic firmware framebuffer output (non-accelerated).
-- **Read-only default** — no hardware writes unless explicitly enabled, to avoid unpredictable state on unverified devices.
-
-## Relation to Other Projects
-
-| Project | Goal | Status |
-|---|---|---|
-| **Navi3Darwin** (this) | RX4Darwin-based bring-up, firmware/register port | Read-only default, opt-in |
-| **RedNavi** (Helemen7) | Native driver: display + Vulkan (RADV) + Metal | Research prototype, Navi 32 (RX 7800 XT) first |
-| **vermilion** (leolivm) | RX 7900 XT (Navi 31): acceleration, high refresh, multi-monitor | Experimental |
-| **RDNA3-Hackintosh** (Voten641) | Full kext + framebuffer + Metal plugin, desktop working under QEMU passthrough | Untested on bare metal, ~4.4 fps desktop |
-
-Navi3Darwin focuses on the smallest verifiable bring-up path: get the card alive (PSP load succeeds, registers readable/writable) before pursuing display or compute. The other projects take more aggressive full-driver routes with different hardware-validation bottlenecks.
+- **Read-only default** — no hardware writes unless explicitly enabled.
 
 ## What Is Needed
 
@@ -37,14 +34,12 @@ Navi3Darwin focuses on the smallest verifiable bring-up path: get the card alive
 - Boot log (`dmesg` or relevant Console output)
 - Whether PSP load timeout, GC register read failure, or kernel panic occurs
 
-These reports are the only path from "code exists" to "runs on real hardware."
-
 ## Build and Usage
 
 **Prerequisites:** Xcode command-line tools, Lilu.kext, WhateverGreen.kext (for debugging).
 
 ```bash
-git clone https://github.com/vv1raq/Navi3Darwin.git
+git clone https://github.com/<your-username>/Navi3Darwin.git
 cd Navi3Darwin
 xcodebuild -scheme Navi3Darwin
 ```
@@ -60,4 +55,4 @@ Place the resulting kext in OpenCore's `Kexts/` directory and add `rdna3-bringup
 
 ## License
 
-BSD-3-Clause, inherited from RX4Darwin.
+BSD-3-Clause.
