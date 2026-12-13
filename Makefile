@@ -6,13 +6,16 @@ CORE := driver/core/rdna3_core.c
 DISC := driver/core/rdna3_discovery.c
 HDRS := $(wildcard common/*.h driver/*/*.h)
 
-TESTS := core discovery smu rebar vm gmc
+TESTS := core discovery smu rebar vm gmc psp fw
+
 SRCS_core      := $(CORE)
 SRCS_discovery := $(CORE) $(DISC)
 SRCS_smu       := $(CORE) $(DISC) driver/smu/rdna3_smu.c
 SRCS_rebar     := driver/core/rdna3_rebar.c
 SRCS_vm        := driver/gmc/rdna3_vm.c
 SRCS_gmc       := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_gmc.c
+SRCS_psp := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c
+SRCS_fw  := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c
 
 .PHONY: test test-c test-rust zip clean
 test: test-c test-rust
