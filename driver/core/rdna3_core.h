@@ -50,6 +50,13 @@ typedef struct rdna3_hal {
     int  (*bar_reassign)(void* ctx, uint8_t bar, uint64_t size);
     /* Optional: CPU address of a dma_alloc() buffer. Required by GPUVM/GART. */
     void* (*dma_cpu)(void* ctx, void* opaque);
+    /* Optional interrupt source handling (DriverKit HAL: IOInterruptDispatchSource /
+     * OSAction, MSI-X). irq_create() stores the source handle in *source;
+     * irq_dispatch() is called with the source and the interrupt index.
+     * All three may be NULL, which disables interrupt-driven rings. */
+    int  (*irq_create)(void* ctx, uint32_t* source);
+    void (*irq_destroy)(void* ctx, uint32_t source);
+    void (*irq_dispatch)(void* ctx, uint32_t source, uint32_t irq_index);
 } rdna3_hal_t;
 
 typedef struct {
@@ -59,7 +66,7 @@ typedef struct {
     uint8_t  used;
 } rdna3_dma_slot_t;
 
-typedef struct rdna3_core {
+typedef struct {
     rdna3_hal_t      hal;
     RDNA3Info        info;
     uint8_t          mmio_bar;      /* 0xFF = not found */
@@ -75,12 +82,14 @@ typedef struct rdna3_core {
     uint8_t          vram_aperture_valid;  /* rdna3_gmc_probe_aperture() succeeded */
     uint64_t         vram_fb_start;        /* MC address of VRAM offset 0 (fb_start) */
     uint64_t         vram_visible;         /* bytes of VRAM reachable through BAR0 */
+    RDNA3Ring       rings[RDNA3_MAX_RINGS];   /* rings created through rdna3_ring_* */
+    uint32_t        nrings;
 } rdna3_core_t;
 
 int  rdna3_is_supported(uint16_t vendor, uint16_t device);
 int  rdna3_core_init(rdna3_core_t* c, const rdna3_hal_t* hal);
 int  rdna3_core_probe(rdna3_core_t* c);      /* IDs, bus master enable, MMIO BAR lookup */
-void rdna3_core_shutdown(rdna3_core_t* c);   /* frees all DMA slots */
+void rdna3_core_shutdown(rdna3_core_t* c);   /* frees all DMA slots and rings */
 
 int  rdna3_reg_read(rdna3_core_t* c, uint32_t off, uint32_t* v);
 int  rdna3_reg_write(rdna3_core_t* c, uint32_t off, uint32_t v);

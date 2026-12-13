@@ -1,4 +1,5 @@
 #include "rdna3_core.h"
+#include "rdna3_ring.h"
 #include <string.h>
 
 #define CFG_VENDOR   0x00
@@ -62,6 +63,7 @@ int rdna3_core_probe(rdna3_core_t* c)
 void rdna3_core_shutdown(rdna3_core_t* c)
 {
     for (uint32_t i = 0; i < RDNA3_MAX_DMA; i++) rdna3_dma_free(c, i);
+    rdna3_ring_destroy_all(c);
 }
 
 int rdna3_reg_read(rdna3_core_t* c, uint32_t off, uint32_t* v)
