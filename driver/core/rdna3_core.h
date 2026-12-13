@@ -19,6 +19,9 @@ extern "C" {
 #define RDNA3_E_IO     (-5)
 #define RDNA3_E_NOENT  (-6)
 #define RDNA3_E_DATA   (-7)   /* malformed / corrupt data from the device */
+#define RDNA3_E_TIMEDOUT (-8) /* the device did not answer in time */
+#define RDNA3_E_REJECT (-9)   /* the device answered with an error (e.g. SMU command rejected) */
+#define RDNA3_E_UNSUPP (-10)  /* hardware / IP version not supported */
 
 #define AMD_VENDOR_ID  0x1002
 
@@ -58,6 +61,8 @@ typedef struct rdna3_core {
     uint8_t          ip_valid;      /* set once IP discovery has succeeded */
     RDNA3IPSummary   ip_info;
     RDNA3IPEntry     ip[RDNA3_MAX_IP];
+    uint8_t          smu_valid;     /* set once the SMU v13 probe has succeeded */
+    RDNA3SMUInfo     smu_info;
 } rdna3_core_t;
 
 int  rdna3_is_supported(uint16_t vendor, uint16_t device);

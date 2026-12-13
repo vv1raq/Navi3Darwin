@@ -16,6 +16,7 @@ enum RDNA3Selector {
     kRDNA3FreeDMA,       // in: scalar[0]=slot
     kRDNA3GetIPSummary,  // out: struct RDNA3IPSummary
     kRDNA3GetIPEntry,    // in: scalar[0]=index (0..numIPs-1)   out: struct RDNA3IPEntry
+    kRDNA3GetSMUInfo,    // out: struct RDNA3SMUInfo (kIOReturnNotReady if the SMU probe did not run or failed)
     kRDNA3SelectorCount
 };
 
@@ -57,3 +58,21 @@ typedef struct {
     uint8_t  extra;           // table v<3: bits[3:0] harvest; v>=3: [3:0] sub-revision, [7:4] variant
     uint32_t base[RDNA3_IP_MAX_BASES];   // register base, in dwords
 } RDNA3IPEntry;
+
+// SMU v13 (MP1 mailbox) probe results (see driver/core/rdna3_smu.h). Read-only data cached at
+// start; user space cannot send arbitrary SMU messages.
+enum { kRDNA3SMUFlagTestOK        = 1u << 0,   // TestMessage echoed argument + 1
+       kRDNA3SMUFlagFeaturesValid = 1u << 1 }; // enabledFeatures was read successfully
+
+typedef struct {
+    uint64_t enabledFeatures;   // running SMU feature mask (valid if kRDNA3SMUFlagFeaturesValid)
+    uint32_t smuVersion;        // raw: [31:24] program, [23:16] major, [15:8] minor, [7:0] debug
+    uint32_t driverIfVersion;   // driver <-> SMU interface version
+    uint32_t mp1Base;           // MP1 register base (dwords) the mailbox was reached through
+    uint32_t flags;             // kRDNA3SMUFlag*
+    uint8_t  mp1Major;          // MP1 IP version from IP discovery
+    uint8_t  mp1Minor;
+    uint8_t  mp1Revision;
+    uint8_t  _pad;
+    uint32_t _reserved;
+} RDNA3SMUInfo;
