@@ -23,6 +23,10 @@ pub enum Selector {
     GetPspInfo = 9,
     LoadFirmware = 10,
     LoadFirmwareVram = 11,
+    GetRingInfo = 12,
+    AllocRing = 13,
+    FreeRing = 14,
+    BindRingVmid = 15,
 }
 
 /// Mirrors `RDNA3Info` (72 bytes).
@@ -167,6 +171,43 @@ impl PspInfo {
     pub fn fw_loaded(&self) -> bool { self.flags & PSP_FLAG_FW_LOADED != 0 }
 }
 
+pub const MAX_RINGS: usize = 16;
+
+/// `RDNA3RingFlag*`
+pub const RING_FLAG_DOORBELL: u32 = 1 << 0;
+pub const RING_FLAG_FENCED: u32 = 1 << 1;
+pub const RING_FLAG_HUNG: u32 = 1 << 2;
+pub const RING_FLAG_IRQ: u32 = 1 << 3;
+
+/// Mirrors `RDNA3Ring` (see `common/RDNA3Shared.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ring {
+    pub index: u32,
+    pub used: u32,
+    pub slot: u32,
+    pub ip_index: u32,
+    pub base: u32,
+    pub nslots: u32,
+    pub wptr: u32,
+    pub rptr: u32,
+    pub size: u32,
+    pub doorbell: u32,
+    pub flags: u32,
+    pub vmid: u32,
+    pub irq_index: u32,
+    pub irq_source: u32,
+    pub iova: u64,
+}
+
+/// Mirrors `RDNA3RingSummary`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RingSummary {
+    pub count: u32,
+    pub rings: [Ring; MAX_RINGS],
+}
+
 /// Name of a hardware ID, per amdgpu's `soc15_hw_ip.h`.
 pub fn ip_name(hw_id: u16) -> &'static str {
     match hw_id {
@@ -231,11 +272,26 @@ mod tests {
         assert_eq!(Selector::GetPspInfo as u32, 9);
         assert_eq!(Selector::LoadFirmware as u32, 10);
         assert_eq!(Selector::LoadFirmwareVram as u32, 11);
+        assert_eq!(Selector::GetRingInfo as u32, 12);
+        assert_eq!(Selector::AllocRing as u32, 13);
+        assert_eq!(Selector::FreeRing as u32, 14);
+        assert_eq!(Selector::BindRingVmid as u32, 15);
 
         let mut p = PspInfo::default();
         assert!(!p.valid() && !p.sos_alive() && !p.fw_loaded());
         p.flags = PSP_FLAG_VALID | PSP_FLAG_SOS_ALIVE;
         assert!(p.valid() && p.sos_alive() && !p.fw_loaded());
+    }
+
+    #[test]
+    fn ring_layout_matches_c() {
+        assert_eq!(core::mem::size_of::<Ring>(), 64);
+        assert_eq!(core::mem::align_of::<Ring>(), 8);
+        assert_eq!(core::mem::align_of::<RingSummary>(), 8);
+        assert_eq!(Selector::GetRingInfo as u32, 12);
+        assert_eq!(Selector::AllocRing as u32, 13);
+        assert_eq!(Selector::FreeRing as u32, 14);
+        assert_eq!(Selector::BindRingVmid as u32, 15);
     }
 
     #[test]

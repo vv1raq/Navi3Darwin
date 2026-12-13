@@ -17,7 +17,7 @@ public:
                                          IOUserClientMethodArguments* arguments,
                                          const IOUserClientMethodDispatch* dispatch,
                                          OSObject* target,
-                                         void* reference) override LOCALONLY;
+                                         void* reference) override;
 
     virtual kern_return_t CopyClientMemoryForType(uint64_t type,
                                                   uint64_t* options,

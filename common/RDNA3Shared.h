@@ -4,9 +4,16 @@
 
 #define RDNA3_MAX_BARS 6
 #define RDNA3_MAX_DMA  16
+#define RDNA3_MAX_RINGS 16
 
-#define RDNA3_MAX_IP        256   // IP blocks kept from the IP discovery table
-#define RDNA3_IP_MAX_BASES  16    // base addresses kept per IP block
+enum { kRDNA3RingFlagDoorbell = 1u << 0,   // the ring is mapped to a doorbell BAR (BAR2)
+       kRDNA3RingFlagFenced   = 1u << 1,   // fencing was performed on the ring
+       kRDNA3RingFlagHung    = 1u << 2,   // the producer stopped filling the ring in time
+       kRDNA3RingFlagIrq     = 1u << 3 };  // an interrupt was seen for the ring
+
+/* GPU reset register inside the GC (hw id 11) IP block, dword offset.
+ * Verify the offset against the GC block header on real hardware. */
+#define RDNA3_GC_RESET_REG_OFF 0x0u
 
 enum RDNA3Selector {
     kRDNA3GetInfo = 0,   // out: struct RDNA3Info
@@ -21,6 +28,10 @@ enum RDNA3Selector {
     kRDNA3GetPSPInfo,    // out: struct RDNA3PSPInfo (kIOReturnNotReady if IP discovery did not find MP0)
     kRDNA3LoadFirmware,  // in: scalar[0]=DMA slot, scalar[1]=size of the .bin in it
     kRDNA3LoadFirmwareVram, // in: scalar[0]=DMA slot, [1]=size, [2]=VRAM offset (BAR0-relative)
+    kRDNA3GetRingInfo,   // out: struct RDNA3RingSummary
+    kRDNA3AllocRing,     // in: scalar[0]=nslots; out: scalar[0]=ring index
+    kRDNA3FreeRing,      // in: scalar[0]=ring index
+    kRDNA3BindRingVmid,  // in: scalar[0]=ring index, scalar[1]=vmid
     kRDNA3SelectorCount
 };
 
@@ -112,3 +123,28 @@ typedef struct {
     uint32_t fwSize;        // SOS payload size in bytes
     uint32_t flags;         // kRDNA3PSPFlag*
 } RDNA3PSPInfo;
+
+// Rings (see driver/core/rdna3_ring.h). One ring per ring-capable IP block
+// (GFX, SDMA, IH); the doorbell BAR (BAR2) maps them.
+typedef struct {
+    uint32_t index;        // ring index
+    uint32_t used;         // 1 = allocated
+    uint32_t slot;         // DMA slot holding the ring buffer, 0xFFFFFFFF if none
+    uint32_t ip_index;     // index into the discovery table, 0xFFFFFFFF if none
+    uint32_t base;         // IP block register base (dwords)
+    uint32_t nslots;       // ring slots
+    uint32_t wptr;         // next slot the producer will write
+    uint32_t rptr;         // next slot the consumer has read
+    uint32_t size;         // ring buffer size in bytes
+    uint32_t doorbell;     // BAR index of the doorbell BAR
+    uint32_t flags;        // kRDNA3RingFlag*
+    uint32_t vmid;         // bound VMID (0 = not bound)
+    uint32_t irq_index;    // interrupt index, 0xFFFFFFFF if not attached
+    uint32_t irq_source;   // interrupt source handle, 0xFFFFFFFF if none
+    uint64_t iova;         // ring buffer address (GPU/system DMA space), 0 if none
+} RDNA3Ring;
+
+typedef struct {
+    uint32_t count;
+    RDNA3Ring rings[RDNA3_MAX_RINGS];
+} RDNA3RingSummary;

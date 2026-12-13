@@ -1,6 +1,6 @@
 //! Safe wrapper around the dext's IOUserClient.
 
-use crate::proto::{GmcInfo, Info, IpEntry, IpSummary, PspInfo, Selector, SmuInfo};
+use crate::proto::{GmcInfo, Info, IpEntry, IpSummary, PspInfo, RingSummary, Selector, SmuInfo};
 use crate::sys::*;
 use std::ffi::CString;
 use std::fmt;
@@ -132,6 +132,48 @@ impl Device {
                                       &mut info as *mut PspInfo as *mut c_void, &mut sz)
         })?;
         Ok(info)
+    }
+
+    /// Ring state: one ring per ring-capable IP block (GFX, SDMA, IH),
+    /// mapped to the doorbell BAR (BAR2).
+    pub fn ring_summary(&self) -> Result<RingSummary, Error> {
+        let mut sum = RingSummary::default();
+        let mut sz = std::mem::size_of::<RingSummary>();
+        check(unsafe {
+            IOConnectCallStructMethod(self.conn, Selector::GetRingInfo as u32, ptr::null(), 0,
+                                      &mut sum as *mut RingSummary as *mut c_void, &mut sz)
+        })?;
+        Ok(sum)
+    }
+
+    /// Allocate a ring with `nslots` entries.
+    pub fn alloc_ring(&self, nslots: u32) -> Result<u32, Error> {
+        let inp = [nslots as u64];
+        let mut out = [0u64; 1];
+        let mut cnt = 1u32;
+        check(unsafe {
+            IOConnectCallScalarMethod(self.conn, Selector::AllocRing as u32,
+                                      inp.as_ptr(), 1, out.as_mut_ptr(), &mut cnt)
+        })?;
+        Ok(out[0] as u32)
+    }
+
+    /// Free a ring.
+    pub fn free_ring(&self, index: u32) -> Result<(), Error> {
+        let inp = [index as u64];
+        check(unsafe {
+            IOConnectCallScalarMethod(self.conn, Selector::FreeRing as u32,
+                                      inp.as_ptr(), 1, ptr::null_mut(), ptr::null_mut())
+        })
+    }
+
+    /// Bind a VMID to a ring (PM4 indirect buffers of that VM).
+    pub fn bind_ring_vmid(&self, index: u32, vmid: u32) -> Result<(), Error> {
+        let inp = [index as u64, vmid as u64];
+        check(unsafe {
+            IOConnectCallScalarMethod(self.conn, Selector::BindRingVmid as u32,
+                                      inp.as_ptr(), 2, ptr::null_mut(), ptr::null_mut())
+        })
     }
 
     /// Boot the PSP SOS from the complete `.bin` already written into a DMA slot.

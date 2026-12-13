@@ -41,7 +41,6 @@ kern_return_t IMPL(RDNA3UserClient, ClientClose)
     return Terminate(0);
 }
 
-// ---------- methods ----------
 static RDNA3Driver* D(OSObject* t) { return ((RDNA3UserClient*)t)->ivars->driver; }
 
 static kern_return_t sGetInfo(OSObject* t, void*, IOUserClientMethodArguments* a)
@@ -130,20 +129,51 @@ static kern_return_t sLoadFirmwareVram(OSObject* t, void*, IOUserClientMethodArg
                                   (uint64_t)a->scalarInput[2]);
 }
 
+static kern_return_t sGetRingInfo(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3RingSummary sum = {};
+    kern_return_t ret = D(t)->GetRingInfo(&sum);
+    if (ret != kIOReturnSuccess) return ret;
+    a->structureOutput = OSData::withBytes(&sum, sizeof(sum));
+    return a->structureOutput ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+static kern_return_t sAllocRing(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    uint32_t nslots = (uint32_t)a->scalarInput[0];
+    uint32_t index = 0;
+    kern_return_t ret = D(t)->AllocRing(nslots, &index);
+    if (ret == kIOReturnSuccess) a->scalarOutput[0] = index;
+    return ret;
+}
+
+static kern_return_t sFreeRing(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->FreeRing((uint32_t)a->scalarInput[0]);
+}
+
+static kern_return_t sBindRingVmid(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->BindRingVmid((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1]);
+}
+
 static const IOUserClientMethodDispatch kMethods[kRDNA3SelectorCount] = {
-    // function, version, checkCompletion, scalarIn, structIn, scalarOut, structOut
-    { sGetInfo,  0, 0, 0, 0, 0, sizeof(RDNA3Info) },
-    { sReadReg,  0, 0, 1, 0, 1, 0 },
-    { nullptr,   0, 0, 0, 0, 0, 0 },     // kRDNA3Reserved2
-    { sAllocDMA, 0, 0, 1, 0, 2, 0 },
-    { sFreeDMA,  0, 0, 1, 0, 0, 0 },
-    { sGetIPSummary, 0, 0, 0, 0, 0, sizeof(RDNA3IPSummary) },
-    { sGetIPEntry,   0, 0, 1, 0, 0, sizeof(RDNA3IPEntry) },
-    { sGetSMUInfo,   0, 0, 0, 0, 0, sizeof(RDNA3SMUInfo) },
-    { sGetGMCInfo,   0, 0, 0, 0, 0, sizeof(RDNA3GMCInfo) },
-    { sGetPSPInfo,   0, 0, 0, 0, 0, sizeof(RDNA3PSPInfo) },
-    { sLoadFirmware, 0, 0, 2, 0, 0, 0 },
+    { sGetInfo,          0, 0, 0, 0, 0, sizeof(RDNA3Info) },
+    { sReadReg,          0, 0, 1, 0, 1, 0 },
+    { nullptr,           0, 0, 0, 0, 0, 0 }, // kRDNA3Reserved2
+    { sAllocDMA,         0, 0, 1, 0, 2, 0 },
+    { sFreeDMA,          0, 0, 1, 0, 0, 0 },
+    { sGetIPSummary,     0, 0, 0, 0, 0, sizeof(RDNA3IPSummary) },
+    { sGetIPEntry,       0, 0, 1, 0, 0, sizeof(RDNA3IPEntry) },
+    { sGetSMUInfo,       0, 0, 0, 0, 0, sizeof(RDNA3SMUInfo) },
+    { sGetGMCInfo,       0, 0, 0, 0, 0, sizeof(RDNA3GMCInfo) },
+    { sGetPSPInfo,       0, 0, 0, 0, 0, sizeof(RDNA3PSPInfo) },
+    { sLoadFirmware,     0, 0, 2, 0, 0, 0 },
     { sLoadFirmwareVram, 0, 0, 3, 0, 0, 0 },
+    { sGetRingInfo,      0, 0, 0, 0, 0, sizeof(RDNA3RingSummary) },
+    { sAllocRing,        0, 0, 1, 0, 1, 0 },
+    { sFreeRing,         0, 0, 1, 0, 0, 0 },
+    { sBindRingVmid,    0, 0, 2, 0, 0, 0 },
 };
 
 kern_return_t RDNA3UserClient::ExternalMethod(uint64_t selector,
@@ -155,7 +185,6 @@ kern_return_t RDNA3UserClient::ExternalMethod(uint64_t selector,
     return super::ExternalMethod(selector, arguments, &kMethods[selector], this, nullptr);
 }
 
-// IOConnectMapMemory64(conn, type=slot, ...) -> maps the DMA buffer into the calling process
 kern_return_t IMPL(RDNA3UserClient, CopyClientMemoryForType)
 {
     *options = 0;

@@ -16,6 +16,7 @@ public:
 
     // Internal API for RDNA3UserClient (not exposed over IPC)
     void DiscoverIPs() LOCALONLY;
+    void InitRings() LOCALONLY;
     bool BringupRequested() LOCALONLY;
     bool InitPSP() LOCALONLY;
     void ProbeSMU() LOCALONLY;
@@ -32,6 +33,12 @@ public:
     kern_return_t GetGMCInfo(void* out) LOCALONLY;
     kern_return_t GetPSPInfo(void* out) LOCALONLY;
     kern_return_t CopyDMAMemory(uint32_t slot, IOMemoryDescriptor** mem) LOCALONLY;
+    kern_return_t GetRingInfo(void* out) LOCALONLY;
+    kern_return_t AllocRing(uint32_t nslots, uint32_t* index) LOCALONLY;
+    kern_return_t FreeRing(uint32_t index) LOCALONLY;
+    kern_return_t BindRingVmid(uint32_t index, uint32_t vmid) LOCALONLY;
+    kern_return_t GPUReset() LOCALONLY;
+    kern_return_t GPURecovery() LOCALONLY;
 };
 
 #endif
