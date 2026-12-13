@@ -1,15 +1,15 @@
-# RDNA3Driver: 
+# RDNA3Driver
 
 AMD RDNA 3 (RX 7000, Navi 31/32/33) on macOS: a DriverKit extension plus a user-mode runtime.
 
 ## Layout
 | Path | Language | Purpose |
 |---|---|---|
-| `driver/core/` | **C** | Device probe, BAR lookup, register access, DMA slots, IP discovery, Resizable BAR. |
+| `driver/core/` | **C** | Device probe, BAR lookup, register access, DMA slots, IP discovery, PSP secure-OS boot, firmware image validation, Resizable BAR. |
 | `driver/smu/` | **C** | SMU v13 mailbox (read-only probe). |
 | `driver/gmc/` | **C** | Apertures, GART, GPUVM page tables, VMIDs, TLB flush. |
 | `driver/dext/` | C++ (.iig) | DriverKit shim: HAL on top of `IOPCIDevice`/`IODMACommand`, plus the `IOUserClient`. |
-| `common/RDNA3Shared.h` | C | dext <-> user-space ABI, mirrored in `runtime/src/proto.rs` (`Info` is 72 bytes, `IPSummary` 32, `IPEntry` 72, `SMUInfo` 32, `GMCInfo` 88, all checked by tests). |
+| `common/RDNA3Shared.h` | C | dext <-> user-space ABI, mirrored in `runtime/src/proto.rs` (`Info` is 72 bytes, `IPSummary` 32, `IPEntry` 72, `SMUInfo` 32, `GMCInfo` 88, `PSPInfo` 32, all checked by tests). |
 | `runtime/` | **Rust** | IOKit client, PM4 encoder, command-buffer builder, `rdna3ctl`. |
 | `tests/` | **C** | Host tests of the C code against mock hardware (`make test-c`). |
 | `tools/` | Python | `gen_gmc_regs.py` regenerates `rdna3_gmc_regs.h` from the Linux headers. |
@@ -21,7 +21,7 @@ The C code has no DriverKit dependencies and reaches the hardware only through H
 2. Add the `.c` and `.h` files from `driver/core/`, `driver/smu/`, `driver/gmc/`, `common/RDNA3Shared.h`, and everything in `driver/dext/`. Header Search Paths: `common`, `driver/core`, `driver/smu`, `driver/gmc`.
 3. Use the provided `Info.plist` and `.entitlements`. You need a provisioning profile with `com.apple.developer.driverkit.transport.pci` (granted by Apple).
 4. A host app using `SystemExtensions` activates the dext. For development: `systemextensionsctl developer on` and relaxed SIP/AMFI.
-5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `reg <hex>`).
+5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `fw <file.bin> [vram-offset]`, `reg <hex>`).
 
 ## Verified / not verified
 - Verified on Linux: the C core (mock HAL), IP discovery (see below), and the Rust PM4/cmdbuf/proto modules.
@@ -67,6 +67,75 @@ Only read-only messages exist in the code, and user space cannot send arbitrary 
 
 Verified: the mailbox protocol ordering, timeouts, rejections, degraded probes and every IP-discovery dependency against a mock MP1 (`tests/test_smu.c`, also clean under ASan/UBSan), and the `SMUInfo` ABI layout on both sides. **Not verified on real RDNA 3 hardware**: the register offsets, the message IDs and the `TestMessage` echo come from the amdgpu source, and the probe has never run on a card. The dext glue is not compiled either. Please attach the `rdna3ctl smu` output (and `rdna3ctl ip`) to bring-up issues.
 
+## PSP and firmware
+
+`driver/core/rdna3_psp.{c,h}`, `driver/core/rdna3_fw.{c,h}`. The secure OS (SOS) loader follows `psp_v13_0.c` (`psp_v13_0_bootloader_load_sos`). The MP0 base is **not** hard-coded: it is `base[0]` of MP0 instance 0 from IP discovery. Register numbers are dword offsets inside the MP0 block from `mp_13_0_0_offset.h`:
+
+| Register | Offset | Role |
+|---|---|---|
+| `MP0_SMN_C2PMSG_35` | `0x0063` | bootloader status (bit 31 = ready) / load command |
+| `MP0_SMN_C2PMSG_36` | `0x0064` | firmware MC address `>> 20` |
+| `MP0_SMN_C2PMSG_58` | `0x007a` | SOS firmware version |
+| `MP0_SMN_C2PMSG_81` | `0x0091` | SOS sign of life (non-zero = running) |
+
+Sequence:
+
+1. Read `C2PMSG_81`. Non-zero means the SOS is already running (VBIOS autoload or an earlier load); return success without touching anything.
+2. Wait for bit 31 in `C2PMSG_35` (bootloader ready).
+3. Write `C2PMSG_36 = fw_mc_addr >> 20`, then `C2PMSG_35 = PSP_BL__LOAD_SOSDRV` (`0x20000`).
+4. Delay 20 ms, read `C2PMSG_81` as the reference, then poll until it changes. All-ones is `RDNA3_E_NODEV`; no answer is `RDNA3_E_TIMEDOUT`.
+5. Read the version from `C2PMSG_58` and cache the state in `RDNA3PSPInfo`.
+
+The firmware destination must be 1 MB aligned (the PSP reconstructs `C2PMSG_36 << 20`) and the payload at most 1 MB.
+
+### Where the SOS has to live
+
+Before the GMC/GART is programmed the PSP can only read **VRAM through the MC aperture**, so the payload is staged through BAR0:
+
+- The dext runs `rdna3_gmc_probe_aperture()` after IP discovery and before the PSP probe. It is read-only: it resolves MMHUB through IP discovery, reads `MC_VM_FB_LOCATION_BASE`, and records
+  - `vram_fb_start = (MC_VM_FB_LOCATION_BASE & 0xFFFFFF) << 24` (the MC address of VRAM offset 0), and
+  - `vram_visible = min(BAR0 size, VRAM size)`.
+
+  This is the same `fb_start` amdgpu uses (`mmhub_v3_0_get_fb_location`), and `C2PMSG_36` receives `fb_start + vram_offset`, matching `amdgpu_bo_fb_aper_addr()`.
+- The BAR0 window offset is the **VRAM offset** (`vram_offset`), not an MC address. `rdna3_psp_load_vram()` copies the SOS payload there with 32-bit `MemoryWrite32`, reads the first and last dword back (which also flushes posted writes), then boots from `fb_start + vram_offset`.
+- Bounds: the payload (rounded up to a dword) must fit in `vram_visible`, the MC address must be 1 MB aligned, and the BAR0 offset must stay in the 32-bit window. On a 256 MB BAR this limits staging to the first 256 MB of VRAM; a large/Resizable BAR exposes the whole card.
+- Choose a region the firmware and driver leave alone. `rdna3_gmc_probe_aperture()` does not reserve it for you.
+
+Example (Navi 32, BAR0 capped at 256 MB): `rdna3ctl fw psp_13_0_0_sos.bin 0x08000000` stages the SOS at VRAM offset 128 MB; the resulting MC address is `fb_start + 0x08000000`, which is 1 MB aligned.
+
+### User-space loading
+
+The `psp_13_0_0_sos.bin` file is not committed. The host allocates a 2 MB DMA slot (`kRDNA3AllocDMA`), maps it (`IOConnectMapMemory64`), and writes the complete `.bin` at offset 0. Then either selector boots it:
+
+| Selector | Call | Destination |
+|---|---|---|
+| `kRDNA3LoadFirmwareVram` (11, **preferred**) | `scalarInput = { slot, size, vram_offset }` | VRAM through BAR0; the PSP reads `fb_start + vram_offset` |
+| `kRDNA3LoadFirmware` (10, fallback) | `scalarInput = { slot, size }` | the DMA slot's system IOVA (may be unreadable before GART) |
+
+`rdna3ctl fw <file.bin> [vram-offset]` uses selector 11 when an offset is given (`0x...` or decimal) and selector 10 otherwise; the Rust API is `Device::load_sos_vram(blob, offset)` / `Device::load_sos(blob)`.
+
+In both cases the dext parses the image, requires `size_bytes == file length`, finds the SOS descriptor (v1 legacy or v2 packed `fw_type == 1`), checks the standard CRC-32 over `[32, size_bytes)`, and only then touches the hardware. For the VRAM path it copies the payload out of the DMA slot into BAR0 and zero-pads the final dword; nothing is read from disk in the dext and no private staging buffer is allocated. `kRDNA3GetPSPInfo` returns the result (`fwMcAddr`, size, version, flags).
+
+**Caveat:** the VRAM path is implemented and tested against a mock BAR0, but the safe offset depends on the card. Start with a high, otherwise unused 1 MB-aligned offset that still fits inside the BAR0 window, and make sure the VBIOS framebuffer/display region is not touched. Please report the PCI ID and BAR0 size so the catalog and a default offset can be pinned.
+
+### Firmware catalog
+
+`rdna3_fw_catalog_for(vendor, device)` maps the supported PCI IDs to the expected IP versions and the linux-firmware names:
+
+| PCI ID | Family | SOS | SMU | GC | SDMA | VCN |
+|---|---|---|---|---|---|---|
+| `0x744C` | navi31 | `psp_13_0_0_sos.bin` | `smu_13_0_0.bin` | `gc_11_0_0_*` | `sdma_6_0_0.bin` | `vcn_4_0_0.bin` |
+| `0x747E` | navi32 | `psp_13_0_0_sos.bin` | `smu_13_0_0.bin` | `gc_11_0_1_*` | `sdma_6_0_1.bin` | `vcn_4_0_2.bin` |
+| `0x7480`, `0x7483` | navi33 | `psp_13_0_0_sos.bin` | `smu_13_0_0.bin` | `gc_11_0_2_*` | `sdma_6_0_2.bin` | `vcn_4_0_3.bin` |
+
+`gc_*_*_*` expands to `_rlc`, `_mec`, `_pfp`, `_me`, `_mes` (`rdna3_fw_file_name()`). The IP discovery table is the runtime authority; the table is the fallback and documents what to download.
+
+### Start order and cleanup
+
+`Start()` now runs IP discovery -> VRAM aperture probe -> PSP probe -> GMC -> SMU. The PSP probe is read-only; if the SOS is not running, GMC and SMU are skipped and `Start()` still succeeds in read-only mode. A successful `kRDNA3LoadFirmwareVram` / `kRDNA3LoadFirmware` runs the deferred GMC/SMU stages once. Probe failure on the PCI device now closes and releases the `IOPCIDevice` before returning.
+
+**Not verified on real RDNA 3 hardware.** The register offsets, protocol, and CRC coverage are taken from amdgpu and the actual `psp_13_0_0_sos.bin`; the loader has only run against a mock MP0 and a mock BAR0. The safe VRAM offset, the BAR0 size, and whether the PSP accepts the staged address still have to be confirmed on a card.
+
 ## GMC and GPUVM
 `driver/gmc/rdna3_gmc.{c,h}`, `rdna3_vm.{c,h}`, `driver/core/rdna3_rebar.{c,h}`. The sequence follows amdgpu `gmc_v11_0.c` and the `gfxhub_v3_0(_3)` / `mmhub_v3_0(_2)` files; register offsets (`rdna3_gmc_regs.h`) are generated from the amdgpu `asic_reg` headers and bases come from IP discovery. Supported: GC 11.0.0 / 11.0.2 / 11.0.3 with MMHUB 3.0.0 / 3.0.2; anything else is refused before the first write.
 
@@ -86,7 +155,7 @@ All page tables and the dummy (fault) page are in system memory. TLB invalidatio
 - The GFXHUB may be powered off until the PSP/RLC firmware is loaded; init then fails with `RDNA3_E_NODEV`.
 - CPU writes to the page tables assume coherent DMA memory (x86).
 
-## Stage 2
-PSP + firmware (following `amdgpu` psp_v13), SMU feature/clock control on top of the v13 mailbox, doorbell BAR2, IH/RLC/CP, rings, a submit selector, and a RADV-like runtime.
+## Stage 3
+Doorbell BAR2, IH/RLC/CP, rings, a submit selector, and a RADV-like runtime. PSP SOS is implemented (`psp_v13_0`); the remaining firmware stages (system driver, KDB/TOC, RLC/MEC/IMU autoload) are not.
 
 Log: `log stream --predicate 'eventMessage CONTAINS "RDNA3"'`
