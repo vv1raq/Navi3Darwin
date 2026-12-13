@@ -14,7 +14,6 @@ pub const IP_FLAG_TRUNCATED: u32 = 1 << 1;
 pub enum Selector {
     GetInfo = 0,
     ReadReg = 1,
-    WriteReg = 2,
     AllocDma = 3,
     FreeDma = 4,
     GetIpSummary = 5,

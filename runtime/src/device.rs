@@ -131,12 +131,6 @@ impl Device {
         Ok(out[0] as u32)
     }
 
-    /// Debug only: writes a GPU register directly. Remove from release builds.
-    pub unsafe fn write_reg(&self, offset: u32, value: u32) -> Result<(), Error> {
-        let inp = [offset as u64, value as u64];
-        check(IOConnectCallScalarMethod(self.conn, Selector::WriteReg as u32, inp.as_ptr(), 2, ptr::null_mut(), ptr::null_mut()))
-    }
-
     /// Allocate a DMA buffer and map it into this process.
     pub fn alloc_dma(&self, size: usize) -> Result<DmaBuffer<'_>, Error> {
         let inp = [size as u64];

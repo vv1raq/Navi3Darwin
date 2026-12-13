@@ -11,7 +11,7 @@
 enum RDNA3Selector {
     kRDNA3GetInfo = 0,   // out: struct RDNA3Info
     kRDNA3ReadReg,       // in: scalar[0]=offset            out: scalar[0]=value
-    kRDNA3WriteReg,      // in: scalar[0]=offset, [1]=value (bring-up only!)
+    kRDNA3Reserved2,     // was WriteReg; removed, always kIOReturnUnsupported
     kRDNA3AllocDMA,      // in: scalar[0]=size              out: scalar[0]=slot, [1]=IOVA
     kRDNA3FreeDMA,       // in: scalar[0]=slot
     kRDNA3GetIPSummary,  // out: struct RDNA3IPSummary

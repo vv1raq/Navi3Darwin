@@ -27,7 +27,7 @@ AMD RDNA 3 (RX 7000, Navi 31/32/33) on macOS: a DriverKit extension plus a user-
 ## Notes on the original design description
 - On RDNA 3 the MMIO registers are in BAR5 (VRAM is BAR0, doorbell is BAR2 at 2 MB). The lookup picks a BAR between 128 KB and 1 MB so the doorbell is not mistaken for registers; confirm in the log.
 - DriverKit runs in user space, so a KEXT is not an option. PCIe dGPUs are not supported on Apple Silicon.
-- `WriteReg` is for bring-up only and should be removed afterwards.
+- User clients cannot write registers: the `WriteReg` selector was removed (number 2 stays reserved). Register writes come only from the driver's own bring-up code.
 
 ## IP discovery
 Implemented the way `amdgpu_discovery.c` does it, so register bases are looked up instead of hard-coded.

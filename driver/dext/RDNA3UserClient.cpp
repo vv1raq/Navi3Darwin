@@ -61,12 +61,6 @@ static kern_return_t sReadReg(OSObject* t, void*, IOUserClientMethodArguments* a
     return ret;
 }
 
-static kern_return_t sWriteReg(OSObject* t, void*, IOUserClientMethodArguments* a)
-{
-    // WARNING: debug-only method. Remove it from release builds or restrict it with an allowlist.
-    return D(t)->WriteReg((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1]);
-}
-
 static kern_return_t sAllocDMA(OSObject* t, void*, IOUserClientMethodArguments* a)
 {
     uint32_t slot = 0; uint64_t iova = 0;
@@ -120,7 +114,7 @@ static const IOUserClientMethodDispatch kMethods[kRDNA3SelectorCount] = {
     // function, version, checkCompletion, scalarIn, structIn, scalarOut, structOut
     { sGetInfo,  0, 0, 0, 0, 0, sizeof(RDNA3Info) },
     { sReadReg,  0, 0, 1, 0, 1, 0 },
-    { sWriteReg, 0, 0, 2, 0, 0, 0 },
+    { nullptr,   0, 0, 0, 0, 0, 0 },     // kRDNA3Reserved2
     { sAllocDMA, 0, 0, 1, 0, 2, 0 },
     { sFreeDMA,  0, 0, 1, 0, 0, 0 },
     { sGetIPSummary, 0, 0, 0, 0, 0, sizeof(RDNA3IPSummary) },
@@ -134,7 +128,7 @@ kern_return_t RDNA3UserClient::ExternalMethod(uint64_t selector,
                                               const IOUserClientMethodDispatch*,
                                               OSObject*, void*)
 {
-    if (selector >= kRDNA3SelectorCount) return kIOReturnUnsupported;
+    if (selector >= kRDNA3SelectorCount || !kMethods[selector].function) return kIOReturnUnsupported;
     return super::ExternalMethod(selector, arguments, &kMethods[selector], this, nullptr);
 }
 

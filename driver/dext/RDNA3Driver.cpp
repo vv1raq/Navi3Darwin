@@ -248,7 +248,6 @@ kern_return_t IMPL(RDNA3Driver, NewUserClient)
 // ---------- LOCALONLY API for RDNA3UserClient ----------
 kern_return_t RDNA3Driver::GetInfo(void* out)        { *(RDNA3Info*)out = ivars->core.info; return kIOReturnSuccess; }
 kern_return_t RDNA3Driver::ReadReg(uint32_t o, uint32_t* v)  { return K(rdna3_reg_read(&ivars->core, o, v)); }
-kern_return_t RDNA3Driver::WriteReg(uint32_t o, uint32_t v)  { return K(rdna3_reg_write(&ivars->core, o, v)); }
 kern_return_t RDNA3Driver::AllocDMA(uint64_t size, uint32_t* slot, uint64_t* iova) { return K(rdna3_dma_alloc(&ivars->core, size, slot, iova)); }
 kern_return_t RDNA3Driver::FreeDMA(uint32_t slot)    { return K(rdna3_dma_free(&ivars->core, slot)); }
 

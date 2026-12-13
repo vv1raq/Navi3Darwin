@@ -21,7 +21,6 @@ public:
     void InitGMC() LOCALONLY;
     kern_return_t GetInfo(void* outInfo) LOCALONLY;
     kern_return_t ReadReg(uint32_t offset, uint32_t* value) LOCALONLY;
-    kern_return_t WriteReg(uint32_t offset, uint32_t value) LOCALONLY;
     kern_return_t AllocDMA(uint64_t size, uint32_t* slot, uint64_t* iova) LOCALONLY;
     kern_return_t FreeDMA(uint32_t slot) LOCALONLY;
     kern_return_t GetIPSummary(void* out) LOCALONLY;
