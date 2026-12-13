@@ -62,6 +62,11 @@ typedef struct {
     rdna3_vm_t    vm[RDNA3_VMID_COUNT];   /* index = VMID - RDNA3_VMID_FIRST */
 } rdna3_gmc_t;
 
+/* Read-only: record the MC address of VRAM offset 0 and the BAR0-visible VRAM size
+ * in c->vram_*. Does not program anything, so it is safe before the PSP SOS is up.
+ * Needs IP discovery. Returns RDNA3_E_NOENT without MMHUB/VRAM or a zero BAR0. */
+int rdna3_gmc_probe_aperture(rdna3_core_t* c);
+
 /* Needs IP discovery and hal.dma_cpu. Writes hardware registers: bring-up mode only.
  * cfg may be NULL. `g` must be zeroed (or finished with rdna3_gmc_fini()). */
 int rdna3_gmc_init(rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_gmc_config_t* cfg);

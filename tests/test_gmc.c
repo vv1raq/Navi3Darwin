@@ -125,8 +125,47 @@ static void run(uint8_t gc_rev, uint8_t mm_rev)
     for (unsigned h = 0; h < 2; h++) assert(regs[at(h, HR_VM_CONTEXT0_CNTL)] == 0);
 }
 
+/* The read-only aperture probe runs before the PSP and must not program anything. */
+static void test_probe_aperture(void)
+{
+    setup(0, 0);
+    writes = 0;
+    assert(rdna3_gmc_probe_aperture(&core) == RDNA3_OK);
+    assert(core.vram_aperture_valid);
+    assert(core.vram_fb_start == 0x8000000000ull);
+    assert(core.vram_visible == 256ull << 20);
+    assert(writes == 0);                    /* read-only */
+
+    /* Large BAR: the whole VRAM is visible, capped by the real size. */
+    setup(0, 0);
+    core.info.barSize[0] = 64ull << 30;
+    assert(rdna3_gmc_probe_aperture(&core) == RDNA3_OK);
+    assert(core.vram_visible == 16ull << 30);
+
+    /* Navi 33 MMHUB 3.0.2 uses another register set. */
+    setup(2, 2);
+    assert(rdna3_gmc_probe_aperture(&core) == RDNA3_OK);
+    assert(core.vram_fb_start == 0x8000000000ull && core.vram_visible == 256ull << 20);
+
+    /* No IP discovery / no MMHUB: not ready, flag stays clear. */
+    setup(0, 0); core.ip_valid = 0;
+    assert(rdna3_gmc_probe_aperture(&core) == RDNA3_E_NOENT && !core.vram_aperture_valid);
+    setup(0, 0); core.ip_info.numIPs = 1;   /* GC only */
+    assert(rdna3_gmc_probe_aperture(&core) == RDNA3_E_NOENT && !core.vram_aperture_valid);
+
+    /* Device gone: the all-ones read is reported, not used as an address. */
+    setup(0, 0); gone = 1;
+    assert(rdna3_gmc_probe_aperture(&core) == RDNA3_E_NODEV && !core.vram_aperture_valid);
+
+    /* No BAR0 (nothing visible): refuse rather than stage out of range. */
+    setup(0, 0); core.info.barSize[0] = 0;
+    assert(rdna3_gmc_probe_aperture(&core) == RDNA3_E_NOENT && !core.vram_aperture_valid);
+}
+
 int main(void)
 {
+    test_probe_aperture();
+
     run(0, 0);     /* Navi 31 */
     run(2, 2);     /* Navi 33 */
     run(3, 0);     /* Navi 32 */

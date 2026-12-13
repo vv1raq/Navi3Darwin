@@ -372,6 +372,45 @@ static void free_memory(rdna3_core_t* c, rdna3_gmc_t* g)
     rdna3_table_free(c, &g->dummy);
 }
 
+int rdna3_gmc_probe_aperture(rdna3_core_t* c)
+{
+    const RDNA3IPEntry* mm;
+    const rdna3_regdef_t* mr;
+    rdna3_gmc_t g;
+    int rc;
+
+    if (!c) return RDNA3_E_INVAL;
+    c->vram_aperture_valid = 0;
+    if (!c->ip_valid) return RDNA3_E_NOENT;
+    if ((rc = rdna3_ip_find(c, RDNA3_HWID_MMHUB, 0, &mm))) return rc;
+
+    switch (ip_version(mm)) {
+        case 0x030000: mr = rdna3_regs_mmhub_3_0_0; break;
+        case 0x030002: mr = rdna3_regs_mmhub_3_0_2; break;
+        default: return RDNA3_E_UNSUPP;
+    }
+
+    memset(&g, 0, sizeof(g));
+    if ((rc = setup_hub(c, &g.hub[RDNA3_HUB_MM], mm, mr))) return rc;
+
+    io_t io = { c, &g.hub[RDNA3_HUB_MM], 0 };
+    uint32_t base = rd(&io, HR_MC_VM_FB_LOCATION_BASE, 0);
+    if (io.rc) return io.rc;
+    if (base == 0xFFFFFFFFu) return RDNA3_E_NODEV;
+    base &= FM(MC_VM_FB_LOCATION_BASE, FB_BASE);
+
+    uint64_t vram = (uint64_t)c->ip_info.vramSizeMB << 20;
+    uint64_t visible = c->info.barSize[0];
+    if (!vram) return RDNA3_E_DATA;
+    if (visible > vram) visible = vram;
+    if (!visible) return RDNA3_E_NOENT;
+
+    c->vram_fb_start = (uint64_t)base << 24;
+    c->vram_visible = visible;
+    c->vram_aperture_valid = 1;
+    return RDNA3_OK;
+}
+
 int rdna3_gmc_init(rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_gmc_config_t* cfg)
 {
     int rc;
