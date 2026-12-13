@@ -3,35 +3,59 @@
 #include <string.h>
 
 #include "rdna3_core.h"
+#include "rdna3_discovery.h"
 #include "rdna3_psp.h"
+#include "rdna3_fw.h"
 
-/* Mirror the constants from rdna3_psp.c (they are file-local there).
- * If you move them to rdna3_psp.h, delete these duplicates. */
-#define PSP_C2PMSG_35        0x00A0
-#define PSP_C2PMSG_36        0x00A1
-#define PSP_C2PMSG_81        0x00B8
-#define PSP_BL__LOAD_SOSDRV  0x20000
-
+/* Synthetic MP0 base: any value from discovery must work, nothing is hard-coded. */
+#define MP0_BASE   0x100u
+#define MP0_REG(x) ((MP0_BASE + (x)) * 4u)
 #define MOCK_NREGS 4096
+#define DMA_SIZE   (2u * 1024 * 1024)
+#define VRAM_BAR   1u
+#define VRAM_SIZE  (4u * 1024 * 1024)
 
 typedef struct {
     uint32_t regs[MOCK_NREGS];
     uint32_t writes;
-    uint32_t reply;      /* value C2PMSG_35 returns after the load command */
-    int      cmd_seen;   /* set once PSP_BL__LOAD_SOSDRV was written */
+    uint32_t status_at_start;   /* C2PMSG_81 before the command */
+    uint32_t status_after;      /* C2PMSG_81 from the second read after the command */
+    uint32_t bootloader;        /* C2PMSG_35 */
+    uint32_t version;           /* C2PMSG_58 */
+    uint32_t reads81;
+    uint32_t delays;
+    uint32_t delay_ms;
+    int      cmd_seen;
+    int      all_ones;
 } mock_t;
+
+static uint8_t  g_dma[DMA_SIZE];
+static int      g_dma_used;
+static uint32_t g_vram[VRAM_SIZE / 4];
 
 /* ---------- mock HAL ---------- */
 
 static int mock_read32(void* ctx, uint8_t bar, uint32_t off, uint32_t* v)
 {
     mock_t* m = ctx;
-    (void)bar;
-    if (off / 4 >= MOCK_NREGS) { *v = 0xFFFFFFFFu; return 0; }
-    if (off / 4 == PSP_C2PMSG_35 && m->cmd_seen) {
-        *v = m->reply;          /* PSP has answered the load command */
+
+    if (bar == VRAM_BAR) {
+        if (off / 4 >= VRAM_SIZE / 4) { *v = 0xFFFFFFFFu; return 0; }
+        *v = g_vram[off / 4];
         return 0;
     }
+
+    if (m->all_ones) { *v = 0xFFFFFFFFu; return 0; }
+    if (off / 4 >= MOCK_NREGS) { *v = 0xFFFFFFFFu; return 0; }
+
+    if (off == MP0_REG(RDNA3_MP0_SMN_C2PMSG_81)) {
+        m->reads81++;
+        *v = (m->cmd_seen && m->reads81 >= 2) ? m->status_after : m->status_at_start;
+        return 0;
+    }
+    if (off == MP0_REG(RDNA3_MP0_SMN_C2PMSG_35)) { *v = m->bootloader; return 0; }
+    if (off == MP0_REG(RDNA3_MP0_SMN_C2PMSG_58)) { *v = m->version; return 0; }
+
     *v = m->regs[off / 4];
     return 0;
 }
@@ -39,24 +63,51 @@ static int mock_read32(void* ctx, uint8_t bar, uint32_t off, uint32_t* v)
 static int mock_write32(void* ctx, uint8_t bar, uint32_t off, uint32_t v)
 {
     mock_t* m = ctx;
-    (void)bar;
+
+    if (bar == VRAM_BAR) {
+        if (off / 4 < VRAM_SIZE / 4) g_vram[off / 4] = v;
+        return 0;
+    }
+
     if (off / 4 >= MOCK_NREGS) return 0;
     m->regs[off / 4] = v;
-    m->writes++;
-    if (off / 4 == PSP_C2PMSG_35 && v == PSP_BL__LOAD_SOSDRV)
-        m->cmd_seen = 1;        /* from now on, reads return m->reply */
+
+    if (off == MP0_REG(RDNA3_MP0_SMN_C2PMSG_36)) {
+        m->writes++;
+    } else if (off == MP0_REG(RDNA3_MP0_SMN_C2PMSG_35)) {
+        m->writes++;
+        if (v == RDNA3_PSP_BL__LOAD_SOSDRV) {
+            m->cmd_seen = 1;
+            m->reads81 = 0;            /* the reference read happens after the delay */
+        }
+    }
     return 0;
 }
 
-/* Trivial stubs for the HAL callbacks the PSP code does not use. */
-static int  st_cfg_read16(void* c, uint16_t o, uint16_t* v)  { (void)c;(void)o; *v = 0; return 0; }
-static int  st_cfg_write16(void* c, uint16_t o, uint16_t v)  { (void)c;(void)o;(void)v; return 0; }
+static int  st_cfg_read16(void* c, uint16_t o, uint16_t* v) { (void)c;(void)o; *v = 0; return 0; }
+static int  st_cfg_write16(void* c, uint16_t o, uint16_t v) { (void)c;(void)o;(void)v; return 0; }
 static int  st_bar_info(void* c, uint8_t i, uint8_t* idx, uint64_t* sz, uint8_t* t)
 { (void)c;(void)i; *idx = 0; *sz = RDNA3_MMIO_MIN_SIZE; *t = 0; return 0; }
-static int  st_dma_alloc(void* c, uint64_t sz, void** o, uint64_t* iova)
-{ (void)c;(void)sz; *o = (void*)1; *iova = 0x1000; return 0; }
-static void st_dma_free(void* c, void* o) { (void)c;(void)o; }
-static void st_delay(void* c, uint32_t ms) { (void)c;(void)ms; }
+
+static int m_dma_alloc(void* ctx, uint64_t size, void** o, uint64_t* iova)
+{
+    (void)ctx;
+    if (g_dma_used || size > DMA_SIZE) return RDNA3_E_NOSPC;
+    g_dma_used = 1;
+    *o = g_dma;
+    *iova = 0x1F0000ull;               /* deliberately not 1 MB aligned */
+    return 0;
+}
+
+static void m_dma_free(void* ctx, void* o) { (void)ctx; (void)o; g_dma_used = 0; }
+static void* m_dma_cpu(void* ctx, void* o) { (void)ctx; return o; }
+
+static void m_delay(void* ctx, uint32_t ms)
+{
+    mock_t* m = ctx;
+    m->delays++;
+    m->delay_ms += ms;
+}
 
 static void init_core(rdna3_core_t* c, mock_t* m)
 {
@@ -68,16 +119,99 @@ static void init_core(rdna3_core_t* c, mock_t* m)
     h.bar_info     = st_bar_info;
     h.mmio_read32  = mock_read32;
     h.mmio_write32 = mock_write32;
-    h.dma_alloc    = st_dma_alloc;
-    h.dma_free     = st_dma_free;
-    h.delay_ms     = st_delay;
+    h.dma_alloc    = m_dma_alloc;
+    h.dma_free     = m_dma_free;
+    h.dma_cpu      = m_dma_cpu;
+    h.delay_ms     = m_delay;
     assert(rdna3_core_init(c, &h) == RDNA3_OK);
-    /* Bypass probe: set the MMIO window so reg_read/write work. */
+
+    /* Bypass probe: MMIO window plus a one-entry IP discovery table with MP0. */
     c->mmio_bar  = 0;
     c->mmio_size = RDNA3_MMIO_MIN_SIZE;
+    c->ip_valid  = 1;
+    c->ip_info.numIPs = 1;
+    memset(&c->ip[0], 0, sizeof(c->ip[0]));
+    c->ip[0].hwID = RDNA3_HWID_MP0;
+    c->ip[0].instance = 0;
+    c->ip[0].numBase = 1;
+    c->ip[0].major = 13;
+    c->ip[0].base[0] = MP0_BASE;
+
+    /* BAR0 (mock index 1) as the VRAM aperture; VRAM starts at MC 1 GB. */
+    c->info.barIndex[0] = VRAM_BAR;
+    c->info.barSize[0] = VRAM_SIZE;
+    c->vram_aperture_valid = 1;
+    c->vram_fb_start = 0x40000000ull;
+    c->vram_visible = VRAM_SIZE;
+
+    g_dma_used = 0;
+}
+
+/* ---------- firmware image helpers ---------- */
+
+static void put32(uint8_t* p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static void put16(uint8_t* p, uint16_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+}
+
+/* v2.0 image: one SYS descriptor and one SOS descriptor. Returns the file size. */
+static uint32_t build_sos(uint8_t* img, uint32_t len, uint32_t ucode_offset,
+                          uint32_t sos_size)
+{
+    memset(img, 0, len);
+    put32(img + 0, len);
+    put32(img + 4, 36);
+    put16(img + 8, 2);
+    put16(img + 10, 0);
+    put16(img + 12, 13);
+    put16(img + 14, 0);
+    put32(img + 16, 0x310036);
+    put32(img + 20, len - ucode_offset);
+    put32(img + 24, ucode_offset);
+    put32(img + 28, 0);
+    put32(img + 32, 2);
+
+    put32(img + 36, 2);                 /* sys driver */
+    put32(img + 40, 0x100);
+    put32(img + 44, 0);
+    put32(img + 48, 0);
+
+    put32(img + 52, 1);                 /* SOS */
+    put32(img + 56, 0x310036);
+    put32(img + 60, 0);
+    put32(img + 64, sos_size);
+
+    for (uint32_t i = 0; i < sos_size; i++)
+        img[ucode_offset + i] = (uint8_t)(0x30 + i);
+
+    put32(img + 28, rdna3_fw_crc32(0, img + 32, len - 32));
+    return len;
 }
 
 /* ---------- tests ---------- */
+
+static void test_already_alive(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+
+    m.status_at_start = 0xDEADBEEFu;
+    m.version = 0x310036;
+
+    assert(rdna3_psp_load_sos(&c, 0x40000000ull, 0x1000) == RDNA3_OK);
+    assert(m.writes == 0);              /* nothing may be programmed */
+    assert(c.psp_valid);
+    assert(c.psp_info.flags & kRDNA3PSPFlagSosAlive);
+    assert(!(c.psp_info.flags & kRDNA3PSPFlagFwLoaded));
+    assert(c.psp_info.sosVersion == 0x310036);
+}
 
 static void test_success(void)
 {
@@ -85,52 +219,267 @@ static void test_success(void)
     memset(&m, 0, sizeof(m));
     init_core(&c, &m);
 
-    m.reply = 0x80000000u;   /* bit 31 set, low byte zero: success */
+    m.bootloader = 0x80000000u;
+    m.status_at_start = 0;
+    m.status_after = 0x1;
+    m.version = 0x310036;
 
-    int rc = rdna3_psp_load_sos(&c, 0x100000000ull, 0x40000);
-    assert(rc == RDNA3_OK);
+    assert(rdna3_psp_load_sos(&c, 0x40000000ull, 0x4000) == RDNA3_OK);
 
-    /* addr_hi of 0x1_0000_0000 is 1 */
-    assert(m.regs[PSP_C2PMSG_36] == 0x1);
-    /* the command that was written is still visible in the register file */
-    assert(m.regs[PSP_C2PMSG_35] == PSP_BL__LOAD_SOSDRV);
-    /* exactly two writes: C2PMSG_36, then C2PMSG_35 */
+    /* C2PMSG_36 carries addr >> 20; the command is PSP_BL__LOAD_SOSDRV. */
+    assert(m.regs[MP0_REG(RDNA3_MP0_SMN_C2PMSG_36) / 4] == 0x400);
+    assert(m.regs[MP0_REG(RDNA3_MP0_SMN_C2PMSG_35) / 4] == RDNA3_PSP_BL__LOAD_SOSDRV);
+    assert(m.writes == 2);
+    assert(m.delays >= 1 && m.delay_ms >= RDNA3_PSP_BOOT_DELAY_MS);
+    assert(c.psp_info.flags & kRDNA3PSPFlagSosAlive);
+    assert(c.psp_info.flags & kRDNA3PSPFlagFwLoaded);
+    assert(c.psp_info.fwMcAddr == 0x40000000ull);
+    assert(c.psp_info.fwSize == 0x4000);
+}
+
+static void test_bootloader_error_bits_still_ready(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+
+    /* Bit 31 set: ready. amdgpu ignores the low bits. */
+    m.bootloader = 0x80000005u;
+    m.status_after = 1;
+
+    assert(rdna3_psp_load_sos(&c, 0x100000ull, 0x1000) == RDNA3_OK);
+}
+
+static void test_bootloader_timeout(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+
+    m.bootloader = 0;                   /* bit 31 never appears */
+    assert(rdna3_psp_load_sos(&c, 0x100000ull, 0x1000) == RDNA3_E_TIMEDOUT);
+    assert(m.writes == 0);
+}
+
+static void test_sos_timeout(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+
+    m.bootloader = 0x80000000u;
+    m.status_after = 0;                 /* sign-of-life never changes */
+    assert(rdna3_psp_load_sos(&c, 0x100000ull, 0x1000) == RDNA3_E_TIMEDOUT);
     assert(m.writes == 2);
 }
 
-static void test_error(void)
+static void test_device_gone(void)
 {
     rdna3_core_t c; mock_t m;
     memset(&m, 0, sizeof(m));
     init_core(&c, &m);
 
-    m.reply = 0x80000005u;   /* ready, but low byte = error code 5 */
-
-    int rc = rdna3_psp_load_sos(&c, 0x1000, 0x1000);
-    assert(rc == RDNA3_E_PSP_ERR);
+    m.all_ones = 1;
+    assert(rdna3_psp_load_sos(&c, 0x100000ull, 0x1000) == RDNA3_E_NODEV);
+    assert(m.writes == 0);
 }
 
-static void test_timeout(void)
+static void test_arguments(void)
 {
     rdna3_core_t c; mock_t m;
     memset(&m, 0, sizeof(m));
     init_core(&c, &m);
 
-    m.reply = 0;             /* bit 31 never set: bootloader never ready */
-
-    int rc = rdna3_psp_load_sos(&c, 0x1000, 0x1000);
-    assert(rc == RDNA3_E_TIMEDOUT);
+    assert(rdna3_psp_load_sos(NULL, 0x100000ull, 0x1000) == RDNA3_E_INVAL);
+    assert(rdna3_psp_load_sos(&c, 0x100000ull, 0) == RDNA3_E_INVAL);
+    assert(rdna3_psp_load_sos(&c, 0x100000ull, RDNA3_FW_MAX_SIZE + 1) == RDNA3_E_INVAL);
+    assert(rdna3_psp_load_sos(&c, 0, 0x1000) == RDNA3_E_INVAL);
+    assert(rdna3_psp_load_sos(&c, 0x100001ull, 0x1000) == RDNA3_E_INVAL);
+    assert(m.writes == 0);
 }
 
-static void test_zero_size(void)
+static void test_probe_no_discovery(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    c.ip_valid = 0;
+
+    assert(rdna3_psp_probe(&c) == RDNA3_E_NOENT);
+    assert(!c.psp_valid);
+}
+
+static void test_probe_not_alive(void)
 {
     rdna3_core_t c; mock_t m;
     memset(&m, 0, sizeof(m));
     init_core(&c, &m);
 
-    int rc = rdna3_psp_load_sos(&c, 0x1000, 0);
-    assert(rc == RDNA3_E_INVAL);
-    assert(m.writes == 0);   /* nothing must be programmed */
+    m.status_at_start = 0;
+    m.bootloader = 0x80000000u;
+    assert(rdna3_psp_probe(&c) == RDNA3_OK);
+    assert(c.psp_valid);
+    assert(!(c.psp_info.flags & kRDNA3PSPFlagSosAlive));
+    assert(c.psp_info.mp0Base == MP0_BASE);
+    assert(c.psp_info.bootloader == 0x80000000u);
+    assert(m.writes == 0);
+}
+
+static void test_probe_wrong_mp0_version(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    c.ip[0].major = 12;
+
+    assert(rdna3_psp_probe(&c) == RDNA3_E_UNSUPP);
+    assert(!c.psp_valid);
+}
+
+static void test_slot_load(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+
+    m.bootloader = 0x80000000u;
+    m.status_after = 1;
+
+    uint32_t slot = 0;
+    uint64_t iova = 0;
+    assert(rdna3_dma_alloc(&c, DMA_SIZE, &slot, &iova) == RDNA3_OK);
+    assert(iova == 0x1F0000ull);
+
+    const uint32_t len = 4096, sos_size = 128;
+    build_sos(g_dma, len, 256, sos_size);
+
+    assert(rdna3_psp_load_slot(&c, slot, len) == RDNA3_OK);
+    assert(m.writes == 2);
+    /* 0x1F0000 rounds up to 0x200000 -> 0x200000 >> 20 == 2 */
+    assert(m.regs[MP0_REG(RDNA3_MP0_SMN_C2PMSG_36) / 4] == 2);
+    assert(c.psp_info.fwMcAddr == 0x200000ull);
+    assert(c.psp_info.fwSize == sos_size);
+
+    /* payload was compacted to the aligned window, rest of the 1 MB is zeroed */
+    uint8_t* dst = g_dma + (0x200000u - 0x1F0000u);
+    for (uint32_t i = 0; i < sos_size; i++) assert(dst[i] == (uint8_t)(0x30 + i));
+    for (uint32_t i = sos_size; i < 4096; i++) assert(dst[i] == 0);
+}
+
+static void test_slot_errors(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+
+    uint32_t slot = 0;
+    uint64_t iova = 0;
+    assert(rdna3_dma_alloc(&c, DMA_SIZE, &slot, &iova) == RDNA3_OK);
+
+    const uint32_t len = 4096;
+    build_sos(g_dma, len, 256, 128);
+    g_dma[100] ^= 0xFF;                 /* break the CRC */
+
+    assert(rdna3_psp_load_slot(&c, slot, len) == RDNA3_E_DATA);
+    assert(rdna3_psp_load_slot(&c, slot, 32) == RDNA3_E_DATA);       /* truncated */
+    assert(rdna3_psp_load_slot(&c, slot, DMA_SIZE + 1) == RDNA3_E_INVAL);
+    assert(rdna3_psp_load_slot(&c, 99, len) == RDNA3_E_INVAL);
+    assert(rdna3_psp_load_slot(&c, slot + 1, len) == RDNA3_E_NOENT);
+    assert(m.writes == 0);
+}
+
+static void test_slot_needs_cpu_mapping(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    c.hal.dma_cpu = NULL;
+
+    uint32_t slot = 0;
+    uint64_t iova = 0;
+    assert(rdna3_dma_alloc(&c, DMA_SIZE, &slot, &iova) == RDNA3_OK);
+
+    assert(rdna3_psp_load_slot(&c, slot, 4096) == RDNA3_E_UNSUPP);
+}
+
+/* Preferred path: the payload is copied into VRAM through BAR0 and the PSP is
+ * given fb_start + vram_offset (not the system IOVA). */
+static void test_vram_load(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    memset(g_vram, 0, sizeof(g_vram));
+
+    m.bootloader = 0x80000000u;
+    m.status_after = 1;
+
+    uint32_t slot = 0;
+    uint64_t iova = 0;
+    assert(rdna3_dma_alloc(&c, DMA_SIZE, &slot, &iova) == RDNA3_OK);
+
+    const uint32_t len = 4096, sos_size = 128;
+    build_sos(g_dma, len, 256, sos_size);
+
+    const uint64_t off = 0x200000ull;
+    assert(rdna3_psp_load_vram(&c, slot, len, off) == RDNA3_OK);
+
+    /* fb_start 0x40000000 + 0x200000 -> 0x40200000 -> >> 20 == 0x402 */
+    assert(m.writes == 2);
+    assert(m.regs[MP0_REG(RDNA3_MP0_SMN_C2PMSG_36) / 4] == 0x402);
+    assert(c.psp_info.fwMcAddr == 0x40200000ull);
+    assert(c.psp_info.fwSize == sos_size);
+    assert(c.psp_info.flags & kRDNA3PSPFlagFwLoaded);
+
+    /* The SOS payload (bytes 0x30, 0x31, ...) landed at the VRAM offset. */
+    assert(g_vram[off / 4] == 0x33323130u);
+    assert(g_vram[off / 4 + sos_size / 4 - 1] == 0xAFAEADACu);
+    assert(g_vram[0] == 0);             /* nothing written before the window */
+}
+
+static void test_vram_errors(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    memset(g_vram, 0, sizeof(g_vram));
+
+    uint32_t slot = 0;
+    uint64_t iova = 0;
+    assert(rdna3_dma_alloc(&c, DMA_SIZE, &slot, &iova) == RDNA3_OK);
+
+    const uint32_t len = 4096, sos_size = 128;
+    build_sos(g_dma, len, 256, sos_size);
+
+    /* The MC address must be 1 MB aligned: 0x80000 is not. */
+    assert(rdna3_psp_load_vram(&c, slot, len, 0x80000) == RDNA3_E_INVAL);
+    /* Must fit in the BAR0-visible window. */
+    assert(rdna3_psp_load_vram(&c, slot, len, VRAM_SIZE) == RDNA3_E_NOSPC);
+    assert(rdna3_psp_load_vram(&c, slot, len, VRAM_SIZE - 64) == RDNA3_E_NOSPC);
+    /* Bad slot / size. */
+    assert(rdna3_psp_load_vram(&c, 99, len, 0x200000) == RDNA3_E_INVAL);
+    assert(rdna3_psp_load_vram(&c, slot, DMA_SIZE + 1, 0x200000) == RDNA3_E_INVAL);
+    /* No aperture probe. */
+    c.vram_aperture_valid = 0;
+    assert(rdna3_psp_load_vram(&c, slot, len, 0x200000) == RDNA3_E_NOENT);
+    c.vram_aperture_valid = 1;
+    /* Corrupt CRC: nothing may reach the PSP. */
+    g_dma[100] ^= 0xFF;
+    assert(rdna3_psp_load_vram(&c, slot, len, 0x200000) == RDNA3_E_DATA);
+    assert(m.writes == 0);
+}
+
+static void test_vram_needs_cpu_mapping(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    c.hal.dma_cpu = NULL;
+
+    uint32_t slot = 0;
+    uint64_t iova = 0;
+    assert(rdna3_dma_alloc(&c, DMA_SIZE, &slot, &iova) == RDNA3_OK);
+    assert(rdna3_psp_load_vram(&c, slot, 4096, 0x200000) == RDNA3_E_UNSUPP);
 }
 
 static void test_dump_status(void)
@@ -139,20 +488,34 @@ static void test_dump_status(void)
     memset(&m, 0, sizeof(m));
     init_core(&c, &m);
 
-    m.regs[PSP_C2PMSG_35] = 0x80000000u;
-    m.regs[PSP_C2PMSG_36] = 0x12345678u;
-    m.regs[PSP_C2PMSG_81] = 0xDEADBEEFu;
+    m.status_at_start = 1;
+    m.version = 0x310036;
+    m.bootloader = 0x80000000u;
 
-    rdna3_psp_dump_status(&c);   /* must not crash and must not write */
+    rdna3_psp_dump_status(&c);
     assert(m.writes == 0);
+    assert(c.psp_info.flags & kRDNA3PSPFlagSosAlive);
+    assert(c.psp_info.sosVersion == 0x310036);
 }
 
 int main(void)
 {
+    test_already_alive();
     test_success();
-    test_error();
-    test_timeout();
-    test_zero_size();
+    test_bootloader_error_bits_still_ready();
+    test_bootloader_timeout();
+    test_sos_timeout();
+    test_device_gone();
+    test_arguments();
+    test_probe_no_discovery();
+    test_probe_not_alive();
+    test_probe_wrong_mp0_version();
+    test_slot_load();
+    test_slot_errors();
+    test_slot_needs_cpu_mapping();
+    test_vram_load();
+    test_vram_errors();
+    test_vram_needs_cpu_mapping();
     test_dump_status();
 
     printf("psp: OK\n");

@@ -1,237 +1,291 @@
-#define _POSIX_C_SOURCE 200809L   /* strdup, mkstemp */
-
 #include <assert.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
-#include "rdna3_core.h"
 #include "rdna3_fw.h"
-#include "rdna3_psp.h"
 
-#define MOCK_NREGS    4096
-#define MAX_DMA       8
-#define MOCK_DMA_SIZE 4096   /* one page: matches rdna3_dma_alloc() rounding */
+/* ---------- synthetic firmware images ---------- */
 
-/* Mirror PSP constants (file-local in rdna3_psp.c). */
-#define PSP_C2PMSG_35        0x00A0
-#define PSP_C2PMSG_36        0x00A1
-#define PSP_BL__LOAD_SOSDRV  0x20000
-
-typedef struct {
-    uint32_t regs[MOCK_NREGS];
-    uint32_t writes;
-    uint32_t reply;
-    int      cmd_seen;
-    /* DMA emulation */
-    uint8_t  dma_buf[MAX_DMA][MOCK_DMA_SIZE];
-    uint64_t dma_iova[MAX_DMA];
-    uint32_t dma_size[MAX_DMA];
-    int      dma_used[MAX_DMA];
-} mock_t;
-
-/* ---------- mock HAL ---------- */
-
-static int m_read32(void* ctx, uint8_t bar, uint32_t off, uint32_t* v)
+static void put32(uint8_t* p, uint32_t v)
 {
-    mock_t* m = ctx; (void)bar;
-    if (off / 4 >= MOCK_NREGS) { *v = 0xFFFFFFFFu; return 0; }
-    if (off / 4 == PSP_C2PMSG_35 && m->cmd_seen) { *v = m->reply; return 0; }
-    *v = m->regs[off / 4];
-    return 0;
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 
-static int m_write32(void* ctx, uint8_t bar, uint32_t off, uint32_t v)
+static void put16(uint8_t* p, uint16_t v)
 {
-    mock_t* m = ctx; (void)bar;
-    if (off / 4 >= MOCK_NREGS) return 0;
-    m->regs[off / 4] = v; m->writes++;
-    if (off / 4 == PSP_C2PMSG_35 && v == PSP_BL__LOAD_SOSDRV) m->cmd_seen = 1;
-    return 0;
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
 }
 
-static int  m_cfg16r(void* c, uint16_t o, uint16_t* v) { (void)c;(void)o; *v = 0; return 0; }
-static int  m_cfg16w(void* c, uint16_t o, uint16_t v) { (void)c;(void)o;(void)v; return 0; }
-static int  m_bar(void* c, uint8_t i, uint8_t* idx, uint64_t* sz, uint8_t* t)
-{ (void)c;(void)i; *idx = 0; *sz = RDNA3_MMIO_MIN_SIZE; *t = 0; return 0; }
-
-static int m_dma_alloc(void* ctx, uint64_t sz, void** o, uint64_t* iova)
+static void fix_crc(uint8_t* img, uint32_t len)
 {
-    mock_t* m = ctx;
-    for (int i = 0; i < MAX_DMA; i++) {
-        if (!m->dma_used[i]) {
-            if (sz > MOCK_DMA_SIZE) return RDNA3_E_NOSPC;
-            m->dma_used[i] = 1;
-            m->dma_size[i] = (uint32_t)sz;
-            m->dma_iova[i] = 0x100000ull + (uint64_t)i * 0x10000ull;
-            *o = &m->dma_buf[i];
-            *iova = m->dma_iova[i];
-            return 0;
-        }
+    put32(img + 28, rdna3_fw_crc32(0, img + 32, len - 32));
+}
+
+/* v1.0 PSP header: SOS descriptor at 32, payload at ucode_offset. */
+static uint32_t build_v1(uint8_t* img, uint32_t len, uint32_t ucode_offset,
+                         uint32_t sos_off, uint32_t sos_size, uint16_t minor)
+{
+    memset(img, 0, len);
+    put32(img + 0, len);
+    put32(img + 4, 32);
+    put16(img + 8, 1);
+    put16(img + 10, minor);
+    put16(img + 12, 13);
+    put16(img + 14, 0);
+    put32(img + 16, 0x1234);
+    put32(img + 20, len - ucode_offset);
+    put32(img + 24, ucode_offset);
+    put32(img + 28, 0);
+
+    put32(img + 32, 0xABCD);        /* sos.fw_version */
+    put32(img + 36, sos_off);
+    put32(img + 40, sos_size);
+
+    for (uint32_t i = 0; i < sos_size; i++)
+        img[ucode_offset + sos_off + i] = (uint8_t)(0x40 + i);
+
+    fix_crc(img, len);
+    return len;
+}
+
+/* v2.0 PSP header: count at 32, descriptors at 36. */
+static uint32_t build_v2(uint8_t* img, uint32_t len, uint32_t ucode_offset,
+                         uint32_t sys_size, uint32_t sos_off, uint32_t sos_size,
+                         int include_sos)
+{
+    memset(img, 0, len);
+    put32(img + 0, len);
+    put32(img + 4, 36);
+    put16(img + 8, 2);
+    put16(img + 10, 0);
+    put16(img + 12, 13);
+    put16(img + 14, 0);
+    put32(img + 16, 0x310036);
+    put32(img + 20, len - ucode_offset);
+    put32(img + 24, ucode_offset);
+    put32(img + 28, 0);
+
+    put32(img + 32, include_sos ? 2u : 1u);
+
+    /* desc[0]: system driver */
+    put32(img + 36, 2);
+    put32(img + 40, 0x100);
+    put32(img + 44, 0);
+    put32(img + 48, sys_size);
+
+    if (include_sos) {
+        /* desc[1]: SOS */
+        put32(img + 52, 1);
+        put32(img + 56, 0x310036);
+        put32(img + 60, sos_off);
+        put32(img + 64, sos_size);
+        for (uint32_t i = 0; i < sos_size; i++)
+            img[ucode_offset + sos_off + i] = (uint8_t)(0x80 + i);
     }
-    return RDNA3_E_NOSPC;
-}
 
-static void m_dma_free(void* ctx, void* o)
-{
-    mock_t* m = ctx;
-    for (int i = 0; i < MAX_DMA; i++)
-        if ((void*)&m->dma_buf[i] == o) { m->dma_used[i] = 0; return; }
-}
-
-static void* m_dma_cpu(void* ctx, void* o) { (void)ctx; return o; }
-static void  m_delay(void* c, uint32_t ms) { (void)c;(void)ms; }
-
-static void init_core(rdna3_core_t* c, mock_t* m)
-{
-    rdna3_hal_t h;
-    memset(&h, 0, sizeof(h));
-    h.ctx = m;
-    h.cfg_read16 = m_cfg16r; h.cfg_write16 = m_cfg16w;
-    h.bar_info = m_bar;
-    h.mmio_read32 = m_read32; h.mmio_write32 = m_write32;
-    h.dma_alloc = m_dma_alloc; h.dma_free = m_dma_free;
-    h.dma_cpu = m_dma_cpu;
-    h.delay_ms = m_delay;
-    assert(rdna3_core_init(c, &h) == RDNA3_OK);
-    c->mmio_bar = 0;
-    c->mmio_size = RDNA3_MMIO_MIN_SIZE;
-}
-
-/* ---------- helpers ---------- */
-
-static char* make_temp_file(const uint8_t* data, uint32_t len)
-{
-    char* path = strdup("/tmp/rdna3_fw_XXXXXX");
-    assert(path);
-    int fd = mkstemp(path);
-    assert(fd >= 0);
-    if (len) assert(write(fd, data, len) == (ssize_t)len);
-    close(fd);
-    return path;
+    fix_crc(img, len);
+    return len;
 }
 
 /* ---------- tests ---------- */
 
-static void test_read_file_ok(void)
+static void test_crc_vector(void)
 {
-    const uint8_t payload[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x01 };
-    char* p = make_temp_file(payload, sizeof(payload));
-
-    uint8_t* buf = NULL; uint32_t len = 0;
-    int rc = rdna3_fw_read_file(p, &buf, &len, 1 << 20);
-    assert(rc == RDNA3_OK);
-    assert(len == sizeof(payload));
-    assert(memcmp(buf, payload, len) == 0);
-    free(buf);
-    unlink(p); free(p);
+    static const uint8_t s[] = "123456789";
+    assert(rdna3_fw_crc32(0, s, 9) == 0xCBF43926u);
+    /* streaming must match one-shot */
+    uint32_t a = rdna3_fw_crc32(0, s, 4);
+    a = rdna3_fw_crc32(a, s + 4, 5);
+    assert(a == 0xCBF43926u);
 }
 
-static void test_read_file_missing(void)
+static void test_v1_parse(void)
 {
-    uint8_t* buf = NULL; uint32_t len = 0;
-    int rc = rdna3_fw_read_file("/no/such/file.bin", &buf, &len, 1 << 20);
-    assert(rc == RDNA3_E_NOENT);
-    assert(buf == NULL);
+    uint8_t img[256];
+    build_v1(img, sizeof(img), 64, 8, 16, 0);
+
+    rdna3_fw_info_t fw;
+    assert(rdna3_fw_parse_sos(img, sizeof(img), &fw) == RDNA3_OK);
+    assert(fw.header_major == 1 && fw.header_minor == 0);
+    assert(fw.ip_major == 13 && fw.ip_minor == 0);
+    assert(fw.sos_found && fw.sos_size == 16 && fw.sos_version == 0xABCD);
+    assert(fw.sos_offset == 72);
+    assert(fw.crc_ok && fw.crc32 == fw.crc32_computed);
+    assert(fw.ucode_offset == 64 && fw.ucode_size == 192);
+    assert(img[fw.sos_offset] == 0x40);
 }
 
-static void test_read_file_too_big(void)
+static void test_v1_3_parse(void)
 {
-    uint8_t payload[64]; memset(payload, 0xAA, sizeof(payload));
-    char* p = make_temp_file(payload, sizeof(payload));
+    uint8_t img[256];
+    build_v1(img, sizeof(img), 128, 0, 32, 3);
 
-    uint8_t* buf = NULL; uint32_t len = 0;
-    int rc = rdna3_fw_read_file(p, &buf, &len, 16);   /* cap 16 < 64 */
-    assert(rc == RDNA3_E_NOSPC);
-    assert(buf == NULL);
-    unlink(p); free(p);
+    rdna3_fw_info_t fw;
+    assert(rdna3_fw_parse_sos(img, sizeof(img), &fw) == RDNA3_OK);
+    assert(fw.header_minor == 3);
+    assert(fw.sos_offset == 128 && fw.sos_size == 32);
 }
 
-static void test_read_file_empty(void)
+static void test_v2_parse(void)
 {
-    char* p = make_temp_file(NULL, 0);
-    uint8_t* buf = NULL; uint32_t len = 0;
-    int rc = rdna3_fw_read_file(p, &buf, &len, 1 << 20);
-    assert(rc == RDNA3_E_DATA);
-    unlink(p); free(p);
+    uint8_t img[512];
+    build_v2(img, sizeof(img), 256, 64, 96, 48, 1);
+
+    rdna3_fw_info_t fw;
+    assert(rdna3_fw_parse_sos(img, sizeof(img), &fw) == RDNA3_OK);
+    assert(fw.header_major == 2 && fw.header_minor == 0);
+    assert(fw.sos_found && fw.sos_size == 48);
+    assert(fw.sos_offset == 256 + 96);
+    assert(fw.sos_version == 0x310036);
+    assert(fw.crc_ok);
+    assert(img[fw.sos_offset] == 0x80);
 }
 
-static void test_stage_copies_bytes(void)
+static void test_size_mismatch(void)
 {
-    rdna3_core_t c; mock_t m;
-    memset(&m, 0, sizeof(m));
-    init_core(&c, &m);
+    uint8_t img[256];
+    build_v1(img, sizeof(img), 64, 0, 16, 0);
 
-    const uint8_t src[] = { 1, 2, 3, 4, 5, 6, 7, 8 };
-    uint32_t slot = 0; uint64_t iova = 0;
-    int rc = rdna3_fw_stage(&c, src, sizeof(src), &slot, &iova);
-    assert(rc == RDNA3_OK);
-    assert(memcmp(m.dma_buf[slot], src, sizeof(src)) == 0);
-    assert(iova == m.dma_iova[slot]);
-    assert(m.dma_used[slot] == 1);
-
-    assert(rdna3_dma_free(&c, slot) == RDNA3_OK);
-    assert(m.dma_used[slot] == 0);
+    rdna3_fw_info_t fw;
+    assert(rdna3_fw_parse_sos(img, 200, &fw) == RDNA3_E_DATA);
 }
 
-static void test_stage_requires_dma_cpu(void)
+static void test_bad_ucode_offset(void)
 {
-    rdna3_core_t c; mock_t m;
-    memset(&m, 0, sizeof(m));
-    init_core(&c, &m);
-    c.hal.dma_cpu = NULL;   /* simulate a HAL without CPU mapping */
+    uint8_t img[256];
+    build_v1(img, sizeof(img), 64, 0, 16, 0);
+    put32(img + 24, 300);           /* beyond the file */
 
-    const uint8_t src[] = { 1, 2, 3, 4 };
-    uint32_t slot = 0; uint64_t iova = 0;
-    int rc = rdna3_fw_stage(&c, src, sizeof(src), &slot, &iova);
-    assert(rc == RDNA3_E_UNSUPP);
+    rdna3_fw_info_t fw;
+    assert(rdna3_fw_parse_sos(img, sizeof(img), &fw) == RDNA3_E_DATA);
 }
 
-static void test_load_from_file_success(void)
+static void test_sos_out_of_bounds(void)
 {
-    rdna3_core_t c; mock_t m;
-    memset(&m, 0, sizeof(m));
-    init_core(&c, &m);
-    m.reply = 0x80000000u;
+    uint8_t img[256];
+    build_v1(img, sizeof(img), 64, 0, 16, 0);
+    put32(img + 40, 400);           /* sos.size_bytes too large */
 
-    const uint8_t payload[] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 };
-    char* p = make_temp_file(payload, sizeof(payload));
-
-    int rc = rdna3_psp_load_from_file(&c, p);
-    assert(rc == RDNA3_OK);
-    assert(m.writes >= 2);                    /* addr + command */
-    assert(m.regs[PSP_C2PMSG_35] == PSP_BL__LOAD_SOSDRV);
-
-    /* the DMA slot must be released afterwards */
-    int used = 0;
-    for (int i = 0; i < MAX_DMA; i++) used += m.dma_used[i];
-    assert(used == 0);
-
-    unlink(p); free(p);
+    rdna3_fw_info_t fw;
+    assert(rdna3_fw_parse_sos(img, sizeof(img), &fw) == RDNA3_E_DATA);
 }
 
-static void test_load_from_file_missing(void)
+static void test_crc_mismatch(void)
 {
-    rdna3_core_t c; mock_t m;
-    memset(&m, 0, sizeof(m));
-    init_core(&c, &m);
+    uint8_t img[256];
+    build_v1(img, sizeof(img), 64, 0, 16, 0);
+    img[100] ^= 0xFF;               /* corrupt the payload */
 
-    int rc = rdna3_psp_load_from_file(&c, "/no/such/file.bin");
-    assert(rc == RDNA3_E_NOENT);
-    assert(m.writes == 0);                    /* nothing touched */
+    rdna3_fw_info_t fw;
+    assert(rdna3_fw_parse(img, sizeof(img), &fw) == RDNA3_OK);
+    assert(!fw.crc_ok);
+    assert(rdna3_fw_parse_sos(img, sizeof(img), &fw) == RDNA3_E_DATA);
+}
+
+static void test_no_sos_descriptor(void)
+{
+    uint8_t img[512];
+    build_v2(img, sizeof(img), 256, 64, 0, 0, 0);
+
+    rdna3_fw_info_t fw;
+    assert(rdna3_fw_parse(img, sizeof(img), &fw) == RDNA3_OK);
+    assert(!fw.sos_found);
+    assert(rdna3_fw_parse_sos(img, sizeof(img), &fw) == RDNA3_E_DATA);
+}
+
+/* Non-PSP v1 image (e.g. vcn_4_0_0.bin): the legacy descriptor is absent, so
+ * the generic parser must succeed and simply report no SOS. */
+static void test_v1_without_sos(void)
+{
+    uint8_t img[256];
+    build_v1(img, sizeof(img), 64, 0, 16, 0);
+    put32(img + 40, 0);             /* sos.size_bytes = 0 */
+    fix_crc(img, sizeof(img));
+
+    rdna3_fw_info_t fw;
+    assert(rdna3_fw_parse(img, sizeof(img), &fw) == RDNA3_OK);
+    assert(!fw.sos_found);
+    assert(rdna3_fw_parse_sos(img, sizeof(img), &fw) == RDNA3_E_DATA);
+}
+
+/* v2.2/v2.3 (RLC) uses another descriptor layout; parse generically, no SOS. */
+static void test_generic_v2_3(void)
+{
+    uint8_t img[512];
+    build_v2(img, sizeof(img), 256, 64, 0, 0, 0);
+    put16(img + 10, 3);             /* header_minor = 3 */
+    fix_crc(img, sizeof(img));
+
+    rdna3_fw_info_t fw;
+    assert(rdna3_fw_parse(img, sizeof(img), &fw) == RDNA3_OK);
+    assert(fw.header_major == 2 && fw.header_minor == 3);
+    assert(!fw.sos_found);
+    assert(rdna3_fw_parse_sos(img, sizeof(img), &fw) == RDNA3_E_DATA);
+}
+
+static void test_unknown_header(void)
+{
+    uint8_t img[256];
+    build_v1(img, sizeof(img), 64, 0, 16, 0);
+    put16(img + 8, 7);
+
+    rdna3_fw_info_t fw;
+    assert(rdna3_fw_parse_sos(img, sizeof(img), &fw) == RDNA3_E_UNSUPP);
+}
+
+static void test_short_and_null(void)
+{
+    uint8_t img[16] = { 0 };
+    rdna3_fw_info_t fw;
+    assert(rdna3_fw_parse_sos(img, sizeof(img), &fw) == RDNA3_E_DATA);
+    assert(rdna3_fw_parse_sos(NULL, 256, &fw) == RDNA3_E_INVAL);
+}
+
+static void test_catalog(void)
+{
+    const rdna3_fw_catalog_t* c = rdna3_fw_catalog_for(0x1002, 0x744C);
+    assert(c && strcmp(c->family, "navi31") == 0);
+    assert(rdna3_fw_catalog_for(0x1002, 0x9999) == NULL);
+    assert(rdna3_fw_catalog_for(0x1234, 0x744C) == NULL);
+
+    char name[RDNA3_FW_NAME_MAX];
+    assert(rdna3_fw_file_name(c, RDNA3_FW_SOS, name, sizeof(name)) == RDNA3_OK);
+    assert(strcmp(name, "psp_13_0_0_sos.bin") == 0);
+    assert(rdna3_fw_file_name(c, RDNA3_FW_RLC, name, sizeof(name)) == RDNA3_OK);
+    assert(strcmp(name, "gc_11_0_0_rlc.bin") == 0);
+    assert(rdna3_fw_file_name(c, RDNA3_FW_SDMA, name, sizeof(name)) == RDNA3_OK);
+    assert(strcmp(name, "sdma_6_0_0.bin") == 0);
+
+    const rdna3_fw_catalog_t* n32 = rdna3_fw_catalog_for(0x1002, 0x747E);
+    assert(n32 && strcmp(n32->family, "navi32") == 0);
+    assert(rdna3_fw_file_name(n32, RDNA3_FW_VCN, name, sizeof(name)) == RDNA3_OK);
+    assert(strcmp(name, "vcn_4_0_2.bin") == 0);
+
+    assert(rdna3_fw_required_mask() == (1u << RDNA3_FW_KIND_COUNT) - 1u);
+    assert(strcmp(rdna3_fw_kind_name(RDNA3_FW_MEC), "mec") == 0);
+    assert(strcmp(rdna3_fw_kind_name(RDNA3_FW_KIND_COUNT), "?") == 0);
+
+    assert(rdna3_fw_file_name(c, RDNA3_FW_SOS, name, 4) == RDNA3_E_NOSPC);
+    assert(rdna3_fw_file_name(c, RDNA3_FW_KIND_COUNT, name, sizeof(name)) == RDNA3_E_NOENT);
 }
 
 int main(void)
 {
-    test_read_file_ok();
-    test_read_file_missing();
-    test_read_file_too_big();
-    test_read_file_empty();
-    test_stage_copies_bytes();
-    test_stage_requires_dma_cpu();
-    test_load_from_file_success();
-    test_load_from_file_missing();
+    test_crc_vector();
+    test_v1_parse();
+    test_v1_3_parse();
+    test_v2_parse();
+    test_size_mismatch();
+    test_bad_ucode_offset();
+    test_sos_out_of_bounds();
+    test_crc_mismatch();
+    test_no_sos_descriptor();
+    test_v1_without_sos();
+    test_generic_v2_3();
+    test_unknown_header();
+    test_short_and_null();
+    test_catalog();
 
     printf("fw: OK\n");
     return 0;

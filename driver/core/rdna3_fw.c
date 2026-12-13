@@ -1,57 +1,219 @@
 #include "rdna3_fw.h"
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
-int rdna3_fw_read_file(const char* path, uint8_t** buf, uint32_t* len,
-                       uint32_t max_size)
+#define COMMON_HEADER_SIZE 32u
+#define PSP_FW_TYPE_SOS    1u
+
+static uint32_t le32(const uint8_t* p)
 {
-    if (!path || !buf || !len) return RDNA3_E_INVAL;
-    *buf = NULL; *len = 0;
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
 
-    FILE* f = fopen(path, "rb");
-    if (!f) return RDNA3_E_NOENT;
+static uint16_t le16(const uint8_t* p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
 
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return RDNA3_E_IO; }
-    long sz = ftell(f);
-    if (sz < 0) { fclose(f); return RDNA3_E_IO; }
-    if (sz == 0) { fclose(f); return RDNA3_E_DATA; }
-    if ((uint64_t)sz > max_size) { fclose(f); return RDNA3_E_NOSPC; }
-    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return RDNA3_E_IO; }
+uint32_t rdna3_fw_crc32(uint32_t crc, const uint8_t* data, uint32_t len)
+{
+    if (!data && len) return 0;
 
-    uint8_t* p = malloc((size_t)sz);
-    if (!p) { fclose(f); return RDNA3_E_NOMEM; }
+    crc = ~crc;
+    for (uint32_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (unsigned k = 0; k < 8; k++)
+            crc = (crc >> 1) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
+    }
+    return ~crc;
+}
 
-    size_t got = fread(p, 1, (size_t)sz, f);
-    int err = ferror(f);
-    fclose(f);
-    if (got != (size_t)sz || err) { free(p); return RDNA3_E_IO; }
+static int parse_sos_v1(const uint8_t* data, uint32_t len, rdna3_fw_info_t* out)
+{
+    /* struct psp_firmware_header_v1_0: common header followed by the SOS
+     * descriptor. v1.1/v1.2/v1.3 keep the same first descriptor. */
+    if (len < COMMON_HEADER_SIZE + 12u) return RDNA3_OK;   /* no descriptor: fine */
+    if (out->ucode_offset < COMMON_HEADER_SIZE + 12u) return RDNA3_OK;
 
-    *buf = p;
-    *len = (uint32_t)sz;
+    /* A v1 image that is not a PSP container has arbitrary bytes after the
+     * common header. Only treat the descriptor as an SOS when it is sane;
+     * otherwise the image simply has no SOS (rdna3_fw_parse_sos() rejects it). */
+    uint32_t desc = COMMON_HEADER_SIZE;
+    uint32_t off = le32(data + desc + 4);
+    uint32_t size = le32(data + desc + 8);
+    if (!size) return RDNA3_OK;
+
+    if (off > len - out->ucode_offset) return RDNA3_OK;
+    uint32_t abs = out->ucode_offset + off;
+    if (size > len - abs) return RDNA3_OK;
+    if (size > RDNA3_FW_MAX_SIZE) return RDNA3_OK;
+
+    out->sos_found = 1;
+    out->sos_version = le32(data + desc);
+    out->sos_offset = abs;
+    out->sos_size = size;
     return RDNA3_OK;
 }
 
-int rdna3_fw_stage(rdna3_core_t* c, const uint8_t* data, uint32_t len,
-                   uint32_t* slot, uint64_t* iova)
+static int parse_sos_v2(const uint8_t* data, uint32_t len, rdna3_fw_info_t* out)
 {
-    if (!c || !data || len == 0 || !slot || !iova) return RDNA3_E_INVAL;
-    if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
+    if (len < COMMON_HEADER_SIZE + 4u) return RDNA3_E_DATA;
 
-    uint32_t s = 0;
-    uint64_t addr = 0;
-    int rc = rdna3_dma_alloc(c, len, &s, &addr);
+    /* v2.0: count at 32, descriptors at 36.
+     * v2.1: count at 32, aux index at 36, descriptors at 40. */
+    uint32_t desc = (out->header_minor >= 1) ? 40u : 36u;
+    if (len < desc) return RDNA3_E_DATA;
+
+    uint32_t count = le32(data + COMMON_HEADER_SIZE);
+    if (count > (len - desc) / 16u) return RDNA3_E_DATA;
+
+    uint32_t n = count;
+    if (out->header_minor >= 1) {
+        uint32_t aux = le32(data + 36);
+        if (aux > count) return RDNA3_E_DATA;
+        /* Non-aux boot: amdgpu iterates 0 .. count-aux-1. */
+        n = count - aux;
+    }
+
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t* d = data + desc + i * 16u;
+        if (le32(d) != PSP_FW_TYPE_SOS) continue;
+
+        uint32_t off = le32(d + 8);
+        uint32_t size = le32(d + 12);
+        if (!size) return RDNA3_E_DATA;
+        if (off > len - out->ucode_offset) return RDNA3_E_DATA;
+        uint32_t abs = out->ucode_offset + off;
+        if (size > len - abs) return RDNA3_E_DATA;
+        if (size > RDNA3_FW_MAX_SIZE) return RDNA3_E_DATA;
+
+        out->sos_found = 1;
+        out->sos_version = le32(d + 4);
+        out->sos_offset = abs;
+        out->sos_size = size;
+        return RDNA3_OK;
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_fw_parse(const uint8_t* data, uint32_t len, rdna3_fw_info_t* out)
+{
+    if (!data || !out) return RDNA3_E_INVAL;
+    memset(out, 0, sizeof(*out));
+    if (len < COMMON_HEADER_SIZE) return RDNA3_E_DATA;
+
+    out->file_size = le32(data + 0);
+    out->header_size = le32(data + 4);
+    out->header_major = le16(data + 8);
+    out->header_minor = le16(data + 10);
+    out->ip_major = le16(data + 12);
+    out->ip_minor = le16(data + 14);
+    out->ucode_version = le32(data + 16);
+    out->ucode_size = le32(data + 20);
+    out->ucode_offset = le32(data + 24);
+    out->crc32 = le32(data + 28);
+
+    /* amdgpu_ucode_validate(): the declared size must be the file size. */
+    if (out->file_size != len) return RDNA3_E_DATA;
+    if (out->ucode_offset < COMMON_HEADER_SIZE) return RDNA3_E_DATA;
+    if (out->ucode_offset > len) return RDNA3_E_DATA;
+    if (out->ucode_size > len - out->ucode_offset) return RDNA3_E_DATA;
+    if (out->header_major != 1 && out->header_major != 2) return RDNA3_E_UNSUPP;
+
+    out->crc32_computed = rdna3_fw_crc32(0, data + COMMON_HEADER_SIZE,
+                                         len - COMMON_HEADER_SIZE);
+    out->crc_ok = out->crc32 != 0 && out->crc32 == out->crc32_computed;
+
+    if (out->header_major == 1) return parse_sos_v1(data, len, out);
+    /* Only v2.0/v2.1 are PSP containers. Other v2.x images (e.g. RLC v2.3)
+     * have their own header layout and simply carry no SOS descriptor. */
+    if (out->header_minor <= 1) return parse_sos_v2(data, len, out);
+    return RDNA3_OK;
+}
+
+int rdna3_fw_parse_sos(const uint8_t* data, uint32_t len, rdna3_fw_info_t* out)
+{
+    int rc = rdna3_fw_parse(data, len, out);
     if (rc) return rc;
+    if (!out->sos_found || out->sos_size == 0) return RDNA3_E_DATA;
+    if (!out->crc_ok) return RDNA3_E_DATA;
+    return RDNA3_OK;
+}
 
-    void* opaque = NULL;
-    rc = rdna3_dma_get(c, s, &opaque);
-    if (rc) { rdna3_dma_free(c, s); return rc; }
+/* ---------- catalog ---------- */
 
-    void* cpu = c->hal.dma_cpu(c->hal.ctx, opaque);
-    if (!cpu) { rdna3_dma_free(c, s); return RDNA3_E_NOMEM; }
+/* The default versions below are only a fallback: the dext builds the names from
+ * the IP discovery table when it is available. */
+static const rdna3_fw_catalog_t kCatalog[] = {
+    { AMD_VENDOR_ID, 0x744C, "navi31", { 13, 0, 0 }, { 13, 0, 0 }, { 11, 0, 0 }, { 6, 0, 0 }, { 4, 0, 0 } },
+    { AMD_VENDOR_ID, 0x747E, "navi32", { 13, 0, 0 }, { 13, 0, 0 }, { 11, 0, 1 }, { 6, 0, 1 }, { 4, 0, 2 } },
+    { AMD_VENDOR_ID, 0x7480, "navi33", { 13, 0, 0 }, { 13, 0, 0 }, { 11, 0, 2 }, { 6, 0, 2 }, { 4, 0, 3 } },
+    { AMD_VENDOR_ID, 0x7483, "navi33", { 13, 0, 0 }, { 13, 0, 0 }, { 11, 0, 2 }, { 6, 0, 2 }, { 4, 0, 3 } },
+};
 
-    memcpy(cpu, data, len);
-    *slot = s;
-    *iova = addr;
+const rdna3_fw_catalog_t* rdna3_fw_catalog_for(uint16_t vendor, uint16_t device)
+{
+    for (unsigned i = 0; i < sizeof(kCatalog) / sizeof(kCatalog[0]); i++)
+        if (kCatalog[i].vendor_id == vendor && kCatalog[i].device_id == device)
+            return &kCatalog[i];
+    return NULL;
+}
+
+const char* rdna3_fw_kind_name(rdna3_fw_kind_t kind)
+{
+    switch (kind) {
+        case RDNA3_FW_SOS:  return "sos";
+        case RDNA3_FW_SMU:  return "smu";
+        case RDNA3_FW_SDMA: return "sdma";
+        case RDNA3_FW_RLC:  return "rlc";
+        case RDNA3_FW_MEC:  return "mec";
+        case RDNA3_FW_PFP:  return "pfp";
+        case RDNA3_FW_ME:   return "me";
+        case RDNA3_FW_MES:  return "mes";
+        case RDNA3_FW_VCN:  return "vcn";
+        default:            return "?";
+    }
+}
+
+uint32_t rdna3_fw_required_mask(void)
+{
+    return (1u << RDNA3_FW_KIND_COUNT) - 1u;
+}
+
+int rdna3_fw_file_name(const rdna3_fw_catalog_t* cat, rdna3_fw_kind_t kind,
+                       char* buf, uint32_t len)
+{
+    if (!cat || !buf || !len) return RDNA3_E_INVAL;
+
+    const rdna3_fw_version_t* v;
+    const char* fmt;
+    switch (kind) {
+        case RDNA3_FW_SOS:
+            v = &cat->psp; fmt = "psp_%u_%u_%u_sos.bin"; break;
+        case RDNA3_FW_SMU:
+            v = &cat->smu; fmt = "smu_%u_%u_%u.bin"; break;
+        case RDNA3_FW_SDMA:
+            v = &cat->sdma; fmt = "sdma_%u_%u_%u.bin"; break;
+        case RDNA3_FW_RLC:
+            v = &cat->gc; fmt = "gc_%u_%u_%u_rlc.bin"; break;
+        case RDNA3_FW_MEC:
+            v = &cat->gc; fmt = "gc_%u_%u_%u_mec.bin"; break;
+        case RDNA3_FW_PFP:
+            v = &cat->gc; fmt = "gc_%u_%u_%u_pfp.bin"; break;
+        case RDNA3_FW_ME:
+            v = &cat->gc; fmt = "gc_%u_%u_%u_me.bin"; break;
+        case RDNA3_FW_MES:
+            v = &cat->gc; fmt = "gc_%u_%u_%u_mes.bin"; break;
+        case RDNA3_FW_VCN:
+            v = &cat->vcn; fmt = "vcn_%u_%u_%u.bin"; break;
+        default:
+            return RDNA3_E_NOENT;
+    }
+
+    int n = snprintf(buf, len, fmt, (unsigned)v->major, (unsigned)v->minor,
+                     (unsigned)v->revision);
+    if (n < 0) return RDNA3_E_INVAL;
+    if ((uint32_t)n >= len) return RDNA3_E_NOSPC;
     return RDNA3_OK;
 }

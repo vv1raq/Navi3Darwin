@@ -18,6 +18,9 @@ enum RDNA3Selector {
     kRDNA3GetIPEntry,    // in: scalar[0]=index (0..numIPs-1)   out: struct RDNA3IPEntry
     kRDNA3GetSMUInfo,    // out: struct RDNA3SMUInfo (kIOReturnNotReady if the SMU probe did not run or failed)
     kRDNA3GetGMCInfo,    // out: struct RDNA3GMCInfo (kIOReturnNotReady if the GMC was not set up)
+    kRDNA3GetPSPInfo,    // out: struct RDNA3PSPInfo (kIOReturnNotReady if IP discovery did not find MP0)
+    kRDNA3LoadFirmware,  // in: scalar[0]=DMA slot, scalar[1]=size of the .bin in it
+    kRDNA3LoadFirmwareVram, // in: scalar[0]=DMA slot, [1]=size, [2]=VRAM offset (BAR0-relative)
     kRDNA3SelectorCount
 };
 
@@ -94,3 +97,18 @@ typedef struct {
     uint32_t flags;             // kRDNA3GMCFlag*
     uint32_t numVMIDs;          // VMIDs available to the driver
 } RDNA3GMCInfo;
+
+// PSP (MP0) state (see driver/core/rdna3_psp.h). Read-only snapshot for user space.
+enum { kRDNA3PSPFlagValid    = 1u << 0,   // MP0 was found in the IP discovery table
+       kRDNA3PSPFlagSosAlive = 1u << 1,   // C2PMSG_81 != 0: the secure OS is running
+       kRDNA3PSPFlagFwLoaded = 1u << 2 }; // this driver booted the SOS in this session
+
+typedef struct {
+    uint64_t fwMcAddr;      // GPU (MC) address the SOS was booted from, 1 MB aligned
+    uint32_t mp0Base;       // MP0 register base from IP discovery, in dwords
+    uint32_t sosVersion;    // C2PMSG_58, valid when the SOS is alive
+    uint32_t status;        // C2PMSG_81
+    uint32_t bootloader;    // C2PMSG_35
+    uint32_t fwSize;        // SOS payload size in bytes
+    uint32_t flags;         // kRDNA3PSPFlag*
+} RDNA3PSPInfo;

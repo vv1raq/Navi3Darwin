@@ -70,6 +70,11 @@ typedef struct rdna3_core {
     RDNA3IPEntry     ip[RDNA3_MAX_IP];
     uint8_t          smu_valid;     /* set once the SMU v13 probe has succeeded */
     RDNA3SMUInfo     smu_info;
+    uint8_t          psp_valid;     /* set once MP0 has been resolved through discovery */
+    RDNA3PSPInfo     psp_info;
+    uint8_t          vram_aperture_valid;  /* rdna3_gmc_probe_aperture() succeeded */
+    uint64_t         vram_fb_start;        /* MC address of VRAM offset 0 (fb_start) */
+    uint64_t         vram_visible;         /* bytes of VRAM reachable through BAR0 */
 } rdna3_core_t;
 
 int  rdna3_is_supported(uint16_t vendor, uint16_t device);

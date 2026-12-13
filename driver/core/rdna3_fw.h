@@ -1,4 +1,31 @@
-/* Firmware file loading: read a .bin from disk, stage it into a DMA slot. */
+/* AMD firmware image parsing and the per-GPU blob catalog.
+ *
+ * The .bin files shipped for amdgpu start with struct common_firmware_header
+ * (32 bytes, little endian):
+ *
+ *     u32 size_bytes             size of the whole file
+ *     u32 header_size_bytes      size of the fixed header
+ *     u16 header_version_major  1 or 2 for PSP images
+ *     u16 header_version_minor
+ *     u16 ip_version_major
+ *     u16 ip_version_minor
+ *     u32 ucode_version
+ *     u32 ucode_size_bytes
+ *     u32 ucode_array_offset_bytes
+ *     u32 crc32                  checksum of the payload
+ *
+ * PSP secure-OS images (psp_13_0_0_sos.bin) use a v1 or v2 PSP header:
+ *   v1: struct psp_fw_legacy_bin_desc sos at offset 32
+ *   v2: u32 count at 32, struct psp_fw_bin_desc[] at 36 (v2.0) or 40 (v2.1),
+ *       and the SOS is the descriptor with fw_type == 1.
+ * Descriptor offsets are relative to ucode_array_offset_bytes.
+ *
+ * The CRC is checked with the standard IEEE CRC-32 over [32, size_bytes).
+ * That matches the current psp_13_0_0_sos.bin. Some other blobs in
+ * linux-firmware carry a CRC generated over a different range, so the CRC is
+ * only enforced for the SOS image; for the rest it is reported in the info
+ * structure but not treated as an error.
+ */
 #ifndef RDNA3_FW_H
 #define RDNA3_FW_H
 
@@ -9,13 +36,90 @@
 extern "C" {
 #endif
 
-#define RDNA3_FW_MAX_SIZE (32ull * 1024 * 1024)
+/* The PSP bootloader copies at most 1 MB of firmware (PSP_1_MEG in amdgpu). */
+#define RDNA3_FW_MAX_SIZE (1u << 20)
+#define RDNA3_FW_NAME_MAX 32
 
-int rdna3_fw_read_file(const char* path, uint8_t** buf, uint32_t* len,
-                       uint32_t max_size);
+typedef enum {
+    RDNA3_FW_SOS = 0,   /* psp_<ip>_sos.bin  - secure OS, booted by this driver */
+    RDNA3_FW_SMU,       /* smu_<ip>.bin */
+    RDNA3_FW_SDMA,      /* sdma_<ip>.bin */
+    RDNA3_FW_RLC,       /* gc_<ip>_rlc.bin */
+    RDNA3_FW_MEC,       /* gc_<ip>_mec.bin */
+    RDNA3_FW_PFP,       /* gc_<ip>_pfp.bin */
+    RDNA3_FW_ME,        /* gc_<ip>_me.bin */
+    RDNA3_FW_MES,       /* gc_<ip>_mes.bin */
+    RDNA3_FW_VCN,       /* vcn_<ip>.bin */
+    RDNA3_FW_KIND_COUNT
+} rdna3_fw_kind_t;
 
-int rdna3_fw_stage(rdna3_core_t* c, const uint8_t* data, uint32_t len,
-                   uint32_t* slot, uint64_t* iova);
+typedef struct {
+    uint8_t major, minor, revision;
+} rdna3_fw_version_t;
+
+/* One PCI device and the IP versions it normally ships with. The firmware file
+ * names are derived from these versions, exactly like
+ * amdgpu_ucode_ip_version_decode() does. The IP discovery table is the runtime
+ * authority; this table is the fallback and documents what to download. */
+typedef struct {
+    uint16_t vendor_id;
+    uint16_t device_id;
+    const char* family;          /* "navi31", "navi32", "navi33" */
+    rdna3_fw_version_t psp;      /* MP0 */
+    rdna3_fw_version_t smu;      /* MP1 */
+    rdna3_fw_version_t gc;
+    rdna3_fw_version_t sdma;     /* SDMA0 */
+    rdna3_fw_version_t vcn;      /* UVD/VCN */
+} rdna3_fw_catalog_t;
+
+typedef struct {
+    uint32_t file_size;
+    uint32_t header_size;
+    uint16_t header_major;
+    uint16_t header_minor;
+    uint16_t ip_major;
+    uint16_t ip_minor;
+    uint32_t ucode_version;
+    uint32_t ucode_size;
+    uint32_t ucode_offset;
+
+    uint32_t crc32;              /* value from the header */
+    uint32_t crc32_computed;     /* CRC-32 over [32, file_size) */
+    uint8_t  crc_ok;             /* crc32 != 0 && crc32 == crc32_computed */
+
+    uint8_t  sos_found;
+    uint8_t  _pad[2];
+    uint32_t sos_version;
+    uint32_t sos_size;
+    uint32_t sos_offset;         /* absolute offset of the SOS payload in the file */
+} rdna3_fw_info_t;
+
+/* Standard CRC-32 (reflected, polynomial 0xEDB88320). Pass 0 as the seed and
+ * feed chunks with the previous return value. */
+uint32_t rdna3_fw_crc32(uint32_t crc, const uint8_t* data, uint32_t len);
+
+/* Parse and structurally validate the common header. Fills `out`; `sos_*`
+ * fields are filled when a PSP SOS descriptor is present but are not required.
+ * Returns RDNA3_OK, RDNA3_E_INVAL for bad arguments, RDNA3_E_DATA for a
+ * malformed image and RDNA3_E_UNSUPP for an unknown header version. Images
+ * that are not PSP containers (v1 without a legacy descriptor, v2.2+) parse
+ * fine with `sos_found == 0`. */
+int rdna3_fw_parse(const uint8_t* data, uint32_t len, rdna3_fw_info_t* out);
+
+/* Same as rdna3_fw_parse() but requires a valid SOS descriptor and a matching
+ * CRC. This is what the PSP loader accepts. */
+int rdna3_fw_parse_sos(const uint8_t* data, uint32_t len, rdna3_fw_info_t* out);
+
+/* PCI ID -> expected IP versions. Returns NULL for unknown devices. */
+const rdna3_fw_catalog_t* rdna3_fw_catalog_for(uint16_t vendor, uint16_t device);
+
+const char* rdna3_fw_kind_name(rdna3_fw_kind_t kind);
+uint32_t rdna3_fw_required_mask(void);   /* bit per rdna3_fw_kind_t */
+
+/* Build the linux-firmware file name for `kind`, e.g. "psp_13_0_0_sos.bin".
+ * Returns RDNA3_E_INVAL, RDNA3_E_NOENT (unknown kind/device) or RDNA3_E_NOSPC. */
+int rdna3_fw_file_name(const rdna3_fw_catalog_t* cat, rdna3_fw_kind_t kind,
+                       char* buf, uint32_t len);
 
 #ifdef __cplusplus
 }
