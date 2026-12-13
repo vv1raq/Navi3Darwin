@@ -1,4 +1,4 @@
-/* Хост-тест ядра с mock-HAL:  make test-c */
+/* Host-side test of the core using a mock HAL:  make test-c */
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,18 +36,18 @@ int main(void)
     assert(rdna3_core_init(&core, &hal) == RDNA3_OK);
     assert(rdna3_core_probe(&core) == RDNA3_OK);
     assert(core.info.deviceID == 0x747E && core.info.revision == 0xC8);
-    assert(core.mmio_bar == 5);                 /* doorbell BAR2 не должен быть выбран */
+    assert(core.mmio_bar == 5);                 /* the doorbell BAR2 must not be selected */
     assert((g_cmd & 6) == 6);
 
     uint32_t v;
     assert(rdna3_reg_write(&core, 0x100, 0xDEADBEEF) == RDNA3_OK);
     assert(rdna3_reg_read(&core, 0x100, &v) == RDNA3_OK && v == 0xDEADBEEF);
-    assert(rdna3_reg_read(&core, 0x101, &v) == RDNA3_E_INVAL);          /* не выровнен */
-    assert(rdna3_reg_read(&core, 512 * 1024, &v) == RDNA3_E_INVAL);     /* за границей */
+    assert(rdna3_reg_read(&core, 0x101, &v) == RDNA3_E_INVAL);          /* unaligned */
+    assert(rdna3_reg_read(&core, 512 * 1024, &v) == RDNA3_E_INVAL);     /* out of bounds */
 
     uint32_t slot; uint64_t iova; void* op;
     assert(rdna3_dma_alloc(&core, 100, &slot, &iova) == RDNA3_OK);
-    assert(iova == 0x100000 + 4096);                                    /* округление до страницы */
+    assert(iova == 0x100000 + 4096);                                    /* rounded up to a page */
     assert(rdna3_dma_get(&core, slot, &op) == RDNA3_OK);
     assert(rdna3_dma_alloc(&core, 0, &slot, &iova) == RDNA3_E_INVAL);
     assert(rdna3_dma_free(&core, slot) == RDNA3_OK);

@@ -21,7 +21,7 @@
             <key>IOUserServerName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
             <key>IOProviderClass</key><string>IOPCIDevice</string>
             <key>IOPCIMatch</key>
-            <!-- формат: 0xDDDDVVVV; Navi31 / Navi32 / Navi33 -->
+            <!-- format: 0xDDDDVVVV; Navi31 / Navi32 / Navi33 -->
             <string>0x744c1002 0x747e1002 0x74801002 0x74831002</string>
             <key>IOMatchCategory</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
             <key>UserClientProperties</key>

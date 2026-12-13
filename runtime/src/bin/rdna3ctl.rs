@@ -28,7 +28,7 @@ fn main() {
         if info.bar_size[i] != 0 { println!("  BAR{i}: 0x{:x} bytes", info.bar_size[i]); }
     }
 
-    // DMA + PM4 round trip (без отправки на GPU — submit появится на этапе 2).
+    // DMA + PM4 round trip (nothing is submitted to the GPU yet; submit arrives in stage 2).
     let mut buf = dev.alloc_dma(64 * 1024).expect("alloc_dma");
     println!("DMA: IOVA=0x{:x}, {} bytes", buf.iova(), buf.len());
 

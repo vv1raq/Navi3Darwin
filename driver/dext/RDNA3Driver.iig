@@ -14,7 +14,7 @@ public:
     virtual kern_return_t Stop(IOService* provider) override;
     virtual kern_return_t NewUserClient(uint32_t type, IOUserClient** userClient) override;
 
-    // Внутренний API для RDNA3UserClient (не уходит в IPC)
+    // Internal API for RDNA3UserClient (not exposed over IPC)
     kern_return_t GetInfo(void* outInfo) LOCALONLY;
     kern_return_t ReadReg(uint32_t offset, uint32_t* value) LOCALONLY;
     kern_return_t WriteReg(uint32_t offset, uint32_t value) LOCALONLY;

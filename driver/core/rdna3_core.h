@@ -1,6 +1,6 @@
-/* RDNA3 core — чистый C, без зависимостей от DriverKit.
- * Вся работа с железом идёт через HAL-колбэки, поэтому ядро
- * компилируется внутри dext и тестируется на хосте с mock-HAL. */
+/* RDNA3 core: plain C with no DriverKit dependencies.
+ * All hardware access goes through HAL callbacks, so the core is
+ * compiled into the dext and can also be tested on a host with a mock HAL. */
 #ifndef RDNA3_CORE_H
 #define RDNA3_CORE_H
 
@@ -21,8 +21,8 @@ extern "C" {
 
 #define AMD_VENDOR_ID  0x1002
 
-/* BAR регистров RDNA 3 — 512 KB (BAR5). Doorbell BAR2 = 2 MB, поэтому
- * верхняя граница 1 MB отсекает doorbell. */
+/* The RDNA 3 register BAR (BAR5) is 512 KB. The doorbell BAR (BAR2) is 2 MB,
+ * so the 1 MB upper bound keeps the doorbell from being mistaken for MMIO. */
 #define RDNA3_MMIO_MIN_SIZE (128ull * 1024)
 #define RDNA3_MMIO_MAX_SIZE (1024ull * 1024)
 #define RDNA3_DMA_MAX_SIZE  (256ull * 1024 * 1024)
@@ -34,7 +34,7 @@ typedef struct rdna3_hal {
     int  (*bar_info)(void* ctx, uint8_t i, uint8_t* mem_index, uint64_t* size, uint8_t* type);
     int  (*mmio_read32)(void* ctx, uint8_t bar, uint32_t off, uint32_t* v);
     int  (*mmio_write32)(void* ctx, uint8_t bar, uint32_t off, uint32_t v);
-    /* Выделить DMA-буфер; opaque — платформенный хэндл, iova — адрес для GPU. */
+    /* Allocate a DMA buffer; opaque is a platform handle, iova is the address the GPU uses. */
     int  (*dma_alloc)(void* ctx, uint64_t size, void** opaque, uint64_t* iova);
     void (*dma_free)(void* ctx, void* opaque);
 } rdna3_hal_t;
@@ -49,15 +49,15 @@ typedef struct {
 typedef struct rdna3_core {
     rdna3_hal_t      hal;
     RDNA3Info        info;
-    uint8_t          mmio_bar;      /* 0xFF = не найден */
+    uint8_t          mmio_bar;      /* 0xFF = not found */
     uint64_t         mmio_size;
     rdna3_dma_slot_t dma[RDNA3_MAX_DMA];
 } rdna3_core_t;
 
 int  rdna3_is_supported(uint16_t vendor, uint16_t device);
 int  rdna3_core_init(rdna3_core_t* c, const rdna3_hal_t* hal);
-int  rdna3_core_probe(rdna3_core_t* c);      /* ID, bus master, поиск MMIO BAR */
-void rdna3_core_shutdown(rdna3_core_t* c);   /* освобождает все DMA-слоты */
+int  rdna3_core_probe(rdna3_core_t* c);      /* IDs, bus master enable, MMIO BAR lookup */
+void rdna3_core_shutdown(rdna3_core_t* c);   /* frees all DMA slots */
 
 int  rdna3_reg_read(rdna3_core_t* c, uint32_t off, uint32_t* v);
 int  rdna3_reg_write(rdna3_core_t* c, uint32_t off, uint32_t v);

@@ -1,33 +1,33 @@
-# RDNA3Driver — база (этап 1)
+# RDNA3Driver: base (stage 1)
 
-AMD RDNA 3 (RX 7000, Navi 31/32/33) на macOS: DriverKit-расширение + user-mode рантайм.
+AMD RDNA 3 (RX 7000, Navi 31/32/33) on macOS: a DriverKit extension plus a user-mode runtime.
 
-## Структура
-| Путь | Язык | Назначение |
+## Layout
+| Path | Language | Purpose |
 |---|---|---|
-| `driver/core/` | **C** | Ядро: probe, поиск MMIO BAR, регистры с проверкой границ, таблица DMA. Работает через HAL-колбэки, тестируется на хосте (`make test-c`). |
-| `driver/dext/` | C++ (.iig) | Тонкая DriverKit-обвязка: HAL поверх `IOPCIDevice`/`IODMACommand`, `IOUserClient`. DriverKit допускает только C++, поэтому логика вынесена в C-ядро. |
-| `runtime/` | **Rust** | Клиент IOKit (FFI), PM4-кодировщик, построитель командных буферов, утилита `rdna3ctl`. `make test-rust`. |
-| `common/RDNA3Shared.h` | C | ABI dext ↔ user space (в Rust — `runtime/src/proto.rs`; размер `Info` = 72 байта, проверен тестом). |
+| `driver/core/` | **C** | Core: probe, MMIO BAR lookup, bounds-checked register access, DMA slot table. Talks to hardware through HAL callbacks and is testable on a host (`make test-c`). |
+| `driver/dext/` | C++ (.iig) | Thin DriverKit shim: HAL on top of `IOPCIDevice`/`IODMACommand`, plus the `IOUserClient`. DriverKit only allows C++, so the logic lives in the C core. |
+| `runtime/` | **Rust** | IOKit client (FFI), PM4 encoder, command-buffer builder, and the `rdna3ctl` tool. `make test-rust`. |
+| `common/RDNA3Shared.h` | C | dext <-> user-space ABI (mirrored in `runtime/src/proto.rs`; `Info` is 72 bytes, checked by a test). |
 
-## Сборка
-1. Xcode → New → Target → DriverKit Driver `RDNA3Driver`.
-2. Добавить `driver/core/rdna3_core.{c,h}`, `common/RDNA3Shared.h`, всё из `driver/dext/`; Header Search Paths: `common`, `driver/core`.
-3. Подставить `Info.plist` и `.entitlements`; нужен профиль с `com.apple.developer.driverkit.transport.pci` (выдаёт Apple).
-4. Хост-приложение с `SystemExtensions` для активации dext. Для разработки: `systemextensionsctl developer on`, ослабленные SIP/AMFI.
-5. Рантайм: `cd runtime && cargo build --release` на macOS → `target/release/rdna3ctl` (`info`, `reg <hex>`).
+## Build
+1. Xcode: New > Target > DriverKit Driver `RDNA3Driver`.
+2. Add `driver/core/rdna3_core.{c,h}`, `common/RDNA3Shared.h`, and everything in `driver/dext/`. Header Search Paths: `common`, `driver/core`.
+3. Use the provided `Info.plist` and `.entitlements`. You need a provisioning profile with `com.apple.developer.driverkit.transport.pci` (granted by Apple).
+4. A host app using `SystemExtensions` activates the dext. For development: `systemextensionsctl developer on` and relaxed SIP/AMFI.
+5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `reg <hex>`).
 
-## Проверено / не проверено
-- Проверено на Linux: C-ядро (mock-HAL), PM4/cmdbuf/proto на Rust.
-- **Не компилировалось**: C++ dext и `device.rs`/`sys.rs` (нужны Xcode + macOS SDK). Сигнатуры PCIDriverKit сверьте с SDK.
-- Opcodes PM4 и формат ACQUIRE_MEM/WRITE_DATA взяты по amdgpu/Mesa — сверьте биты с RADV перед отправкой на железо.
+## Verified / not verified
+- Verified on Linux: the C core (mock HAL) and the Rust PM4/cmdbuf/proto modules.
+- **Not compiled**: the C++ dext and `device.rs`/`sys.rs` (they need Xcode and the macOS SDK). Check the PCIDriverKit signatures against the SDK.
+- PM4 opcodes and the ACQUIRE_MEM/WRITE_DATA layouts follow amdgpu/Mesa. Verify the bits against RADV before submitting to real hardware.
 
-## Поправки к исходному описанию
-- MMIO у RDNA 3 — BAR5 (VRAM — BAR0, doorbell — BAR2, 2 MB). Эвристика выбирает BAR 128 KB–1 MB, чтобы не принять doorbell за регистры; проверьте по логу.
-- DriverKit — user space; KEXT не вариант. PCIe dGPU на Apple Silicon не поддерживается.
-- `WriteReg` — только для bring-up, потом убрать.
+## Notes on the original design description
+- On RDNA 3 the MMIO registers are in BAR5 (VRAM is BAR0, doorbell is BAR2 at 2 MB). The lookup picks a BAR between 128 KB and 1 MB so the doorbell is not mistaken for registers; confirm in the log.
+- DriverKit runs in user space, so a KEXT is not an option. PCIe dGPUs are not supported on Apple Silicon.
+- `WriteReg` is for bring-up only and should be removed afterwards.
 
-## Этап 2
-PSP + прошивки (по `amdgpu` psp_v13), doorbell BAR2, GMC/IH/RLC/CP, кольца, submit-селектор, RADV-подобный рантайм.
+## Stage 2
+PSP + firmware (following `amdgpu` psp_v13), doorbell BAR2, GMC/IH/RLC/CP, rings, a submit selector, and a RADV-like runtime.
 
-Лог: `log stream --predicate 'eventMessage CONTAINS "RDNA3"'`
+Log: `log stream --predicate 'eventMessage CONTAINS "RDNA3"'`

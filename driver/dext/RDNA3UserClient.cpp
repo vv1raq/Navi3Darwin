@@ -41,7 +41,7 @@ kern_return_t IMPL(RDNA3UserClient, ClientClose)
     return Terminate(0);
 }
 
-// ---------- методы ----------
+// ---------- methods ----------
 static RDNA3Driver* D(OSObject* t) { return ((RDNA3UserClient*)t)->ivars->driver; }
 
 static kern_return_t sGetInfo(OSObject* t, void*, IOUserClientMethodArguments* a)
@@ -63,7 +63,7 @@ static kern_return_t sReadReg(OSObject* t, void*, IOUserClientMethodArguments* a
 
 static kern_return_t sWriteReg(OSObject* t, void*, IOUserClientMethodArguments* a)
 {
-    // ВНИМАНИЕ: отладочный метод. В релизе убрать или ограничить allowlist'ом.
+    // WARNING: debug-only method. Remove it from release builds or restrict it with an allowlist.
     return D(t)->WriteReg((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1]);
 }
 
@@ -98,7 +98,7 @@ kern_return_t RDNA3UserClient::ExternalMethod(uint64_t selector,
     return super::ExternalMethod(selector, arguments, &kMethods[selector], this, nullptr);
 }
 
-// IOConnectMapMemory64(conn, type=slot, ...) -> DMA-буфер в адресное пространство процесса
+// IOConnectMapMemory64(conn, type=slot, ...) -> maps the DMA buffer into the calling process
 kern_return_t IMPL(RDNA3UserClient, CopyClientMemoryForType)
 {
     *options = 0;

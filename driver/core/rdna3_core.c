@@ -8,7 +8,7 @@
 #define CMD_MEM      0x0002
 #define CMD_MASTER   0x0004
 
-/* Navi 31 / 32 / 33 — сверьте ID со своей картой. */
+/* Navi 31 / 32 / 33: verify these IDs against your card. */
 static const uint16_t kDevices[] = { 0x744C, 0x747E, 0x7480, 0x7483 };
 
 int rdna3_is_supported(uint16_t vendor, uint16_t device)

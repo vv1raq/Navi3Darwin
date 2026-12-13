@@ -1,4 +1,4 @@
-// Тонкая DriverKit-обвязка: HAL поверх IOPCIDevice/IODMACommand + делегирование в C-ядро.
+// Thin DriverKit shim: HAL on top of IOPCIDevice/IODMACommand, delegating to the C core.
 #include <os/log.h>
 #include <DriverKit/DriverKit.h>
 #include <PCIDriverKit/PCIDriverKit.h>
@@ -46,7 +46,7 @@ static int hDmaAlloc(void* c, uint64_t size, void** opaque, uint64_t* iova)
     }
     uint64_t flags = 0; uint32_t segs = 1; IOAddressSegment seg = {};
     kern_return_t ret = cmd->PrepareForDMA(kIODMACommandPrepareForDMANoOptions, buf, 0, size, &flags, &segs, &seg);
-    if (ret != kIOReturnSuccess || segs != 1) {            // нужен непрерывный IOVA
+    if (ret != kIOReturnSuccess || segs != 1) {            // a contiguous IOVA range is required
         if (ret == kIOReturnSuccess) cmd->CompleteDMA(kIODMACommandCompleteDMANoOptions);
         cmd->release(); buf->release();
         return RDNA3_E_NOSPC;
@@ -117,7 +117,7 @@ kern_return_t IMPL(RDNA3Driver, Start)
         ivars->core.info.vendorID, ivars->core.info.deviceID,
         ivars->core.info.revision, ivars->core.mmio_bar);
 
-    // TODO (этап 2): PSP + прошивки, doorbell BAR2, GMC/IH/RLC/CP, кольца.
+    // TODO (stage 2): PSP + firmware, doorbell BAR2, GMC/IH/RLC/CP, rings.
     return RegisterService();
 }
 
@@ -140,7 +140,7 @@ kern_return_t IMPL(RDNA3Driver, NewUserClient)
     return *userClient ? kIOReturnSuccess : kIOReturnError;
 }
 
-// ---------- LOCALONLY API для RDNA3UserClient ----------
+// ---------- LOCALONLY API for RDNA3UserClient ----------
 kern_return_t RDNA3Driver::GetInfo(void* out)        { *(RDNA3Info*)out = ivars->core.info; return kIOReturnSuccess; }
 kern_return_t RDNA3Driver::ReadReg(uint32_t o, uint32_t* v)  { return K(rdna3_reg_read(&ivars->core, o, v)); }
 kern_return_t RDNA3Driver::WriteReg(uint32_t o, uint32_t v)  { return K(rdna3_reg_write(&ivars->core, o, v)); }

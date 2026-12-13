@@ -1,4 +1,4 @@
-// Общий интерфейс dext <-> user space. Без зависимостей от DriverKit/IOKit.
+// Shared dext <-> user-space interface. No DriverKit/IOKit dependencies.
 #pragma once
 #include <stdint.h>
 
@@ -8,7 +8,7 @@
 enum RDNA3Selector {
     kRDNA3GetInfo = 0,   // out: struct RDNA3Info
     kRDNA3ReadReg,       // in: scalar[0]=offset            out: scalar[0]=value
-    kRDNA3WriteReg,      // in: scalar[0]=offset, [1]=value (ТОЛЬКО для bring-up!)
+    kRDNA3WriteReg,      // in: scalar[0]=offset, [1]=value (bring-up only!)
     kRDNA3AllocDMA,      // in: scalar[0]=size              out: scalar[0]=slot, [1]=IOVA
     kRDNA3FreeDMA,       // in: scalar[0]=slot
     kRDNA3SelectorCount
@@ -18,7 +18,7 @@ typedef struct {
     uint16_t vendorID;
     uint16_t deviceID;
     uint8_t  revision;
-    uint8_t  mmioBarIndex;     // найденный BAR с регистрами
+    uint8_t  mmioBarIndex;     // BAR chosen for MMIO registers
     uint8_t  _pad[2];
     uint64_t barSize[RDNA3_MAX_BARS];
     uint8_t  barIndex[RDNA3_MAX_BARS];
