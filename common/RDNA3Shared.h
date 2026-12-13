@@ -17,6 +17,7 @@ enum RDNA3Selector {
     kRDNA3GetIPSummary,  // out: struct RDNA3IPSummary
     kRDNA3GetIPEntry,    // in: scalar[0]=index (0..numIPs-1)   out: struct RDNA3IPEntry
     kRDNA3GetSMUInfo,    // out: struct RDNA3SMUInfo (kIOReturnNotReady if the SMU probe did not run or failed)
+    kRDNA3GetGMCInfo,    // out: struct RDNA3GMCInfo (kIOReturnNotReady if the GMC was not set up)
     kRDNA3SelectorCount
 };
 

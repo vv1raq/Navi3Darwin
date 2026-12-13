@@ -18,6 +18,7 @@ public:
     void DiscoverIPs() LOCALONLY;
     bool BringupRequested() LOCALONLY;
     void ProbeSMU() LOCALONLY;
+    void InitGMC() LOCALONLY;
     kern_return_t GetInfo(void* outInfo) LOCALONLY;
     kern_return_t ReadReg(uint32_t offset, uint32_t* value) LOCALONLY;
     kern_return_t WriteReg(uint32_t offset, uint32_t value) LOCALONLY;
@@ -26,6 +27,7 @@ public:
     kern_return_t GetIPSummary(void* out) LOCALONLY;
     kern_return_t GetIPEntry(uint32_t index, void* out) LOCALONLY;
     kern_return_t GetSMUInfo(void* out) LOCALONLY;
+    kern_return_t GetGMCInfo(void* out) LOCALONLY;
     kern_return_t CopyDMAMemory(uint32_t slot, IOMemoryDescriptor** mem) LOCALONLY;
 };
 

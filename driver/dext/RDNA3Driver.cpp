@@ -6,6 +6,7 @@
 #include "RDNA3Driver.h"
 #include "rdna3_core.h"
 #include "rdna3_discovery.h"
+#include "rdna3_gmc.h"
 #include "rdna3_rebar.h"
 #include "rdna3_smu.h"
 
@@ -20,6 +21,7 @@ struct RDNA3Driver_IVars {
     IOPCIDevice*  pci;
     bool          opened;
     rdna3_core_t  core;
+    rdna3_gmc_t   gmc;
 };
 
 // ---------- HAL ----------
@@ -74,6 +76,13 @@ static void hDmaFree(void*, void* opaque)
 
 static void hDelayMs(void*, uint32_t ms) { IOSleep(ms); }
 
+static void* hDmaCpu(void*, void* opaque)
+{
+    IOAddressSegment seg = {};
+    if (((DmaObj*)opaque)->mem->GetAddressRange(&seg) != kIOReturnSuccess) return nullptr;
+    return (void*)seg.address;
+}
+
 static kern_return_t K(int rc)
 {
     switch (rc) {
@@ -120,7 +129,7 @@ kern_return_t IMPL(RDNA3Driver, Start)
                         hMmioRead32, hMmioWrite32, hDmaAlloc, hDmaFree, hDelayMs,
                         hCfgRead32, hCfgWrite32,
                         nullptr,        // bar_reassign: PCIDriverKit cannot move a BAR
-                        nullptr };
+                        hDmaCpu };
     int rc = rdna3_core_init(&ivars->core, &hal);
     if (!rc) rc = rdna3_core_probe(&ivars->core);
     if (rc) { LOG("probe failed %d", rc); return K(rc); }
@@ -139,10 +148,14 @@ kern_return_t IMPL(RDNA3Driver, Start)
     DiscoverIPs();
 
     // The SMU mailbox is MP1 register writes, so it only runs in bring-up mode (see BringupRequested()).
-    if (BringupRequested()) ProbeSMU();
-    else LOG("SMU probe skipped (read-only mode)");
+    if (BringupRequested()) {
+        ProbeSMU();
+        InitGMC();
+    } else {
+        LOG("SMU probe and GMC setup skipped (read-only mode)");
+    }
 
-    // TODO (stage 2): PSP + firmware, doorbell BAR2, GMC/IH/RLC/CP, rings.
+    // TODO (stage 2): PSP + firmware, doorbell BAR2, IH/RLC/CP, rings.
     return RegisterService();
 }
 
@@ -198,8 +211,23 @@ void RDNA3Driver::ProbeSMU()
         LOG("SMU: running features 0x%016llx", s.enabledFeatures);
 }
 
+// GMC bring-up: apertures, GART and the VM contexts on both hubs. Not fatal. Writes hardware,
+// so it only runs in bring-up mode; before RegisterService(), so nothing else touches the hubs.
+void RDNA3Driver::InitGMC()
+{
+    int rc = rdna3_gmc_init(&ivars->core, &ivars->gmc, nullptr);
+    if (rc) { LOG("GMC init failed: %d", rc); return; }
+
+    const RDNA3GMCInfo& i = ivars->gmc.info;
+    LOG("GMC: VRAM 0x%llx-0x%llx (%llu MB CPU visible%s), GART 0x%llx-0x%llx",
+        i.fbStart, i.fbEnd, i.visibleVramSize >> 20,
+        (i.flags & kRDNA3GMCFlagLargeBAR) ? ", large BAR" : "", i.gartStart, i.gartEnd);
+}
+
 kern_return_t IMPL(RDNA3Driver, Stop)
 {
+    int rc = rdna3_gmc_fini(&ivars->core, &ivars->gmc);
+    if (rc) LOG("GMC teardown failed: %d", rc);
     rdna3_core_shutdown(&ivars->core);
     if (ivars->pci) {
         if (ivars->opened) ivars->pci->Close(this, 0);
@@ -255,5 +283,12 @@ kern_return_t RDNA3Driver::GetSMUInfo(void* out)
 {
     if (!ivars->core.smu_valid) return kIOReturnNotReady;
     *(RDNA3SMUInfo*)out = ivars->core.smu_info;
+    return kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::GetGMCInfo(void* out)
+{
+    if (!ivars->gmc.ready) return kIOReturnNotReady;
+    *(RDNA3GMCInfo*)out = ivars->gmc.info;
     return kIOReturnSuccess;
 }
