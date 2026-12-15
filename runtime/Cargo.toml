@@ -12,4 +12,13 @@ path = "src/lib.rs"
 name = "rdna3ctl"
 path = "src/bin/rdna3ctl.rs"
 
+[features]
+default = []
+# Graphics acceleration path: AIR -> SPIR-V translation + Metal bridge.
+# Keep off for bring-up builds so host tests don't pull in extra work.
+accel = ["dep:serde", "dep:serde_json"]
+
 [dependencies]
+# Only needed by the `accel` feature; optional so bring-up builds stay lean.
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
