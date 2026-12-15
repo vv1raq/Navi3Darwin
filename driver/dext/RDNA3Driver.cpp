@@ -11,6 +11,10 @@
 #include "rdna3_rebar.h"
 #include "rdna3_ring.h"
 #include "rdna3_smu.h"
+#include "rdna3_gfx.h"
+#include "rdna3_ih.h"
+#include "rdna3_mes.h"
+#include "rdna3_fw.h"
 
 #define LOG(fmt, ...) os_log(OS_LOG_DEFAULT, "RDNA3: " fmt, ##__VA_ARGS__)
 
@@ -24,6 +28,9 @@ struct RDNA3Driver_IVars {
     bool          opened;
     rdna3_core_t  core;
     rdna3_gmc_t   gmc;
+    rdna3_gfx_t   gfx;
+    rdna3_ih_ring_t ih;
+    rdna3_mes_t   mes;
 };
 
 // ---------- HAL ----------
@@ -85,58 +92,6 @@ static void* hDmaCpu(void*, void* opaque)
     return (void*)seg.address;
 }
 
-// ---------- interrupt HAL shims (DriverKit) ----------
-// The core calls the hal.irq_* callbacks when a ring attaches an interrupt
-// source. This is the DriverKit side: IOInterruptDispatchSource with an
-// OSAction; MSI-X is requested from the platform interrupt (the source is
-// created as an MSI-X capable interrupt). The OSAction routes the interrupt
-// to the core's ring IRQ dispatch (the IH ring parse).
-
-static rdna3_core_t* gIrqCore;   // the core the interrupt is routed to
-static uint32_t gIrqCurrentSource = 0xFFFFFFFFu;
-static uint32_t gIrqCurrentIndex = 0xFFFFFFFFu;
-
-static IOInterruptDispatchSource* gIrqSources[64];
-static uint32_t gIrqCount;
-
-static void hIrqDispatch(void* ctx, uint32_t source, uint32_t irq_index)
-{
-    (void)ctx;
-    gIrqCurrentSource = source;
-    gIrqCurrentIndex = irq_index;
-}
-
-// The OSAction invoked by the interrupt: route the interrupt to the ring
-// that owns the source (the IH ring parse).
-static void RingIrqAction(void* context)
-{
-    (void)context;
-    if (gIrqCore && gIrqCurrentSource != 0xFFFFFFFFu)
-        rdna3_ring_irq_dispatch(gIrqCore, gIrqCurrentSource, gIrqCurrentIndex);
-}
-
-static int hIrqCreate(void* ctx, uint32_t* source)
-{
-    (void)ctx;
-    if (gIrqCount >= (uint32_t)(sizeof(gIrqSources) / sizeof(gIrqSources[0])))
-        return kIOReturnNoMemory;
-    IOInterruptDispatchSource* src = IOInterruptDispatchSource::Create();
-    if (!src) return kIOReturnNoMemory;
-    src->SetAction(&RingIrqAction);
-    gIrqSources[gIrqCount] = src;
-    *source = gIrqCount++;
-    return kIOReturnSuccess;
-}
-
-static void hIrqDestroy(void* ctx, uint32_t source)
-{
-    (void)ctx;
-    if (source < gIrqCount) {
-        gIrqSources[source]->release();
-        gIrqSources[source] = nullptr;
-    }
-}
-
 static kern_return_t K(int rc)
 {
     switch (rc) {
@@ -157,6 +112,14 @@ bool RDNA3Driver::init()
 {
     if (!super::init()) return false;
     ivars = IONewZero(RDNA3Driver_IVars, 1);
+    if (ivars) {
+        ivars->gfx.ring_slot = 0xFFFFFFFFu;
+        ivars->ih.ring_slot = 0xFFFFFFFFu;
+        ivars->ih.rptr_slot = 0xFFFFFFFFu;
+        ivars->ih.wptr_slot = 0xFFFFFFFFu;
+        ivars->mes.mes_fw_slot = 0xFFFFFFFFu;
+        ivars->mes.mes_ring_slot = 0xFFFFFFFFu;
+    }
     return ivars != nullptr;
 }
 
@@ -184,7 +147,7 @@ kern_return_t IMPL(RDNA3Driver, Start)
                         hCfgRead32, hCfgWrite32,
                         nullptr,        // bar_reassign: PCIDriverKit cannot move a BAR
                         hDmaCpu,
-                        hIrqCreate, hIrqDestroy, hIrqDispatch };
+                        nullptr, nullptr, nullptr };
     int rc = rdna3_core_init(&ivars->core, &hal);
     if (!rc) rc = rdna3_core_probe(&ivars->core);
     if (rc) {
@@ -193,8 +156,6 @@ kern_return_t IMPL(RDNA3Driver, Start)
         OSSafeReleaseNULL(ivars->pci);
         return K(rc);
     }
-    gIrqCore = &ivars->core;   // interrupt dispatch is routed to the core's rings
-
     LOG("GPU %04x:%04x rev %02x, MMIO BAR %u",
         ivars->core.info.vendorID, ivars->core.info.deviceID,
         ivars->core.info.revision, ivars->core.mmio_bar);
@@ -242,12 +203,15 @@ kern_return_t IMPL(RDNA3Driver, Start)
     return RegisterService();
 }
 
-// Rings (GFX, SDMA, IH): one ring per ring-capable IP block, allocated in
-// system DMA and mapped to the doorbell BAR (BAR2). Rings can then be used
-// through the user client (kRDNA3GetRingInfo / kRDNA3AllocRing / kRDNA3FreeRing)
-// and their interrupt sources are attached when the HAL provides them.
+// Allocate GFX ring storage. IH cannot be enabled until the DriverKit
+// interrupt dispatch source is wired to the IH handler.
 void RDNA3Driver::InitRings()
 {
+    if (rdna3_gfx_probe(&ivars->core, &ivars->gfx) == RDNA3_OK)
+        rdna3_gfx_init_ring(&ivars->core, &ivars->gfx, RDNA3_GFX_RING_SIZE);
+    LOG("IH ring setup deferred: DriverKit interrupt dispatch is not configured");
+    rdna3_mes_probe(&ivars->core, &ivars->mes);
+
     if (rdna3_ring_create_all(&ivars->core, RDNA3_RING_DEFAULT_SLOTS) != RDNA3_OK) {
         LOG("ring setup failed");
         return;
@@ -324,6 +288,27 @@ kern_return_t RDNA3Driver::LoadFirmwareVram(uint32_t slot, uint32_t size, uint64
     return kIOReturnSuccess;
 }
 
+kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t kind)
+{
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    if (kind >= RDNA3_FW_KIND_COUNT) return kIOReturnBadArgument;
+
+    rdna3_fw_kind_t fwKind = (rdna3_fw_kind_t)kind;
+    int rc;
+    if (fwKind == RDNA3_FW_MES) {
+        rc = rdna3_mes_load_fw(&ivars->core, &ivars->mes, slot, size);
+        if (!rc)
+            rc = rdna3_mes_init_ring(&ivars->core, &ivars->mes,
+                                     RDNA3_GFX_RING_SIZE);
+    } else {
+        rc = rdna3_gfx_load_ucode(&ivars->core, &ivars->gfx,
+                                  fwKind, slot, size);
+    }
+    if (!rc && fwKind == RDNA3_FW_MEC)
+        rc = rdna3_gfx_start(&ivars->core, &ivars->gfx);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
 // IP discovery. Not fatal: without it the driver still loads, it just cannot look up register bases.
 // Runs before RegisterService(), so no user client can touch MM_INDEX/MM_DATA concurrently.
 void RDNA3Driver::DiscoverIPs()
@@ -393,6 +378,9 @@ kern_return_t IMPL(RDNA3Driver, Stop)
 {
     int rc = rdna3_gmc_fini(&ivars->core, &ivars->gmc);
     if (rc) LOG("GMC teardown failed: %d", rc);
+    rdna3_gfx_stop(&ivars->core, &ivars->gfx);
+    rdna3_ih_stop(&ivars->core, &ivars->ih);
+    rdna3_mes_stop(&ivars->core, &ivars->mes);
     rdna3_core_shutdown(&ivars->core);
     if (ivars->pci) {
         if (ivars->opened) ivars->pci->Close(this, 0);
@@ -494,6 +482,30 @@ kern_return_t RDNA3Driver::BindRingVmid(uint32_t index, uint32_t vmid)
     return rc ? K(rc) : kIOReturnSuccess;
 }
 
+kern_return_t RDNA3Driver::MesMapQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                       uint32_t doorbell, uint64_t mqd,
+                                       uint64_t wptr, uint64_t pt, uint32_t vmid)
+{
+    rdna3_mes_queue_t q = {};
+    q.queue_type = (rdna3_mes_queue_type_t)type;
+    q.pipe_id = pipe;
+    q.queue_id = queue;
+    q.doorbell_index = doorbell;
+    q.mqd_iova = mqd;
+    q.wptr_iova = wptr;
+    q.page_table_iova = pt;
+    q.vmid = vmid;
+    int rc = rdna3_mes_add_queue(&ivars->core, &ivars->mes, &q);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t queue)
+{
+    int rc = rdna3_mes_remove_queue(&ivars->core, &ivars->mes,
+                                    (rdna3_mes_queue_type_t)type, pipe, queue);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
 // GPU reset: write the reset register of the GC (hw id 11) IP block.
 // The offset is documented per GC block; verify it against the block header.
 kern_return_t RDNA3Driver::GPUReset()
@@ -509,6 +521,9 @@ kern_return_t RDNA3Driver::GPUReset()
 // GPU recovery: after a reset the GMC and the rings must be rebuilt.
 kern_return_t RDNA3Driver::GPURecovery()
 {
+    rdna3_gfx_stop(&ivars->core, &ivars->gfx);
+    rdna3_ih_stop(&ivars->core, &ivars->ih);
+    rdna3_mes_stop(&ivars->core, &ivars->mes);
     if (!ivars->gmc.ready) {
         int rc = rdna3_gmc_init(&ivars->core, &ivars->gmc, nullptr);
         if (rc) return K(rc);

@@ -5,7 +5,9 @@
 
 static int ring_hw_ok(uint16_t hw_id)
 {
-    return hw_id == RDNA3_RING_HW_GC || hw_id == RDNA3_RING_HW_SDMA0 || hw_id == RDNA3_RING_HW_SDMA1;
+    /* GFX is the only engine that may be submitted directly. RDNA 3 compute
+     * and SDMA queues are owned and mapped by MES. */
+    return hw_id == RDNA3_RING_HW_GC;
 }
 
 int rdna3_ring_find_ip(const rdna3_core_t* c)
@@ -58,7 +60,12 @@ int rdna3_ring_create(rdna3_core_t* c, int32_t ip_index, uint32_t nslots, uint32
     if (!c || !index_out || nslots == 0 || nslots > 0xFFFFu) return RDNA3_E_INVAL;
     int ip = (ip_index >= 0) ? ip_index : rdna3_ring_find_ip(c);
     if (ip < 0 || (uint32_t)ip >= RDNA3_MAX_IP || (uint32_t)ip >= c->ip_info.numIPs) return RDNA3_E_NOENT;
-    if (!ring_hw_ok(c->ip[ip].hwID)) return RDNA3_E_NOENT;
+    if (!ring_hw_ok(c->ip[ip].hwID)) {
+        uint16_t hw_id = c->ip[ip].hwID;
+        if (hw_id == RDNA3_RING_HW_SDMA0 || hw_id == RDNA3_RING_HW_SDMA1)
+            return RDNA3_E_UNSUPP;
+        return RDNA3_E_NOENT;
+    }
 
     uint8_t doorbell_bar = 0;
     if (find_doorbell_bar(c, &doorbell_bar) != RDNA3_OK) return RDNA3_E_UNSUPP;
@@ -78,6 +85,8 @@ int rdna3_ring_create(rdna3_core_t* c, int32_t ip_index, uint32_t nslots, uint32
     r->index = index;
     r->used = 1;
     r->slot = slot;
+    r->irq_source = 0xFFFFFFFFu;
+    r->irq_index = 0xFFFFFFFFu;
     r->ip_index = (uint32_t)ip;
     r->base = c->ip[ip].numBase ? c->ip[ip].base[0] : 0;
     r->nslots = nslots;
@@ -206,11 +215,11 @@ int rdna3_ring_irq_attach(rdna3_core_t* c, uint32_t index)
     RDNA3Ring* r = NULL;
     if (ring_lookup(c, index, &r) != RDNA3_OK) return RDNA3_E_NOENT;
     if (!c->hal.irq_create) return RDNA3_E_UNSUPP;
+    if (r->irq_source != 0xFFFFFFFFu) return RDNA3_OK;
     uint32_t source = 0;
     if (c->hal.irq_create(c->hal.ctx, &source) != 0) return RDNA3_E_IO;
     r->irq_source = source;
     r->irq_index = r->index;   /* the interrupt index identifies the ring */
-    r->flags |= kRDNA3RingFlagIrq;
     return RDNA3_OK;
 }
 
@@ -231,7 +240,8 @@ void rdna3_ring_irq_dispatch(rdna3_core_t* c, uint32_t source, uint32_t irq_inde
     for (uint32_t i = 0; i < c->nrings; i++) {
         RDNA3Ring* r = &c->rings[i];
         if (!r->used) continue;
-        if (r->irq_source == source || r->irq_index == irq_index) {
+        if ((source != 0xFFFFFFFFu && r->irq_source == source) ||
+            (source == 0xFFFFFFFFu && irq_index != 0xFFFFFFFFu && r->irq_index == irq_index)) {
             r->flags |= kRDNA3RingFlagIrq;
             return;
         }
@@ -243,12 +253,17 @@ void rdna3_ring_destroy(rdna3_core_t* c, uint32_t index)
     if (!c || index >= c->nrings) return;
     RDNA3Ring* r = &c->rings[index];
     if (r->used) {
-        rdna3_dma_free(c, r->slot);
         if (r->irq_source != 0xFFFFFFFFu && c->hal.irq_destroy)
             c->hal.irq_destroy(c->hal.ctx, r->irq_source);
+        rdna3_dma_free(c, r->slot);
     }
     c->rings[index] = c->rings[c->nrings - 1];
     c->nrings--;
+    if (index < c->nrings) {
+        c->rings[index].index = index;
+        if (c->rings[index].irq_index != 0xFFFFFFFFu)
+            c->rings[index].irq_index = index;
+    }
 }
 
 void rdna3_ring_destroy_all(rdna3_core_t* c)

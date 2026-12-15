@@ -27,6 +27,9 @@ pub enum Selector {
     AllocRing = 13,
     FreeRing = 14,
     BindRingVmid = 15,
+    LoadGcFirmware = 16,
+    MesMapQueue = 17,
+    MesRemoveQueue = 18,
 }
 
 /// Mirrors `RDNA3Info` (72 bytes).
@@ -276,6 +279,9 @@ mod tests {
         assert_eq!(Selector::AllocRing as u32, 13);
         assert_eq!(Selector::FreeRing as u32, 14);
         assert_eq!(Selector::BindRingVmid as u32, 15);
+        assert_eq!(Selector::LoadGcFirmware as u32, 16);
+        assert_eq!(Selector::MesMapQueue as u32, 17);
+        assert_eq!(Selector::MesRemoveQueue as u32, 18);
 
         let mut p = PspInfo::default();
         assert!(!p.valid() && !p.sos_alive() && !p.fw_loaded());

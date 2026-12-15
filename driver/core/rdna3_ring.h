@@ -26,7 +26,7 @@
 extern "C" {
 #endif
 
-/* Ring-capable IP hardware IDs (soc15_hw_ip.h). */
+/* Ring/engine IP hardware IDs (soc15_hw_ip.h). */
 #define RDNA3_RING_HW_GC     11
 #define RDNA3_RING_HW_SDMA0  42
 #define RDNA3_RING_HW_SDMA1  43
@@ -53,7 +53,7 @@ int rdna3_ring_find_ip(const rdna3_core_t* c);
  * (no ring-capable IP or bad ip_index) or RDNA3_E_NOSPC (no DMA slot). */
 int rdna3_ring_create(rdna3_core_t* c, int32_t ip_index, uint32_t nslots, uint32_t* index_out);
 
-/* Create a ring for every ring-capable IP entry (GFX, SDMA, IH), up to
+/* Create a ring for every directly submit-capable IP entry (GFX only), up to
  * RDNA3_MAX_RINGS. nslots is the ring geometry. Returns RDNA3_OK or
  * RDNA3_E_INVAL for bad arguments. */
 int rdna3_ring_create_all(rdna3_core_t* c, uint32_t nslots);

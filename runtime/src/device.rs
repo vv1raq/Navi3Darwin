@@ -176,6 +176,35 @@ impl Device {
         })
     }
 
+    /// Load RLC/PFP/ME/MEC/MES ucode from a DMA slot.
+    /// Kind values follow `RDNA3_FW_*`: RLC=3, MEC=4, PFP=5, ME=6, MES=7.
+    pub fn load_gc_firmware(&self, slot: u32, size: u32, kind: u32) -> Result<(), Error> {
+        let inp = [slot as u64, size as u64, kind as u64];
+        check(unsafe {
+            IOConnectCallScalarMethod(self.conn, Selector::LoadGcFirmware as u32,
+                                      inp.as_ptr(), 3, ptr::null_mut(), ptr::null_mut())
+        })
+    }
+
+    pub fn mes_map_queue(&self, type_: u32, pipe: u32, queue: u32,
+                         doorbell: u32, mqd: u64, wptr: u64,
+                         pt: u64, vmid: u32) -> Result<(), Error> {
+        let inp = [type_ as u64, pipe as u64, queue as u64, doorbell as u64,
+                   mqd, wptr, pt, vmid as u64];
+        check(unsafe {
+            IOConnectCallScalarMethod(self.conn, Selector::MesMapQueue as u32,
+                                      inp.as_ptr(), 8, ptr::null_mut(), ptr::null_mut())
+        })
+    }
+
+    pub fn mes_remove_queue(&self, type_: u32, pipe: u32, queue: u32) -> Result<(), Error> {
+        let inp = [type_ as u64, pipe as u64, queue as u64];
+        check(unsafe {
+            IOConnectCallScalarMethod(self.conn, Selector::MesRemoveQueue as u32,
+                                      inp.as_ptr(), 3, ptr::null_mut(), ptr::null_mut())
+        })
+    }
+
     /// Boot the PSP SOS from the complete `.bin` already written into a DMA slot.
     /// The slot must be at least 2 MB (see `load_sos`). Only works in bring-up mode.
     pub fn load_firmware(&self, slot: u32, size: u32) -> Result<(), Error> {

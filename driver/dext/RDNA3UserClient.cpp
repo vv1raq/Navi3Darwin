@@ -157,6 +157,32 @@ static kern_return_t sBindRingVmid(OSObject* t, void*, IOUserClientMethodArgumen
     return D(t)->BindRingVmid((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1]);
 }
 
+static kern_return_t sLoadGCFirmware(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->LoadGCFirmware((uint32_t)a->scalarInput[0],
+                                (uint32_t)a->scalarInput[1],
+                                (uint32_t)a->scalarInput[2]);
+}
+
+static kern_return_t sMesMapQueue(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->MesMapQueue((uint32_t)a->scalarInput[0],
+                             (uint32_t)a->scalarInput[1],
+                             (uint32_t)a->scalarInput[2],
+                             (uint32_t)a->scalarInput[3],
+                             (uint64_t)a->scalarInput[4],
+                             (uint64_t)a->scalarInput[5],
+                             (uint64_t)a->scalarInput[6],
+                             (uint32_t)a->scalarInput[7]);
+}
+
+static kern_return_t sMesRemoveQueue(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->MesRemoveQueue((uint32_t)a->scalarInput[0],
+                                (uint32_t)a->scalarInput[1],
+                                (uint32_t)a->scalarInput[2]);
+}
+
 static const IOUserClientMethodDispatch kMethods[kRDNA3SelectorCount] = {
     { sGetInfo,          0, 0, 0, 0, 0, sizeof(RDNA3Info) },
     { sReadReg,          0, 0, 1, 0, 1, 0 },
@@ -174,6 +200,9 @@ static const IOUserClientMethodDispatch kMethods[kRDNA3SelectorCount] = {
     { sAllocRing,        0, 0, 1, 0, 1, 0 },
     { sFreeRing,         0, 0, 1, 0, 0, 0 },
     { sBindRingVmid,    0, 0, 2, 0, 0, 0 },
+    { sLoadGCFirmware,   0, 0, 3, 0, 0, 0 },
+    { sMesMapQueue,      0, 0, 8, 0, 0, 0 },
+    { sMesRemoveQueue,   0, 0, 3, 0, 0, 0 },
 };
 
 kern_return_t RDNA3UserClient::ExternalMethod(uint64_t selector,
