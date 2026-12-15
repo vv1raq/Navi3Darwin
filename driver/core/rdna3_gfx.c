@@ -4,23 +4,31 @@
 
 #include <string.h>
 
-/* GC 11 CP/RLC register offsets, relative to the GC base in dwords.
- * Taken from gc_11_0_0_offset.h / gfx_v11_0.c. */
-#define GC_CP_RB_WPTR_DELAY     0x0f61u
-#define GC_CP_RB0_CNTL          0x8001u
-#define GC_CP_RB0_BASE          0x8004u
-#define GC_CP_RB0_BASE_HI       0x8005u
-#define GC_CP_RB0_RPTR          0x0f60u
-#define GC_CP_RB0_WPTR          0x800cu
-#define GC_CP_RB0_RPTR_ADDR_LO  0x800au
-#define GC_CP_RB0_RPTR_ADDR_HI  0x800bu
-#define GC_CP_RB_VMID           0x0f69u
-#define GC_CP_RB_DOORBELL_CTL   0x0f70u
-#define GC_CP_RB_DOORBELL_LO    0x0f71u
-#define GC_CP_RB_DOORBELL_HI    0x0f72u
-#define GC_CP_MAX_CONTEXT       0x0c1fu
-#define GC_CP_DEVICE_ID         0x0c20u
-#define GC_CP_ME_CNTL           0x0c20u
+/* GC 11 CP/RLC register offsets, in dwords relative to the GC base (BASE_IDX 0).
+ * Taken from gc_11_0_0_offset.h (Linux amdgpu); sequence from gfx_v11_0_cp_gfx_resume(). */
+#define GC_CP_RB_WPTR_DELAY        0x0f61u
+#define GC_CP_RB0_BASE             0x1de0u
+#define GC_CP_RB0_CNTL             0x1de1u
+#define GC_CP_RB0_RPTR_ADDR        0x1de3u
+#define GC_CP_RB0_RPTR_ADDR_HI     0x1de4u
+#define GC_CP_DEVICE_ID            0x1debu
+#define GC_CP_RB_VMID              0x1df1u
+#define GC_CP_RB0_WPTR             0x1df4u
+#define GC_CP_RB0_WPTR_HI          0x1df5u
+#define GC_CP_RB_DOORBELL_RANGE_LOWER 0x1dfau
+#define GC_CP_RB_DOORBELL_RANGE_UPPER 0x1dfbu
+#define GC_CP_MAX_CONTEXT          0x1e4eu
+#define GC_CP_RB0_BASE_HI          0x1e51u
+#define GC_CP_RB_WPTR_POLL_ADDR_LO 0x1e8bu
+#define GC_CP_RB_WPTR_POLL_ADDR_HI 0x1e8cu
+#define GC_CP_RB_DOORBELL_CONTROL  0x1e8du
+#define GC_CP_RB_ACTIVE            0x1f40u
+#define GC_GRBM_SOFT_RESET         0x0da8u
+
+#define CP_RB0_CNTL_BLKSZ_SHIFT    8u
+#define CP_DOORBELL_OFFSET_MASK    0x0FFFFFFCu   /* [27:2] */
+#define CP_DOORBELL_EN             (1u << 30)
+#define GFX11_MAX_HW_CONTEXTS      8u
 
 #define GC_RLC_GPM_UCODE_ADDR   0x3000u
 #define GC_RLC_GPM_UCODE_DATA   0x3001u
@@ -133,22 +141,49 @@ int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,
 int rdna3_gfx_init_ring(rdna3_core_t* c, rdna3_gfx_t* gfx,
                         uint32_t ring_size)
 {
-    if (!c || !gfx || ring_size == 0 || ring_size > 0x100000u)
+    /* The ring size must be a power of two: the CP wraps by masking. */
+    if (!c || !gfx || ring_size < 4096u || ring_size > 0x100000u ||
+        (ring_size & (ring_size - 1u)))
         return RDNA3_E_INVAL;
     if (!c->hal.dma_alloc || !c->hal.dma_cpu) return RDNA3_E_UNSUPP;
 
+    /* One DMA allocation: the ring, followed by the writeback page (rptr, wptr, fence). */
     uint32_t slot = 0;
     uint64_t iova = 0;
-    int rc = rdna3_dma_alloc(c, ring_size, &slot, &iova);
+    int rc = rdna3_dma_alloc(c, (uint64_t)ring_size + RDNA3_GFX_WB_SIZE, &slot, &iova);
     if (rc) return rc;
+
+    void* opaque = NULL;
+    uint8_t* cpu = NULL;
+    if (rdna3_dma_get(c, slot, &opaque) == RDNA3_OK)
+        cpu = (uint8_t*)c->hal.dma_cpu(c->hal.ctx, opaque);
+    if (!cpu) {
+        rdna3_dma_free(c, slot);
+        return RDNA3_E_UNSUPP;
+    }
+    memset(cpu, 0, (size_t)ring_size + RDNA3_GFX_WB_SIZE);   /* never run stale data */
 
     gfx->ring_slot = slot;
     gfx->ring_iova = iova;
     gfx->ring_size = ring_size;
+    gfx->wb_iova = iova + ring_size;
+    gfx->ring_gpu = 0;
+    gfx->wb_gpu = 0;
     gfx->stage = RDNA3_GFX_STAGE_RING;
     return RDNA3_OK;
 }
 
+uint64_t rdna3_gfx_ring_addr(const rdna3_gfx_t* gfx)
+{
+    return gfx->ring_gpu ? gfx->ring_gpu : gfx->ring_iova;
+}
+
+uint64_t rdna3_gfx_wb_addr(const rdna3_gfx_t* gfx)
+{
+    return gfx->wb_gpu ? gfx->wb_gpu : gfx->wb_iova;
+}
+
+/* Sequence of gfx_v11_0_cp_gfx_resume() / gfx_v11_0_cp_gfx_set_doorbell(). */
 int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
 {
     if (!c || !gfx) return RDNA3_E_INVAL;
@@ -157,35 +192,51 @@ int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
     if (!gfx->rlc_loaded || !gfx->pfp_loaded || !gfx->me_loaded)
         return RDNA3_E_UNSUPP;
 
-    uint64_t rb_addr = gfx->ring_iova >> 8;
-    if (rb_addr > 0xFFFFFFFFFULL)
-        return RDNA3_E_INVAL;
+    uint64_t ring = rdna3_gfx_ring_addr(gfx);
+    uint64_t wb = rdna3_gfx_wb_addr(gfx);
+    if ((ring & 0xFFu) || (wb & 0x7u)) return RDNA3_E_INVAL;     /* 256 B / qword aligned */
+    uint64_t rb_addr = ring >> 8;
+    if (rb_addr > 0xFFFFFFFFFFull) return RDNA3_E_INVAL;          /* 48-bit address space */
 
-    if (rdna3_reg_write(c, gc_reg(gfx, GC_CP_RB_WPTR_DELAY), 0))
-        return RDNA3_E_IO;
-    if (rdna3_reg_write(c, gc_reg(gfx, GC_CP_RB_VMID), 0))
-        return RDNA3_E_IO;
-    if (rdna3_reg_write(c, gc_reg(gfx, GC_CP_RB0_BASE), (uint32_t)rb_addr))
-        return RDNA3_E_IO;
-    if (rdna3_reg_write(c, gc_reg(gfx, GC_CP_RB0_BASE_HI),
-                        (uint32_t)(rb_addr >> 32)))
-        return RDNA3_E_IO;
+    /* RB_BUFSZ = log2(size / 8), RB_BLKSZ = RB_BUFSZ - 2 */
+    uint32_t bufsz = 0;
+    while ((8u << bufsz) < gfx->ring_size) bufsz++;
+    uint32_t cntl = bufsz | ((bufsz - 2u) << CP_RB0_CNTL_BLKSZ_SHIFT);
 
-    uint32_t rb_size = 0;
-    for (uint32_t n = gfx->ring_size / 8u, i = 0; n; n >>= 1, i++)
-        rb_size = i;
-    if (rdna3_reg_write(c, gc_reg(gfx, GC_CP_RB0_CNTL),
-                        rb_size & 0x3Fu))
-        return RDNA3_E_IO;
-    if (rdna3_reg_write(c, gc_reg(gfx, GC_CP_RB0_RPTR), 0))
-        return RDNA3_E_IO;
-    if (rdna3_reg_write(c, gc_reg(gfx, GC_CP_RB0_WPTR), 0))
-        return RDNA3_E_IO;
-    if (rdna3_reg_write(c, gc_reg(gfx, GC_CP_MAX_CONTEXT),
-                        0xFFu))
-        return RDNA3_E_IO;
-    if (rdna3_reg_write(c, gc_reg(gfx, GC_CP_DEVICE_ID), 1))
-        return RDNA3_E_IO;
+    uint64_t rptr_addr = wb + RDNA3_GFX_WB_RPTR_OFF;
+    uint64_t wptr_addr = wb + RDNA3_GFX_WB_WPTR_OFF;
+
+#define W(off, val) do { if (rdna3_reg_write(c, gc_reg(gfx, (off)), (val))) return RDNA3_E_IO; } while (0)
+    W(GC_CP_RB_WPTR_DELAY, 0);
+    W(GC_CP_RB_VMID, 0);
+    W(GC_CP_RB0_CNTL, cntl);
+    W(GC_CP_RB0_WPTR, 0);
+    W(GC_CP_RB0_WPTR_HI, 0);
+    W(GC_CP_RB0_RPTR_ADDR, (uint32_t)rptr_addr & ~3u);
+    W(GC_CP_RB0_RPTR_ADDR_HI, (uint32_t)(rptr_addr >> 32));
+    W(GC_CP_RB_WPTR_POLL_ADDR_LO, (uint32_t)wptr_addr);
+    W(GC_CP_RB_WPTR_POLL_ADDR_HI, (uint32_t)(wptr_addr >> 32));
+    if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+    W(GC_CP_RB0_CNTL, cntl);
+    W(GC_CP_RB0_BASE, (uint32_t)rb_addr);
+    W(GC_CP_RB0_BASE_HI, (uint32_t)(rb_addr >> 32));
+    W(GC_CP_RB_ACTIVE, 1);
+
+    /* doorbell: the CP watches this dword index inside the doorbell BAR */
+    if (gfx->doorbell_index) {
+        uint32_t off = (gfx->doorbell_index << 2) & CP_DOORBELL_OFFSET_MASK;
+        uint32_t ctl = 0;
+        if (rdna3_reg_read(c, gc_reg(gfx, GC_CP_RB_DOORBELL_CONTROL), &ctl)) return RDNA3_E_IO;
+        ctl = (ctl & ~CP_DOORBELL_OFFSET_MASK) | off | CP_DOORBELL_EN;
+        W(GC_CP_RB_DOORBELL_CONTROL, ctl);
+        W(GC_CP_RB_DOORBELL_RANGE_LOWER, off);
+        W(GC_CP_RB_DOORBELL_RANGE_UPPER, CP_DOORBELL_OFFSET_MASK);
+    }
+
+    /* gfx_v11_0_cp_gfx_start() */
+    W(GC_CP_MAX_CONTEXT, GFX11_MAX_HW_CONTEXTS - 1u);
+    W(GC_CP_DEVICE_ID, 1);
+#undef W
 
     gfx->gfx_enabled = 1;
     gfx->stage = RDNA3_GFX_STAGE_READY;
@@ -195,12 +246,19 @@ int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
 void rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx)
 {
     if (!c || !gfx) return;
-    if (gfx->gfx_enabled && c->hal.mmio_write32)
+    if (gfx->gfx_enabled && c->hal.mmio_write32) {
+        rdna3_reg_write(c, gc_reg(gfx, GC_CP_RB_ACTIVE), 0);
         rdna3_reg_write(c, gc_reg(gfx, GC_CP_RB0_CNTL), 0);
+        if (gfx->doorbell_index)
+            rdna3_reg_write(c, gc_reg(gfx, GC_CP_RB_DOORBELL_CONTROL), 0);
+    }
     if (gfx->ring_slot < RDNA3_MAX_DMA)
         rdna3_dma_free(c, gfx->ring_slot);
     gfx->ring_slot = 0xFFFFFFFFu;
     gfx->ring_iova = 0;
+    gfx->wb_iova = 0;
+    gfx->ring_gpu = 0;
+    gfx->wb_gpu = 0;
     gfx->gfx_enabled = 0;
     gfx->stage = RDNA3_GFX_STAGE_NONE;
 }

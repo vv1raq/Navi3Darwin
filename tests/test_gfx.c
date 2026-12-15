@@ -92,14 +92,47 @@ int main(void)
     assert(rdna3_gfx_load_ucode(&c, &gfx, RDNA3_FW_PFP, slot, 64) == RDNA3_OK);
     assert(gfx.pfp_loaded && gfx.stage == RDNA3_GFX_STAGE_ME);
 
+    /* the ring size must be a power of two, at least one page */
+    assert(rdna3_gfx_init_ring(&c, &gfx, 3000) == RDNA3_E_INVAL);
+    assert(rdna3_gfx_init_ring(&c, &gfx, 6144) == RDNA3_E_INVAL);
+    gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
     assert(rdna3_gfx_init_ring(&c, &gfx, RDNA3_GFX_RING_SIZE) == RDNA3_OK);
+    assert(gfx.wb_iova == gfx.ring_iova + RDNA3_GFX_RING_SIZE);     /* wb page follows the ring */
     assert(rdna3_gfx_start(&c, &gfx) == RDNA3_E_UNSUPP);
     gfx.rlc_loaded = 1;
     gfx.me_loaded = 1;
     assert(rdna3_gfx_start(&c, &gfx) == RDNA3_OK);
     assert(gfx.gfx_enabled && gfx.stage == RDNA3_GFX_STAGE_READY);
 
+    /* CP programming: offsets from gc_11_0_0_offset.h, sequence of gfx_v11_0_cp_gfx_resume() */
+    {
+        const uint32_t B = 0x2000;
+        assert(g_regs[B + 0x1de1] == (13u | (11u << 8)));           /* BUFSZ=log2(64K/8), BLKSZ=BUFSZ-2 */
+        assert(g_regs[B + 0x1de0] == (uint32_t)(gfx.ring_iova >> 8));
+        assert(g_regs[B + 0x1e51] == (uint32_t)(gfx.ring_iova >> 40));
+        assert(g_regs[B + 0x1f40] == 1);                            /* CP_RB_ACTIVE */
+        assert(g_regs[B + 0x1df4] == 0 && g_regs[B + 0x1df5] == 0); /* wptr */
+        assert(g_regs[B + 0x1de3] == (uint32_t)(gfx.wb_iova + RDNA3_GFX_WB_RPTR_OFF));
+        assert(g_regs[B + 0x1e8b] == (uint32_t)(gfx.wb_iova + RDNA3_GFX_WB_WPTR_OFF));
+        uint32_t off = (RDNA3_GFX_DOORBELL_INDEX << 2) & 0x0FFFFFFCu;
+        assert(g_regs[B + 0x1e8d] == (off | (1u << 30)));           /* DOORBELL_EN + OFFSET */
+        assert(g_regs[B + 0x1dfa] == off && g_regs[B + 0x1dfb] == 0x0FFFFFFCu);
+        assert(g_regs[B + 0x1e4e] == 7 && g_regs[B + 0x1deb] == 1);
+        /* the legacy (wrong) offsets must stay untouched */
+        assert(g_regs[B + 0x8001] == 0 && g_regs[B + 0x800c] == 0);
+    }
+
+    /* once the ring is mapped through the GART the CP must be pointed at that address */
+    gfx.ring_gpu = 0x00007E0000010000ull;
+    gfx.wb_gpu   = gfx.ring_gpu + RDNA3_GFX_RING_SIZE;
+    assert(rdna3_gfx_start(&c, &gfx) == RDNA3_OK);
+    assert(g_regs[0x2000 + 0x1de0] == (uint32_t)(gfx.ring_gpu >> 8));
+    assert(g_regs[0x2000 + 0x1e51] == (uint32_t)(gfx.ring_gpu >> 40));
+    gfx.ring_gpu += 0x80;                                           /* not 256-byte aligned */
+    assert(rdna3_gfx_start(&c, &gfx) == RDNA3_E_INVAL);
+
     rdna3_gfx_stop(&c, &gfx);
+    assert(g_regs[0x2000 + 0x1de1] == 0 && g_regs[0x2000 + 0x1f40] == 0);
     assert(!gfx.gfx_enabled && gfx.ring_slot == 0xFFFFFFFFu);
     rdna3_dma_free(&c, slot);
     rdna3_core_shutdown(&c);
