@@ -5,6 +5,12 @@
 pub mod air;
 pub mod emit;
 pub mod validate;
+pub mod air;
+pub mod emit;
+pub mod llvm;
+pub mod validate;
+
+
 
 use std::path::Path;
 
