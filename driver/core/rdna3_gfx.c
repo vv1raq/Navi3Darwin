@@ -24,6 +24,8 @@
 #define GC_CP_RB_DOORBELL_CONTROL  0x1e8du
 #define GC_CP_RB_ACTIVE            0x1f40u
 #define GC_GRBM_SOFT_RESET         0x0da8u
+/* GRBM_SOFT_RESET: SOFT_RESET_CP | _GFX | _CPF | _CPC | _CPG (gc_11_0_0_sh_mask.h) */
+#define GRBM_SOFT_RESET_GFX_CP     0x000F0001u
 
 #define CP_RB0_CNTL_BLKSZ_SHIFT    8u
 #define CP_DOORBELL_OFFSET_MASK    0x0FFFFFFCu   /* [27:2] */
@@ -261,4 +263,38 @@ void rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx)
     gfx->wb_gpu = 0;
     gfx->gfx_enabled = 0;
     gfx->stage = RDNA3_GFX_STAGE_NONE;
+}
+
+/* Engine reset of GFX/CP: the trigger/exit part of gfx_v11_0_soft_reset(). The amdgpu
+ * version first quiesces the queues (RLC safe mode, HQD dequeue, CP_VMID_RESET); that is not
+ * done here, so this is a last-resort reset for a hung ring. The CP microcode is lost
+ * afterwards: the *_loaded flags are cleared and the firmware has to be loaded again. */
+int rdna3_gfx_soft_reset(rdna3_core_t* c, rdna3_gfx_t* gfx)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    if (!c->hal.mmio_write32) return RDNA3_E_UNSUPP;
+
+    uint32_t v = 0;
+    if (rdna3_reg_read(c, gc_reg(gfx, GC_GRBM_SOFT_RESET), &v)) return RDNA3_E_IO;
+    if (v == 0xFFFFFFFFu) return RDNA3_E_NODEV;          /* the device fell off the bus */
+
+    /* stop fetching from the ring first */
+    if (gfx->gfx_enabled) {
+        if (rdna3_reg_write(c, gc_reg(gfx, GC_CP_RB_ACTIVE), 0)) return RDNA3_E_IO;
+        if (rdna3_reg_write(c, gc_reg(gfx, GC_CP_RB0_CNTL), 0)) return RDNA3_E_IO;
+        if (gfx->doorbell_index &&
+            rdna3_reg_write(c, gc_reg(gfx, GC_CP_RB_DOORBELL_CONTROL), 0)) return RDNA3_E_IO;
+    }
+
+    if (rdna3_reg_write(c, gc_reg(gfx, GC_GRBM_SOFT_RESET), v | GRBM_SOFT_RESET_GFX_CP)) return RDNA3_E_IO;
+    if (rdna3_reg_read(c, gc_reg(gfx, GC_GRBM_SOFT_RESET), &v)) return RDNA3_E_IO;   /* post the write */
+    if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+    if (rdna3_reg_write(c, gc_reg(gfx, GC_GRBM_SOFT_RESET), v & ~GRBM_SOFT_RESET_GFX_CP)) return RDNA3_E_IO;
+    if (rdna3_reg_read(c, gc_reg(gfx, GC_GRBM_SOFT_RESET), &v)) return RDNA3_E_IO;
+    if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+
+    gfx->gfx_enabled = 0;
+    gfx->rlc_loaded = gfx->pfp_loaded = gfx->me_loaded = gfx->mec_loaded = 0;
+    gfx->stage = RDNA3_GFX_STAGE_RLC;
+    return RDNA3_OK;
 }

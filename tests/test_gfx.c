@@ -8,6 +8,9 @@
 #include "rdna3_discovery.h"
 
 static uint32_t g_regs[0x10000];
+static int g_gone;                      /* the device reads as all ones */
+static uint32_t g_grbm[8];              /* every write to GRBM_SOFT_RESET */
+static int g_grbm_n;
 
 static int cfg_r(void* c, uint16_t o, uint16_t* v) {
     (void)c;
@@ -27,12 +30,13 @@ static int bar(void* c, uint8_t i, uint8_t* idx, uint64_t* sz, uint8_t* t) {
 static int mr(void* c, uint8_t b, uint32_t o, uint32_t* v) {
     (void)c; (void)b;
     assert((o >> 2) < sizeof(g_regs) / sizeof(g_regs[0]));
-    *v = g_regs[o >> 2];
+    *v = g_gone ? 0xFFFFFFFFu : g_regs[o >> 2];
     return 0;
 }
 static int mw(void* c, uint8_t b, uint32_t o, uint32_t v) {
     (void)c; (void)b;
     assert((o >> 2) < sizeof(g_regs) / sizeof(g_regs[0]));
+    if ((o >> 2) == 0x2000 + 0x0da8) { assert(g_grbm_n < 8); g_grbm[g_grbm_n++] = v; }
     g_regs[o >> 2] = v;
     return 0;
 }
@@ -130,6 +134,23 @@ int main(void)
     assert(g_regs[0x2000 + 0x1e51] == (uint32_t)(gfx.ring_gpu >> 40));
     gfx.ring_gpu += 0x80;                                           /* not 256-byte aligned */
     assert(rdna3_gfx_start(&c, &gfx) == RDNA3_E_INVAL);
+
+    /* engine reset: ring off, GRBM_SOFT_RESET pulsed (set, then cleared), firmware must be reloaded */
+    gfx.ring_gpu = 0;
+    g_regs[0x2000 + 0x0da8] = 0x00000100u;                      /* unrelated bit stays untouched */
+    assert(rdna3_gfx_soft_reset(&c, &gfx) == RDNA3_OK);
+    assert(g_grbm_n == 2);
+    assert(g_grbm[0] == (0x00000100u | 0x000F0001u));           /* CP|GFX|CPF|CPC|CPG set */
+    assert(g_grbm[1] == 0x00000100u);                           /* and released */
+    assert(g_regs[0x2000 + 0x1de1] == 0 && g_regs[0x2000 + 0x1f40] == 0 && g_regs[0x2000 + 0x1e8d] == 0);
+    assert(!gfx.gfx_enabled && !gfx.rlc_loaded && !gfx.pfp_loaded && !gfx.me_loaded);
+    assert(gfx.stage == RDNA3_GFX_STAGE_RLC && gfx.ring_slot != 0xFFFFFFFFu);
+    assert(rdna3_gfx_start(&c, &gfx) == RDNA3_E_UNSUPP);        /* needs the microcode again */
+    g_gone = 1;
+    assert(rdna3_gfx_soft_reset(&c, &gfx) == RDNA3_E_NODEV && g_grbm_n == 2);   /* nothing written */
+    g_gone = 0;
+    gfx.rlc_loaded = gfx.pfp_loaded = gfx.me_loaded = 1;
+    assert(rdna3_gfx_start(&c, &gfx) == RDNA3_OK);
 
     rdna3_gfx_stop(&c, &gfx);
     assert(g_regs[0x2000 + 0x1de1] == 0 && g_regs[0x2000 + 0x1f40] == 0);

@@ -71,6 +71,11 @@ uint64_t rdna3_gfx_wb_addr(const rdna3_gfx_t* gfx);
 int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx);
 void rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx);
 
+/* GRBM soft reset of GFX/CP (see gfx_v11_0_soft_reset). Disables the ring, pulses the reset
+ * bits, clears the *_loaded flags (the microcode must be loaded again). The ring memory is
+ * kept. RDNA3_E_NODEV if the register reads as all ones, RDNA3_E_IO on a HAL failure. */
+int rdna3_gfx_soft_reset(rdna3_core_t* c, rdna3_gfx_t* gfx);
+
 #ifdef __cplusplus
 }
 #endif
