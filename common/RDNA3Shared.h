@@ -6,6 +6,9 @@
 #define RDNA3_MAX_DMA  16
 #define RDNA3_MAX_RINGS 16
 
+#define RDNA3_MAX_IP        256   // IP blocks kept from the IP discovery table
+#define RDNA3_IP_MAX_BASES  16    // base addresses kept per IP block
+
 enum { kRDNA3RingFlagDoorbell = 1u << 0,   // the ring is mapped to a doorbell BAR (BAR2)
        kRDNA3RingFlagFenced   = 1u << 1,   // fencing was performed on the ring
        kRDNA3RingFlagHung    = 1u << 2,   // the producer stopped filling the ring in time

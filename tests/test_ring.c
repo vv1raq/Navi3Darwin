@@ -132,7 +132,7 @@ int main(void)
     assert(rdna3_ring_irq_attach(&core, idx) == RDNA3_OK);
     RDNA3Ring r5 = {};
     assert(rdna3_ring_get(&core, idx, &r5) == RDNA3_OK);
-    assert(r5.ir_source == 0xABCD && r5.ir_index == idx);
+    assert(r5.irq_source == 0xABCD && r5.irq_index == idx);
     assert(r5.flags & kRDNA3RingFlagIrq);
     rdna3_ring_irq_dispatch(&core, 0xABCD, idx);
     assert(rdna3_ring_get(&core, idx, &r5) == RDNA3_OK && (r5.flags & kRDNA3RingFlagIrq));

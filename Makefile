@@ -2,7 +2,7 @@ BUILD  := build
 INC    := -Icommon -Idriver/core -Idriver/smu -Idriver/gmc
 CFLAGS := -std=c11 -Wall -Wextra -Werror $(INC)
 
-CORE := driver/core/rdna3_core.c
+CORE := driver/core/rdna3_core.c driver/core/rdna3_ring.c
 DISC := driver/core/rdna3_discovery.c
 HDRS := $(wildcard common/*.h driver/*/*.h)
 
@@ -16,7 +16,7 @@ SRCS_vm        := driver/gmc/rdna3_vm.c
 SRCS_gmc       := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_gmc.c
 SRCS_psp := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c
 SRCS_fw  := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c
-SRCS_ring := $(CORE) driver/core/rdna3_ring.c
+SRCS_ring := $(CORE)
 
 .PHONY: test test-c test-rust zip clean
 test: test-c test-rust

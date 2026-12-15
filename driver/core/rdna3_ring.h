@@ -72,7 +72,7 @@ uint64_t rdna3_ring_slot_addr(const RDNA3Ring* r, uint32_t slot);
 int rdna3_ring_enqueue(rdna3_core_t* c, uint32_t index, uint32_t slot, uint32_t param);
 
 /* Dequeue: wait up to timeout_ms for a new entry. Returns RDNA3_OK with
- * *slot/*param, RDNA3_E_NOENT if timeout_ms is 0 and the ring is empty,
+ * *slot and *param, RDNA3_E_NOENT if timeout_ms is 0 and the ring is empty,
  * RDNA3_E_TIMEDOUT if the producer never filled the ring in time
  * (hang detection: the ring gets kRDNA3RingFlagHung). */
 int rdna3_ring_dequeue(rdna3_core_t* c, uint32_t index, uint32_t* slot, uint32_t* param, uint32_t timeout_ms);

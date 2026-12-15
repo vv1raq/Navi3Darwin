@@ -18,12 +18,13 @@ int rdna3_ring_find_ip(const rdna3_core_t* c)
     return -1;
 }
 
-/* The doorbell BAR is the 2 MB BAR (BAR2). */
+/* The doorbell BAR is the one whose size is exactly 2 MB (BAR2 on Navi 3x). A ">=" test
+ * would pick BAR0, the VRAM aperture, and doorbell writes would land in video memory. */
 static int find_doorbell_bar(const rdna3_core_t* c, uint8_t* bar_index)
 {
     if (!c || !bar_index) return RDNA3_E_INVAL;
     for (uint8_t i = 0; i < RDNA3_MAX_BARS; i++) {
-        if (c->info.barSize[i] >= RDNA3_DOORBELL_BAR_SIZE) {
+        if (c->info.barSize[i] == RDNA3_DOORBELL_BAR_SIZE) {
             *bar_index = c->info.barIndex[i];
             return RDNA3_OK;
         }
@@ -43,7 +44,7 @@ static int ring_lookup(rdna3_core_t* c, uint32_t index, RDNA3Ring** out)
 static int ring_cpu_ptr(rdna3_core_t* c, const RDNA3Ring* r, uint8_t** out)
 {
     if (!c || !r || !r->used || r->slot == 0xFFFFFFFFu) return RDNA3_E_NOENT;
-    void* op = nullptr;
+    void* op = NULL;
     if (rdna3_dma_get(c, r->slot, &op) != RDNA3_OK) return RDNA3_E_NOENT;
     if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
     void* cpu = c->hal.dma_cpu(c->hal.ctx, op);
@@ -103,7 +104,7 @@ int rdna3_ring_create_all(rdna3_core_t* c, uint32_t nslots)
 int rdna3_ring_get(rdna3_core_t* c, uint32_t index, RDNA3Ring* out)
 {
     if (!c || !out) return RDNA3_E_INVAL;
-    RDNA3Ring* r = nullptr;
+    RDNA3Ring* r = NULL;
     int rc = ring_lookup(c, index, &r);
     if (rc) return rc;
     *out = *r;
@@ -119,12 +120,12 @@ uint64_t rdna3_ring_slot_addr(const RDNA3Ring* r, uint32_t slot)
 int rdna3_ring_enqueue(rdna3_core_t* c, uint32_t index, uint32_t slot, uint32_t param)
 {
     if (!c || index >= c->nrings) return RDNA3_E_INVAL;
-    RDNA3Ring* r = nullptr;
+    RDNA3Ring* r = NULL;
     if (ring_lookup(c, index, &r) != RDNA3_OK) return RDNA3_E_NOENT;
     if (slot >= r->nslots) return RDNA3_E_INVAL;
     if (r->wptr - r->rptr >= r->nslots) return RDNA3_E_NOSPC;   /* ring full */
 
-    uint8_t* mem = nullptr;
+    uint8_t* mem = NULL;
     int rc = ring_cpu_ptr(c, r, &mem);
     if (rc) return rc;
 
@@ -145,7 +146,7 @@ int rdna3_ring_enqueue(rdna3_core_t* c, uint32_t index, uint32_t slot, uint32_t 
 int rdna3_ring_dequeue(rdna3_core_t* c, uint32_t index, uint32_t* slot, uint32_t* param, uint32_t timeout_ms)
 {
     if (!c || !slot || !param || index >= c->nrings) return RDNA3_E_INVAL;
-    RDNA3Ring* r = nullptr;
+    RDNA3Ring* r = NULL;
     if (ring_lookup(c, index, &r) != RDNA3_OK) return RDNA3_E_NOENT;
 
     if (r->rptr == r->wptr) {
@@ -162,7 +163,7 @@ int rdna3_ring_dequeue(rdna3_core_t* c, uint32_t index, uint32_t* slot, uint32_t
         }
     }
 
-    uint8_t* mem = nullptr;
+    uint8_t* mem = NULL;
     int rc = ring_cpu_ptr(c, r, &mem);
     if (rc) return rc;
 
@@ -175,7 +176,7 @@ int rdna3_ring_dequeue(rdna3_core_t* c, uint32_t index, uint32_t* slot, uint32_t
 
 void rdna3_ring_advance(rdna3_core_t* c, uint32_t index, uint32_t n)
 {
-    RDNA3Ring* r = nullptr;
+    RDNA3Ring* r = NULL;
     if (ring_lookup(c, index, &r) != RDNA3_OK) return;
     if (n > r->wptr - r->rptr) n = r->wptr - r->rptr;   /* rptr may not pass wptr */
     r->rptr += n;
@@ -183,7 +184,7 @@ void rdna3_ring_advance(rdna3_core_t* c, uint32_t index, uint32_t n)
 
 int rdna3_ring_fence(rdna3_core_t* c, uint32_t index)
 {
-    RDNA3Ring* r = nullptr;
+    RDNA3Ring* r = NULL;
     if (ring_lookup(c, index, &r) != RDNA3_OK) return RDNA3_E_NOENT;
     if (!c->hal.mmio_write32) return RDNA3_E_UNSUPP;
     if (c->hal.mmio_write32(c->hal.ctx, r->doorbell, RDNA3_DOORBELL_FENCE_OFF, 0xFFFFFFFFu))
@@ -194,7 +195,7 @@ int rdna3_ring_fence(rdna3_core_t* c, uint32_t index)
 
 int rdna3_ring_bind_vmid(rdna3_core_t* c, uint32_t index, uint32_t vmid)
 {
-    RDNA3Ring* r = nullptr;
+    RDNA3Ring* r = NULL;
     if (ring_lookup(c, index, &r) != RDNA3_OK) return RDNA3_E_NOENT;
     r->vmid = vmid;
     return RDNA3_OK;
@@ -202,7 +203,7 @@ int rdna3_ring_bind_vmid(rdna3_core_t* c, uint32_t index, uint32_t vmid)
 
 int rdna3_ring_irq_attach(rdna3_core_t* c, uint32_t index)
 {
-    RDNA3Ring* r = nullptr;
+    RDNA3Ring* r = NULL;
     if (ring_lookup(c, index, &r) != RDNA3_OK) return RDNA3_E_NOENT;
     if (!c->hal.irq_create) return RDNA3_E_UNSUPP;
     uint32_t source = 0;
@@ -215,7 +216,7 @@ int rdna3_ring_irq_attach(rdna3_core_t* c, uint32_t index)
 
 void rdna3_ring_irq_detach(rdna3_core_t* c, uint32_t index)
 {
-    RDNA3Ring* r = nullptr;
+    RDNA3Ring* r = NULL;
     if (ring_lookup(c, index, &r) != RDNA3_OK) return;
     if (r->irq_source != 0xFFFFFFFFu && c->hal.irq_destroy)
         c->hal.irq_destroy(c->hal.ctx, r->irq_source);
