@@ -13,6 +13,12 @@ impl CommandBuffer {
     pub fn len_dw(&self) -> usize { self.dw.len() }
     pub fn clear(&mut self) { self.dw.clear(); }
 
+    /// Mutable access to the raw dword vector, for PM4 helpers in `pm4.rs`.
+    /// Prefer the typed methods (`write_data`, `set_sh_reg`, ...) elsewhere.
+    pub fn dwords_mut(&mut self) -> &mut Vec<u32> {
+        &mut self.dw
+    }
+
     pub fn nop(&mut self, body: u32) -> &mut Self { pm4::nop(&mut self.dw, body); self }
     pub fn write_data(&mut self, addr: u64, data: &[u32]) -> &mut Self { pm4::write_data(&mut self.dw, addr, data); self }
     pub fn set_sh_reg(&mut self, reg: u32, vals: &[u32]) -> &mut Self { pm4::set_sh_reg(&mut self.dw, reg, vals); self }
