@@ -12,8 +12,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, weak, readonly) Navi3MetalCommandQueue *queue;
 @property (nonatomic, assign) BOOL committed;
 @property (nonatomic, assign) BOOL completed;
+@property (nonatomic, strong, readonly) NSMutableArray<NSArray<NSDictionary *> *> *recordedCommands;
 
 - (instancetype)initWithQueue:(Navi3MetalCommandQueue *)queue;
+- (void)recordEncoderCommands:(NSArray<NSDictionary *> *)commands;
 
 @end
 
