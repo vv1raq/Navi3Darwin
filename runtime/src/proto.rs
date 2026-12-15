@@ -5,7 +5,6 @@ pub const MAX_DMA: usize = 16;
 pub const MAX_IP: usize = 256;
 pub const IP_MAX_BASES: usize = 16;
 
-/// `RDNA3IPSummary::flags`
 pub const IP_FLAG_64BIT_BASE: u32 = 1 << 0;
 pub const IP_FLAG_TRUNCATED: u32 = 1 << 1;
 
@@ -30,9 +29,10 @@ pub enum Selector {
     LoadGcFirmware = 16,
     MesMapQueue = 17,
     MesRemoveQueue = 18,
+    Submit = 19,
+    GetRingHead = 20,
 }
 
-/// Mirrors `RDNA3Info` (72 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Info {
@@ -46,7 +46,6 @@ pub struct Info {
     pub bar_type: [u8; MAX_BARS],
 }
 
-/// Mirrors `RDNA3IPSummary` (32 bytes): what the IP discovery table contained.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IpSummary {
@@ -62,7 +61,6 @@ pub struct IpSummary {
     pub flags: u32,
 }
 
-/// Mirrors `RDNA3IPEntry` (72 bytes): one IP block and its register bases (in dwords).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IpEntry {
@@ -72,32 +70,25 @@ pub struct IpEntry {
     pub major: u8,
     pub minor: u8,
     pub revision: u8,
-    /// table v<3: bits[3:0] harvest; v>=3: bits[3:0] sub-revision, bits[7:4] variant
     pub extra: u8,
     pub base: [u32; IP_MAX_BASES],
 }
 
 impl IpEntry {
-    /// Base addresses that were actually stored (the table may list more than `IP_MAX_BASES`).
     pub fn bases(&self) -> &[u32] {
         &self.base[..(self.num_base as usize).min(IP_MAX_BASES)]
     }
 }
 
-/// `SmuInfo::flags`
 pub const SMU_FLAG_TEST_OK: u32 = 1 << 0;
 pub const SMU_FLAG_FEATURES_VALID: u32 = 1 << 1;
 
-/// Mirrors `RDNA3SMUInfo` (32 bytes): read-only SMU v13 probe results.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SmuInfo {
-    /// Running SMU feature mask (valid if `SMU_FLAG_FEATURES_VALID`).
     pub enabled_features: u64,
-    /// Raw SMU firmware version: [31:24] program, [23:16] major, [15:8] minor, [7:0] debug.
     pub smu_version: u32,
     pub driver_if_version: u32,
-    /// MP1 register base in dwords.
     pub mp1_base: u32,
     pub flags: u32,
     pub mp1_major: u8,
@@ -108,23 +99,18 @@ pub struct SmuInfo {
 }
 
 impl SmuInfo {
-    /// SMU firmware version as `(program, major, minor, debug)`.
     pub fn version(&self) -> (u8, u8, u8, u8) {
         let v = self.smu_version;
         ((v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8)
     }
-    /// The SMU echoed `argument + 1` to the test message.
     pub fn test_ok(&self) -> bool { self.flags & SMU_FLAG_TEST_OK != 0 }
-    /// `enabled_features` was read successfully.
     pub fn features(&self) -> Option<u64> {
         (self.flags & SMU_FLAG_FEATURES_VALID != 0).then_some(self.enabled_features)
     }
 }
 
-/// `GmcInfo::flags`: BAR0 covers all of VRAM.
 pub const GMC_FLAG_LARGE_BAR: u32 = 1 << 0;
 
-/// Mirrors `RDNA3GMCInfo` (88 bytes): the GPU address space set up by the dext.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GmcInfo {
@@ -143,28 +129,19 @@ pub struct GmcInfo {
     pub num_vmids: u32,
 }
 
-/// `PspInfo::flags`
 pub const PSP_FLAG_VALID: u32 = 1 << 0;
 pub const PSP_FLAG_SOS_ALIVE: u32 = 1 << 1;
 pub const PSP_FLAG_FW_LOADED: u32 = 1 << 2;
 
-/// Mirrors `RDNA3PSPInfo` (32 bytes): MP0 / secure-OS boot state.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PspInfo {
-    /// GPU (MC) address the SOS was booted from, 1 MB aligned.
     pub fw_mc_addr: u64,
-    /// MP0 register base from IP discovery, in dwords.
     pub mp0_base: u32,
-    /// C2PMSG_58, valid when the SOS is alive.
     pub sos_version: u32,
-    /// C2PMSG_81.
     pub status: u32,
-    /// C2PMSG_35.
     pub bootloader: u32,
-    /// SOS payload size in bytes.
     pub fw_size: u32,
-    /// `PSP_FLAG_*`.
     pub flags: u32,
 }
 
@@ -176,13 +153,11 @@ impl PspInfo {
 
 pub const MAX_RINGS: usize = 16;
 
-/// `RDNA3RingFlag*`
 pub const RING_FLAG_DOORBELL: u32 = 1 << 0;
 pub const RING_FLAG_FENCED: u32 = 1 << 1;
 pub const RING_FLAG_HUNG: u32 = 1 << 2;
 pub const RING_FLAG_IRQ: u32 = 1 << 3;
 
-/// Mirrors `RDNA3Ring` (see `common/RDNA3Shared.h`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ring {
@@ -203,7 +178,6 @@ pub struct Ring {
     pub iova: u64,
 }
 
-/// Mirrors `RDNA3RingSummary`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RingSummary {
@@ -211,7 +185,6 @@ pub struct RingSummary {
     pub rings: [Ring; MAX_RINGS],
 }
 
-/// Name of a hardware ID, per amdgpu's `soc15_hw_ip.h`.
 pub fn ip_name(hw_id: u16) -> &'static str {
     match hw_id {
         1 => "MP1", 2 => "MP2", 3 => "THM", 4 => "SMUIO", 5 => "FUSE", 6 => "CLKA", 10 => "PWR",
@@ -233,6 +206,7 @@ pub fn ip_name(hw_id: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn info_layout_matches_c() {
         assert_eq!(core::mem::size_of::<Info>(), 72);
@@ -282,6 +256,8 @@ mod tests {
         assert_eq!(Selector::LoadGcFirmware as u32, 16);
         assert_eq!(Selector::MesMapQueue as u32, 17);
         assert_eq!(Selector::MesRemoveQueue as u32, 18);
+        assert_eq!(Selector::Submit as u32, 19);
+        assert_eq!(Selector::GetRingHead as u32, 20);
 
         let mut p = PspInfo::default();
         assert!(!p.valid() && !p.sos_alive() && !p.fw_loaded());
@@ -318,7 +294,7 @@ mod tests {
         let mut e = IpEntry::default();
         e.num_base = 3;
         assert_eq!(e.bases().len(), 3);
-        e.num_base = 200; // table listed more bases than we store
+        e.num_base = 200;
         assert_eq!(e.bases().len(), IP_MAX_BASES);
     }
 
