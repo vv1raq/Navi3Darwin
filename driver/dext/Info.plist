@@ -27,6 +27,12 @@
             <!-- Bring-up mode: allows the optional hardware writes (currently the SMU v13 mailbox probe).
                  Leave false for the default read-only behaviour. -->
             <key>RDNA3Bringup</key><false/>
+            <!-- Metal plugin: macOS reads these two keys from the IORegistry
+                 entry of this dext to find the Metal device bundle. -->
+            <key>MetalPluginName</key>
+            <string>Navi3MetalPlugin</string>
+            <key>MetalPluginClassName</key>
+            <string>Navi3MetalDevice</string>
             <key>UserClientProperties</key>
             <dict>
                 <key>IOClass</key><string>IOUserUserClient</string>
