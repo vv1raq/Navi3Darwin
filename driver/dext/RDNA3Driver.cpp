@@ -44,6 +44,7 @@ static int hBarInfo(void* c, uint8_t i, uint8_t* idx, uint64_t* sz, uint8_t* t)
 }
 static int hMmioRead32(void* c, uint8_t bar, uint32_t o, uint32_t* v)  { ((IOPCIDevice*)c)->MemoryRead32(bar, o, v); return 0; }
 static int hMmioWrite32(void* c, uint8_t bar, uint32_t o, uint32_t v)  { ((IOPCIDevice*)c)->MemoryWrite32(bar, o, v); return 0; }
+static int hMmioWrite64(void* c, uint8_t bar, uint32_t o, uint64_t v)  { ((IOPCIDevice*)c)->MemoryWrite64(bar, o, v); return 0; }
 
 static int hDmaAlloc(void* c, uint64_t size, void** opaque, uint64_t* iova)
 {
@@ -147,7 +148,8 @@ kern_return_t IMPL(RDNA3Driver, Start)
                         hCfgRead32, hCfgWrite32,
                         nullptr,        // bar_reassign: PCIDriverKit cannot move a BAR
                         hDmaCpu,
-                        nullptr, nullptr, nullptr };
+                        nullptr, nullptr, nullptr,
+                        hMmioWrite64 };
     int rc = rdna3_core_init(&ivars->core, &hal);
     if (!rc) rc = rdna3_core_probe(&ivars->core);
     if (rc) {

@@ -22,7 +22,7 @@ int rdna3_ring_find_ip(const rdna3_core_t* c)
 
 /* The doorbell BAR is the one whose size is exactly 2 MB (BAR2 on Navi 3x). A ">=" test
  * would pick BAR0, the VRAM aperture, and doorbell writes would land in video memory. */
-static int find_doorbell_bar(const rdna3_core_t* c, uint8_t* bar_index)
+int rdna3_ring_find_doorbell_bar(const rdna3_core_t* c, uint8_t* bar_index)
 {
     if (!c || !bar_index) return RDNA3_E_INVAL;
     for (uint8_t i = 0; i < RDNA3_MAX_BARS; i++) {
@@ -68,7 +68,7 @@ int rdna3_ring_create(rdna3_core_t* c, int32_t ip_index, uint32_t nslots, uint32
     }
 
     uint8_t doorbell_bar = 0;
-    if (find_doorbell_bar(c, &doorbell_bar) != RDNA3_OK) return RDNA3_E_UNSUPP;
+    if (rdna3_ring_find_doorbell_bar(c, &doorbell_bar) != RDNA3_OK) return RDNA3_E_UNSUPP;
 
     uint64_t size = (uint64_t)nslots * RDNA3_RING_SLOT_SIZE;
     uint32_t slot = 0; uint64_t iova = 0;

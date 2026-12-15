@@ -66,6 +66,16 @@ void rdna3_core_shutdown(rdna3_core_t* c)
     rdna3_ring_destroy_all(c);
 }
 
+int rdna3_bar_write64(rdna3_core_t* c, uint8_t bar, uint32_t off, uint64_t v)
+{
+    if (!c || (off & 7u)) return RDNA3_E_INVAL;
+    if (c->hal.mmio_write64)
+        return c->hal.mmio_write64(c->hal.ctx, bar, off, v) ? RDNA3_E_IO : RDNA3_OK;
+    if (c->hal.mmio_write32(c->hal.ctx, bar, off + 4, (uint32_t)(v >> 32))) return RDNA3_E_IO;
+    if (c->hal.mmio_write32(c->hal.ctx, bar, off, (uint32_t)v)) return RDNA3_E_IO;
+    return RDNA3_OK;
+}
+
 int rdna3_reg_read(rdna3_core_t* c, uint32_t off, uint32_t* v)
 {
     if (!v || c->mmio_bar == 0xFF || (off & 3) || (uint64_t)off + 4 > c->mmio_size) return RDNA3_E_INVAL;

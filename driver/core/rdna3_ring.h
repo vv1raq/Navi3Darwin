@@ -44,6 +44,10 @@ extern "C" {
 #define RDNA3_DOORBELL_REG_OFF   0x0000u
 #define RDNA3_DOORBELL_FENCE_OFF 0x0FFCu
 
+/* Find the doorbell BAR (the one that is exactly 2 MB, BAR2 on Navi 3x) and return its
+ * BAR index in *bar_index. RDNA3_E_UNSUPP if there is none, RDNA3_E_INVAL on bad args. */
+int rdna3_ring_find_doorbell_bar(const rdna3_core_t* c, uint8_t* bar_index);
+
 /* Find the index of the first ring-capable IP entry, or -1. */
 int rdna3_ring_find_ip(const rdna3_core_t* c);
 

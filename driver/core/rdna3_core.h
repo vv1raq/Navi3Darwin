@@ -57,6 +57,9 @@ typedef struct rdna3_hal {
     int  (*irq_create)(void* ctx, uint32_t* source);
     void (*irq_destroy)(void* ctx, uint32_t source);
     void (*irq_dispatch)(void* ctx, uint32_t source, uint32_t irq_index);
+    /* Optional: one 64-bit store to a BAR (doorbells are 64-bit, WDOORBELL64 in amdgpu).
+     * When NULL, rdna3_bar_write64() falls back to two 32-bit stores. */
+    int  (*mmio_write64)(void* ctx, uint8_t bar, uint32_t off, uint64_t v);
 } rdna3_hal_t;
 
 typedef struct {
@@ -90,6 +93,12 @@ int  rdna3_is_supported(uint16_t vendor, uint16_t device);
 int  rdna3_core_init(rdna3_core_t* c, const rdna3_hal_t* hal);
 int  rdna3_core_probe(rdna3_core_t* c);      /* IDs, bus master enable, MMIO BAR lookup */
 void rdna3_core_shutdown(rdna3_core_t* c);   /* frees all DMA slots and rings */
+
+/* 64-bit store to BAR `bar` at byte offset `off` (8-byte aligned). Uses hal.mmio_write64
+ * if present; otherwise writes the high dword first and the low dword last, so the low
+ * dword (the one that changes on every update of a free-running pointer) lands last.
+ * Returns RDNA3_OK, RDNA3_E_INVAL (misaligned) or RDNA3_E_IO. */
+int  rdna3_bar_write64(rdna3_core_t* c, uint8_t bar, uint32_t off, uint64_t v);
 
 int  rdna3_reg_read(rdna3_core_t* c, uint32_t off, uint32_t* v);
 int  rdna3_reg_write(rdna3_core_t* c, uint32_t off, uint32_t v);
