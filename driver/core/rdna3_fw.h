@@ -121,6 +121,12 @@ uint32_t rdna3_fw_required_mask(void);   /* bit per rdna3_fw_kind_t */
 int rdna3_fw_file_name(const rdna3_fw_catalog_t* cat, rdna3_fw_kind_t kind,
                        char* buf, uint32_t len);
 
+/* Validate a GC/SDMA/MES firmware blob and locate its primary ucode payload.
+ * The payload is `data + ucode_offset`, with size `ucode_size`; it uses the
+ * common firmware header and is independent of the PSP SOS container format. */
+int rdna3_fw_parse_ucode(const uint8_t* data, uint32_t len,
+                         rdna3_fw_info_t* out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -35,6 +35,9 @@ enum RDNA3Selector {
     kRDNA3AllocRing,     // in: scalar[0]=nslots; out: scalar[0]=ring index
     kRDNA3FreeRing,      // in: scalar[0]=ring index
     kRDNA3BindRingVmid,  // in: scalar[0]=ring index, scalar[1]=vmid
+    kRDNA3LoadGCFirmware, // in: scalar[0]=DMA slot, [1]=size, [2]=kind
+    kRDNA3MesMapQueue,   // in: queue type, pipe, queue, doorbell, MQD IOVA, WPTR IOVA, PT IOVA, VMID
+    kRDNA3MesRemoveQueue,// in: queue type, pipe, queue
     kRDNA3SelectorCount
 };
 

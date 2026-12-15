@@ -155,7 +155,12 @@ All page tables and the dummy (fault) page are in system memory. TLB invalidatio
 - The GFXHUB may be powered off until the PSP/RLC firmware is loaded; init then fails with `RDNA3_E_NODEV`.
 - CPU writes to the page tables assume coherent DMA memory (x86).
 
-## Stage 3
-Doorbell BAR2, IH/RLC/CP, rings, a submit selector, and a RADV-like runtime. PSP SOS is implemented (`psp_v13_0`); the remaining firmware stages (system driver, KDB/TOC, RLC/MEC/IMU autoload) are not.
+## Interrupt and queue bring-up status
+
+`rdna3_ih_decode()` decodes RDNA 3 IH v6 vector records. The C `rdna3_ih_init()` prototype programs an OSSSYS ring, but it is deliberately not called by the dext: DriverKit MSI/MSI-X `IOInterruptDispatchSource` setup and event delivery are not implemented. IH is therefore not enabled during bring-up.
+
+`rdna3_gfx_*` validates GC 11, stages RLC/PFP/ME/MEC microcode, allocates GFX ring storage, and contains a gated CP-start path. Register programming and firmware sequencing have not been validated against an SDK or real RDNA 3 device; do not enable `RDNA3Bringup` on a real GPU based on this code alone. `rdna3_mes_*` parses MES ucode and builds ADD_QUEUE packets. MES firmware loading, ring submission, completion handling, and actual queue mapping are not implemented; add/remove calls return unsupported. Compute and SDMA queue creation is rejected by direct ring allocation rather than being directly programmed.
+
+The dext exposes `kRDNA3LoadGCFirmware` for user-space uploads of RLC/PFP/ME/MEC/MES blobs. Full real-hardware bring-up remains incomplete and gated by `RDNA3Bringup`; no firmware blob is committed to the repository.
 
 Log: `log stream --predicate 'eventMessage CONTAINS "RDNA3"'`

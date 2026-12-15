@@ -141,6 +141,18 @@ int rdna3_fw_parse_sos(const uint8_t* data, uint32_t len, rdna3_fw_info_t* out)
     return RDNA3_OK;
 }
 
+int rdna3_fw_parse_ucode(const uint8_t* data, uint32_t len,
+                         rdna3_fw_info_t* out)
+{
+    int rc = rdna3_fw_parse(data, len, out);
+    if (rc) return rc;
+    if (out->ucode_size == 0) return RDNA3_E_DATA;
+    if (out->ucode_offset > len ||
+        out->ucode_size > len - out->ucode_offset)
+        return RDNA3_E_DATA;
+    return RDNA3_OK;
+}
+
 /* ---------- catalog ---------- */
 
 /* The default versions below are only a fallback: the dext builds the names from

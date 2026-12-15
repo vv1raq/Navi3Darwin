@@ -84,6 +84,18 @@ int main(void)
 
     assert(rdna3_ring_find_ip(&core) == 0);
 
+    /* Direct SDMA submission is unsupported on RDNA 3; MES owns queue mapping. */
+    RDNA3IPEntry sdma = {};
+    sdma.hwID = RDNA3_RING_HW_SDMA0;
+    sdma.instance = 0;
+    sdma.numBase = 1;
+    sdma.base[0] = 0x2000;
+    core.ip[1] = sdma;
+    core.ip_info.numIPs = 2;
+    uint32_t unsupported_index = 0;
+    assert(rdna3_ring_create(&core, 1, 4, &unsupported_index) == RDNA3_E_UNSUPP);
+    assert(rdna3_ring_find_ip(&core) == 0);
+
     uint32_t idx = 0;
     assert(rdna3_ring_create(&core, -1, 4, &idx) == RDNA3_OK);
     assert(idx == 0);
@@ -133,9 +145,12 @@ int main(void)
     RDNA3Ring r5 = {};
     assert(rdna3_ring_get(&core, idx, &r5) == RDNA3_OK);
     assert(r5.irq_source == 0xABCD && r5.irq_index == idx);
-    assert(r5.flags & kRDNA3RingFlagIrq);
+    assert(!(r5.flags & kRDNA3RingFlagIrq));
     rdna3_ring_irq_dispatch(&core, 0xABCD, idx);
     assert(rdna3_ring_get(&core, idx, &r5) == RDNA3_OK && (r5.flags & kRDNA3RingFlagIrq));
+    core.rings[idx].flags &= ~kRDNA3RingFlagIrq;
+    rdna3_ring_irq_dispatch(&core, 0x1234, idx);
+    assert(rdna3_ring_get(&core, idx, &r5) == RDNA3_OK && !(r5.flags & kRDNA3RingFlagIrq));
     rdna3_ring_irq_detach(&core, idx);
     assert(rdna3_ring_get(&core, idx, &r5) == RDNA3_OK && !(r5.flags & kRDNA3RingFlagIrq));
 
