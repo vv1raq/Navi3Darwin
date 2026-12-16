@@ -31,7 +31,21 @@ struct RDNA3Driver_IVars {
     rdna3_gfx_t   gfx;
     rdna3_ih_ring_t ih;
     rdna3_mes_t   mes;
+    IOInterruptDispatchSource* irqSource;   // MSI vector the IH raises
+    OSAction*     irqAction;
+    bool          ihReady;                  // the IH ring is enabled and the handler may run
+    uint32_t      ihLogBudget;              // rate limit for fault logging
 };
+
+// DriverKit exposes the PCI message-signalled interrupt type only through IOKit headers on
+// some SDKs; the value is part of the IOKit interrupt-type ABI.
+#ifndef kIOInterruptTypePCIMessaged
+#define kIOInterruptTypePCIMessaged 0x00010000
+#endif
+#define RDNA3_IH_MAX_MSI_INDEX   16u    // how many interrupt indices to inspect
+#define RDNA3_IH_MAX_DRAIN       16u    // process() batches per interrupt before yielding
+#define RDNA3_IH_LOG_BUDGET      32u    // fault / overflow messages per driver instance
+#define RDNA3_IH_IRQ_SOURCE      0u     // logical HAL source handle: the shared IH vector
 
 // ---------- HAL ----------
 static int hCfgRead16(void* c, uint16_t o, uint16_t* v)  { return ((IOPCIDevice*)c)->ConfigurationRead16(o, v) == kIOReturnSuccess ? 0 : -1; }
@@ -93,6 +107,11 @@ static void* hDmaCpu(void*, void* opaque)
     return (void*)seg.address;
 }
 
+// All rings share the one IH vector, so a ring "attaches" to a logical source handle; the IH
+// handlers (rdna3_ih.c) mark the ring when its vector arrives.
+static int  hIrqCreate(void*, uint32_t* source) { *source = RDNA3_IH_IRQ_SOURCE; return 0; }
+static void hIrqDestroy(void*, uint32_t) {}
+
 static kern_return_t K(int rc)
 {
     switch (rc) {
@@ -116,9 +135,7 @@ bool RDNA3Driver::init()
     ivars = IONewZero(RDNA3Driver_IVars, 1);
     if (ivars) {
         ivars->gfx.ring_slot = 0xFFFFFFFFu;
-        ivars->ih.ring_slot = 0xFFFFFFFFu;
-        ivars->ih.rptr_slot = 0xFFFFFFFFu;
-        ivars->ih.wptr_slot = 0xFFFFFFFFu;
+        ivars->ihLogBudget = RDNA3_IH_LOG_BUDGET;
         ivars->mes.mes_fw_slot = 0xFFFFFFFFu;
         ivars->mes.mes_ring_slot = 0xFFFFFFFFu;
     }
@@ -149,7 +166,8 @@ kern_return_t IMPL(RDNA3Driver, Start)
                         hCfgRead32, hCfgWrite32,
                         nullptr,        // bar_reassign: PCIDriverKit cannot move a BAR
                         hDmaCpu,
-                        nullptr, nullptr, nullptr,
+                        hIrqCreate, hIrqDestroy,
+                        nullptr,        // irq_dispatch: the IH handlers do the dispatch
                         hMmioWrite64 };
     int rc = rdna3_core_init(&ivars->core, &hal);
     if (!rc) rc = rdna3_core_probe(&ivars->core);
@@ -206,22 +224,158 @@ kern_return_t IMPL(RDNA3Driver, Start)
     return RegisterService();
 }
 
-// Allocate GFX ring storage. IH cannot be enabled until the DriverKit
-// interrupt dispatch source is wired to the IH handler.
+// Allocate GFX ring storage and bring up the interrupt handler.
 void RDNA3Driver::InitRings()
 {
     if (rdna3_gfx_probe(&ivars->core, &ivars->gfx) == RDNA3_OK)
         rdna3_gfx_init_ring(&ivars->core, &ivars->gfx, RDNA3_GFX_RING_SIZE);
-    LOG("IH ring setup deferred: DriverKit interrupt dispatch is not configured");
+    InitIH();
     rdna3_mes_probe(&ivars->core, &ivars->mes);
 
     if (rdna3_ring_create_all(&ivars->core, RDNA3_RING_DEFAULT_SLOTS) != RDNA3_OK) {
         LOG("ring setup failed");
         return;
     }
+    if (!ivars->ihReady) return;        // no interrupt vector: rings stay polled
     for (uint32_t i = 0; i < ivars->core.nrings; i++) {
         if (rdna3_ring_irq_attach(&ivars->core, i) == RDNA3_OK)
             LOG("ring %u attached to interrupt source", i);
+    }
+}
+
+// Interrupt handler bring-up. Order matters: the MSI source is armed first, so that the vector
+// the IH raises as soon as it is enabled cannot be lost; the ring is enabled last. Not fatal:
+// without it the driver still works, rings are just not interrupt driven. Needs bring-up mode
+// (rdna3_ih_enable() writes OSSSYS/NBIF registers). Runs on the default dispatch queue, the same
+// queue InterruptOccurred() runs on, so the IH state needs no locking.
+bool RDNA3Driver::InitIH()
+{
+    if (ivars->ihReady) return true;
+
+    // 1. Find a message-signalled vector. INTx is not supported: the IH relies on MSI re-arming
+    //    through the read pointer.
+    uint32_t index = 0;
+    bool found = false;
+    for (uint32_t i = 0; i < RDNA3_IH_MAX_MSI_INDEX; i++) {
+        uint64_t type = 0;
+        if (IOInterruptDispatchSource::GetInterruptType(ivars->pci, i, &type) != kIOReturnSuccess)
+            break;
+        if (type & kIOInterruptTypePCIMessaged) { index = i; found = true; break; }
+    }
+    if (!found) {
+        LOG("IH: no MSI/MSI-X vector on this device; interrupts disabled");
+        return false;
+    }
+
+    // 2. Ring memory, dummy page, default handlers.
+    int rc = rdna3_ih_init(&ivars->core, &ivars->ih, RDNA3_IH_RING_SIZE, 0);
+    if (rc) { LOG("IH: init failed: %d", rc); return false; }
+    rc = rdna3_ih_install_default_handlers(&ivars->ih);
+    if (rc) { LOG("IH: handler setup failed: %d", rc); StopIH(); return false; }
+
+    // 3. With the GMC up the PSP owns IH_CHICKEN (see rdna3_ih.h), so address the ring through
+    //    the GART; without it fall back to the bus address.
+    if (ivars->gmc.ready) {
+        uint32_t npages = (uint32_t)(RDNA3_IH_TOTAL_SIZE(ivars->ih.ring_size) / RDNA3_GPU_PAGE_SIZE);
+        uint64_t pages[(RDNA3_IH_RING_SIZE + RDNA3_IH_WB_SIZE) / RDNA3_GPU_PAGE_SIZE];
+        uint64_t gpu = 0;
+        if (npages <= sizeof(pages) / sizeof(pages[0])) {
+            for (uint32_t i = 0; i < npages; i++)
+                pages[i] = ivars->ih.ring_iova + (uint64_t)i * RDNA3_GPU_PAGE_SIZE;
+            rc = rdna3_gart_map(&ivars->core, &ivars->gmc, pages, npages, &gpu);
+        } else {
+            rc = RDNA3_E_NOSPC;
+        }
+        if (rc) { LOG("IH: GART mapping failed: %d", rc); StopIH(); return false; }
+        ivars->ih.ring_gpu = gpu;
+    }
+
+    // 4. Arm the MSI source on the default queue.
+    IODispatchQueue* queue = nullptr;
+    kern_return_t kr = CopyDispatchQueue(kIOServiceDefaultQueueName, &queue);
+    if (kr == kIOReturnSuccess)
+        kr = IOInterruptDispatchSource::Create(ivars->pci, index, queue, &ivars->irqSource);
+    OSSafeReleaseNULL(queue);
+    if (kr == kIOReturnSuccess) kr = CreateActionInterruptOccurred(0, &ivars->irqAction);
+    if (kr == kIOReturnSuccess) kr = ivars->irqSource->SetHandler(ivars->irqAction);
+    if (kr == kIOReturnSuccess) kr = ivars->irqSource->SetEnable(true);
+    if (kr != kIOReturnSuccess) {
+        LOG("IH: interrupt source setup failed 0x%x (index %u)", kr, index);
+        StopIH();
+        return false;
+    }
+
+    // 5. Enable the ring and its interrupt.
+    rc = rdna3_ih_enable(&ivars->core, &ivars->ih);
+    if (rc) { LOG("IH: enable failed: %d", rc); StopIH(); return false; }
+    ivars->ihReady = true;
+    LOG("IH: ring %u KB at %s 0x%llx, MSI vector %u",
+        ivars->ih.ring_size >> 10, ivars->ih.ring_gpu ? "GART" : "bus",
+        rdna3_ih_ring_addr(&ivars->ih), index);
+    return true;
+}
+
+// Tear the interrupt handler down: hardware first (no more vectors, no more MSI), then the
+// interrupt source, then the GART mapping, then the memory. If the IH cannot be disabled the
+// GPU may still write to the ring, so everything it can touch is left in place.
+void RDNA3Driver::StopIH()
+{
+    rdna3_ih_ring_t* ih = &ivars->ih;
+    ivars->ihReady = false;                     // InterruptOccurred() ignores what is still queued
+    if (ih->valid && ih->programmed && rdna3_ih_disable(&ivars->core, ih) != RDNA3_OK) {
+        LOG("IH: could not disable the ring; keeping its memory");
+        return;
+    }
+    if (ivars->irqSource) {
+        ivars->irqSource->SetEnable(false);
+        ivars->irqSource->Cancel(^{ });
+        OSSafeReleaseNULL(ivars->irqSource);
+    }
+    OSSafeReleaseNULL(ivars->irqAction);
+    if (ih->valid && ih->ring_gpu && ivars->gmc.ready) {
+        uint32_t npages = (uint32_t)(RDNA3_IH_TOTAL_SIZE(ih->ring_size) / RDNA3_GPU_PAGE_SIZE);
+        if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ih->ring_gpu, npages))
+            LOG("IH: GART unmap failed");
+    }
+    ih->ring_gpu = 0;
+    if (!ih->valid) return;                     // read-only mode: the IH was never set up
+    LOG("IH: %llu vectors, %llu unhandled, %llu overflows, %llu EOP, %llu CP faults, %llu page faults",
+        ih->stats.entries, ih->stats.unhandled, ih->stats.overflows,
+        ih->stats.cp_eop, ih->stats.cp_faults, ih->stats.vm_faults);
+    if (rdna3_ih_stop(&ivars->core, ih)) LOG("IH: stop failed; memory kept");
+}
+
+// MSI handler: drain the IH ring. count/time (interrupt count and timestamp) are not needed:
+// the ring itself carries the vectors and their timestamps.
+void IMPL(RDNA3Driver, InterruptOccurred)
+{
+    if (!ivars->ihReady) return;
+
+    const rdna3_ih_stats_t before = ivars->ih.stats;
+    int n = 0;
+    for (uint32_t i = 0; i < RDNA3_IH_MAX_DRAIN; i++) {
+        n = rdna3_ih_process(&ivars->core, &ivars->ih);
+        if (n != (int)RDNA3_IH_MAX_BATCH) break;    // fewer than a full batch: drained
+    }
+    if (n < 0) { LOG("IH: process failed: %d", n); return; }
+
+    // Report what matters, rate limited: a faulting shader can raise thousands of these.
+    const rdna3_ih_stats_t& s = ivars->ih.stats;
+    if (!ivars->ihLogBudget) return;
+    if (s.vm_faults != before.vm_faults) {
+        ivars->ihLogBudget--;
+        LOG("IH: %s page fault at 0x%llx (vmid %u, pasid %u), %llu so far",
+            s.last_vm_fault_hub ? "mmhub" : "gfxhub", s.last_vm_fault_addr,
+            s.last_vm_fault_vmid, s.last_vm_fault_pasid, s.vm_faults);
+    }
+    if (s.cp_faults != before.cp_faults) {
+        ivars->ihLogBudget--;
+        LOG("IH: CP fault (source %u), %llu so far; graphics ring marked hung",
+            s.last_cp_fault_source, s.cp_faults);
+    }
+    if (s.overflows != before.overflows) {
+        ivars->ihLogBudget--;
+        LOG("IH: ring overflow, vectors were lost (%llu so far)", s.overflows);
     }
 }
 
@@ -379,10 +533,10 @@ void RDNA3Driver::InitGMC()
 
 kern_return_t IMPL(RDNA3Driver, Stop)
 {
+    StopIH();                       // before the GMC: the ring may be mapped in the GART
     int rc = rdna3_gmc_fini(&ivars->core, &ivars->gmc);
     if (rc) LOG("GMC teardown failed: %d", rc);
     rdna3_gfx_stop(&ivars->core, &ivars->gfx);
-    rdna3_ih_stop(&ivars->core, &ivars->ih);
     rdna3_mes_stop(&ivars->core, &ivars->mes);
     rdna3_core_shutdown(&ivars->core);
     if (ivars->pci) {
@@ -541,8 +695,8 @@ kern_return_t RDNA3Driver::GPUReset()
 // GPU recovery: after a reset the GMC and the rings must be rebuilt.
 kern_return_t RDNA3Driver::GPURecovery()
 {
+    StopIH();
     rdna3_gfx_stop(&ivars->core, &ivars->gfx);
-    rdna3_ih_stop(&ivars->core, &ivars->ih);
     rdna3_mes_stop(&ivars->core, &ivars->mes);
     if (!ivars->gmc.ready) {
         int rc = rdna3_gmc_init(&ivars->core, &ivars->gmc, nullptr);
@@ -550,7 +704,9 @@ kern_return_t RDNA3Driver::GPURecovery()
     }
     if (rdna3_ring_create_all(&ivars->core, RDNA3_RING_DEFAULT_SLOTS) != RDNA3_OK)
         return K(RDNA3_E_NOSPC);
-    for (uint32_t i = 0; i < ivars->core.nrings; i++)
-        rdna3_ring_irq_attach(&ivars->core, i);   /* optional: ignore failures */
+    if (InitIH()) {                                   /* optional: rings stay polled without it */
+        for (uint32_t i = 0; i < ivars->core.nrings; i++)
+            rdna3_ring_irq_attach(&ivars->core, i);
+    }
     return kIOReturnSuccess;
 }

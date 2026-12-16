@@ -274,6 +274,21 @@ void rdna3_ring_irq_dispatch(rdna3_core_t* c, uint32_t source, uint32_t irq_inde
     }
 }
 
+uint32_t rdna3_ring_flag_hw(rdna3_core_t* c, uint16_t hw_id, uint32_t flags)
+{
+    uint32_t n = 0;
+    if (!c || !c->ip_valid) return 0;
+    for (uint32_t i = 0; i < c->nrings; i++) {
+        RDNA3Ring* r = &c->rings[i];
+        if (!r->used) continue;
+        if (r->ip_index >= RDNA3_MAX_IP || r->ip_index >= c->ip_info.numIPs) continue;
+        if (c->ip[r->ip_index].hwID != hw_id) continue;
+        __atomic_fetch_or(&r->flags, flags, __ATOMIC_RELAXED);
+        n++;
+    }
+    return n;
+}
+
 void rdna3_ring_destroy(rdna3_core_t* c, uint32_t index)
 {
     if (!c || index >= c->nrings) return;

@@ -155,9 +155,25 @@ All page tables and the dummy (fault) page are in system memory. TLB invalidatio
 - The GFXHUB may be powered off until the PSP/RLC firmware is loaded; init then fails with `RDNA3_E_NODEV`.
 - CPU writes to the page tables assume coherent DMA memory (x86).
 
-## Interrupt and queue bring-up status
+## Interrupts
 
-`rdna3_ih_decode()` decodes RDNA 3 IH v6 vector records. The C `rdna3_ih_init()` prototype programs an OSSSYS ring, but it is deliberately not called by the dext: DriverKit MSI/MSI-X `IOInterruptDispatchSource` setup and event delivery are not implemented. IH is therefore not enabled during bring-up.
+The GPU raises one MSI/MSI-X vector and describes the cause in the IH (interrupt handler) ring in system memory. The pieces:
+
+- `rdna3_ih` (C core, host-tested): programs IH ring 0 in OSSSYS plus the NBIF interrupt control (sequence and bit positions from amdgpu `ih_v6_0.c`, `nbio_v4_3.c`, `osssys_6_0_0` / `nbio_4_3_0` headers), drains the ring and dispatches each 32-byte vector to handlers registered per `(client id, source id)`. It handles ring wrap-around, ring overflow (skip to the oldest surviving vector, pulse `WPTR_OVERFLOW_CLEAR`) and bounds the work per call (`RDNA3_IH_MAX_BATCH`). Counters are kept in `rdna3_ih_stats_t`.
+- Default handlers (`rdna3_ih_install_default_handlers()`): CP end-of-pipe from the graphics ME sets `kRDNA3RingFlagIrq` on the GFX ring; CP bad-opcode / privileged-register / privileged-instruction faults also set `kRDNA3RingFlagHung`; GPUVM page faults from the GFXHUB and MMHUB are decoded (address, VMID, PASID, hub) and counted.
+- dext: `RDNA3Driver::InitIH()` finds an MSI vector with `IOInterruptDispatchSource::GetInterruptType()`, arms an `IOInterruptDispatchSource` on the default dispatch queue, and only then enables the ring. `InterruptOccurred()` calls `rdna3_ih_process()` and logs faults (rate limited). Rings attach to the shared vector through the HAL `irq_create` callback once the IH is up. `Stop()` and `GPURecovery()` tear the IH down in the reverse order (ring, interrupt source, GART mapping, memory) and `GPURecovery()` brings it back.
+
+Everything runs on the default dispatch queue (`Start`, `Stop`, user-client methods and `InterruptOccurred`), which is why none of it takes a lock.
+
+The IH is only set up in bring-up mode (`RDNA3Bringup`), because enabling it writes registers. Without a message-signalled vector the driver logs it and keeps the rings polled.
+
+**Ring addressing.** With the GMC initialised, the ring (and the write-pointer writeback that follows it) is mapped into the GART and the IH uses GPU virtual addresses (`MC_SPACE` 4), as amdgpu does when the firmware is loaded by the PSP. Without the GMC the IH falls back to bus addresses and sets `IH_CHICKEN.MC_SPACE_GPA_ENABLE`; amdgpu only does that for directly loaded firmware, so treat that path with suspicion on real hardware.
+
+**Not implemented.** IH ring 1 and the retry CAM (retry page faults are enabled in the GMC but are not routed or acknowledged), the IH doorbell (the read pointer is written through the register; `rdna3_ih_init()` rejects a non-zero doorbell index), storm/flood throttling, reading and clearing the L2 protection-fault status register on a page fault, SDMA trap and MES interrupts, waking user space on EOP (the ring flag is the only notification), and exposing `rdna3_ih_stats_t` through a user-client selector.
+
+**Not verified.** The register programming has only been run against a mock register file in `tests/test_ih.c`. The DriverKit side (`InitIH`, `InterruptOccurred`) has not been built against the SDK or run on hardware; in particular the MSI vector discovery and `IOInterruptDispatchSource` behaviour on a PCIe GPU are untested.
+
+## Queue bring-up status
 
 `rdna3_gfx_*` validates GC 11, stages RLC/PFP/ME/MEC microcode, allocates GFX ring storage, and contains a gated CP-start path. Register programming and firmware sequencing have not been validated against an SDK or real RDNA 3 device; do not enable `RDNA3Bringup` on a real GPU based on this code alone. `rdna3_mes_*` parses MES ucode and builds ADD_QUEUE packets. MES firmware loading, ring submission, completion handling, and actual queue mapping are not implemented; add/remove calls return unsupported. Compute and SDMA queue creation is rejected by direct ring allocation rather than being directly programmed.
 

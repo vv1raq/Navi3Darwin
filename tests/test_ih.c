@@ -1,8 +1,79 @@
+/* Host test of the interrupt handler: vector decoding, OSSSYS/NBIF programming against a mock
+ * register file, ring processing (wrap-around, overflow, batch limit), handler dispatch, the
+ * default CP/VM handlers and teardown.  make test-c */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "rdna3_core.h"
+#include "rdna3_discovery.h"
 #include "rdna3_ih.h"
+#include "rdna3_ring.h"
+
+/* ---- mock hardware ---------------------------------------------------------------------- */
+
+#define OSS_BASE   0x1260u          /* dwords */
+#define NBIF_B2    0x0D20u
+#define GC_BASE    0x2000u
+#define R(off)     (OSS_BASE + (off))
+#define NBIF(off)  (NBIF_B2 + (off))
+
+static uint32_t g_regs[0x20000];    /* 512 KB BAR5 */
+static uint16_t g_cmd;
+static int g_live_dma;
+static int g_fail_writes;           /* every register write fails */
+
+#define CNTL_LOG_MAX 64
+static uint32_t g_cntl_log[CNTL_LOG_MAX];
+static int g_cntl_n;
+
+static int cfg_r(void* c, uint16_t o, uint16_t* v) {
+    (void)c;
+    switch (o) { case 0: *v = 0x1002; break; case 2: *v = 0x747E; break;
+                 case 4: *v = g_cmd; break; case 8: *v = 0xC8; break; default: *v = 0; }
+    return 0;
+}
+static int cfg_w(void* c, uint16_t o, uint16_t v) { (void)c; if (o == 4) g_cmd = v; return 0; }
+static int bar(void* c, uint8_t i, uint8_t* idx, uint64_t* sz, uint8_t* t) {
+    (void)c; *t = 0;
+    switch (i) {
+        case 0: *idx = 0; *sz = 16ull << 30; return 0;
+        case 2: *idx = 2; *sz = 2ull << 20; return 0;
+        case 5: *idx = 5; *sz = 512ull << 10; return 0;
+        default: return -1;
+    }
+}
+static int mr(void* c, uint8_t b, uint32_t o, uint32_t* v) {
+    (void)c;
+    if (b != 5) { *v = 0; return 0; }
+    assert((o >> 2) < sizeof(g_regs) / sizeof(g_regs[0]));
+    *v = g_regs[o >> 2];
+    return 0;
+}
+static int mw(void* c, uint8_t b, uint32_t o, uint32_t v) {
+    (void)c;
+    if (b != 5) return 0;                       /* doorbell BAR */
+    if (g_fail_writes) return -1;
+    assert((o >> 2) < sizeof(g_regs) / sizeof(g_regs[0]));
+    if ((o >> 2) == R(0x80)) { assert(g_cntl_n < CNTL_LOG_MAX); g_cntl_log[g_cntl_n++] = v; }
+    g_regs[o >> 2] = v;
+    /* a 1 on WPTR_OVERFLOW_CLEAR drops the overflow flag of the WPTR register */
+    if ((o >> 2) == R(0x80) && (v >> 31)) g_regs[R(0x84)] &= ~1u;
+    return 0;
+}
+static int da(void* c, uint64_t s, void** op, uint64_t* iova) {
+    (void)c;
+    static uint64_t next = 0x10000000ull;
+    *op = calloc(1, s);
+    if (!*op) return RDNA3_E_NOMEM;
+    g_live_dma++;
+    *iova = next;
+    next += (s + 0xFFFFFull) & ~0xFFFFFull;
+    return 0;
+}
+static void df(void* c, void* op) { (void)c; free(op); g_live_dma--; }
+static void* dc(void* c, void* op) { (void)c; return op; }
 
 static void put32(uint8_t* p, uint32_t v)
 {
@@ -12,11 +83,88 @@ static void put32(uint8_t* p, uint32_t v)
     p[3] = (uint8_t)(v >> 24);
 }
 
+/* ---- the "GPU" side of the ring --------------------------------------------------------- */
+
+static uint32_t g_hw_wptr;
+
+static void hw_emit(rdna3_ih_ring_t* ih, uint8_t client, uint8_t source, uint8_t ring_id,
+                    uint8_t vmid, uint16_t pasid, uint32_t c0, uint32_t c1)
+{
+    uint8_t* e = ih->ring_cpu + (g_hw_wptr & ih->ptr_mask);
+    memset(e, 0, RDNA3_IH_ENTRY_SIZE);
+    put32(e + 0, ((uint32_t)vmid << 24) | ((uint32_t)ring_id << 16) |
+                 ((uint32_t)source << 8) | client);
+    put32(e + 4, g_hw_wptr);                    /* timestamp: recognisable */
+    put32(e + 12, pasid);
+    put32(e + 16, c0);
+    put32(e + 20, c1);
+    g_hw_wptr = (g_hw_wptr + RDNA3_IH_ENTRY_SIZE) & ih->ptr_mask;
+}
+static void hw_publish(rdna3_ih_ring_t* ih, uint32_t overflow)
+{
+    __atomic_store_n(ih->wptr_cpu, g_hw_wptr | overflow, __ATOMIC_RELEASE);
+}
+
+/* ---- handlers used by the test ---------------------------------------------------------- */
+
+static int g_seen_n;
+static RDNA3IHEntry g_seen[4096];
+static void* g_seen_ctx;
+static void record(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e)
+{
+    (void)c;
+    g_seen_ctx = ctx;
+    assert(g_seen_n < 4096);
+    g_seen[g_seen_n++] = *e;
+}
+static int g_any_n;
+static void count_any(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e)
+{
+    (void)c; (void)e;
+    (*(int*)ctx)++;
+}
+
+/* ---- setup ------------------------------------------------------------------------------ */
+
+static rdna3_core_t core;
+
+static void setup(void)
+{
+    rdna3_hal_t h = {
+        .ctx = 0, .cfg_read16 = cfg_r, .cfg_write16 = cfg_w, .bar_info = bar,
+        .mmio_read32 = mr, .mmio_write32 = mw, .dma_alloc = da, .dma_free = df,
+        .dma_cpu = dc,
+    };
+    memset(g_regs, 0, sizeof(g_regs));
+    g_cntl_n = 0;
+    g_fail_writes = 0;
+    g_hw_wptr = 0;
+    g_seen_n = 0;
+    memset(&core, 0, sizeof(core));
+    assert(rdna3_core_init(&core, &h) == RDNA3_OK);
+    assert(rdna3_core_probe(&core) == RDNA3_OK);
+
+    core.ip_valid = 1;
+    core.ip_info.numIPs = 3;
+    core.ip[0].hwID = RDNA3_HWID_OSSSYS; core.ip[0].numBase = 1; core.ip[0].base[0] = OSS_BASE;
+    core.ip[1].hwID = RDNA3_HWID_NBIF;   core.ip[1].numBase = 3;
+    core.ip[1].base[0] = 0; core.ip[1].base[1] = 0x14; core.ip[1].base[2] = NBIF_B2;
+    core.ip[2].hwID = RDNA3_HWID_GC;     core.ip[2].numBase = 1; core.ip[2].base[0] = GC_BASE;
+}
+
+static uint32_t expected_cntl(uint32_t ring_size, uint32_t mc_space)
+{
+    uint32_t bufsz = 0;
+    for (uint32_t v = ring_size / 4; v > 1; v >>= 1) bufsz++;
+    return 1u | (bufsz << 1) | (1u << 8) | (1u << 16) | (1u << 17) | (1u << 20) | (1u << 21) |
+           (mc_space << 28);
+}
+
 int main(void)
 {
+    /* ---- decode ---- */
     uint8_t raw[RDNA3_IH_ENTRY_SIZE] = { 0 };
-    put32(raw + 0, 0x80000000u | (0xAu << 24) | (0x34u << 16) |
-                   (0x56u << 8) | 0x78u);
+    put32(raw + 0, 0x80000000u | (0xAu << 24) | (0x34u << 16) | (0x56u << 8) | 0x78u);
     put32(raw + 4, 0x89ABCDEFu);
     put32(raw + 8, 0x80001234u);
     put32(raw + 12, (0x9Au << 16) | 0xBCDEu);
@@ -37,6 +185,249 @@ int main(void)
     assert(rdna3_ih_decode(raw, sizeof(raw) - 1, &entry) != 0);
     assert(rdna3_ih_decode(NULL, sizeof(raw), &entry) != 0);
     assert(rdna3_ih_decode(raw, sizeof(raw), NULL) != 0);
+
+    /* ---- init: argument checks, no hardware access ---- */
+    setup();
+    rdna3_ih_ring_t ih;
+    assert(rdna3_ih_init(NULL, &ih, 4096, 0) == RDNA3_E_INVAL);
+    assert(rdna3_ih_init(&core, NULL, 4096, 0) == RDNA3_E_INVAL);
+    assert(rdna3_ih_init(&core, &ih, 0, 0) == RDNA3_E_INVAL);
+    assert(rdna3_ih_init(&core, &ih, 4096 + 32, 0) == RDNA3_E_INVAL);     /* not a power of two */
+    assert(rdna3_ih_init(&core, &ih, 2048, 0) == RDNA3_E_INVAL);          /* too small */
+    assert(rdna3_ih_init(&core, &ih, 4096, 0x178) == RDNA3_E_INVAL);      /* doorbell: unsupported */
+    assert(g_live_dma == 0);
+
+    core.ip[0].hwID = 0;                                                  /* no OSSSYS */
+    assert(rdna3_ih_init(&core, &ih, 4096, 0) == RDNA3_E_NOENT);
+    core.ip[0].hwID = RDNA3_HWID_OSSSYS;
+    core.ip[1].numBase = 2;                                               /* NBIF without base 2 */
+    assert(rdna3_ih_init(&core, &ih, 4096, 0) == RDNA3_E_DATA);
+    core.ip[1].numBase = 3;
+    core.hal.dma_cpu = NULL;
+    assert(rdna3_ih_init(&core, &ih, 4096, 0) == RDNA3_E_UNSUPP);
+    core.hal.dma_cpu = dc;
+    assert(g_live_dma == 0);
+
+    assert(rdna3_ih_init(&core, &ih, 4096, 0) == RDNA3_OK);
+    assert(ih.valid && !ih.enabled && ih.ring_size == 4096 && ih.ptr_mask == 4095);
+    assert(ih.osssys_base == OSS_BASE && ih.nbif_base == NBIF_B2);
+    assert(ih.wptr_iova == ih.ring_iova + 4096);
+    assert(g_live_dma == 2);
+    for (size_t i = 0; i < sizeof(g_regs) / sizeof(g_regs[0]); i++) assert(g_regs[i] == 0);
+    assert(rdna3_ih_process(&core, &ih) == RDNA3_E_INVAL);                /* not enabled */
+    assert(rdna3_ih_stop(&core, &ih) == RDNA3_OK);                        /* no hardware write */
+    assert(g_live_dma == 0 && !ih.valid);
+    for (size_t i = 0; i < sizeof(g_regs) / sizeof(g_regs[0]); i++) assert(g_regs[i] == 0);
+    assert(rdna3_ih_stop(&core, &ih) == RDNA3_OK);                        /* idempotent */
+
+    /* ---- enable, bus address mode ---- */
+    assert(rdna3_ih_init(&core, &ih, 4096, 0) == RDNA3_OK);
+    g_regs[NBIF(0xf1)] = 0xFFFFFFFFu;                                     /* both bits set */
+    g_regs[R(0x18d)] = 0x00000003u;
+    assert(rdna3_ih_enable(&core, &ih) == RDNA3_OK && ih.enabled);
+    assert(g_regs[R(0x81)] == (uint32_t)(ih.ring_iova >> 8));
+    assert(g_regs[R(0x82)] == (uint32_t)(ih.ring_iova >> 40));
+    assert(g_regs[R(0x86)] == (uint32_t)ih.wptr_iova);
+    assert(g_regs[R(0x85)] == (uint32_t)(ih.wptr_iova >> 32));
+    assert(g_regs[R(0x83)] == 0 && g_regs[R(0x84)] == 0 && g_regs[R(0x87)] == 0);
+    assert(g_regs[R(0x80)] == expected_cntl(4096, 2));                    /* bus MC_SPACE, CLEAR=0 */
+    assert(g_regs[NBIF(0xf2)] == (uint32_t)(ih.dummy_iova >> 8));
+    assert(g_regs[NBIF(0xf1)] == (0xFFFFFFFFu & ~((1u << 0) | (1u << 3))));
+    assert(g_regs[R(0x18d)] == (0x3u | (1u << 4)));                       /* GPA enable, rest kept */
+    /* OVERFLOW_CLEAR pulses 0 -> 1 -> 0 and the ring is switched on before ENABLE_INTR. */
+    {
+        int pulse = 0;
+        for (int i = 1; i + 1 < g_cntl_n; i++)
+            if (!(g_cntl_log[i - 1] >> 31) && (g_cntl_log[i] >> 31) == 1 &&
+                (g_cntl_log[i] & 1u) && !(g_cntl_log[i + 1] >> 31) &&
+                !(g_cntl_log[i] & (1u << 17)))
+                pulse = 1;
+        assert(pulse);
+    }
+
+    /* ring address checks */
+    assert(rdna3_ih_enable(&core, &ih) == RDNA3_OK);                      /* re-enable */
+    ih.ring_gpu = 0x00007E0000100080ull;                                  /* not 256-byte aligned */
+    assert(rdna3_ih_enable(&core, &ih) == RDNA3_E_INVAL);
+    ih.ring_gpu = 1ull << 48;                                             /* above 48 bits */
+    assert(rdna3_ih_enable(&core, &ih) == RDNA3_E_INVAL);
+
+    /* ---- enable, GART mode ---- */
+    ih.ring_gpu = 0x00007E0000100000ull;
+    g_regs[R(0x18d)] = 0;
+    assert(rdna3_ih_enable(&core, &ih) == RDNA3_OK);
+    assert(rdna3_ih_ring_addr(&ih) == ih.ring_gpu);
+    assert(g_regs[R(0x81)] == (uint32_t)(ih.ring_gpu >> 8));
+    assert(g_regs[R(0x82)] == (uint32_t)(ih.ring_gpu >> 40) && g_regs[R(0x82)] == 0x7E);
+    assert(g_regs[R(0x86)] == (uint32_t)(ih.ring_gpu + 4096));
+    assert(g_regs[R(0x85)] == (uint32_t)((ih.ring_gpu + 4096) >> 32));
+    assert(g_regs[R(0x80)] == expected_cntl(4096, 4));                    /* GPU VA MC_SPACE */
+    assert(g_regs[R(0x18d)] == 0);                                        /* chicken left to the PSP */
+    ih.ring_gpu = 0;
+    assert(rdna3_ih_enable(&core, &ih) == RDNA3_OK);
+
+    /* ---- processing: handlers, order, wrap-around ---- */
+    assert(rdna3_ih_register(&ih, 0x55, 0x10, record, &ih) == RDNA3_OK);
+    assert(rdna3_ih_register(&ih, 0x55, 0x10, record, &ih) == RDNA3_E_INVAL);     /* duplicate */
+    assert(rdna3_ih_register(&ih, 0x55, 0x11, NULL, &ih) == RDNA3_E_INVAL);
+    assert(rdna3_ih_register(&ih, 0x55, 0x1FF, record, &ih) == RDNA3_E_INVAL);    /* bad source */
+    assert(rdna3_ih_register(&ih, 0x66, RDNA3_IH_SRC_ANY, count_any, &g_any_n) == RDNA3_OK);
+
+    g_hw_wptr = 0;
+    assert(rdna3_ih_process(&core, &ih) == 0);                            /* empty ring */
+    assert(g_regs[R(0x83)] == 0 && ih.stats.batches == 0);
+
+    for (uint32_t i = 0; i < 5; i++) hw_emit(&ih, 0x55, 0x10, 0, 1, 100 + i, i, 0);
+    hw_emit(&ih, 0x55, 0x99, 0, 0, 0, 0, 0);                              /* wrong source: unhandled */
+    hw_emit(&ih, 0x66, 0x01, 0, 0, 0, 0, 0);
+    hw_emit(&ih, 0x66, 0x02, 0, 0, 0, 0, 0);
+    hw_emit(&ih, 0x77, 0x00, 0, 0, 0, 0, 0);                              /* wrong client: unhandled */
+    hw_publish(&ih, 0);
+    assert(rdna3_ih_process(&core, &ih) == 9);
+    assert(g_seen_n == 5 && g_seen_ctx == &ih && g_any_n == 2);
+    for (int i = 0; i < 5; i++) {
+        assert(g_seen[i].pasid == 100 + i && g_seen[i].context[0] == (uint32_t)i);
+        assert(g_seen[i].vmid == 1 && g_seen[i].timestamp == (uint64_t)i * 32);
+    }
+    assert(ih.rptr == 9 * 32 && g_regs[R(0x83)] == 9 * 32);
+    assert(ih.stats.entries == 9 && ih.stats.batches == 1 && ih.stats.unhandled == 2);
+    assert(rdna3_ih_process(&core, &ih) == 0);
+
+    /* Fill past the end of the 4 KB (128 entry) ring: 119 more entries wrap exactly once. */
+    g_seen_n = 0;
+    for (uint32_t i = 0; i < 119; i++) hw_emit(&ih, 0x55, 0x10, 0, 0, 0, 1000 + i, 0);
+    assert(g_hw_wptr == (9u + 119u) % 128u * 32u && g_hw_wptr == 0);
+    hw_publish(&ih, 0);                                   /* wptr == 0: all 119 are ahead of rptr */
+    assert(rdna3_ih_process(&core, &ih) == 119);
+    assert(g_seen_n == 119 && g_seen[0].context[0] == 1000 && g_seen[118].context[0] == 1118);
+    assert(ih.rptr == 0 && g_regs[R(0x83)] == 0);
+
+    g_seen_n = 0;                                         /* a batch that crosses the end */
+    for (uint32_t i = 0; i < 40; i++) hw_emit(&ih, 0x55, 0x10, 0, 0, 0, 2000 + i, 0);
+    hw_publish(&ih, 0);
+    assert(rdna3_ih_process(&core, &ih) == 40 && g_seen[39].context[0] == 2039);
+    for (uint32_t i = 0; i < 100; i++) hw_emit(&ih, 0x55, 0x10, 0, 0, 0, 3000 + i, 0);
+    hw_publish(&ih, 0);                                   /* 40 + 100 = 140 > 128: wraps */
+    g_seen_n = 0;
+    assert(rdna3_ih_process(&core, &ih) == 100);
+    assert(g_seen[0].context[0] == 3000 && g_seen[99].context[0] == 3099);
+    assert(ih.rptr == g_hw_wptr);
+
+    /* ---- overflow ---- */
+    {
+        uint64_t ov = ih.stats.overflows;
+        for (uint32_t i = 0; i < 128; i++) hw_emit(&ih, 0x55, 0x10, 0, 0, 0, 5000 + i, 0);
+        /* the hardware wrapped over unread vectors: flag in the writeback and in the register */
+        hw_publish(&ih, 1);
+        g_regs[R(0x84)] = g_hw_wptr | 1u;
+        g_cntl_n = 0;
+        g_seen_n = 0;
+        int n = rdna3_ih_process(&core, &ih);
+        assert(n == 127);                                 /* the oldest survivor follows wptr */
+        assert(ih.stats.overflows == ov + 1);
+        assert(g_seen[126].context[0] == 5127 && g_seen[0].context[0] == 5001);
+        assert(g_cntl_n >= 2 && (g_cntl_log[g_cntl_n - 2] >> 31) == 1 &&
+               (g_cntl_log[g_cntl_n - 1] >> 31) == 0);    /* CLEAR pulsed on, then off */
+        /* the register had the flag but the writeback does not: no overflow */
+        hw_emit(&ih, 0x55, 0x10, 0, 0, 0, 1, 0);
+        hw_publish(&ih, 1);
+        g_regs[R(0x84)] = g_hw_wptr;                      /* register: no overflow */
+        assert(rdna3_ih_process(&core, &ih) == 1 && ih.stats.overflows == ov + 1);
+    }
+
+    /* ---- batch limit ---- */
+    assert(rdna3_ih_stop(&core, &ih) == RDNA3_OK);
+    assert(rdna3_ih_init(&core, &ih, 64u << 10, 0) == RDNA3_OK);      /* 2048 vectors */
+    assert(rdna3_ih_register(&ih, 0x55, 0x10, record, &ih) == RDNA3_OK);
+    assert(rdna3_ih_enable(&core, &ih) == RDNA3_OK);
+    g_hw_wptr = 0; g_seen_n = 0;
+    for (uint32_t i = 0; i < 2000; i++) hw_emit(&ih, 0x55, 0x10, 0, 0, 0, i, 0);
+    hw_publish(&ih, 0);
+    assert(rdna3_ih_process(&core, &ih) == (int)RDNA3_IH_MAX_BATCH);
+    assert(g_regs[R(0x83)] == RDNA3_IH_MAX_BATCH * 32u);                 /* rptr published anyway */
+    assert(rdna3_ih_process(&core, &ih) == 2000 - (int)RDNA3_IH_MAX_BATCH);
+    assert(g_seen_n == 2000 && g_seen[1999].context[0] == 1999);
+
+    /* ---- handler table limit ---- */
+    {
+        rdna3_ih_ring_t tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        for (uint32_t i = 0; i < RDNA3_IH_MAX_HANDLERS; i++)
+            assert(rdna3_ih_register(&tmp, 1, (uint16_t)i, count_any, NULL) == RDNA3_OK);
+        assert(rdna3_ih_register(&tmp, 2, 0, count_any, NULL) == RDNA3_E_NOSPC);
+    }
+
+    /* ---- default handlers and the ring flags ---- */
+    assert(rdna3_ih_stop(&core, &ih) == RDNA3_OK);
+    assert(rdna3_ring_create_all(&core, 16) == RDNA3_OK && core.nrings == 1);
+    assert(core.rings[0].ip_index == 2);
+    assert(rdna3_ih_init(&core, &ih, 4096, 0) == RDNA3_OK);
+    assert(rdna3_ih_install_default_handlers(&ih) == RDNA3_OK);
+    assert(rdna3_ih_install_default_handlers(&ih) == RDNA3_E_INVAL);     /* already installed */
+    assert(rdna3_ih_enable(&core, &ih) == RDNA3_OK);
+    g_hw_wptr = 0;
+
+    hw_emit(&ih, RDNA3_IH_CLIENT_GRBM_CP, RDNA3_IH_SRC_CP_EOP, 0x04, 0, 0, 0, 0);   /* ME 1 */
+    hw_emit(&ih, RDNA3_IH_CLIENT_GRBM_CP, RDNA3_IH_SRC_CP_EOP, 0x0C, 0, 0, 0, 0);   /* ME 3 (MES) */
+    hw_publish(&ih, 0);
+    assert(rdna3_ih_process(&core, &ih) == 2);
+    assert(ih.stats.cp_eop == 2 && !(core.rings[0].flags & kRDNA3RingFlagIrq));
+
+    hw_emit(&ih, RDNA3_IH_CLIENT_GRBM_CP, RDNA3_IH_SRC_CP_EOP, 0x00, 0, 0, 0, 0);   /* gfx ring */
+    hw_publish(&ih, 0);
+    assert(rdna3_ih_process(&core, &ih) == 1);
+    assert(ih.stats.cp_eop == 3 && (core.rings[0].flags & kRDNA3RingFlagIrq));
+    assert(!(core.rings[0].flags & kRDNA3RingFlagHung));
+
+    hw_emit(&ih, RDNA3_IH_CLIENT_GRBM_CP, RDNA3_IH_SRC_CP_PRIV_REG, 0, 0, 0, 0, 0);
+    hw_publish(&ih, 0);
+    assert(rdna3_ih_process(&core, &ih) == 1);
+    assert(ih.stats.cp_faults == 1 && ih.stats.last_cp_fault_source == RDNA3_IH_SRC_CP_PRIV_REG);
+    assert(core.rings[0].flags & kRDNA3RingFlagHung);
+
+    hw_emit(&ih, RDNA3_IH_CLIENT_GFX, RDNA3_IH_SRC_VM_FAULT, 0, 2, 7, 0x12345, 0xA3);
+    hw_publish(&ih, 0);
+    assert(rdna3_ih_process(&core, &ih) == 1);
+    assert(ih.stats.vm_faults == 1 && ih.stats.last_vm_fault_hub == 0);
+    assert(ih.stats.last_vm_fault_addr == ((0x12345ull << 12) | (0x3ull << 44)));
+    assert(ih.stats.last_vm_fault_pasid == 7 && ih.stats.last_vm_fault_vmid == 2);
+
+    hw_emit(&ih, RDNA3_IH_CLIENT_VMC, RDNA3_IH_SRC_VM_FAULT, 0, 5, 9, 0x1, 0);
+    hw_emit(&ih, 0x07, 0x09, 0, 0, 0, 0, 0);                                         /* RLC: nobody */
+    hw_publish(&ih, 0);
+    assert(rdna3_ih_process(&core, &ih) == 2);
+    assert(ih.stats.vm_faults == 2 && ih.stats.last_vm_fault_hub == 1 &&
+           ih.stats.last_vm_fault_addr == 0x1000 && ih.stats.unhandled == 1);
+
+    /* ---- ring flag helper ---- */
+    assert(rdna3_ring_flag_hw(&core, RDNA3_RING_HW_GC, 0) == 1);
+    assert(rdna3_ring_flag_hw(&core, RDNA3_RING_HW_SDMA0, kRDNA3RingFlagIrq) == 0);
+    assert(rdna3_ring_flag_hw(NULL, RDNA3_RING_HW_GC, 1) == 0);
+
+    /* ---- teardown ---- */
+    assert(rdna3_ih_disable(&core, &ih) == RDNA3_OK && !ih.enabled);
+    assert(!(g_regs[R(0x80)] & 1u) && !(g_regs[R(0x80)] & (1u << 17)));
+    assert(g_regs[R(0x83)] == 0 && g_regs[R(0x84)] == 0);
+    assert(rdna3_ih_process(&core, &ih) == RDNA3_E_INVAL);
+
+    assert(rdna3_ih_enable(&core, &ih) == RDNA3_OK);
+    int dma_before = g_live_dma;
+    g_fail_writes = 1;                                    /* the IH cannot be switched off */
+    assert(rdna3_ih_stop(&core, &ih) == RDNA3_E_IO);
+    assert(g_live_dma == dma_before && ih.valid);         /* memory kept, GPU may still write */
+    g_fail_writes = 0;
+    assert(rdna3_ih_stop(&core, &ih) == RDNA3_OK);
+    assert(g_live_dma == dma_before - 2 && !ih.valid);
+
+    /* failed enable leaves the ring off */
+    assert(rdna3_ih_init(&core, &ih, 4096, 0) == RDNA3_OK);
+    g_fail_writes = 1;
+    assert(rdna3_ih_enable(&core, &ih) == RDNA3_E_IO && !ih.enabled);
+    g_fail_writes = 0;
+    assert(rdna3_ih_stop(&core, &ih) == RDNA3_OK);
+
+    rdna3_core_shutdown(&core);
+    assert(g_live_dma == 0);
 
     puts("ih: OK");
     return 0;

@@ -114,6 +114,11 @@ void rdna3_ring_irq_detach(rdna3_core_t* c, uint32_t index);
  * parse) and mark it. Called from the HAL irq_dispatch callback. */
 void rdna3_ring_irq_dispatch(rdna3_core_t* c, uint32_t source, uint32_t irq_index);
 
+/* Set kRDNA3RingFlag* bits on every ring that belongs to an IP block with hardware id
+ * `hw_id` (e.g. RDNA3_RING_HW_GC). Used by the IH handlers (EOP -> kRDNA3RingFlagIrq,
+ * CP fault -> kRDNA3RingFlagHung). The OR is atomic. Returns the number of rings touched. */
+uint32_t rdna3_ring_flag_hw(rdna3_core_t* c, uint16_t hw_id, uint32_t flags);
+
 /* Destroy ring `index`: free the DMA ring buffer and detach its interrupt.
  * The ring is removed from the ring table. */
 void rdna3_ring_destroy(rdna3_core_t* c, uint32_t index);

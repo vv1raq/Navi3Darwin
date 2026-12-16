@@ -1,4 +1,31 @@
-/* RDNA 3 IH v6 interrupt-vector decoding. */
+/* RDNA 3 interrupt handler (OSSSYS IH v6): ring setup, vector decoding and dispatch.
+ *
+ * Programming sequence follows amdgpu ih_v6_0.c and nbio_v4_3.c; register offsets and bit
+ * positions come from osssys_6_0_0 / nbio_4_3_0. Only IH ring 0 is used. Not implemented:
+ * ring 1 (retry page faults), the retry CAM, the IH doorbell, storm/flood throttling.
+ *
+ * Lifecycle:
+ *     rdna3_ih_init()      allocate ring + writeback + dummy page, look up OSSSYS/NBIF.
+ *                          Writes no registers.
+ *     (optional)           map ring_slot into the GART and set ih->ring_gpu (see below)
+ *     rdna3_ih_register()  add handlers (or rdna3_ih_install_default_handlers())
+ *     (host)               arm the MSI source, THEN
+ *     rdna3_ih_enable()    program and enable the ring (hardware writes)
+ *     rdna3_ih_process()   call from the MSI handler: drains the ring, calls the handlers
+ *     rdna3_ih_stop()      disable the ring and free the memory
+ *
+ * Ring addressing. By default the IH reads/writes the ring through its bus (DMA) address
+ * (MC_SPACE 2), which needs IH_CHICKEN.MC_SPACE_GPA_ENABLE; enable() sets it. amdgpu only
+ * does that when the firmware was loaded directly, because with PSP loading the PSP
+ * bootloader owns the bit. In that case map the pages into the GART (rdna3_gart_map(),
+ * RDNA3_IH_TOTAL_SIZE(ring_size) / 4096 pages starting at ring_iova) and set ring_gpu to
+ * the GPU address before rdna3_ih_enable(); the IH then uses MC_SPACE 4 (VMID 0).
+ *
+ * Threading: nothing here is thread safe. The caller serialises init/enable/process/stop
+ * (the dext runs all of them on its default dispatch queue). Handlers run inside
+ * rdna3_ih_process() and must not call back into this module.
+ *
+ * Plain C, no DriverKit dependencies. */
 #ifndef RDNA3_IH_H
 #define RDNA3_IH_H
 
@@ -12,6 +39,38 @@ extern "C" {
 #define RDNA3_IH_ENTRY_DWORDS 8u
 #define RDNA3_IH_ENTRY_SIZE (RDNA3_IH_ENTRY_DWORDS * 4u)
 #define RDNA3_IH_RING_SIZE (256u << 10)
+
+/* Writeback page appended to the ring in the same DMA allocation: the IH stores its write
+ * pointer at +0 (bit 0 = overflow flag). +4 is reserved for a software rptr copy. */
+#define RDNA3_IH_WB_SIZE      4096u
+#define RDNA3_IH_WB_WPTR_OFF  0u
+#define RDNA3_IH_WB_RPTR_OFF  4u
+#define RDNA3_IH_TOTAL_SIZE(ring_size) ((uint64_t)(ring_size) + RDNA3_IH_WB_SIZE)
+
+/* Entries handled per rdna3_ih_process() call. A flooding source cannot keep the caller
+ * in the loop forever; when the limit is hit the return value equals this constant. */
+#define RDNA3_IH_MAX_BATCH     1024u
+#define RDNA3_IH_MAX_HANDLERS  16u
+
+/* SOC21 IH client ids (soc15_ih_clientid.h) used by RDNA 3. */
+enum {
+    RDNA3_IH_CLIENT_IH       = 0x00,
+    RDNA3_IH_CLIENT_GFX      = 0x0a,   /* GFXHUB (UTCL2) page faults */
+    RDNA3_IH_CLIENT_VMC      = 0x12,   /* MMHUB page faults */
+    RDNA3_IH_CLIENT_GRBM_CP  = 0x14    /* command processor */
+};
+
+/* Source ids (irqsrcs_gfx_11_0_0.h, irqsrcs_vmc_1_0.h; UTCL2_1_0__SRCID__FAULT is 0 too). */
+enum {
+    RDNA3_IH_SRC_VM_FAULT        = 0,
+    RDNA3_IH_SRC_CP_EOP          = 181,
+    RDNA3_IH_SRC_CP_BAD_OPCODE   = 183,
+    RDNA3_IH_SRC_CP_PRIV_REG     = 184,
+    RDNA3_IH_SRC_CP_PRIV_INSTR   = 185
+};
+
+/* Match every source id of a client. */
+#define RDNA3_IH_SRC_ANY 0xFFFFu
 
 typedef struct {
     uint8_t client_id;
@@ -29,23 +88,97 @@ typedef struct {
 /* Decode one little-endian IH v6 entry. */
 int rdna3_ih_decode(const uint8_t* data, uint32_t size, RDNA3IHEntry* out);
 
+/* Handler: called once per matching entry. `ctx` is the pointer given to register. */
+typedef void (*rdna3_ih_handler_fn)(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e);
+
 typedef struct {
-    uint32_t osssys_base;
-    uint32_t ring_slot;
-    uint32_t ring_size;
-    uint64_t ring_iova;
-    uint32_t rptr_slot;
-    uint64_t rptr_iova;
-    uint32_t wptr_slot;
-    uint64_t wptr_iova;
-    uint32_t doorbell_index;
+    uint16_t client;
+    uint16_t source;            /* source id or RDNA3_IH_SRC_ANY */
+    rdna3_ih_handler_fn fn;
+    void* ctx;
+} rdna3_ih_handler_t;
+
+/* Counters. Written only by rdna3_ih_process(); other threads may read them (naturally
+ * aligned 64-bit loads), the values are statistics, not synchronisation. */
+typedef struct {
+    uint64_t batches;           /* process() calls that found work */
+    uint64_t entries;           /* vectors consumed */
+    uint64_t unhandled;         /* vectors no handler matched */
+    uint64_t overflows;         /* ring overflows (entries were lost) */
+    uint64_t cp_eop;            /* CP end-of-pipe interrupts */
+    uint64_t cp_faults;         /* CP bad opcode / privileged register / instruction faults */
+    uint64_t vm_faults;         /* GPUVM page faults, both hubs */
+    uint64_t last_vm_fault_addr;    /* page address of the last fault */
+    uint16_t last_vm_fault_pasid;
+    uint8_t  last_vm_fault_vmid;
+    uint8_t  last_vm_fault_hub;     /* 0 = GFXHUB, 1 = MMHUB */
+    uint8_t  last_cp_fault_source;  /* RDNA3_IH_SRC_CP_* of the last CP fault */
+    uint8_t  _pad[3];
+} rdna3_ih_stats_t;
+
+typedef struct {
+    uint32_t osssys_base;       /* OSSSYS register base, dwords */
+    uint32_t nbif_base;         /* NBIF register base for base index 2, dwords */
+    uint32_t ring_slot;         /* DMA slot: ring followed by the writeback page */
+    uint32_t ring_size;         /* bytes of ring (power of two), without the writeback page */
+    uint64_t ring_iova;         /* bus address of the ring */
+    uint64_t wptr_iova;         /* bus address of the wptr writeback (ring_iova + ring_size) */
+    uint64_t ring_gpu;          /* GART address of the same pages, 0 = use the bus address */
+    uint32_t dummy_slot;        /* page for NBIF INTERRUPT_CNTL2 (dummy read target) */
+    uint64_t dummy_iova;
+    uint32_t doorbell_index;    /* reserved, must be 0 (rptr is written through the register) */
+    uint32_t rptr;              /* software read pointer, bytes */
+    uint32_t ptr_mask;          /* ring_size - 1 */
+    uint8_t valid;              /* init() succeeded and the memory is allocated */
+    uint8_t programmed;         /* enable() wrote registers at least once: stop() must undo it */
     uint8_t enabled;
+    uint8_t* ring_cpu;          /* CPU view of the ring */
+    volatile uint32_t* wptr_cpu;
+    uint32_t nhandlers;
+    rdna3_ih_handler_t handlers[RDNA3_IH_MAX_HANDLERS];
+    rdna3_ih_stats_t stats;
 } rdna3_ih_ring_t;
 
+/* Allocate the ring (ring_size bytes, power of two, >= 4096) with its writeback page and the
+ * dummy page, and resolve OSSSYS / NBIF from IP discovery. No register is written, so this
+ * is safe in read-only mode. doorbell_index must be 0.
+ * RDNA3_E_INVAL bad size / doorbell, RDNA3_E_NOENT no OSSSYS/NBIF, RDNA3_E_DATA an IP block
+ * without the needed base, RDNA3_E_UNSUPP the HAL has no dma_cpu, RDNA3_E_NOSPC / _NOMEM. */
 int rdna3_ih_init(rdna3_core_t* c, rdna3_ih_ring_t* ih,
                   uint32_t ring_size, uint32_t doorbell_index);
+
+/* Add a handler for (client, source); source may be RDNA3_IH_SRC_ANY. Every matching
+ * handler runs. RDNA3_E_INVAL: bad args or the same (client, source) pair is already there,
+ * RDNA3_E_NOSPC: table full. May be called before or after enable. */
+int rdna3_ih_register(rdna3_ih_ring_t* ih, uint8_t client, uint16_t source,
+                      rdna3_ih_handler_fn fn, void* ctx);
+
+/* CP EOP, CP faults and GPUVM faults (see rdna3_ih.c for what each one does). */
+int rdna3_ih_install_default_handlers(rdna3_ih_ring_t* ih);
+
+/* Address the IH uses for the ring: ring_gpu if set, else the bus address. */
+uint64_t rdna3_ih_ring_addr(const rdna3_ih_ring_t* ih);
+
+/* Program the OSSSYS ring and the NBIF interrupt control, then enable the ring and its
+ * interrupt. Hardware writes: bring-up mode only. The interrupt source (MSI) must already
+ * be armed. Re-enabling an enabled ring disables it first.
+ * RDNA3_E_INVAL (not initialised, or ring address not 256-byte aligned or above 48 bits),
+ * RDNA3_E_IO (register access failed). */
+int rdna3_ih_enable(rdna3_core_t* c, rdna3_ih_ring_t* ih);
+
+/* Disable the ring and its interrupt and reset the pointers. The memory is kept. */
+int rdna3_ih_disable(rdna3_core_t* c, rdna3_ih_ring_t* ih);
+
+/* Drain the ring: decode each vector, call the matching handlers, then publish the new read
+ * pointer (this also re-arms the MSI). Handles ring overflow like amdgpu (skip to the oldest
+ * surviving vector, clear the overflow flag).
+ * Returns the number of vectors consumed (>= 0), or a negative RDNA3_E_* code. A return value
+ * of RDNA3_IH_MAX_BATCH means more may be pending: call again. */
 int rdna3_ih_process(rdna3_core_t* c, rdna3_ih_ring_t* ih);
-void rdna3_ih_stop(rdna3_core_t* c, rdna3_ih_ring_t* ih);
+
+/* disable + free. If the ring cannot be disabled the memory is deliberately kept (the IH
+ * may still write to it) and RDNA3_E_IO is returned; a later call can retry. */
+int rdna3_ih_stop(rdna3_core_t* c, rdna3_ih_ring_t* ih);
 
 #ifdef __cplusplus
 }
