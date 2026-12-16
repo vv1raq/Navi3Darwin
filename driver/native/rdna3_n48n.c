@@ -337,7 +337,11 @@ static uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* s
     p = release_mem(p, s->fence_gart, seq);
 
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (s->ring.emit(s->ring.ctx, pm4, (uint32_t)(p - pm4))) return RDNA3_KR_NO_RESOURCES;
+    int erc = s->ring.emit(s->ring.ctx, pm4, (uint32_t)(p - pm4));
+    if (erc) {
+        if (erc == RDNA3_E_NOTREADY) return RDNA3_KR_NOT_READY;
+        return RDNA3_KR_NO_RESOURCES;
+    }
     s->seq = seq;
     *seq_out = seq;
     return RDNA3_KR_SUCCESS;

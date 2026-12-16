@@ -9,6 +9,7 @@ AMD RDNA 3 (RX 7000, Navi 31/32/33) on macOS: a DriverKit extension plus a user-
 | `driver/smu/` | **C** | SMU v13 mailbox (read-only probe). |
 | `driver/gmc/` | **C** | Apertures, GART, GPUVM page tables, VMIDs, TLB flush. |
 | `driver/dcn/` | **C** | DCN 3.2 boot display: read-only readback of the firmware-lit pipes and an opt-in scanout address move. |
+| `driver/native/` | **C** | Kernel half of the RADV Darwin backend: the N48N user-client server (v1.0 selectors) on top of GMC/GPUVM. |
 | `driver/dext/` | C++ (.iig) | DriverKit shim: HAL on top of `IOPCIDevice`/`IODMACommand`, plus the `IOUserClient`. |
 | `common/RDNA3Shared.h` | C | dext <-> user-space ABI, mirrored in `runtime/src/proto.rs` (`Info` is 72 bytes, `IPSummary` 32, `IPEntry` 72, `SMUInfo` 32, `GMCInfo` 88, `PSPInfo` 32, `DCNInfo` 272, `IHStats` 72, all checked by tests). |
 | `runtime/` | **Rust** | IOKit client, PM4 encoder, command-buffer builder, `rdna3ctl`. |
@@ -186,6 +187,19 @@ The IH is only set up in bring-up mode (`RDNA3Bringup`), because enabling it wri
 Verified: against a mock register file (`tests/test_dcn.c`, also clean under ASan/UBSan): read-only probe, lock/HIGH/LOW/unlock ordering, argument and error paths, version rejection. Register offsets, field masks and the pixel-format codes were checked against the Linux sources.
 
 The dext exposes the module through `kRDNA3GetDCNInfo` (read-only probe, returns `RDNA3DCNInfo`) and `kRDNA3DCNSetScanout` (pipe + GPU address, write path gated by `RDNA3Bringup`). Rust mirrors the ABI in `proto.rs` (`DcnInfo`/`DcnPipe`) with `Device::dcn_info()` / `Device::dcn_set_scanout()`, and `rdna3ctl dcn` / `rdna3ctl scanout` exercise them. On a card the DCN block may be clock/power gated and return all ones (`RDNA3_E_NODEV`), and the effect of moving the address of a live pipe (flip timing, DCC/tiling mode the firmware used, GART vs. MC address) is untested. Linear vs. tiled layout of the firmware surface is not read; a tiled surface (`DCSURF_TILING_CONFIG`) would show garbage through BAR0.
+
+## N48N (RADV) backend
+`driver/native/rdna3_n48n.c` is the kernel side of RADV's Darwin connection: the dext's `RDNA3NativeClient` forwards ExternalMethod calls to `rdna3_n48n_call()` and maps BOs through `CopyClientMemoryForType`. `driver/native/navi48_native_abi.h` contains the full upstream ABI 1.11 contract, not the subset this server implements.
+
+Implemented selectors (v1.0 ABI; Hello and QueryInfo report minor 0): Hello (0), QueryInfo (1), BoCreate (3), BoFree (4), GemVa (5, map/unmap), Ctx (6), Submit (7) and WaitSeq (8). ReadRegs (2) and selectors 9..26 (scanout, DAL/mode trial, Metal nub, host-memory import, instance-2 scanout) return `RDNA3_KR_UNSUPPORTED` before touching hardware. Reporting minor 0 keeps Mesa's ABI >= 1.1 scanout API and ABI >= 1.9 host-memory import gated off.
+
+**Memory.** Every BO is a contiguous system-memory DMA allocation (`rdna3_table_alloc`), including VRAM-domain requests; placement reports `N48N_GEM_DOMAIN_GTT`. There is no physical VRAM allocator, no BAR0 CPU mapping of BOs, no host-memory import, no sparse/PRT (GemVa rejects `N48N_VM_PAGE_PRT`), no scanout/WSI, and no compute/SDMA/VCN queue (Submit accepts only `N48N_HW_IP_GFX` with instance 0 and ring 0). QueryInfo reports 384 MiB for each heap (combined allocation cap 768 MiB) and a 256 MiB per-BO cap.
+
+**Submission.** `RDNA3Driver::InitRings()` allocates the GFX ring and maps it through the GART in bring-up mode; `OpenNative()` wires `rdna3_gfx_ring_emit()` into `rdna3_n48n_open()`. Submit builds PM4 `INDIRECT_BUFFER`/`RELEASE_MEM` packets and calls emit, which publishes the writeback pointer and rings the GFX doorbell. Submit answers NotReady when no ring callback exists or while the CP is not enabled (`rdna3_gfx_start()` has not succeeded), and NoResources when the ring is full. `rdna3_gfx_start()` requires RLC/PFP/ME/MEC loaded.
+
+**Firmware caveat.** Current linux-firmware `gc_11_0_0_pfp.bin`, `gc_11_0_0_me.bin` and `gc_11_0_0_mec.bin` are RS64 (v2) images, which the v1 direct loader intentionally rejects; RLC v2.3 direct load is supported. With those blobs the CP cannot be started through this loader and Submit remains NotReady.
+
+**Not verified.** The server is host-tested against a mock GPU (`tests/test_n48n.c`, and `tests/mesa_loopback.c` through Mesa's own `ac_darwin_kext.c` with `make test-mesa MESA_DIR=/path/to/patched/mesa`). Nothing has been compiled on macOS (neither the dext nor RADV/Mesa) or run on hardware, and the register/firmware sequences, canned device info and IOKit glue are unvalidated on a real card.
 
 ## Queue bring-up status
 

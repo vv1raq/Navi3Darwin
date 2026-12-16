@@ -4,12 +4,17 @@
  * Plain C, no DriverKit: the dext forwards ExternalMethod here, and the host tests
  * drive it through Mesa's own marshaller (ac_darwin_kext.c).
  *
- * Implemented selectors: Hello, QueryInfo, BoCreate, BoFree, GemVa (map/unmap),
- * Ctx, Submit, WaitSeq. Everything else answers Unsupported. ABI minor 8 is
- * reported, so Mesa does not try host-memory import.
+ * Implemented v1.0 selectors: Hello, QueryInfo, BoCreate, BoFree, GemVa (map/unmap),
+ * Ctx, Submit, WaitSeq. ReadRegs (2) and every selector 9..26 (scanout, DAL/mode,
+ * host-memory import, instance-2 scanout) answer Unsupported before touching the
+ * hardware. ABI minor 0 is reported, so Mesa keeps scanout (minor >= 1) and
+ * host-memory import (minor >= 9) disabled; navi48_native_abi.h contains the full
+ * ABI 1.11 contract, not the set this server implements.
  *
- * Every BO lives in system memory (there is no VRAM allocator yet); VRAM requests
- * are served from it and QueryInfo splits one budget into the two heaps.
+ * Every BO lives in system memory (there is no physical VRAM allocator or BAR0 CPU
+ * mapping of BOs); VRAM requests are served from it. QueryInfo reports 384 MiB for each
+ * heap (combined allocation cap 768 MiB, per-BO cap 256 MiB). There is no sparse/PRT,
+ * compute queue or host import support.
  *
  * One client. Not thread safe: the caller serialises all calls. */
 #ifndef RDNA3_N48N_H
@@ -36,7 +41,7 @@ extern "C" {
 #define RDNA3_KR_ABORTED          0xe00002ebu
 #define RDNA3_KR_NOT_FOUND        0xe00002f0u
 
-#define RDNA3_N48N_ABI_MINOR      8u
+#define RDNA3_N48N_ABI_MINOR      0u  /* only the v1.0 selectors are implemented */
 #define RDNA3_N48N_MAX_MAPS       8192u
 #define RDNA3_N48N_HEAP_CAP       (384ull << 20)  /* two heaps; together within RDNA3_VM_MAX_TABLES */
 #define RDNA3_N48N_MAX_BO         (256ull << 20)

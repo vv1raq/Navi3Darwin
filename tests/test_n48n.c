@@ -8,6 +8,12 @@ static uint32_t call(uint32_t sel, const uint64_t* sin, uint32_t nsin, const voi
     return rdna3_n48n_call(&srv, sel, sin, nsin, stin, stsz, sout, &ncap, out, &ocap);
 }
 
+static int not_ready_emit(void* ctx, const uint32_t* dw, uint32_t ndw)
+{
+    (void)ctx; (void)dw; (void)ndw;
+    return RDNA3_E_NOTREADY;
+}
+
 int main(void)
 {
     uint64_t out[4];
@@ -16,9 +22,15 @@ int main(void)
     struct n48n_info info;
     assert(call(N48N_SEL_QUERYINFO, 0, 0, 0, 0, 0, 0, &info, sizeof(info)) == RDNA3_KR_NOT_READY);
     const uint64_t hello[2] = { 1, N48N_HELLO_F_MINOR };
-    assert(call(N48N_SEL_HELLO, hello, 2, 0, 0, out, 4, 0, 0) == 0 && out[0] == (1 | 8u << 16));
+    assert(call(N48N_SEL_HELLO, hello, 2, 0, 0, out, 4, 0, 0) == 0 && out[0] == 1);
     assert(call(N48N_SEL_READREGS, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    assert(call(N48N_SEL_SCAN_QUERY, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
     assert(call(N48N_SEL_BO_IMPORT_HOST, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    assert(call(N48N_SEL_SCANX_ACQUIRE, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
+
+    assert(call(N48N_SEL_QUERYINFO, 0, 0, 0, 0, 0, 0, &info, sizeof(info)) == 0);
+    assert(info.reserved[2] == 0 && info.max_ibs == N48N_MAX_IBS);
+    assert(info.vram_vis_total == (384ull << 20) && info.gtt_cap == (384ull << 20));
     assert(call(N48N_SEL_QUERYINFO, 0, 0, 0, 0, 0, 0, &info, 8) == RDNA3_KR_BAD_ARGUMENT);
 
     struct n48n_gem_create_in g = { 0x1001, 4096, N48N_GEM_DOMAIN_VRAM, 0 };
@@ -28,7 +40,10 @@ int main(void)
     assert(call(N48N_SEL_BOCREATE, 0, 0, &g, sizeof(g), out, 4, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
 
     struct n48n_gem_va v = { .handle = (uint32_t)h, .operation = N48N_VA_OP_MAP,
-        .flags = N48N_VM_PAGE_READABLE, .va_address = 0x200000, .map_size = 0x3000 };
+        .flags = N48N_VM_PAGE_PRT | N48N_VM_PAGE_READABLE, .va_address = 0x200000, .map_size = 0x2000 };
+    assert(call(N48N_SEL_GEMVA, 0, 0, &v, sizeof(v), 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    v.flags = N48N_VM_PAGE_READABLE;
+    v.map_size = 0x3000;
     assert(call(N48N_SEL_GEMVA, 0, 0, &v, sizeof(v), 0, 0, 0, 0) == RDNA3_KR_BAD_ARGUMENT); /* past the BO */
     v.map_size = 0x2000;
     v.va_address = 0x0000800000000000ull;                                    /* not canonical */
@@ -42,6 +57,8 @@ int main(void)
 
     struct { struct n48n_cs_in h; struct n48n_cs_ib ib; } cs = {
         { .abi = 1, .ctx_id = 1, .num_ibs = 1 }, { .va_start = 0x200000, .ib_bytes = 16 } };
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == RDNA3_KR_NOT_READY);
+    srv.ring.emit = not_ready_emit;                                          /* CP not enabled yet */
     assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == RDNA3_KR_NOT_READY);
     srv.ring.emit = cp_emit;
     cs.ib.va_start = 0x400000;                                               /* unmapped */

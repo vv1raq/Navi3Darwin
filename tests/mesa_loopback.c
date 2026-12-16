@@ -31,9 +31,10 @@ int main(void)
     assert(k);
 
     struct acd_hello hello;
-    assert(acd_kext_hello(k, &hello) == 0 && hello.abi == 1 && hello.minor == 8 && hello.vmid == 1);
+    assert(acd_kext_hello(k, &hello) == 0 && hello.abi == 1 && hello.minor == 0 && hello.vmid == 1);
     struct n48n_info info;
-    assert(acd_kext_query_info(k, &info) == 0 && info.gb_addr_config == 0x545 && info.gtt_cap);
+    assert(acd_kext_query_info(k, &info) == 0 && info.gb_addr_config == 0x545 &&
+           info.gtt_cap == (384ull << 20) && info.reserved[2] == 0);
 
     struct acd_bo_created ib, fence;
     struct n48n_gem_create_in in = { 4096, 4096, N48N_GEM_DOMAIN_GTT, 0 };
@@ -56,9 +57,13 @@ int main(void)
     struct n48n_cs_ib ibs[70];
     for (int i = 0; i < 70; i++)
         ibs[i] = (struct n48n_cs_ib){ .va_start = va.va_address, .ib_bytes = 4 };
+    ibs[0].ip_type = 1;                                         /* compute IP is not supported */
     struct acd_cs_plan plan = { .ctx_id = 1, .ibs = ibs, .n_ibs = 70, .has_fence = true,
                                 .fence_handle = fence.handle, .fence_offset = 16 };
     uint64_t seq = 0;
+    assert(acd_kext_submit(k, &plan, &seq) == -EINVAL && seq == 0); /* compute IB refused, nothing submitted */
+    assert(cp.ibs == 0);
+    ibs[0].ip_type = N48N_HW_IP_GFX;
     assert(acd_kext_submit(k, &plan, &seq) == 0 && seq == 2);
     assert(cp.ibs == 70 && cp.ib_dw == 1 && cp.vmid == 1 && cp.first_dword == 0xC0001000u);
     assert(((uint64_t*)fp)[2] == 2);
