@@ -2,9 +2,11 @@
  * A mock register file emulates a firmware-lit pipe 0 (1920x1080, ARGB8888) and checks that the
  * probe is strictly read-only and that set_scanout follows lock -> HIGH -> LOW -> unlock. */
 #include <assert.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include "rdna3_dcn.h"
+#include "rdna3_ih.h"
 
 #define DCN_BASE 0x0034C0u            /* base[2] of the DMU block, dwords */
 #define BYTE(reg) ((DCN_BASE + (reg)) * 4u)
@@ -195,6 +197,14 @@ static void test_set_scanout(void)
 
 int main(void)
 {
+    /* Shared ABI structs must match the core DCN structs exactly. */
+    assert(sizeof(RDNA3DCNPipe) == sizeof(rdna3_dcn_pipe_t));
+    assert(offsetof(RDNA3DCNPipe, surfaceMc) == offsetof(rdna3_dcn_pipe_t, surface_mc));
+    assert(offsetof(RDNA3DCNPipe, vramOffset) == offsetof(rdna3_dcn_pipe_t, vram_offset));
+    assert(sizeof(RDNA3DCNInfo) == sizeof(rdna3_dcn_info_t));
+    assert(offsetof(RDNA3DCNInfo, base) == offsetof(rdna3_dcn_info_t, base));
+    assert(offsetof(RDNA3DCNInfo, pipe) == offsetof(rdna3_dcn_info_t, pipe));
+    assert(sizeof(RDNA3IHStats) == sizeof(rdna3_ih_stats_t));
     test_probe();
     test_variants();
     test_errors();

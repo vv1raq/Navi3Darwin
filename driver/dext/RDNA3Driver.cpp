@@ -16,6 +16,7 @@
 #include "rdna3_ih.h"
 #include "rdna3_mes.h"
 #include "rdna3_fw.h"
+#include "rdna3_dcn.h"
 
 #define LOG(fmt, ...) os_log(OS_LOG_DEFAULT, "RDNA3: " fmt, ##__VA_ARGS__)
 
@@ -224,7 +225,8 @@ kern_return_t IMPL(RDNA3Driver, Start)
     if (BringupRequested())
         InitRings();
 
-    // TODO (stage 3): IH/RLC/CP firmware loading and queue initialization.
+    // Firmware and queue initialization are driven by user-space uploads (kRDNA3LoadFirmware /
+    // kRDNA3LoadFirmwareVram / kRDNA3LoadGCFirmware) once bring-up mode is enabled.
     return RegisterService();
 }
 
@@ -776,15 +778,78 @@ kern_return_t RDNA3Driver::MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t
     return rc ? K(rc) : kIOReturnSuccess;
 }
 
-// GPU reset: write the reset register of the GC (hw id 11) IP block.
-// The offset is documented per GC block; verify it against the block header.
+kern_return_t RDNA3Driver::GetDCNInfo(void* out)
+{
+    if (!out) return kIOReturnBadArgument;
+    rdna3_dcn_info_t info;
+    int rc = rdna3_dcn_probe(&ivars->core, &info);
+    if (rc) return K(rc);
+    RDNA3DCNInfo shared = {};
+    shared.major = info.major;
+    shared.minor = info.minor;
+    shared.revision = info.revision;
+    shared.npipes = info.npipes;
+    shared.activePipes = info.active_pipes;
+    shared.base = info.base;
+    for (uint32_t i = 0; i < sizeof(shared.pipe) / sizeof(shared.pipe[0]); i++) {
+        const rdna3_dcn_pipe_t& p = info.pipe[i];
+        RDNA3DCNPipe& o = shared.pipe[i];
+        o.pipe = p.pipe;
+        o.otgEnabled = p.otg_enabled;
+        o.hubpActive = p.hubp_active;
+        o.bpp = p.bpp;
+        o.pixelFormat = p.pixel_format;
+        o.hTotal = p.h_total; o.vTotal = p.v_total;
+        o.hActive = p.h_active; o.vActive = p.v_active;
+        o.pitchPixels = p.pitch_pixels;
+        o.viewportW = p.viewport_w; o.viewportH = p.viewport_h;
+        o.surfaceMc = p.surface_mc;
+        o.vramOffset = p.vram_offset;
+        o.inVram = p.in_vram;
+        o.cpuVisible = p.cpu_visible;
+    }
+    *(RDNA3DCNInfo*)out = shared;
+    return kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::DCNSetScanout(uint32_t pipe, uint64_t mcAddr)
+{
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    int rc = rdna3_dcn_set_scanout(&ivars->core, pipe, mcAddr, nullptr);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::GetIHStats(void* out)
+{
+    if (!out) return kIOReturnBadArgument;
+    if (!ivars->ih.valid) return kIOReturnNotReady;
+    const rdna3_ih_stats_t& s = ivars->ih.stats;
+    RDNA3IHStats shared = {};
+    shared.batches = s.batches;
+    shared.entries = s.entries;
+    shared.unhandled = s.unhandled;
+    shared.overflows = s.overflows;
+    shared.cpEop = s.cp_eop;
+    shared.cpFaults = s.cp_faults;
+    shared.vmFaults = s.vm_faults;
+    shared.lastVmFaultAddr = s.last_vm_fault_addr;
+    shared.lastVmFaultPasid = s.last_vm_fault_pasid;
+    shared.lastVmFaultVmid = s.last_vm_fault_vmid;
+    shared.lastVmFaultHub = s.last_vm_fault_hub;
+    shared.lastCpFaultSource = s.last_cp_fault_source;
+    *(RDNA3IHStats*)out = shared;
+    return kIOReturnSuccess;
+}
+
+// Engine reset of the GFX/CP block using GRBM_SOFT_RESET (same path as rdna3_gfx_soft_reset).
+// This is a last-resort CP/GFX reset, not a full PSP/GMC reset; CP firmware must be reloaded.
 kern_return_t RDNA3Driver::GPUReset()
 {
-    const RDNA3IPEntry* e = nullptr;
-    if (rdna3_ip_find(&ivars->core, RDNA3_RING_HW_GC, 0, &e) != RDNA3_OK)
-        return kIOReturnNotReady;
-    uint32_t v = 0xFFFFFFFFu;
-    int rc = rdna3_reg_write(&ivars->core, e->base[0] * 4u + RDNA3_GC_RESET_REG_OFF, v);
+    if (!ivars->gfx.gc_base) {
+        int prc = rdna3_gfx_probe(&ivars->core, &ivars->gfx);
+        if (prc) return K(prc);
+    }
+    int rc = rdna3_gfx_soft_reset(&ivars->core, &ivars->gfx);
     return rc ? K(rc) : kIOReturnSuccess;
 }
 

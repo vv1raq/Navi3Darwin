@@ -198,6 +198,30 @@ static kern_return_t sGetRingHead(OSObject* t, void*, IOUserClientMethodArgument
     return ret;
 }
 
+static kern_return_t sGetDCNInfo(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3DCNInfo info = {};
+    kern_return_t ret = D(t)->GetDCNInfo(&info);
+    if (ret != kIOReturnSuccess) return ret;
+    a->structureOutput = OSData::withBytes(&info, sizeof(info));
+    return a->structureOutput ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+static kern_return_t sDCNSetScanout(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->DCNSetScanout((uint32_t)a->scalarInput[0],
+                               (uint64_t)a->scalarInput[1]);
+}
+
+static kern_return_t sGetIHStats(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3IHStats stats = {};
+    kern_return_t ret = D(t)->GetIHStats(&stats);
+    if (ret != kIOReturnSuccess) return ret;
+    a->structureOutput = OSData::withBytes(&stats, sizeof(stats));
+    return a->structureOutput ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
 // IOUserClientMethodDispatch has six fields: function, checkCompletionExists,
 // checkScalarInputCount, checkStructureInputSize, checkScalarOutputCount,
 // checkStructureOutputSize. Named initializers keep the counts from shifting.
@@ -229,6 +253,9 @@ static const IOUserClientMethodDispatch kMethods[] = {
     /* kRDNA3MesRemoveQueue  */ RDNA3_METHOD(sMesRemoveQueue,   3, 0, 0, 0),
     /* kRDNA3Submit          */ RDNA3_METHOD(sSubmit,           3, 0, 0, 0),
     /* kRDNA3GetRingHead     */ RDNA3_METHOD(sGetRingHead,      1, 0, 1, 0),
+    /* kRDNA3GetDCNInfo      */ RDNA3_METHOD(sGetDCNInfo,       0, 0, 0, sizeof(RDNA3DCNInfo)),
+    /* kRDNA3DCNSetScanout   */ RDNA3_METHOD(sDCNSetScanout,    2, 0, 0, 0),
+    /* kRDNA3GetIHStats      */ RDNA3_METHOD(sGetIHStats,       0, 0, 0, sizeof(RDNA3IHStats)),
 };
 
 static_assert(sizeof(kMethods) / sizeof(kMethods[0]) == kRDNA3SelectorCount,

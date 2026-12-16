@@ -31,6 +31,9 @@ pub enum Selector {
     MesRemoveQueue = 18,
     Submit = 19,
     GetRingHead = 20,
+    GetDcnInfo = 21,
+    DcnSetScanout = 22,
+    GetIhStats = 23,
 }
 
 #[repr(C)]
@@ -185,6 +188,67 @@ pub struct RingSummary {
     pub rings: [Ring; MAX_RINGS],
 }
 
+pub const DCN_MAX_PIPES: usize = 4;
+pub const DCN_FMT_ARGB1555: u32 = 1;
+pub const DCN_FMT_RGB565: u32 = 3;
+pub const DCN_FMT_ARGB8888: u32 = 8;
+pub const DCN_FMT_RGBA8888: u32 = 9;
+pub const DCN_FMT_ARGB2101010: u32 = 10;
+pub const DCN_FMT_FP16: u32 = 24;
+pub const DCN_FMT_ARGB16161616: u32 = 26;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DcnPipe {
+    pub pipe: u8,
+    pub otg_enabled: u8,
+    pub hubp_active: u8,
+    pub bpp: u8,
+    pub pixel_format: u32,
+    pub h_total: u32,
+    pub v_total: u32,
+    pub h_active: u32,
+    pub v_active: u32,
+    pub pitch_pixels: u32,
+    pub viewport_w: u32,
+    pub viewport_h: u32,
+    pub surface_mc: u64,
+    pub vram_offset: u64,
+    pub in_vram: u8,
+    pub cpu_visible: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DcnInfo {
+    pub major: u8,
+    pub minor: u8,
+    pub revision: u8,
+    pub npipes: u8,
+    pub active_pipes: u8,
+    pub _pad: [u8; 3],
+    pub base: u32,
+    pub pipe: [DcnPipe; DCN_MAX_PIPES],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IhStats {
+    pub batches: u64,
+    pub entries: u64,
+    pub unhandled: u64,
+    pub overflows: u64,
+    pub cp_eop: u64,
+    pub cp_faults: u64,
+    pub vm_faults: u64,
+    pub last_vm_fault_addr: u64,
+    pub last_vm_fault_pasid: u16,
+    pub last_vm_fault_vmid: u8,
+    pub last_vm_fault_hub: u8,
+    pub last_cp_fault_source: u8,
+    pub _pad: [u8; 3],
+}
+
 pub fn ip_name(hw_id: u16) -> &'static str {
     match hw_id {
         1 => "MP1", 2 => "MP2", 3 => "THM", 4 => "SMUIO", 5 => "FUSE", 6 => "CLKA", 10 => "PWR",
@@ -258,6 +322,9 @@ mod tests {
         assert_eq!(Selector::MesRemoveQueue as u32, 18);
         assert_eq!(Selector::Submit as u32, 19);
         assert_eq!(Selector::GetRingHead as u32, 20);
+        assert_eq!(Selector::GetDcnInfo as u32, 21);
+        assert_eq!(Selector::DcnSetScanout as u32, 22);
+        assert_eq!(Selector::GetIhStats as u32, 23);
 
         let mut p = PspInfo::default();
         assert!(!p.valid() && !p.sos_alive() && !p.fw_loaded());
@@ -287,6 +354,16 @@ mod tests {
         i.enabled_features = 0x2_00AB_CDEF;
         assert!(i.test_ok());
         assert_eq!(i.features(), Some(0x2_00AB_CDEF));
+    }
+
+    #[test]
+    fn dcn_and_ih_layouts_match_c() {
+        assert_eq!(core::mem::size_of::<DcnPipe>(), 64);
+        assert_eq!(core::mem::align_of::<DcnPipe>(), 8);
+        assert_eq!(core::mem::size_of::<DcnInfo>(), 16 + DCN_MAX_PIPES * 64);
+        assert_eq!(core::mem::align_of::<DcnInfo>(), 8);
+        assert_eq!(core::mem::size_of::<IhStats>(), 72);
+        assert_eq!(core::mem::align_of::<IhStats>(), 8);
     }
 
     #[test]

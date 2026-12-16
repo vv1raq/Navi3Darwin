@@ -10,7 +10,7 @@ AMD RDNA 3 (RX 7000, Navi 31/32/33) on macOS: a DriverKit extension plus a user-
 | `driver/gmc/` | **C** | Apertures, GART, GPUVM page tables, VMIDs, TLB flush. |
 | `driver/dcn/` | **C** | DCN 3.2 boot display: read-only readback of the firmware-lit pipes and an opt-in scanout address move. |
 | `driver/dext/` | C++ (.iig) | DriverKit shim: HAL on top of `IOPCIDevice`/`IODMACommand`, plus the `IOUserClient`. |
-| `common/RDNA3Shared.h` | C | dext <-> user-space ABI, mirrored in `runtime/src/proto.rs` (`Info` is 72 bytes, `IPSummary` 32, `IPEntry` 72, `SMUInfo` 32, `GMCInfo` 88, `PSPInfo` 32, all checked by tests). |
+| `common/RDNA3Shared.h` | C | dext <-> user-space ABI, mirrored in `runtime/src/proto.rs` (`Info` is 72 bytes, `IPSummary` 32, `IPEntry` 72, `SMUInfo` 32, `GMCInfo` 88, `PSPInfo` 32, `DCNInfo` 272, `IHStats` 72, all checked by tests). |
 | `runtime/` | **Rust** | IOKit client, PM4 encoder, command-buffer builder, `rdna3ctl`. |
 | `tests/` | **C** | Host tests of the C code against mock hardware (`make test-c`). |
 | `tools/` | Python | `gen_gmc_regs.py` regenerates `rdna3_gmc_regs.h` from the Linux headers. |
@@ -19,10 +19,10 @@ The C code has no DriverKit dependencies and reaches the hardware only through H
 
 ## Build
 1. Xcode: New > Target > DriverKit Driver `RDNA3Driver`.
-2. Add the `.c` and `.h` files from `driver/core/`, `driver/smu/`, `driver/gmc/`, `driver/native/`, `common/RDNA3Shared.h`, and everything in `driver/dext/`. Header Search Paths: `common`, `driver/core`, `driver/smu`, `driver/gmc`, `driver/native`.
+2. Add the `.c` and `.h` files from `driver/core/`, `driver/smu/`, `driver/gmc/`, `driver/dcn/`, `driver/native/`, `common/RDNA3Shared.h`, and everything in `driver/dext/`. Header Search Paths: `common`, `driver/core`, `driver/smu`, `driver/gmc`, `driver/dcn`, `driver/native`.
 3. Use the provided `Info.plist` and `.entitlements`. You need a provisioning profile with `com.apple.developer.driverkit.transport.pci` (granted by Apple).
 4. A host app using `SystemExtensions` activates the dext. For development: `systemextensionsctl developer on` and relaxed SIP/AMFI.
-5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `fw <file.bin> [vram-offset]`, `reg <hex>`).
+5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `dcn`, `ih`, `scanout <pipe> <mc>`, `fw <file.bin> [vram-offset]`, `reg <hex>`).
 
 ## Verified / not verified
 - Verified on Linux: the C core (mock HAL), IP discovery (see below), and the Rust PM4/cmdbuf/proto modules.
@@ -170,7 +170,7 @@ The IH is only set up in bring-up mode (`RDNA3Bringup`), because enabling it wri
 
 **Ring addressing.** With the GMC initialised, the ring (and the write-pointer writeback that follows it) is mapped into the GART and the IH uses GPU virtual addresses (`MC_SPACE` 4), as amdgpu does when the firmware is loaded by the PSP. Without the GMC the IH falls back to bus addresses and sets `IH_CHICKEN.MC_SPACE_GPA_ENABLE`; amdgpu only does that for directly loaded firmware, so treat that path with suspicion on real hardware.
 
-**Not implemented.** IH ring 1 and the retry CAM (retry page faults are enabled in the GMC but are not routed or acknowledged), the IH doorbell (the read pointer is written through the register; `rdna3_ih_init()` rejects a non-zero doorbell index), storm/flood throttling, reading and clearing the L2 protection-fault status register on a page fault, SDMA trap and MES interrupts, waking user space on EOP (the ring flag is the only notification), and exposing `rdna3_ih_stats_t` through a user-client selector.
+**Not implemented.** IH ring 1 and the retry CAM (retry page faults are enabled in the GMC but are not routed or acknowledged), the IH doorbell (the read pointer is written through the register; `rdna3_ih_init()` rejects a non-zero doorbell index), storm/flood throttling, reading and clearing the L2 protection-fault status register on a page fault, SDMA and MES interrupts, and waking user space on EOP (the ring flag is the only notification). Statistics are exposed through `kRDNA3GetIHStats` (`RDNA3IHStats` / `IhStats` in Rust; `rdna3ctl ih`); it returns `kIOReturnNotReady` until the IH is initialized.
 
 **Not verified.** The register programming has only been run against a mock register file in `tests/test_ih.c`. The DriverKit side (`InitIH`, `InterruptOccurred`) has not been built against the SDK or run on hardware; in particular the MSI vector discovery and `IOInterruptDispatchSource` behaviour on a PCIe GPU are untested.
 
@@ -185,7 +185,7 @@ The IH is only set up in bring-up mode (`RDNA3Bringup`), because enabling it wri
 
 Verified: against a mock register file (`tests/test_dcn.c`, also clean under ASan/UBSan): read-only probe, lock/HIGH/LOW/unlock ordering, argument and error paths, version rejection. Register offsets, field masks and the pixel-format codes were checked against the Linux sources.
 
-**Not verified on real hardware, and not wired up yet.** No selector in `RDNA3Shared.h`, no dext glue and no Rust mirror exist; this module has no caller in the dext. On a card the DCN block may be clock/power gated and return all ones (`RDNA3_E_NODEV`), and the effect of moving the address of a live pipe (flip timing, DCC/tiling mode the firmware used, GART vs. MC address) is untested. Linear vs. tiled layout of the firmware surface is not read; a tiled surface (`DCSURF_TILING_CONFIG`) would show garbage through BAR0.
+The dext exposes the module through `kRDNA3GetDCNInfo` (read-only probe, returns `RDNA3DCNInfo`) and `kRDNA3DCNSetScanout` (pipe + GPU address, write path gated by `RDNA3Bringup`). Rust mirrors the ABI in `proto.rs` (`DcnInfo`/`DcnPipe`) with `Device::dcn_info()` / `Device::dcn_set_scanout()`, and `rdna3ctl dcn` / `rdna3ctl scanout` exercise them. On a card the DCN block may be clock/power gated and return all ones (`RDNA3_E_NODEV`), and the effect of moving the address of a live pipe (flip timing, DCC/tiling mode the firmware used, GART vs. MC address) is untested. Linear vs. tiled layout of the firmware surface is not read; a tiled surface (`DCSURF_TILING_CONFIG`) would show garbage through BAR0.
 
 ## Queue bring-up status
 
@@ -200,6 +200,8 @@ This is still a bring-up path: register sequencing has not been validated on phy
 **Important MES limitations:** `rdna3_mes_start()` and the `CP_MES_*` register sequencing have only been validated against a mock register file (`tests/test_mes.c`), not on a physical GPU; the DMA buffers must be GPU-visible at their IOVAs and the GC base index 1 aperture/GRBM selection must be confirmed on each ASIC. KIQ pipe 1 is intentionally held in reset. SET_HW_RESOURCES, scheduler MQD initialization, and per-process VMID/GART queue mapping are not implemented; the API's `vmid` field is encoded only as MES `debug_vmid`, not a complete per-process VM context. The queue transport test uses a mock doorbell and mock firmware completion and is not proof of hardware queue mapping. `rdna3_mes_set_running()` remains a compatibility guard that only accepts `running = 1` after a verified boot.
 
 The dext exposes `kRDNA3LoadGCFirmware` for user-space uploads of RLC/PFP/ME/MEC/MES blobs. Full real-hardware bring-up remains incomplete and gated by `RDNA3Bringup`; no firmware blob is committed to the repository.
+
+`GPUReset()` performs an engine reset of the GFX/CP block through `rdna3_gfx_soft_reset()` (`GRBM_SOFT_RESET`); it is not a full PSP/GMC reset. The CP microcode is lost and must be reloaded, and `GPURecovery()` stops the IH/MES, tears down and rebuilds the GART-mapped rings and restartable components.
 
 Ring submission: `kRDNA3Submit` (19, `scalarInput = { ring, dma_slot, dword_count }`) enqueues `{dma_slot, dword_count}`, advances the write pointer and rings the doorbell. It needs `RDNA3Bringup` and returns `kIOReturnNotReady` until `kRDNA3BindRingVmid` has bound a VMID to the ring, `kIOReturnBadArgument` for an unknown or too small DMA slot, and `kIOReturnNoResources` when the ring is full. `kRDNA3GetRingHead` (20, `scalarInput = { ring }`, `scalarOutput = { wptr }`) returns the free-running write pointer. Rust: `Device::submit_pm4()` / `Device::ring_head()`.
 

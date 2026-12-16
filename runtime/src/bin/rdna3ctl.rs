@@ -1,4 +1,4 @@
-//! Smoke-test tool:  rdna3ctl [info | ip | smu | gmc | psp | fw <file.bin> [vram-offset] | reg <hex-offset> | submit <ring> [count]]
+//! Smoke-test tool:  rdna3ctl [info | ip | smu | gmc | psp | dcn | ih | scanout <pipe> <mc> | fw <file.bin> [vram-offset] | reg <hex-offset> | submit <ring> [count]]
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -90,6 +90,42 @@ fn main() {
             Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
         }
         if let Ok(p) = dev.psp_info() { print_psp(&p); }
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("dcn") {
+        match dev.dcn_info() {
+            Ok(d) => print_dcn(&d),
+            Err(e) => {
+                eprintln!("error: {e} (needs DCN 3.2.x and IP discovery)");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("scanout") {
+        let pipe = args.get(2).and_then(|s| s.parse::<u32>().ok());
+        let addr = args.get(3).and_then(|s| parse_num(s));
+        let (Some(pipe), Some(addr)) = (pipe, addr) else {
+            eprintln!("usage: rdna3ctl scanout <pipe> <mc-address>");
+            std::process::exit(1);
+        };
+        match dev.dcn_set_scanout(pipe, addr) {
+            Ok(()) => println!("pipe {pipe} now scans out from 0x{addr:x}"),
+            Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+        }
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("ih") {
+        match dev.ih_stats() {
+            Ok(s) => print_ih_stats(&s),
+            Err(e) => {
+                eprintln!("error: {e} (IH is only set up in bring-up mode)");
+                std::process::exit(1);
+            }
+        }
         return;
     }
 
@@ -196,6 +232,33 @@ fn print_psp(p: &rdna3::proto::PspInfo) {
     }
     if p.fw_loaded() {
         println!("  booted by this driver from 0x{:x} ({} bytes)", p.fw_mc_addr, p.fw_size);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn print_dcn(d: &rdna3::proto::DcnInfo) {
+    println!("DCN v{}.{}.{} base 0x{:x} (dwords), {} pipe(s), {} active",
+             d.major, d.minor, d.revision, d.base, d.npipes, d.active_pipes);
+    for p in &d.pipe {
+        if !p.otg_enabled { continue; }
+        println!("  pipe {}: {}x{} total, {}x{} active, fmt {} ({} bpp), pitch {} px, surface 0x{:x}{}{}",
+                 p.pipe, p.h_total, p.v_total, p.h_active, p.v_active,
+                 p.pixel_format, p.bpp, p.pitch_pixels, p.surface_mc,
+                 if p.in_vram { format!(", VRAM+0x{:x}", p.vram_offset) } else { String::new() },
+                 if p.cpu_visible { ", CPU visible" } else { "" });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn print_ih_stats(s: &rdna3::proto::IhStats) {
+    println!("IH: batches {}, entries {}, unhandled {}, overflows {}",
+             s.batches, s.entries, s.unhandled, s.overflows);
+    println!("  CP EOP {}, CP faults {} (last source {}), VM faults {}",
+             s.cp_eop, s.cp_faults, s.last_cp_fault_source, s.vm_faults);
+    if s.vm_faults != 0 {
+        println!("  last VM fault: addr 0x{:x}, vmid {}, pasid {}, hub {}",
+                 s.last_vm_fault_addr, s.last_vm_fault_vmid, s.last_vm_fault_pasid,
+                 if s.last_vm_fault_hub != 0 { "mmhub" } else { "gfxhub" });
     }
 }
 

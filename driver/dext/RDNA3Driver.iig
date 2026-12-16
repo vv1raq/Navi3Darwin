@@ -54,6 +54,9 @@ public:
                               uint32_t doorbell, uint64_t mqd, uint64_t wptr,
                               uint64_t pt, uint32_t vmid) LOCALONLY;
     kern_return_t MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t queue) LOCALONLY;
+    kern_return_t GetDCNInfo(void* out) LOCALONLY;
+    kern_return_t DCNSetScanout(uint32_t pipe, uint64_t mcAddr) LOCALONLY;
+    kern_return_t GetIHStats(void* out) LOCALONLY;
     kern_return_t GPUReset() LOCALONLY;
     kern_return_t GPURecovery() LOCALONLY;
 };

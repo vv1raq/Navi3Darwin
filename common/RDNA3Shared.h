@@ -14,10 +14,6 @@ enum { kRDNA3RingFlagDoorbell = 1u << 0,   // the ring is mapped to a doorbell B
        kRDNA3RingFlagHung    = 1u << 2,   // the producer stopped filling the ring in time
        kRDNA3RingFlagIrq     = 1u << 3 };  // an interrupt was seen for the ring
 
-/* GPU reset register inside the GC (hw id 11) IP block, dword offset.
- * Verify the offset against the GC block header on real hardware. */
-#define RDNA3_GC_RESET_REG_OFF 0x0u
-
 enum RDNA3Selector {
     kRDNA3GetInfo = 0,   // out: struct RDNA3Info
     kRDNA3ReadReg,       // in: scalar[0]=offset            out: scalar[0]=value
@@ -40,6 +36,9 @@ enum RDNA3Selector {
     kRDNA3MesRemoveQueue,// in: queue type, pipe, queue
     kRDNA3Submit,        // in: scalar[0]=ring index, [1]=DMA slot, [2]=dword count
     kRDNA3GetRingHead,   // in: scalar[0]=ring index; out: scalar[0]=wptr
+    kRDNA3GetDCNInfo,    // out: struct RDNA3DCNInfo (read-only DCN 3.2 probe)
+    kRDNA3DCNSetScanout, // in: scalar[0]=pipe, scalar[1]=GPU (MC) address
+    kRDNA3GetIHStats,    // out: struct RDNA3IHStats (kIOReturnNotReady if IH is not set up)
     kRDNA3SelectorCount
 };
 
@@ -156,3 +155,50 @@ typedef struct {
     uint32_t count;
     RDNA3Ring rings[RDNA3_MAX_RINGS];
 } RDNA3RingSummary;
+
+// DCN 3.2 boot display (see driver/dcn/rdna3_dcn.h). Structures mirror rdna3_dcn_info_t /
+// rdna3_dcn_pipe_t; the probe is read-only, set_scanout writes registers in bring-up mode.
+#define RDNA3_DCN_MAX_PIPES 4
+
+typedef struct {
+    uint8_t  pipe;
+    uint8_t  otgEnabled;
+    uint8_t  hubpActive;
+    uint8_t  bpp;
+    uint32_t pixelFormat;
+    uint32_t hTotal, vTotal;
+    uint32_t hActive, vActive;
+    uint32_t pitchPixels;
+    uint32_t viewportW, viewportH;
+    uint64_t surfaceMc;
+    uint64_t vramOffset;
+    uint8_t  inVram;
+    uint8_t  cpuVisible;
+} RDNA3DCNPipe;
+
+typedef struct {
+    uint8_t  major, minor, revision;
+    uint8_t  npipes;
+    uint8_t  activePipes;
+    uint8_t  _pad[3];
+    uint32_t base;
+    RDNA3DCNPipe pipe[RDNA3_DCN_MAX_PIPES];
+} RDNA3DCNInfo;
+
+// IH statistics (see rdna3_ih_stats_t in driver/core/rdna3_ih.h). Mirrored in the shared ABI
+// for the kRDNA3GetIHStats selector.
+typedef struct {
+    uint64_t batches;
+    uint64_t entries;
+    uint64_t unhandled;
+    uint64_t overflows;
+    uint64_t cpEop;
+    uint64_t cpFaults;
+    uint64_t vmFaults;
+    uint64_t lastVmFaultAddr;
+    uint16_t lastVmFaultPasid;
+    uint8_t  lastVmFaultVmid;
+    uint8_t  lastVmFaultHub;
+    uint8_t  lastCpFaultSource;
+    uint8_t  _pad[3];
+} RDNA3IHStats;

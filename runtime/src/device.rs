@@ -1,6 +1,6 @@
 //! Safe wrapper around the dext's IOUserClient.
 
-use crate::proto::{GmcInfo, Info, IpEntry, IpSummary, PspInfo, RingSummary, Selector, SmuInfo};
+use crate::proto::{DcnInfo, GmcInfo, IhStats, Info, IpEntry, IpSummary, PspInfo, RingSummary, Selector, SmuInfo};
 use crate::sys::*;
 use std::ffi::CString;
 use std::fmt;
@@ -209,6 +209,35 @@ impl Device {
                                       inp.as_ptr(), 1, out.as_mut_ptr(), &mut cnt)
         })?;
         Ok(out[0] as u32)
+    }
+
+    pub fn dcn_info(&self) -> Result<DcnInfo, Error> {
+        let mut info = DcnInfo::default();
+        let mut sz = std::mem::size_of::<DcnInfo>();
+        check(unsafe {
+            IOConnectCallStructMethod(self.conn, Selector::GetDcnInfo as u32, ptr::null(), 0,
+                                      &mut info as *mut DcnInfo as *mut c_void, &mut sz)
+        })?;
+        Ok(info)
+    }
+
+    /// Re-point a running display pipe at `mc_addr` (bring-up mode only).
+    pub fn dcn_set_scanout(&self, pipe: u32, mc_addr: u64) -> Result<(), Error> {
+        let inp = [pipe as u64, mc_addr];
+        check(unsafe {
+            IOConnectCallScalarMethod(self.conn, Selector::DcnSetScanout as u32,
+                                      inp.as_ptr(), 2, ptr::null_mut(), ptr::null_mut())
+        })
+    }
+
+    pub fn ih_stats(&self) -> Result<IhStats, Error> {
+        let mut stats = IhStats::default();
+        let mut sz = std::mem::size_of::<IhStats>();
+        check(unsafe {
+            IOConnectCallStructMethod(self.conn, Selector::GetIhStats as u32, ptr::null(), 0,
+                                      &mut stats as *mut IhStats as *mut c_void, &mut sz)
+        })?;
+        Ok(stats)
     }
 
     pub fn load_firmware(&self, slot: u32, size: u32) -> Result<(), Error> {
