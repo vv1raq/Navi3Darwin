@@ -163,4 +163,6 @@ All page tables and the dummy (fault) page are in system memory. TLB invalidatio
 
 The dext exposes `kRDNA3LoadGCFirmware` for user-space uploads of RLC/PFP/ME/MEC/MES blobs. Full real-hardware bring-up remains incomplete and gated by `RDNA3Bringup`; no firmware blob is committed to the repository.
 
+Ring submission: `kRDNA3Submit` (19, `scalarInput = { ring, dma_slot, dword_count }`) enqueues `{dma_slot, dword_count}`, advances the write pointer and rings the doorbell. It needs `RDNA3Bringup` and returns `kIOReturnNotReady` until `kRDNA3BindRingVmid` has bound a VMID to the ring, `kIOReturnBadArgument` for an unknown or too small DMA slot, and `kIOReturnNoResources` when the ring is full. `kRDNA3GetRingHead` (20, `scalarInput = { ring }`, `scalarOutput = { wptr }`) returns the free-running write pointer. Rust: `Device::submit_pm4()` / `Device::ring_head()`.
+
 Log: `log stream --predicate 'eventMessage CONTAINS "RDNA3"'`

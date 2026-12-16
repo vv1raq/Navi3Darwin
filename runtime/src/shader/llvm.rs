@@ -2,49 +2,45 @@
 //! Metal emits AIR as bitcode; the emitter works on textual IR.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-/// Returns true if the input looks like LLVM bitcode (magic "BC\xC0\xDE").
-pub fn is_bitcode(input: &str) -> bool {
-    input.starts_with("BC\xC0\xDE")
+/// Returns true if the input looks like LLVM bitcode: either the raw magic
+/// `BC 0xC0DE` or the bitcode wrapper magic `0x0B17C0DE` (little-endian).
+pub fn is_bitcode(input: &[u8]) -> bool {
+    input.starts_with(&[b'B', b'C', 0xC0, 0xDE]) || input.starts_with(&[0xDE, 0xC0, 0x17, 0x0B])
 }
 
-/// Disassemble bitcode to textual IR. Returns the input unchanged if it is
-/// already textual. `llvm-dis` must be on PATH (metal2vulkan convention).
-pub fn to_textual(ir: &str, scratch: &Path) -> Result<String, String> {
-    if !is_bitcode(ir) {
-        return Ok(ir.to_string());
+/// Return textual IR for `input`. Textual input is returned unchanged;
+/// bitcode is disassembled with `llvm-dis`, which must be on PATH.
+pub fn to_textual(input: &[u8], scratch: &Path) -> Result<String, String> {
+    if !is_bitcode(input) {
+        return std::str::from_utf8(input)
+            .map(str::to_owned)
+            .map_err(|e| format!("AIR input is neither bitcode nor UTF-8 text: {e}"));
     }
 
-    let out_path = scratch.join("navi3_disassembled.ll");
-    let mut child = Command::new("llvm-dis")
+    std::fs::create_dir_all(scratch).map_err(|e| format!("scratch dir: {e}"))?;
+    let stem = format!("navi3_{}", std::process::id());
+    let in_path = scratch.join(format!("{stem}.bc"));
+    let out_path = scratch.join(format!("{stem}.ll"));
+    std::fs::write(&in_path, input).map_err(|e| format!("write bitcode failed: {e}"))?;
+
+    let result = Command::new("llvm-dis")
         .arg("-o")
         .arg(&out_path)
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("llvm-dis spawn failed: {e}"))?;
+        .arg(&in_path)
+        .output()
+        .map_err(|e| format!("llvm-dis spawn failed: {e}"))
+        .and_then(|out| {
+            if out.status.success() {
+                std::fs::read_to_string(&out_path)
+                    .map_err(|e| format!("read disassembled IR failed: {e}"))
+            } else {
+                Err(format!("llvm-dis failed: {}", String::from_utf8_lossy(&out.stderr)))
+            }
+        });
 
-    {
-        use std::io::Write;
-        let stdin = child.stdin.as_mut().ok_or("llvm-dis stdin unavailable")?;
-        stdin
-            .write_all(ir.as_bytes())
-            .map_err(|e| format!("llvm-dis write failed: {e}"))?;
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("llvm-dis wait failed: {e}"))?;
-
-    if !output.status.success() {
-        return Err(format!(
-            "llvm-dis failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-
-    std::fs::read_to_string(&out_path)
-        .map_err(|e| format!("read disassembled IR failed: {e}"))
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_path);
+    result
 }

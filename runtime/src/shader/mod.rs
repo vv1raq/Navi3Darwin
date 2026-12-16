@@ -4,13 +4,8 @@
 
 pub mod air;
 pub mod emit;
-pub mod validate;
-pub mod air;
-pub mod emit;
 pub mod llvm;
 pub mod validate;
-
-
 
 use std::path::Path;
 
@@ -22,14 +17,16 @@ pub enum ShaderError {
     Tool(String),
 }
 
-/// Compile a Metal AIR shader to a Vulkan SPIR-V module.
-/// `stage` is one of "vertex", "fragment", "kernel".
-pub fn compile(air_ir: &str, stage: &str, scratch: &Path)
+/// Compile a Metal AIR shader (textual LLVM IR or bitcode) to a Vulkan
+/// SPIR-V module. `stage` is one of "vertex", "fragment", "kernel".
+pub fn compile(air_ir: &[u8], stage: &str, scratch: &Path)
     -> Result<Vec<u8>, ShaderError>
 {
-    let parsed = air::parse(air_ir, stage)
+    let textual = llvm::to_textual(air_ir, scratch)
+        .map_err(ShaderError::Tool)?;
+    let parsed = air::parse(&textual, stage)
         .map_err(ShaderError::Parse)?;
-    let spirv = emit::emit(&parsed, scratch)
+    let spirv = emit::emit(&parsed)
         .map_err(ShaderError::Emit)?;
     validate::run(&spirv)
         .map_err(ShaderError::Validate)?;

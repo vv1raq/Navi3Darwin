@@ -183,27 +183,56 @@ static kern_return_t sMesRemoveQueue(OSObject* t, void*, IOUserClientMethodArgum
                                 (uint32_t)a->scalarInput[2]);
 }
 
-static const IOUserClientMethodDispatch kMethods[kRDNA3SelectorCount] = {
-    { sGetInfo,          0, 0, 0, 0, 0, sizeof(RDNA3Info) },
-    { sReadReg,          0, 0, 1, 0, 1, 0 },
-    { nullptr,           0, 0, 0, 0, 0, 0 }, // kRDNA3Reserved2
-    { sAllocDMA,         0, 0, 1, 0, 2, 0 },
-    { sFreeDMA,          0, 0, 1, 0, 0, 0 },
-    { sGetIPSummary,     0, 0, 0, 0, 0, sizeof(RDNA3IPSummary) },
-    { sGetIPEntry,       0, 0, 1, 0, 0, sizeof(RDNA3IPEntry) },
-    { sGetSMUInfo,       0, 0, 0, 0, 0, sizeof(RDNA3SMUInfo) },
-    { sGetGMCInfo,       0, 0, 0, 0, 0, sizeof(RDNA3GMCInfo) },
-    { sGetPSPInfo,       0, 0, 0, 0, 0, sizeof(RDNA3PSPInfo) },
-    { sLoadFirmware,     0, 0, 2, 0, 0, 0 },
-    { sLoadFirmwareVram, 0, 0, 3, 0, 0, 0 },
-    { sGetRingInfo,      0, 0, 0, 0, 0, sizeof(RDNA3RingSummary) },
-    { sAllocRing,        0, 0, 1, 0, 1, 0 },
-    { sFreeRing,         0, 0, 1, 0, 0, 0 },
-    { sBindRingVmid,    0, 0, 2, 0, 0, 0 },
-    { sLoadGCFirmware,   0, 0, 3, 0, 0, 0 },
-    { sMesMapQueue,      0, 0, 8, 0, 0, 0 },
-    { sMesRemoveQueue,   0, 0, 3, 0, 0, 0 },
+static kern_return_t sSubmit(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->Submit((uint32_t)a->scalarInput[0],
+                        (uint32_t)a->scalarInput[1],
+                        (uint32_t)a->scalarInput[2]);
+}
+
+static kern_return_t sGetRingHead(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    uint32_t wptr = 0;
+    kern_return_t ret = D(t)->GetRingHead((uint32_t)a->scalarInput[0], &wptr);
+    if (ret == kIOReturnSuccess) a->scalarOutput[0] = wptr;
+    return ret;
+}
+
+// IOUserClientMethodDispatch has six fields: function, checkCompletionExists,
+// checkScalarInputCount, checkStructureInputSize, checkScalarOutputCount,
+// checkStructureOutputSize. Named initializers keep the counts from shifting.
+#define RDNA3_METHOD(fn, scIn, stIn, scOut, stOut)                       \
+    { .function = (fn), .checkCompletionExists = 0,                      \
+      .checkScalarInputCount = (scIn), .checkStructureInputSize = (stIn), \
+      .checkScalarOutputCount = (scOut), .checkStructureOutputSize = (stOut) }
+
+// Indexed by RDNA3Selector; one entry per selector (checked by the static_assert below).
+static const IOUserClientMethodDispatch kMethods[] = {
+    /* kRDNA3GetInfo         */ RDNA3_METHOD(sGetInfo,          0, 0, 0, sizeof(RDNA3Info)),
+    /* kRDNA3ReadReg         */ RDNA3_METHOD(sReadReg,          1, 0, 1, 0),
+    /* kRDNA3Reserved2       */ RDNA3_METHOD(nullptr, 0, 0, 0, 0),
+    /* kRDNA3AllocDMA        */ RDNA3_METHOD(sAllocDMA,         1, 0, 2, 0),
+    /* kRDNA3FreeDMA         */ RDNA3_METHOD(sFreeDMA,          1, 0, 0, 0),
+    /* kRDNA3GetIPSummary    */ RDNA3_METHOD(sGetIPSummary,     0, 0, 0, sizeof(RDNA3IPSummary)),
+    /* kRDNA3GetIPEntry      */ RDNA3_METHOD(sGetIPEntry,       1, 0, 0, sizeof(RDNA3IPEntry)),
+    /* kRDNA3GetSMUInfo      */ RDNA3_METHOD(sGetSMUInfo,       0, 0, 0, sizeof(RDNA3SMUInfo)),
+    /* kRDNA3GetGMCInfo      */ RDNA3_METHOD(sGetGMCInfo,       0, 0, 0, sizeof(RDNA3GMCInfo)),
+    /* kRDNA3GetPSPInfo      */ RDNA3_METHOD(sGetPSPInfo,       0, 0, 0, sizeof(RDNA3PSPInfo)),
+    /* kRDNA3LoadFirmware    */ RDNA3_METHOD(sLoadFirmware,     2, 0, 0, 0),
+    /* kRDNA3LoadFirmwareVram*/ RDNA3_METHOD(sLoadFirmwareVram, 3, 0, 0, 0),
+    /* kRDNA3GetRingInfo     */ RDNA3_METHOD(sGetRingInfo,      0, 0, 0, sizeof(RDNA3RingSummary)),
+    /* kRDNA3AllocRing       */ RDNA3_METHOD(sAllocRing,        1, 0, 1, 0),
+    /* kRDNA3FreeRing        */ RDNA3_METHOD(sFreeRing,         1, 0, 0, 0),
+    /* kRDNA3BindRingVmid    */ RDNA3_METHOD(sBindRingVmid,     2, 0, 0, 0),
+    /* kRDNA3LoadGCFirmware  */ RDNA3_METHOD(sLoadGCFirmware,   3, 0, 0, 0),
+    /* kRDNA3MesMapQueue     */ RDNA3_METHOD(sMesMapQueue,      8, 0, 0, 0),
+    /* kRDNA3MesRemoveQueue  */ RDNA3_METHOD(sMesRemoveQueue,   3, 0, 0, 0),
+    /* kRDNA3Submit          */ RDNA3_METHOD(sSubmit,           3, 0, 0, 0),
+    /* kRDNA3GetRingHead     */ RDNA3_METHOD(sGetRingHead,      1, 0, 1, 0),
 };
+
+static_assert(sizeof(kMethods) / sizeof(kMethods[0]) == kRDNA3SelectorCount,
+              "kMethods must have exactly one entry per RDNA3Selector");
 
 kern_return_t RDNA3UserClient::ExternalMethod(uint64_t selector,
                                               IOUserClientMethodArguments* arguments,

@@ -136,6 +136,28 @@ int main(void)
     RDNA3Ring r4 = {};
     assert(rdna3_ring_get(&core, idx, &r4) == RDNA3_OK && r4.vmid == 3);
 
+    /* submit: needs a bound VMID (done above) and a DMA slot big enough for the dwords */
+    uint32_t dslot = 0; uint64_t diova = 0;
+    assert(rdna3_dma_alloc(&core, 4096, &dslot, &diova) == RDNA3_OK);
+    uint32_t head0 = 0, head1 = 0;
+    assert(rdna3_ring_head(&core, idx, &head0) == RDNA3_OK);
+    int db0 = g_doorbell_n;
+    assert(rdna3_ring_submit(&core, idx, dslot, 0) == RDNA3_E_INVAL);          /* no dwords */
+    assert(rdna3_ring_submit(&core, idx, dslot, 1025) == RDNA3_E_INVAL);       /* 4100 B > 4096 B slot */
+    assert(rdna3_ring_submit(&core, idx, 0xFFFF, 4) == RDNA3_E_INVAL);         /* unknown DMA slot */
+    assert(rdna3_ring_submit(&core, 99, dslot, 4) == RDNA3_E_INVAL);           /* bad ring index */
+    assert(rdna3_ring_submit(&core, idx, dslot, 1024) == RDNA3_OK);            /* exactly fits */
+    assert(rdna3_ring_head(&core, idx, &head1) == RDNA3_OK && head1 == head0 + 1);
+    assert(g_doorbell_n == db0 + 1 && g_doorbell_val[g_doorbell_n - 1] == head1);
+    assert(rdna3_ring_dequeue(&core, idx, &slot, &param, 0) == RDNA3_OK);
+    assert(slot == dslot && param == 1024);                                     /* {dma slot, dwords} */
+    assert(rdna3_ring_head(&core, 99, &head1) == RDNA3_E_NOENT);               /* unknown ring */
+    assert(rdna3_ring_head(&core, idx, NULL) == RDNA3_E_INVAL);
+    assert(rdna3_ring_bind_vmid(&core, idx, 0) == RDNA3_OK);                   /* unbind */
+    assert(rdna3_ring_submit(&core, idx, dslot, 4) == RDNA3_E_NOTREADY);
+    assert(rdna3_ring_bind_vmid(&core, idx, 3) == RDNA3_OK);
+    assert(rdna3_dma_free(&core, dslot) == RDNA3_OK);
+
     /* ring buffer address */
     assert(rdna3_ring_slot_addr(&r4, 0) == r4.iova);
     assert(rdna3_ring_slot_addr(&r4, r4.nslots) == 0);

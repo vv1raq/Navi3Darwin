@@ -35,7 +35,7 @@ $(BUILD):
 	mkdir -p $@
 
 test-rust:
-	cd runtime && cargo test
+	cd runtime && cargo test && cargo test --features accel
 
 zip: | $(BUILD)
 	git archive --format=zip --prefix=Navi3Darwin/ -o $(BUILD)/Navi3Darwin.zip HEAD

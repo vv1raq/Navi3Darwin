@@ -75,6 +75,17 @@ uint64_t rdna3_ring_slot_addr(const RDNA3Ring* r, uint32_t slot);
  * Returns RDNA3_OK, RDNA3_E_INVAL (slot >= nslots) or RDNA3_E_NOSPC (ring full). */
 int rdna3_ring_enqueue(rdna3_core_t* c, uint32_t index, uint32_t slot, uint32_t param);
 
+/* Submit `dword_count` PM4 dwords held in DMA slot `dma_slot` to ring `index`:
+ * enqueues {dma_slot, dword_count}, advances wptr and rings the doorbell.
+ * Returns RDNA3_OK, RDNA3_E_INVAL (bad args, unknown/too small DMA slot),
+ * RDNA3_E_NOENT (no such ring), RDNA3_E_NOTREADY (no VMID bound to the ring yet)
+ * or RDNA3_E_NOSPC (ring full). */
+int rdna3_ring_submit(rdna3_core_t* c, uint32_t index, uint32_t dma_slot, uint32_t dword_count);
+
+/* Current write pointer (free-running counter) of ring `index` into *wptr.
+ * Returns RDNA3_OK, RDNA3_E_INVAL (bad args) or RDNA3_E_NOENT. */
+int rdna3_ring_head(rdna3_core_t* c, uint32_t index, uint32_t* wptr);
+
 /* Dequeue: wait up to timeout_ms for a new entry. Returns RDNA3_OK with
  * *slot and *param, RDNA3_E_NOENT if timeout_ms is 0 and the ring is empty,
  * RDNA3_E_TIMEDOUT if the producer never filled the ring in time

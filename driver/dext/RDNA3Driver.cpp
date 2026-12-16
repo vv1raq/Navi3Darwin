@@ -104,6 +104,7 @@ static kern_return_t K(int rc)
         case RDNA3_E_NOENT: return kIOReturnNotFound;
         case RDNA3_E_TIMEDOUT: return kIOReturnTimeout;
         case RDNA3_E_UNSUPP:   return kIOReturnUnsupported;
+        case RDNA3_E_NOTREADY: return kIOReturnNotReady;
         default:            return kIOReturnIOError;
     }
 }
@@ -481,6 +482,23 @@ kern_return_t RDNA3Driver::FreeRing(uint32_t index)
 kern_return_t RDNA3Driver::BindRingVmid(uint32_t index, uint32_t vmid)
 {
     int rc = rdna3_ring_bind_vmid(&ivars->core, index, vmid);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+// Submit PM4 dwords held in a DMA slot to a ring: enqueues {slot, dwordCount}, advances the
+// write pointer and rings the doorbell (a hardware write, so bring-up mode only).
+// kIOReturnNotReady if the ring has no VMID bound yet.
+kern_return_t RDNA3Driver::Submit(uint32_t ringIndex, uint32_t slot, uint32_t dwordCount)
+{
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    int rc = rdna3_ring_submit(&ivars->core, ringIndex, slot, dwordCount);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::GetRingHead(uint32_t ringIndex, uint32_t* wptr)
+{
+    if (!wptr) return kIOReturnBadArgument;
+    int rc = rdna3_ring_head(&ivars->core, ringIndex, wptr);
     return rc ? K(rc) : kIOReturnSuccess;
 }
 

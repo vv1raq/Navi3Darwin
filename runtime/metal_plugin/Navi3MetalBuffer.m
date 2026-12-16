@@ -40,10 +40,6 @@
     return _options;
 }
 
-- (void)setPurgeableState:(MTLPurgeableState)state {
-    // TODO: delegate to dext when memory is managed there.
-}
-
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
     // TODO
     return state;

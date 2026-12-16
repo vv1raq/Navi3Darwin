@@ -22,6 +22,7 @@ extern "C" {
 #define RDNA3_E_TIMEDOUT (-8) /* the device did not answer in time */
 #define RDNA3_E_REJECT (-9)   /* the device answered with an error (e.g. SMU command rejected) */
 #define RDNA3_E_UNSUPP (-10)  /* hardware / IP version not supported */
+#define RDNA3_E_NOTREADY (-11) /* a prerequisite is missing (e.g. ring has no VMID bound) */
 
 #define AMD_VENDOR_ID  0x1002
 

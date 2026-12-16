@@ -25,8 +25,11 @@ not implemented.
 - No disk I/O in the dext. Firmware files are read by the user-space runtime
   (`rdna3ctl`, Rust `Device`), never by the kernel driver.
 - No user clients can write registers: the `WriteReg` selector was removed; the
-  only user-client selectors are read-only info getters and the firmware load
-  selectors (which stage a validated blob).
+  user-client selectors are read-only info getters, the firmware load selectors
+  (which stage a validated blob) and ring control. `kRDNA3Submit` only enqueues
+  `{DMA slot, dword count}` on a ring and rings its doorbell; it requires
+  `RDNA3Bringup`, a ring with a bound VMID, and a DMA slot that is allocated and
+  large enough for the stated dword count.
 - No arbitrary memory mapping by user clients. DMA slots are allocated by the
   driver and must be mapped by the caller.
 - No PCI BAR resizing: `rdna3_rebar_resize()` exists but is not wired to

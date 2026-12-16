@@ -1,48 +1,41 @@
 //! Emit Vulkan SPIR-V 1.3 words from sanitized AIR LLVM IR.
 //! Walks the textual IR and lowers a basic instruction set.
+//!
+//! The module is assembled in the section order SPIR-V requires:
+//! capabilities, memory model, entry point, execution modes,
+//! types/constants, function bodies.
 
 use crate::shader::air::{ParsedAir, Stage};
-use crate::shader::llvm;
 use std::collections::HashMap;
-use std::path::Path;
 
-pub fn emit(parsed: &ParsedAir, scratch: &Path) -> Result<Vec<u8>, String> {
-    let textual = llvm::to_textual(&parsed.llvm_ir, scratch)?;
-    let module = parse_module(&textual)?;
+pub fn emit(parsed: &ParsedAir) -> Result<Vec<u8>, String> {
+    let module = parse_module(&parsed.llvm_ir)?;
 
     let mut e = Emitter::new();
-    e.header(0x00010300); // SPIR-V 1.3
+    e.capability(1); // Shader (Vulkan has no Kernel capability)
+    e.memory_model(0, 1); // Logical, GLSL450
 
-    match parsed.stage {
-        Stage::Vertex | Stage::Fragment => e.capability(1), // Shader
-        Stage::Kernel => {
-            e.capability(6); // Kernel
-            e.capability(4); // Addresses
-        }
-    }
-    e.memory_model(0, 0);
-
-    // Type declarations: void, i32, f32, function type.
     let void_ty = e.op_type_void();
     let i32_ty = e.op_type_int(32, 1);
     let f32_ty = e.op_type_float(32);
     let fn_ty = e.op_type_function(void_ty, &[]);
 
+    // Execution models: Vertex = 0, Fragment = 4, GLCompute = 5.
     let exec = match parsed.stage {
         Stage::Vertex => 0,
         Stage::Fragment => 4,
         Stage::Kernel => 5,
     };
-    let entry_id = e.reserve_id();
+    let entry_id = e.id();
     e.entry_point(exec, &parsed.entry_point, entry_id);
+    match parsed.stage {
+        Stage::Fragment => e.execution_mode(entry_id, 7, &[]), // OriginUpperLeft
+        Stage::Kernel => e.execution_mode(entry_id, 17, &[1, 1, 1]), // LocalSize
+        Stage::Vertex => {}
+    }
 
-    // Emit the entry function body.
-    e.begin_function(fn_ty, entry_id);
-    let label = e.op_label();
-    e.current_block = Some(label);
-    e.types.insert("void".into(), void_ty);
-    e.types.insert("i32".into(), i32_ty);
-    e.types.insert("float".into(), f32_ty);
+    e.begin_function(void_ty, fn_ty, entry_id);
+    e.op_label();
 
     for func in &module.functions {
         if func.name != parsed.entry_point {
@@ -53,9 +46,10 @@ pub fn emit(parsed: &ParsedAir, scratch: &Path) -> Result<Vec<u8>, String> {
         }
     }
 
-    e.op_return();
+    if !e.terminated {
+        e.op_return();
+    }
     e.op_function_end();
-    e.finalize();
     Ok(e.into_bytes())
 }
 
@@ -105,29 +99,23 @@ fn parse_module(ir: &str) -> Result<Module, String> {
 
 // --- SPIR-V emitter ---
 
+#[derive(Default)]
 struct Emitter {
-    words: Vec<u32>,
+    caps: Vec<u32>,
+    mem_model: Vec<u32>,
+    entry: Vec<u32>,
+    modes: Vec<u32>,
+    decls: Vec<u32>, // types and constants
+    body: Vec<u32>,  // function bodies
     next_id: u32,
-    entry_id: u32,
-    current_block: Option<u32>,
-    types: HashMap<String, u32>,
+    terminated: bool,
     values: HashMap<String, u32>,
+    consts: HashMap<(u32, String), u32>,
 }
 
 impl Emitter {
     fn new() -> Self {
-        Self {
-            words: Vec::new(),
-            next_id: 1,
-            entry_id: 0,
-            current_block: None,
-            types: HashMap::new(),
-            values: HashMap::new(),
-        }
-    }
-
-    fn header(&mut self, version: u32) {
-        self.words.extend([0x07230203, version, 0, self.next_id, 0]);
+        Self { next_id: 1, ..Default::default() }
     }
 
     fn id(&mut self) -> u32 {
@@ -136,85 +124,90 @@ impl Emitter {
         i
     }
 
-    fn reserve_id(&mut self) -> u32 {
-        self.id()
-    }
-
     fn capability(&mut self, cap: u32) {
-        self.words.push((17 << 16) | 2);
-        self.words.push(cap);
+        self.caps.push(hdr(17, 2));
+        self.caps.push(cap);
     }
 
-    fn memory_model(&mut self, model: u32, addr: u32) {
-        self.words.push((14 << 16) | 3);
-        self.words.extend([model, addr]);
+    fn memory_model(&mut self, addr: u32, model: u32) {
+        self.mem_model.push(hdr(14, 3));
+        self.mem_model.extend([addr, model]);
     }
 
     fn op_type_void(&mut self) -> u32 {
         let id = self.id();
-        self.words.push((19 << 16) | 2); // OpTypeVoid
-        self.words.push(id);
+        self.decls.push(hdr(19, 2)); // OpTypeVoid
+        self.decls.push(id);
         id
     }
 
     fn op_type_int(&mut self, width: u32, signed: u32) -> u32 {
         let id = self.id();
-        self.words.push((21 << 16) | 4); // OpTypeInt
-        self.words.extend([id, width, signed]);
+        self.decls.push(hdr(21, 4)); // OpTypeInt
+        self.decls.extend([id, width, signed]);
         id
     }
 
     fn op_type_float(&mut self, width: u32) -> u32 {
         let id = self.id();
-        self.words.push((22 << 16) | 3); // OpTypeFloat
-        self.words.extend([id, width]);
+        self.decls.push(hdr(22, 3)); // OpTypeFloat
+        self.decls.extend([id, width]);
         id
     }
 
     fn op_type_function(&mut self, ret: u32, params: &[u32]) -> u32 {
         let id = self.id();
-        self.words.push((33 << 16) | (3 + params.len() as u32)); // OpTypeFunction
-        self.words.push(id);
-        self.words.push(ret);
-        self.words.extend(params);
+        self.decls.push(hdr(33, 3 + params.len() as u32)); // OpTypeFunction
+        self.decls.push(id);
+        self.decls.push(ret);
+        self.decls.extend(params);
         id
     }
 
     fn entry_point(&mut self, model: u32, name: &str, entry_id: u32) {
         let enc = encode_str(name);
-        self.words.push((15 << 16) | (3 + enc.len() as u32));
-        self.words.push(model);
-        self.words.push(entry_id);
-        self.words.extend(enc);
-        self.entry_id = entry_id;
+        self.entry.push(hdr(15, 3 + enc.len() as u32));
+        self.entry.push(model);
+        self.entry.push(entry_id);
+        self.entry.extend(enc);
     }
 
-    fn begin_function(&mut self, fn_ty: u32, fn_id: u32) {
-        self.words.push((54 << 16) | 5); // OpFunction
-        self.words.push(0); // placeholder result type (void)
-        self.words.push(fn_id);
-        self.words.push(0);
-        self.words.push(fn_ty);
+    fn execution_mode(&mut self, entry_id: u32, mode: u32, operands: &[u32]) {
+        self.modes.push(hdr(16, 3 + operands.len() as u32)); // OpExecutionMode
+        self.modes.push(entry_id);
+        self.modes.push(mode);
+        self.modes.extend(operands);
+    }
+
+    fn begin_function(&mut self, ret_ty: u32, fn_ty: u32, fn_id: u32) {
+        self.body.push(hdr(54, 5)); // OpFunction
+        self.body.extend([ret_ty, fn_id, 0, fn_ty]);
     }
 
     fn op_label(&mut self) -> u32 {
         let id = self.id();
-        self.words.push((248 << 16) | 2); // OpLabel
-        self.words.push(id);
+        self.body.push(hdr(248, 2)); // OpLabel
+        self.body.push(id);
+        self.terminated = false;
         id
     }
 
     fn op_return(&mut self) {
-        self.words.push((253 << 16) | 1); // OpReturn
+        self.body.push(hdr(253, 1)); // OpReturn
+        self.terminated = true;
     }
 
     fn op_function_end(&mut self) {
-        self.words.push((56 << 16) | 1); // OpFunctionEnd
+        self.body.push(hdr(56, 1)); // OpFunctionEnd
     }
 
     /// Lower one textual LLVM IR instruction to SPIR-V.
     fn lower_instruction(&mut self, inst: &str, i32_ty: u32, f32_ty: u32) -> Result<(), String> {
         let inst = inst.trim();
+        if self.terminated {
+            // Nothing may follow a terminator within a block.
+            return Ok(());
+        }
         if inst.is_empty() || inst.starts_with("br ") || inst.starts_with("call ") {
             // Control flow and calls: not lowered yet; acceptable for bring-up.
             return Ok(());
@@ -235,66 +228,91 @@ impl Emitter {
             None => (rhs, ""),
         };
 
-        match op {
-            "add" | "sub" | "mul" | "fadd" | "fsub" | "fmul" | "fdiv" | "sdiv" | "udiv" => {
-                let ty = if op.starts_with('f') { f32_ty } else { i32_ty };
-                let (a, b) = parse_two_operands(rest)?;
-                let a_id = self.value_id(&a, ty);
-                let b_id = self.value_id(&b, ty);
-                let result_ty = ty;
-                let result = self.id();
-                let spv_op = match op {
-                    "add" | "fadd" => 128, // OpFAdd / OpIAdd (handled by type)
-                    "sub" | "fsub" => 130, // OpFSub / OpISub
-                    "mul" | "fmul" => 132, // OpFMul / OpIMul
-                    "fdiv" | "sdiv" | "udiv" => 136, // OpFDiv / OpSDiv / OpUDiv
-                    _ => 128,
-                };
-                self.words.push((spv_op << 16) | 5);
-                self.words.extend([result_ty, result, a_id, b_id]);
-                self.values.insert(dst.to_string(), result);
-            }
-            "load" | "store" | "getelementptr" => {
-                // Memory ops: not lowered yet; acceptable for bring-up.
-            }
-            _ => {
-                // Unknown op: skip silently for bring-up.
-            }
-        }
+        // SPIR-V arithmetic opcodes:
+        // OpIAdd 128, OpFAdd 129, OpISub 130, OpFSub 131, OpIMul 132,
+        // OpFMul 133, OpUDiv 134, OpSDiv 135, OpFDiv 136.
+        let spv_op: u32 = match op {
+            "add" => 128,
+            "fadd" => 129,
+            "sub" => 130,
+            "fsub" => 131,
+            "mul" => 132,
+            "fmul" => 133,
+            "udiv" => 134,
+            "sdiv" => 135,
+            "fdiv" => 136,
+            // load/store/getelementptr and unknown ops: not lowered yet;
+            // acceptable for bring-up.
+            _ => return Ok(()),
+        };
+
+        let is_float = op.starts_with('f');
+        let ty = if is_float { f32_ty } else { i32_ty };
+        let (a, b) = parse_two_operands(rest)?;
+        let a_id = self.value_id(&a, ty, is_float);
+        let b_id = self.value_id(&b, ty, is_float);
+        let result = self.id();
+        self.body.push(hdr(spv_op, 5));
+        self.body.extend([ty, result, a_id, b_id]);
+        self.values.insert(dst.to_string(), result);
         Ok(())
     }
 
-    fn value_id(&mut self, operand: &str, _ty: u32) -> u32 {
+    fn value_id(&mut self, operand: &str, ty: u32, is_float: bool) -> u32 {
         let name = operand.trim();
         if let Some(id) = self.values.get(name) {
             return *id;
         }
-        // Integer constant: parse and emit OpConstant.
-        if let Ok(n) = name.parse::<i32>() {
-            let id = self.id();
-            self.words.push((43 << 16) | 4); // OpConstant
-            self.words.push(_ty);
-            self.words.push(id);
-            self.words.push(n as u32);
-            self.values.insert(name.to_string(), id);
-            return id;
+        let word = if is_float {
+            parse_float(name).unwrap_or(0)
+        } else {
+            name.parse::<i64>().map(|n| n as u32).unwrap_or(0)
+        };
+        // Unknown operands (e.g. undefined %names) fall back to constant 0.
+        self.constant(ty, name, word)
+    }
+
+    /// Emit (or reuse) an OpConstant in the types/constants section.
+    fn constant(&mut self, ty: u32, key: &str, word: u32) -> u32 {
+        if let Some(id) = self.consts.get(&(ty, key.to_string())) {
+            return *id;
         }
-        // Unknown operand: emit a zero constant.
         let id = self.id();
-        self.words.push((43 << 16) | 4);
-        self.words.push(_ty);
-        self.words.push(id);
-        self.words.push(0);
+        self.decls.push(hdr(43, 4)); // OpConstant
+        self.decls.extend([ty, id, word]);
+        self.consts.insert((ty, key.to_string()), id);
         id
     }
 
-    fn finalize(&mut self) {
-        self.words[3] = self.next_id;
-    }
-
     fn into_bytes(self) -> Vec<u8> {
-        self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        let header = [0x0723_0203, 0x0001_0300, 0, self.next_id, 0];
+        header
+            .iter()
+            .chain(&self.caps)
+            .chain(&self.mem_model)
+            .chain(&self.entry)
+            .chain(&self.modes)
+            .chain(&self.decls)
+            .chain(&self.body)
+            .flat_map(|w| w.to_le_bytes())
+            .collect()
     }
+}
+
+/// First word of a SPIR-V instruction: word count in the high 16 bits,
+/// opcode in the low 16 bits.
+fn hdr(opcode: u32, word_count: u32) -> u32 {
+    (word_count << 16) | opcode
+}
+
+/// Parse an LLVM float literal to f32 bits. Accepts decimal ("1.5") and
+/// LLVM's 64-bit hex form ("0x3FF8000000000000").
+fn parse_float(s: &str) -> Option<u32> {
+    if let Some(hex) = s.strip_prefix("0x") {
+        let bits = u64::from_str_radix(hex, 16).ok()?;
+        return Some((f64::from_bits(bits) as f32).to_bits());
+    }
+    s.parse::<f32>().ok().map(f32::to_bits)
 }
 
 fn parse_two_operands(rest: &str) -> Result<(String, String), String> {

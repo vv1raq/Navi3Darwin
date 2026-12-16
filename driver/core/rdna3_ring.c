@@ -126,12 +126,9 @@ uint64_t rdna3_ring_slot_addr(const RDNA3Ring* r, uint32_t slot)
     return r->iova + (uint64_t)slot * RDNA3_RING_SLOT_SIZE;
 }
 
-int rdna3_ring_enqueue(rdna3_core_t* c, uint32_t index, uint32_t slot, uint32_t param)
+/* Write {idx, param} at wptr, advance wptr and publish it through the doorbell. */
+static int ring_push(rdna3_core_t* c, RDNA3Ring* r, uint32_t idx, uint32_t param)
 {
-    if (!c || index >= c->nrings) return RDNA3_E_INVAL;
-    RDNA3Ring* r = NULL;
-    if (ring_lookup(c, index, &r) != RDNA3_OK) return RDNA3_E_NOENT;
-    if (slot >= r->nslots) return RDNA3_E_INVAL;
     if (r->wptr - r->rptr >= r->nslots) return RDNA3_E_NOSPC;   /* ring full */
 
     uint8_t* mem = NULL;
@@ -139,7 +136,6 @@ int rdna3_ring_enqueue(rdna3_core_t* c, uint32_t index, uint32_t slot, uint32_t 
     if (rc) return rc;
 
     uint64_t off = (uint64_t)(r->wptr % r->nslots) * RDNA3_RING_SLOT_SIZE;
-    uint32_t idx = slot;
     memcpy(&mem[off], &idx, sizeof(idx));
     uint32_t p = param;
     memcpy(&mem[off + 4], &p, sizeof(p));
@@ -149,6 +145,36 @@ int rdna3_ring_enqueue(rdna3_core_t* c, uint32_t index, uint32_t slot, uint32_t 
      * doorbell register on the doorbell BAR */
     if (c->hal.mmio_write32 && c->hal.mmio_write32(c->hal.ctx, r->doorbell, RDNA3_DOORBELL_REG_OFF, r->wptr))
         return RDNA3_E_IO;
+    return RDNA3_OK;
+}
+
+int rdna3_ring_enqueue(rdna3_core_t* c, uint32_t index, uint32_t slot, uint32_t param)
+{
+    if (!c || index >= c->nrings) return RDNA3_E_INVAL;
+    RDNA3Ring* r = NULL;
+    if (ring_lookup(c, index, &r) != RDNA3_OK) return RDNA3_E_NOENT;
+    if (slot >= r->nslots) return RDNA3_E_INVAL;
+    return ring_push(c, r, slot, param);
+}
+
+int rdna3_ring_submit(rdna3_core_t* c, uint32_t index, uint32_t dma_slot, uint32_t dword_count)
+{
+    if (!c || index >= c->nrings || dword_count == 0) return RDNA3_E_INVAL;
+    RDNA3Ring* r = NULL;
+    if (ring_lookup(c, index, &r) != RDNA3_OK) return RDNA3_E_NOENT;
+    if (r->vmid == 0) return RDNA3_E_NOTREADY;
+    if (dma_slot >= RDNA3_MAX_DMA || !c->dma[dma_slot].used) return RDNA3_E_INVAL;
+    if ((uint64_t)dword_count * 4u > c->dma[dma_slot].size) return RDNA3_E_INVAL;
+    return ring_push(c, r, dma_slot, dword_count);
+}
+
+int rdna3_ring_head(rdna3_core_t* c, uint32_t index, uint32_t* wptr)
+{
+    if (!c || !wptr) return RDNA3_E_INVAL;
+    RDNA3Ring* r = NULL;
+    int rc = ring_lookup(c, index, &r);
+    if (rc) return rc;
+    *wptr = r->wptr;
     return RDNA3_OK;
 }
 

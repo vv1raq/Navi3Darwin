@@ -8,7 +8,7 @@ Navi3Darwin is an independent, from-scratch driver project targeting AMD Radeon 
 
 Apple's native AMD driver stack ends at RDNA 2 (Navi 2x); RDNA 3 devices are not recognized or initialized by `AMDRadeonX6000`. This project implements its own kernel-mode and user-mode components to bring up RDNA 3 hardware on macOS.
 
-**Status: early bring-up.** The driver loads in read-only mode and performs no GPU initialization by default. Register configuration runs only when the `RDNA3Bringup` property is set; firmware loading is not implemented yet. No graphics acceleration, no Metal, no display output.
+**Status: early bring-up.** The driver loads in read-only mode and performs no GPU initialization by default. Register configuration and firmware loading (PSP SOS, GC microcode) run only when the `RDNA3Bringup` property is set, and none of it has been validated on real hardware. No graphics acceleration, no Metal, no display output.
 
 ## Architecture
 
@@ -45,6 +45,8 @@ git clone https://github.com/vv1raq/Navi3Darwin.git
 cd Navi3Darwin
 make test
 ```
+
+`make test` runs the C host tests and the Rust tests (including the `accel` feature: AIR -> SPIR-V translation and the Metal bridge). The shader tests use `llvm-as`/`llvm-dis` and `spirv-val` when they are installed and skip those checks otherwise.
 
 The driver is a DriverKit extension, not a kext. There is no Xcode project in the repository yet; see [docs/DRIVER.md](docs/DRIVER.md#build) for how to create one. Hardware initialization is enabled by the `RDNA3Bringup` property in `driver/dext/Info.plist` (default `false`).
 

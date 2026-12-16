@@ -7,6 +7,8 @@ description = "User-mode runtime for the RDNA 3 DriverKit driver: IOKit client, 
 [lib]
 name = "rdna3"
 path = "src/lib.rs"
+# staticlib: the Objective-C Metal plugin links the `navi3_*` C ABI symbols.
+crate-type = ["lib", "staticlib"]
 
 [[bin]]
 name = "rdna3ctl"
