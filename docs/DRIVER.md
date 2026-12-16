@@ -19,7 +19,7 @@ The C code has no DriverKit dependencies and reaches the hardware only through H
 
 ## Build
 1. Xcode: New > Target > DriverKit Driver `RDNA3Driver`.
-2. Add the `.c` and `.h` files from `driver/core/`, `driver/smu/`, `driver/gmc/`, `common/RDNA3Shared.h`, and everything in `driver/dext/`. Header Search Paths: `common`, `driver/core`, `driver/smu`, `driver/gmc`.
+2. Add the `.c` and `.h` files from `driver/core/`, `driver/smu/`, `driver/gmc/`, `driver/native/`, `common/RDNA3Shared.h`, and everything in `driver/dext/`. Header Search Paths: `common`, `driver/core`, `driver/smu`, `driver/gmc`, `driver/native`.
 3. Use the provided `Info.plist` and `.entitlements`. You need a provisioning profile with `com.apple.developer.driverkit.transport.pci` (granted by Apple).
 4. A host app using `SystemExtensions` activates the dext. For development: `systemextensionsctl developer on` and relaxed SIP/AMFI.
 5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `fw <file.bin> [vram-offset]`, `reg <hex>`).

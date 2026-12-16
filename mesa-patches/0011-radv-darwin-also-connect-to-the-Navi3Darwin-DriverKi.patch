@@ -1,0 +1,34 @@
+From caa99bb9b5574394141e872b0b4791308da9c92a Mon Sep 17 00:00:00 2001
+From: vv1raq <bmackov9@gmail.com>
+Date: Wed, 16 Dec 2026 07:42:10 +0000
+Subject: [PATCH] radv/darwin: also connect to the Navi3Darwin DriverKit
+ extension (RDNA3Driver)
+
+---
+ src/amd/common/darwin/ac_darwin_iokit.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/amd/common/darwin/ac_darwin_iokit.c b/src/amd/common/darwin/ac_darwin_iokit.c
+index 5fe860ce29e..2f69299f2d8 100644
+--- a/src/amd/common/darwin/ac_darwin_iokit.c
++++ b/src/amd/common/darwin/ac_darwin_iokit.c
+@@ -69,10 +69,14 @@ int
+ acd_kext_open_iokit(struct acd_kext **out)
+ {
+    const char *svc_class = acd_kext_service_class(); /* G6: Navi48Bringup unless the bundle chose the accelerator */
++   /* Navi3Darwin's driver is a DriverKit extension: its registry entry is an IOUserService found by
++    * IOUserClass name, not a kext class. Try it when the Navi48 kext class is not there. */
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(svc_class));
++   if (!svc)
++      svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("RDNA3Driver"));
+    if (!svc) {
+-      fprintf(stderr, "radv-darwin: IOServiceGetMatchingService(%s) found nothing: the Navi48 kext is "
+-                      "not loaded (native backend unavailable)\n", svc_class);
++      fprintf(stderr, "radv-darwin: neither %s nor the RDNA3Driver extension is loaded "
++                      "(native backend unavailable)\n", svc_class);
+       return -ENODEV;
+    }
+ 
+-- 
+2.43.0
+

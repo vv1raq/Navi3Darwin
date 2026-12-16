@@ -1,0 +1,65 @@
+/* Refusals and failure paths of the N48N server; the success path through Mesa's own
+ * marshaller is tests/mesa_loopback.c (make test-mesa MESA_DIR=...). */
+#include "n48n_mock.h"
+
+static uint32_t call(uint32_t sel, const uint64_t* sin, uint32_t nsin, const void* stin, size_t stsz,
+                     uint64_t* sout, uint32_t ncap, void* out, size_t ocap)
+{
+    return rdna3_n48n_call(&srv, sel, sin, nsin, stin, stsz, sout, &ncap, out, &ocap);
+}
+
+int main(void)
+{
+    uint64_t out[4];
+    mock_setup(0);                                       /* no command processor */
+
+    struct n48n_info info;
+    assert(call(N48N_SEL_QUERYINFO, 0, 0, 0, 0, 0, 0, &info, sizeof(info)) == RDNA3_KR_NOT_READY);
+    const uint64_t hello[2] = { 1, N48N_HELLO_F_MINOR };
+    assert(call(N48N_SEL_HELLO, hello, 2, 0, 0, out, 4, 0, 0) == 0 && out[0] == (1 | 8u << 16));
+    assert(call(N48N_SEL_READREGS, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    assert(call(N48N_SEL_BO_IMPORT_HOST, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    assert(call(N48N_SEL_QUERYINFO, 0, 0, 0, 0, 0, 0, &info, 8) == RDNA3_KR_BAD_ARGUMENT);
+
+    struct n48n_gem_create_in g = { 0x1001, 4096, N48N_GEM_DOMAIN_VRAM, 0 };
+    assert(call(N48N_SEL_BOCREATE, 0, 0, &g, sizeof(g), out, 4, 0, 0) == 0 && out[1] == 0x2000);
+    const uint64_t h = out[0];
+    g.bo_size = ~0ull;
+    assert(call(N48N_SEL_BOCREATE, 0, 0, &g, sizeof(g), out, 4, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
+
+    struct n48n_gem_va v = { .handle = (uint32_t)h, .operation = N48N_VA_OP_MAP,
+        .flags = N48N_VM_PAGE_READABLE, .va_address = 0x200000, .map_size = 0x3000 };
+    assert(call(N48N_SEL_GEMVA, 0, 0, &v, sizeof(v), 0, 0, 0, 0) == RDNA3_KR_BAD_ARGUMENT); /* past the BO */
+    v.map_size = 0x2000;
+    v.va_address = 0x0000800000000000ull;                                    /* not canonical */
+    assert(call(N48N_SEL_GEMVA, 0, 0, &v, sizeof(v), 0, 0, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
+    v.va_address = 0x200000;
+    assert(call(N48N_SEL_GEMVA, 0, 0, &v, sizeof(v), 0, 0, 0, 0) == 0);
+    assert(call(N48N_SEL_GEMVA, 0, 0, &v, sizeof(v), 0, 0, 0, 0) == RDNA3_KR_BAD_ARGUMENT); /* overlap */
+
+    struct n48n_ctx c = { N48N_CTX_OP_ALLOC, 0, 0, 0 }, co;
+    assert(call(N48N_SEL_CTX, 0, 0, &c, sizeof(c), 0, 0, &co, sizeof(co)) == 0 && co.op == 1);
+
+    struct { struct n48n_cs_in h; struct n48n_cs_ib ib; } cs = {
+        { .abi = 1, .ctx_id = 1, .num_ibs = 1 }, { .va_start = 0x200000, .ib_bytes = 16 } };
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == RDNA3_KR_NOT_READY);
+    srv.ring.emit = cp_emit;
+    cs.ib.va_start = 0x400000;                                               /* unmapped */
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
+    cs.ib.va_start = 0x200000;
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs) - 4, out, 1, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
+
+    /* A GPU that never retires: wait reports busy and close leaks instead of freeing. */
+    cp_stall = 1;
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0 && out[0] == 1);
+    const uint64_t w[3] = { 1, 5000000, 0 };
+    assert(call(N48N_SEL_WAITSEQ, w, 3, 0, 0, out, 3, 0, 0) == 0 && out[0] == 1 && out[1] == 0);
+    const int before = live;
+    assert(rdna3_n48n_close(&srv) == RDNA3_E_TIMEDOUT && live == before);
+
+    srv.fence.cpu[0] = 1;                                                    /* it retires after all */
+    assert(rdna3_n48n_close(&srv) == RDNA3_OK);
+    assert(rdna3_gmc_fini(&core, &gmc) == RDNA3_OK && live == 0);
+    puts("n48n: OK");
+    return 0;
+}

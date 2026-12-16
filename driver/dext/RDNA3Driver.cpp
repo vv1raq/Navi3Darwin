@@ -7,6 +7,7 @@
 #include "rdna3_core.h"
 #include "rdna3_discovery.h"
 #include "rdna3_gmc.h"
+#include "rdna3_n48n.h"
 #include "rdna3_psp.h"
 #include "rdna3_rebar.h"
 #include "rdna3_ring.h"
@@ -549,7 +550,8 @@ kern_return_t IMPL(RDNA3Driver, Stop)
 kern_return_t IMPL(RDNA3Driver, NewUserClient)
 {
     IOService* client = nullptr;
-    kern_return_t ret = Create(this, "UserClientProperties", &client);
+    kern_return_t ret = Create(this, type == N48N_UC_TYPE ? "N48NClientProperties"
+                                                          : "UserClientProperties", &client);
     if (ret != kIOReturnSuccess) return ret;
     *userClient = OSDynamicCast(IOUserClient, client);
     return *userClient ? kIOReturnSuccess : kIOReturnError;
@@ -560,6 +562,22 @@ kern_return_t RDNA3Driver::GetInfo(void* out)        { *(RDNA3Info*)out = ivars-
 kern_return_t RDNA3Driver::ReadReg(uint32_t o, uint32_t* v)  { return K(rdna3_reg_read(&ivars->core, o, v)); }
 kern_return_t RDNA3Driver::AllocDMA(uint64_t size, uint32_t* slot, uint64_t* iova) { return K(rdna3_dma_alloc(&ivars->core, size, slot, iova)); }
 kern_return_t RDNA3Driver::FreeDMA(uint32_t slot)    { return K(rdna3_dma_free(&ivars->core, slot)); }
+
+// RADV's client. No GFX ring is brought up by this driver yet, so the server gets no
+// submission backend and answers Submit with NotReady.
+kern_return_t RDNA3Driver::OpenNative(void* server)
+{
+    if (!ivars->gmc.ready) return kIOReturnNotReady;
+    return K(rdna3_n48n_open((rdna3_n48n_t*)server, &ivars->core, &ivars->gmc, nullptr));
+}
+
+kern_return_t RDNA3Driver::CopyNativeMemory(void* dmaHandle, IOMemoryDescriptor** mem)
+{
+    IOBufferMemoryDescriptor* m = ((DmaObj*)dmaHandle)->mem;
+    m->retain();
+    *mem = m;
+    return kIOReturnSuccess;
+}
 
 kern_return_t RDNA3Driver::CopyDMAMemory(uint32_t slot, IOMemoryDescriptor** mem)
 {

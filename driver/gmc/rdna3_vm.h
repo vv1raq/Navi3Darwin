@@ -41,7 +41,7 @@ extern "C" {
 #define RDNA3_VM_UNCACHED     (1u << 4)
 
 #define RDNA3_VA_MIN          0x1000ull                /* page 0 is never mapped */
-#define RDNA3_VA_LIMIT        0x0000800000000000ull    /* lower half of the 48-bit space */
+#define RDNA3_VA_LIMIT        0x0001000000000000ull    /* 48 bits; callers pass canonical VAs masked */
 
 /* VMID 0 is the kernel/GART context. 1..7 are handed out here; 8..15 are left to the
  * MES firmware, as amdgpu does. */

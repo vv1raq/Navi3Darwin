@@ -29,6 +29,8 @@ public:
     bool InitPSP() LOCALONLY;
     void ProbeSMU() LOCALONLY;
     void InitGMC() LOCALONLY;
+    kern_return_t OpenNative(void* server) LOCALONLY;
+    kern_return_t CopyNativeMemory(void* dmaHandle, IOMemoryDescriptor** mem) LOCALONLY;
     kern_return_t LoadFirmware(uint32_t slot, uint32_t size) LOCALONLY;
     kern_return_t LoadFirmwareVram(uint32_t slot, uint32_t size, uint64_t vramOffset) LOCALONLY;
     kern_return_t GetInfo(void* outInfo) LOCALONLY;

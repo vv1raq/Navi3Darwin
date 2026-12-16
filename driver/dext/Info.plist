@@ -33,6 +33,12 @@
             <string>Navi3MetalPlugin</string>
             <key>MetalPluginClassName</key>
             <string>Navi3MetalDevice</string>
+            <!-- RADV (IOServiceOpen type 'N48N') -->
+            <key>N48NClientProperties</key>
+            <dict>
+                <key>IOClass</key><string>IOUserUserClient</string>
+                <key>IOUserClass</key><string>RDNA3NativeClient</string>
+            </dict>
             <key>UserClientProperties</key>
             <dict>
                 <key>IOClass</key><string>IOUserUserClient</string>
