@@ -30,6 +30,9 @@ struct RDNA3Driver_IVars {
     rdna3_core_t  core;
     rdna3_gmc_t   gmc;
     rdna3_gfx_t   gfx;
+    rdna3_gfx_ring_t gfx_ring;
+    uint64_t      gfx_ring_gart;            // GART base of [ring][wb], 0 = not mapped
+    uint32_t      gfx_ring_gart_pages;
     rdna3_ih_ring_t ih;
     rdna3_mes_t   mes;
     IOInterruptDispatchSource* irqSource;   // MSI vector the IH raises
@@ -225,11 +228,55 @@ kern_return_t IMPL(RDNA3Driver, Start)
     return RegisterService();
 }
 
+static void UnmapGfxRing(RDNA3Driver_IVars* ivars)
+{
+    if (!ivars || !ivars->gfx_ring_gart || !ivars->gmc.ready) return;
+    if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ivars->gfx_ring_gart, ivars->gfx_ring_gart_pages))
+        LOG("GFX ring GART unmap failed");
+    ivars->gfx_ring_gart = 0;
+    ivars->gfx_ring_gart_pages = 0;
+    ivars->gfx.ring_gpu = 0;
+    ivars->gfx.wb_gpu = 0;
+}
+
+static void MapGfxRing(RDNA3Driver_IVars* ivars)
+{
+    if (!ivars || !ivars->gmc.ready) return;
+    rdna3_gfx_t* gfx = &ivars->gfx;
+    if (gfx->ring_slot >= RDNA3_MAX_DMA || gfx->ring_iova == 0 || gfx->ring_size == 0) return;
+    if (ivars->gfx_ring_gart) return;
+
+    uint64_t total = (uint64_t)gfx->ring_size + RDNA3_GFX_WB_SIZE;
+    uint32_t npages = (uint32_t)((total + RDNA3_GPU_PAGE_SIZE - 1) / RDNA3_GPU_PAGE_SIZE);
+    uint64_t pages[(RDNA3_GFX_RING_SIZE + RDNA3_GFX_WB_SIZE) / RDNA3_GPU_PAGE_SIZE];
+    if (npages > (uint32_t)(sizeof(pages) / sizeof(pages[0]))) {
+        LOG("GFX ring too large to map");
+        return;
+    }
+    for (uint32_t i = 0; i < npages; i++)
+        pages[i] = gfx->ring_iova + (uint64_t)i * RDNA3_GPU_PAGE_SIZE;
+    uint64_t gpu = 0;
+    int rc = rdna3_gart_map(&ivars->core, &ivars->gmc, pages, npages, &gpu);
+    if (rc) {
+        LOG("GFX ring GART map failed: %d", rc);
+        return;
+    }
+    ivars->gfx_ring_gart = gpu;
+    ivars->gfx_ring_gart_pages = npages;
+    gfx->ring_gpu = gpu;
+    gfx->wb_gpu = gpu + gfx->ring_size;
+}
+
 // Allocate GFX ring storage and bring up the interrupt handler.
 void RDNA3Driver::InitRings()
 {
-    if (rdna3_gfx_probe(&ivars->core, &ivars->gfx) == RDNA3_OK)
-        rdna3_gfx_init_ring(&ivars->core, &ivars->gfx, RDNA3_GFX_RING_SIZE);
+    if (rdna3_gfx_probe(&ivars->core, &ivars->gfx) == RDNA3_OK) {
+        if (rdna3_gfx_init_ring(&ivars->core, &ivars->gfx, RDNA3_GFX_RING_SIZE) == RDNA3_OK) {
+            ivars->gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
+            MapGfxRing(ivars);
+            (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+        }
+    }
     InitIH();
     rdna3_mes_probe(&ivars->core, &ivars->mes);
 
@@ -462,8 +509,12 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
         rc = rdna3_gfx_load_ucode(&ivars->core, &ivars->gfx,
                                   fwKind, slot, size);
     }
-    if (!rc && fwKind == RDNA3_FW_MEC)
+    if (!rc && fwKind == RDNA3_FW_MEC) {
+        ivars->gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
+        MapGfxRing(ivars);
+        (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
         rc = rdna3_gfx_start(&ivars->core, &ivars->gfx);
+    }
     return rc ? K(rc) : kIOReturnSuccess;
 }
 
@@ -535,10 +586,11 @@ void RDNA3Driver::InitGMC()
 kern_return_t IMPL(RDNA3Driver, Stop)
 {
     StopIH();                       // before the GMC: the ring may be mapped in the GART
-    int rc = rdna3_gmc_fini(&ivars->core, &ivars->gmc);
-    if (rc) LOG("GMC teardown failed: %d", rc);
+    UnmapGfxRing(ivars);            // before gfx_stop frees the DMA slot
     rdna3_gfx_stop(&ivars->core, &ivars->gfx);
     rdna3_mes_stop(&ivars->core, &ivars->mes);
+    int rc = rdna3_gmc_fini(&ivars->core, &ivars->gmc);
+    if (rc) LOG("GMC teardown failed: %d", rc);
     rdna3_core_shutdown(&ivars->core);
     if (ivars->pci) {
         if (ivars->opened) ivars->pci->Close(this, 0);
@@ -563,12 +615,17 @@ kern_return_t RDNA3Driver::ReadReg(uint32_t o, uint32_t* v)  { return K(rdna3_re
 kern_return_t RDNA3Driver::AllocDMA(uint64_t size, uint32_t* slot, uint64_t* iova) { return K(rdna3_dma_alloc(&ivars->core, size, slot, iova)); }
 kern_return_t RDNA3Driver::FreeDMA(uint32_t slot)    { return K(rdna3_dma_free(&ivars->core, slot)); }
 
-// RADV's client. No GFX ring is brought up by this driver yet, so the server gets no
-// submission backend and answers Submit with NotReady.
+// RADV's client. The submission ring is wired when GFX bring-up has a mapped ring;
+// emit() refuses while CP is not enabled, so firmware can be loaded after open.
 kern_return_t RDNA3Driver::OpenNative(void* server)
 {
     if (!ivars->gmc.ready) return kIOReturnNotReady;
-    return K(rdna3_n48n_open((rdna3_n48n_t*)server, &ivars->core, &ivars->gmc, nullptr));
+    if (ivars->gfx.ring_slot != 0xFFFFFFFFu)
+        (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+    rdna3_n48n_ring_t ring = {};
+    ring.ctx = &ivars->gfx_ring;
+    ring.emit = rdna3_gfx_ring_emit;
+    return K(rdna3_n48n_open((rdna3_n48n_t*)server, &ivars->core, &ivars->gmc, &ring));
 }
 
 kern_return_t RDNA3Driver::CopyNativeMemory(void* dmaHandle, IOMemoryDescriptor** mem)
@@ -714,11 +771,19 @@ kern_return_t RDNA3Driver::GPUReset()
 kern_return_t RDNA3Driver::GPURecovery()
 {
     StopIH();
+    UnmapGfxRing(ivars);
     rdna3_gfx_stop(&ivars->core, &ivars->gfx);
     rdna3_mes_stop(&ivars->core, &ivars->mes);
     if (!ivars->gmc.ready) {
         int rc = rdna3_gmc_init(&ivars->core, &ivars->gmc, nullptr);
         if (rc) return K(rc);
+    }
+    if (rdna3_gfx_probe(&ivars->core, &ivars->gfx) == RDNA3_OK) {
+        if (rdna3_gfx_init_ring(&ivars->core, &ivars->gfx, RDNA3_GFX_RING_SIZE) == RDNA3_OK) {
+            ivars->gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
+            MapGfxRing(ivars);
+            (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+        }
     }
     if (rdna3_ring_create_all(&ivars->core, RDNA3_RING_DEFAULT_SLOTS) != RDNA3_OK)
         return K(RDNA3_E_NOSPC);

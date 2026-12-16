@@ -92,6 +92,12 @@ typedef struct {
     uint32_t sos_version;
     uint32_t sos_size;
     uint32_t sos_offset;         /* absolute offset of the SOS payload in the file */
+
+    /* GFX v1 (gfx_firmware_header_v1_0 / rlc_firmware_header_v2_0): the jump
+     * table the CP executes from. jt_offset is in dwords from ucode_offset. */
+    uint32_t ucode_feature_version;
+    uint32_t jt_offset;
+    uint32_t jt_size;
 } rdna3_fw_info_t;
 
 /* Standard CRC-32 (reflected, polynomial 0xEDB88320). Pass 0 as the seed and

@@ -16,7 +16,7 @@ extern "C" {
 /* The ring is followed by one writeback page the CP writes into / polls:
  *   +0x00  u32  rptr    (CP -> CPU, CP_RB0_RPTR_ADDR)
  *   +0x08  u64  wptr    (CPU -> CP, CP_RB_WPTR_POLL_ADDR; written before the doorbell)
- *   +0x10  u64  fence   (RELEASE_MEM target, see rdna3_submit.h) */
+ *   +0x10  u64  fence   (RELEASE_MEM target, see rdna3_n48n / rdna3_submit) */
 #define RDNA3_GFX_WB_SIZE       4096u
 #define RDNA3_GFX_WB_RPTR_OFF   0x00u
 #define RDNA3_GFX_WB_WPTR_OFF   0x08u
@@ -39,7 +39,9 @@ typedef enum {
 
 typedef struct {
     rdna3_gfx_stage_t stage;
-    uint32_t gc_base;
+    uint32_t gc_base;           /* BASE_IDX 0 (CP ring / GRBM_SOFT_RESET / CP_STAT) */
+    uint32_t gc_base1;          /* BASE_IDX 1 (CP ucode / RLC GPM / CP_ME_CNTL / GRBM_GFX_CNTL) */
+    uint32_t gc_num_base;
     uint32_t gc_major;
     uint32_t gc_minor;
     uint32_t gc_revision;
@@ -59,6 +61,17 @@ typedef struct {
     uint32_t doorbell_index;   /* dword index in BAR2; 0 = no doorbell */
 } rdna3_gfx_t;
 
+/* Emit backend for rdna3_n48n_ring_t. The dext owns this and passes its address
+ * as the ring ctx; it stays valid across gfx stop/start as long as core/gfx do. */
+typedef struct {
+    rdna3_core_t* core;
+    rdna3_gfx_t*  gfx;
+    uint8_t  doorbell_bar;
+    uint8_t  doorbell_bar_valid;
+    uint8_t  _pad[2];
+    uint32_t wptr;             /* software write pointer in dwords (free-running, 32-bit) */
+} rdna3_gfx_ring_t;
+
 int rdna3_gfx_probe(rdna3_core_t* c, rdna3_gfx_t* gfx);
 int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,
                          rdna3_fw_kind_t kind, uint32_t dma_slot,
@@ -75,6 +88,13 @@ void rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx);
  * bits, clears the *_loaded flags (the microcode must be loaded again). The ring memory is
  * kept. RDNA3_E_NODEV if the register reads as all ones, RDNA3_E_IO on a HAL failure. */
 int rdna3_gfx_soft_reset(rdna3_core_t* c, rdna3_gfx_t* gfx);
+
+/* Bind an emit backend to a probed core/gfx pair. Does not touch hardware. */
+int rdna3_gfx_ring_init(rdna3_gfx_ring_t* r, rdna3_core_t* c, rdna3_gfx_t* gfx);
+/* rdna3_n48n_ring_t.emit: append ndw PM4 dwords to the GFX ring and ring the
+ * doorbell. Fails with RDNA3_E_NOTREADY while the GFX ring is not enabled. */
+int rdna3_gfx_ring_emit(void* ctx, const uint32_t* dw, uint32_t ndw);
+void rdna3_gfx_ring_fini(rdna3_gfx_ring_t* r);
 
 #ifdef __cplusplus
 }

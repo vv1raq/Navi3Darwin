@@ -150,6 +150,20 @@ int rdna3_fw_parse_ucode(const uint8_t* data, uint32_t len,
     if (out->ucode_offset > len ||
         out->ucode_size > len - out->ucode_offset)
         return RDNA3_E_DATA;
+
+    /* gfx_firmware_header_v1_0 / rlc_firmware_header_v2_0 share the same JT
+     * fields at +32/+36/+40 (feature_version, jt_offset, jt_size in dwords). */
+    if (out->header_size >= 44u && len >= 44u) {
+        out->ucode_feature_version = le32(data + 32);
+        out->jt_offset = le32(data + 36);
+        out->jt_size = le32(data + 40);
+        if (out->jt_size) {
+            uint64_t start = (uint64_t)out->jt_offset * 4u;
+            uint64_t bytes = (uint64_t)out->jt_size * 4u;
+            if (start > out->ucode_size || bytes > out->ucode_size - start)
+                return RDNA3_E_DATA;
+        }
+    }
     return RDNA3_OK;
 }
 

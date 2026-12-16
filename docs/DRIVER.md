@@ -189,7 +189,11 @@ Verified: against a mock register file (`tests/test_dcn.c`, also clean under ASa
 
 ## Queue bring-up status
 
-`rdna3_gfx_*` validates GC 11, stages RLC/PFP/ME/MEC microcode (MEC is written to both MEC instruction memories), allocates GFX ring storage, programs the CP ring, and polls `CP_RB_ACTIVE` with a finite timeout before reporting success. This is still a bring-up path: register sequencing has not been validated on physical RDNA 3 hardware. The host tests only validate the register protocol against a mock HAL.
+`rdna3_gfx_*` validates GC 11, stages RLC/PFP/ME/MEC microcode, allocates GFX ring storage, programs the CP ring, and polls `CP_RB_ACTIVE` with a finite timeout before reporting success. The register programming follows the Linux amdgpu `gfx_v11_0` direct-load/resume sequence (GC 11.0 base indices/offsets): RLC is loaded through `RLC_GPM_UCODE_ADDR/DATA` (v2 header, `ucode_size_bytes` dwords), PFP/ME/MEC are loaded as v1 jump-table images (`jt_offset`/`jt_size` dwords) with `CP_ME_CNTL`/`CP_MEC_CNTL` halted during load and unhalted by `rdna3_gfx_start()`. The CP doorbell range/control, `GRBM_GFX_CNTL` pipe select, and `CP_RB0_CNTL` (`KMD_QUEUE`) are programmed before enable.
+
+`rdna3_gfx_ring_emit()` is the PM4 emit backend for `rdna3_n48n_open()`: it copies dwords into the mapped ring, updates the writeback wptr, and rings the GFX doorbell. It refuses while the CP is not enabled. The dext wires this ring into `OpenNative()` and maps the ring/writeback pages through the GART before starting the CP.
+
+This is still a bring-up path: register sequencing has not been validated on physical RDNA 3 hardware. The host tests only validate the register protocol and ring emit behavior against a mock HAL. Current linux-firmware `gc_11_0_0_pfp/me/mec.bin` images are RS64 (v2) and are intentionally rejected by the v1 direct loader; RLC v2.3 direct load is supported.
 
 `rdna3_mes_load_fw()` parses the actual `mes_firmware_header_v1_0` layout (instruction and data segments have independent offsets, sizes, versions, and start addresses), validates both ranges, and stages the instruction payload plus the fixed 512 KiB MES data image in separate DMA allocations. `rdna3_mes_init_ring()` allocates the scheduler ring and writeback area. ADD_QUEUE/REMOVE_QUEUE packets use the MES v11 64-dword ABI offsets, including pipe/queue IDs. Submission writes an API completion fence and a following QUERY_SCHEDULER_STATUS ring-retirement fence; both must complete before queue state is committed. MES ring rptr/wptr values are 64-bit dword counters.
 
