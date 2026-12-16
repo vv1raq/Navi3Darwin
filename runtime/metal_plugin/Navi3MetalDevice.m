@@ -1,6 +1,7 @@
 // Navi3MetalDevice.m
-// Core MTLDevice implementation. Most methods are stubs until RADV
-// provides a real Vulkan device on top of the dext handle.
+// Core MTLDevice implementation. Most methods are stubs until RADV provides a
+// real Vulkan device on top of the dext handle. Buffers are host memory, not
+// dext DMA or VRAM allocations; see runtime/metal_plugin/README.md.
 
 #import "Navi3MetalDevice.h"
 #import "Navi3MetalCommandQueue.h"
@@ -26,7 +27,8 @@ extern void  navi3_destroy_queue(void *queue_handle);
 }
 
 - (uint64_t)registryID {
-    // Placeholder: real ID would come from the dext's IORegistry entry.
+    // Placeholder: the dext does not expose its IORegistry entry ID to the
+    // plugin yet. Report the AMD vendor ID rather than inventing an entry ID.
     return 0x1002;
 }
 
@@ -48,11 +50,14 @@ extern void  navi3_destroy_queue(void *queue_handle);
 }
 
 - (uint64_t)recommendedMaxWorkingSetSize {
-    // Conservative default until GMC reports real VRAM size.
+    // Placeholder: the plugin does not query VRAM size from the dext yet. This
+    // is a host-memory budget for the CPU-visible placeholder buffers, not VRAM.
     return 512ULL * 1024 * 1024;
 }
 
 - (nullable id<MTLCommandQueue>)newCommandQueue {
+    // No Vulkan queue exists yet, so the queue handle carries only the dext
+    // handle (vk_device/vk_queue stay NULL).
     void *handle = navi3_create_queue(self.dextHandle, NULL);
     if (handle == NULL) {
         return nil;
@@ -63,14 +68,13 @@ extern void  navi3_destroy_queue(void *queue_handle);
 
 - (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length
                                       options:(MTLResourceOptions)options {
-    // Allocate through the dext DMA allocator (system DMA slot for now).
-    // Real impl: VkBuffer + VkDeviceMemory via RADV on top of the dext.
-    void *ptr = NULL;
     if (length == 0) {
         return nil;
     }
-    // Placeholder allocation: real path calls into the dext via IOUserClient.
-    ptr = malloc(length);
+    // Host-memory placeholder: the dext DMA allocator is not wired into the
+    // Metal plugin yet. The buffer is CPU-visible only and must not be treated
+    // as a GPU-visible dext allocation.
+    void *ptr = malloc(length);
     if (ptr == NULL) {
         return nil;
     }
@@ -83,6 +87,9 @@ extern void  navi3_destroy_queue(void *queue_handle);
 - (nullable id<MTLBuffer>)newBufferWithBytes:(const void *)pointer
                                       length:(NSUInteger)length
                                      options:(MTLResourceOptions)options {
+    if (pointer == NULL || length == 0) {
+        return nil;
+    }
     id<MTLBuffer> buf = [self newBufferWithLength:length options:options];
     if (buf != nil) {
         memcpy(buf.contents, pointer, length);

@@ -13,6 +13,7 @@ AMD RDNA 3 (RX 7000, Navi 31/32/33) on macOS: a DriverKit extension plus a user-
 | `driver/dext/` | C++ (.iig) | DriverKit shim: HAL on top of `IOPCIDevice`/`IODMACommand`, plus the `IOUserClient`. |
 | `common/RDNA3Shared.h` | C | dext <-> user-space ABI, mirrored in `runtime/src/proto.rs` (`Info` is 72 bytes, `IPSummary` 32, `IPEntry` 72, `SMUInfo` 32, `GMCInfo` 88, `PSPInfo` 32, `DCNInfo` 272, `IHStats` 72, all checked by tests). |
 | `runtime/` | **Rust** | IOKit client, PM4 encoder, command-buffer builder, `rdna3ctl`. |
+| `runtime/metal_plugin/` | Objective-C | Non-functional Metal `MTLDevice`/`MTLCommandQueue` skeleton: records commands, does not submit or present. |
 | `tests/` | **C** | Host tests of the C code against mock hardware (`make test-c`). |
 | `tools/` | Python | `gen_gmc_regs.py` regenerates `rdna3_gmc_regs.h` from the Linux headers. |
 
@@ -23,7 +24,7 @@ The C code has no DriverKit dependencies and reaches the hardware only through H
 2. Add the `.c` and `.h` files from `driver/core/`, `driver/smu/`, `driver/gmc/`, `driver/dcn/`, `driver/native/`, `common/RDNA3Shared.h`, and everything in `driver/dext/`. Header Search Paths: `common`, `driver/core`, `driver/smu`, `driver/gmc`, `driver/dcn`, `driver/native`.
 3. Use the provided `Info.plist` and `.entitlements`. You need a provisioning profile with `com.apple.developer.driverkit.transport.pci` (granted by Apple).
 4. A host app using `SystemExtensions` activates the dext. For development: `systemextensionsctl developer on` and relaxed SIP/AMFI.
-5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `dcn`, `ih`, `scanout <pipe> <mc>`, `fw <file.bin> [vram-offset]`, `reg <hex>`).
+5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `dcn`, `ih`, `scanout <pipe> <mc>`, `fw <file.bin> [vram-offset]`, `reg <hex>`). The `runtime/metal_plugin` bundle is a skeleton with no build target yet; see the Metal plugin section below.
 
 ## Verified / not verified
 - Verified on Linux: the C core (mock HAL), IP discovery (see below), and the Rust PM4/cmdbuf/proto modules.
@@ -200,6 +201,30 @@ Implemented selectors (v1.0 ABI; Hello and QueryInfo report minor 0): Hello (0),
 **Firmware caveat.** Current linux-firmware `gc_11_0_0_pfp.bin`, `gc_11_0_0_me.bin` and `gc_11_0_0_mec.bin` are RS64 (v2) images, which the v1 direct loader intentionally rejects; RLC v2.3 direct load is supported. With those blobs the CP cannot be started through this loader and Submit remains NotReady.
 
 **Not verified.** The server is host-tested against a mock GPU (`tests/test_n48n.c`, and `tests/mesa_loopback.c` through Mesa's own `ac_darwin_kext.c` with `make test-mesa MESA_DIR=/path/to/patched/mesa`). Nothing has been compiled on macOS (neither the dext nor RADV/Mesa) or run on hardware, and the register/firmware sequences, canned device info and IOKit glue are unvalidated on a real card.
+
+## Metal plugin (skeleton)
+
+`runtime/metal_plugin/` is an Objective-C `MTLDevice` / `MTLCommandQueue`
+skeleton that the dext advertises through `MetalPluginName` /
+`MetalPluginClassName`. It is not a Metal driver, has no build target, and is
+not built by the host tests.
+
+- `Navi3MetalRenderEncoder` records render state (pipeline, viewport, scissor,
+  cull mode, winding, depth-stencil, buffer/texture/bytes bindings) and draw
+  calls in order. `Navi3MetalCommandBuffer` stores the lists, supports empty
+  submissions, runs scheduled/completed handlers synchronously, and reports
+  `MTLCommandBufferStatusError` if a command buffer contains recorded work.
+- `runtime/src/metal/mod.rs::navi3_submit()` has no Vulkan bridge. It accepts
+  an empty submit (bring-up liveness) and returns `-2`
+  (`NAVI3_SUBMIT_UNSUPPORTED`) for non-empty input; null arguments return `-1`.
+- Missing: command translation to Vulkan/PM4, `vkQueueSubmit`, compute/blit
+  encoders, shader/pipeline compilation, texture objects, samplers,
+  depth-stencil objects, presentation/scanout/WSI, and any dext DMA/VRAM
+  allocation. Buffers are host `malloc` memory; `registryID` and
+  `recommendedMaxWorkingSetSize` are placeholders.
+- No code in this repository instantiates `Navi3MetalDevice` or passes it a
+  dext handle, and nothing here has been compiled with the macOS SDK or run on
+  a GPU. Status: `runtime/metal_plugin/README.md`.
 
 ## Queue bring-up status
 

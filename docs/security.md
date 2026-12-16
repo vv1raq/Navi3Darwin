@@ -32,6 +32,9 @@ not implemented.
   large enough for the stated dword count.
 - No arbitrary memory mapping by user clients. DMA slots are allocated by the
   driver and must be mapped by the caller.
+- The Metal plugin (`runtime/metal_plugin/`) allocates only host memory and does
+  not submit GPU work. `navi3_submit()` accepts empty submissions and refuses
+  non-empty ones; no `vkQueueSubmit`, PM4 or scanout path is connected.
 - No PCI BAR resizing: `rdna3_rebar_resize()` exists but is not wired to
   `bar_reassign` (PCIDriverKit cannot move a BAR).
 
@@ -51,6 +54,8 @@ not implemented.
 
 - The DriverKit C++ shim and the Rust macOS client are not compiled here (no
   macOS SDK). Their input handling should be audited when Xcode is available.
+- The Metal plugin bundle has not been compiled or run. It is a command-recording
+  skeleton, not a Metal driver.
 - The safe VRAM offset depends on the card; see [docs/DRIVER.md](DRIVER.md#where-the-sos-has-to-live).
 - Firmware blobs must not be committed; only names/versions are listed in the
   catalog.

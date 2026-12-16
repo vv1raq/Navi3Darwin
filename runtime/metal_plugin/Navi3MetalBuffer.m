@@ -1,11 +1,13 @@
 // Navi3MetalBuffer.m
-// Host-allocated placeholder buffer. Real path will allocate via the dext
+// Host-allocated placeholder buffer. The real path will allocate via the dext
 // DMA allocator (system DMA slot) or VRAM once GMC is fully initialized.
 
 #import "Navi3MetalBuffer.h"
 #import "Navi3MetalDevice.h"
 
-@implementation Navi3MetalBuffer
+@implementation Navi3MetalBuffer {
+    MTLPurgeableState _purgeableState;
+}
 
 - (instancetype)initWithBytes:(void *)bytes
                        length:(NSUInteger)length
@@ -17,6 +19,7 @@
         _length = length;
         _options = options;
         _device = device;
+        _purgeableState = MTLPurgeableStateNonVolatile;
     }
     return self;
 }
@@ -41,8 +44,11 @@
 }
 
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
-    // TODO
-    return state;
+    // Metal returns the previous state. The host allocation is never actually
+    // discarded: the buffer keeps its contents until dealloc.
+    MTLPurgeableState previous = _purgeableState;
+    _purgeableState = state;
+    return previous;
 }
 
 @end

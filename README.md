@@ -16,7 +16,7 @@ The driver is split into two independent components:
 
 **Kernel-mode driver** — claims the PCIe device, maps MMIO BARs, allocates DMA memory, and loads PSP firmware. Implemented as a DriverKit extension holding the `com.apple.developer.driverkit.transport.pci` entitlement.
 
-**User-mode runtime** — generates PM4 command packets, compiles shaders to RDNA 3 ISA, and submits work through an `IOUserClient` interface exposed by the kernel driver.
+**User-mode runtime** — generates PM4 command packets, translates AIR to SPIR-V (the `accel` feature), and submits work through an `IOUserClient` interface exposed by the kernel driver.
 
 Core work:
 
@@ -47,13 +47,15 @@ cd Navi3Darwin
 make test
 ```
 
-`make test` runs the C host tests and the Rust tests (including the `accel` feature: AIR -> SPIR-V translation and the Metal bridge). The shader tests use `llvm-as`/`llvm-dis` and `spirv-val` when they are installed and skip those checks otherwise.
+`make test` runs the C host tests and the Rust tests (including the `accel` feature: AIR -> SPIR-V translation and the `navi3_*` Metal FFI lifecycle/refusal tests). The Objective-C Metal plugin is a recording skeleton and is not built here. The shader tests use `llvm-as`/`llvm-dis` and `spirv-val` when they are installed and skip those checks otherwise.
 
 The driver is a DriverKit extension, not a kext. There is no Xcode project in the repository yet; see [docs/DRIVER.md](docs/DRIVER.md#build) for how to create one. Hardware initialization is enabled by the `RDNA3Bringup` property in `driver/dext/Info.plist` (default `false`).
 
 ## Known Limitations
 
 - No graphics acceleration, no Metal, no WindowServer compositing
+- The Metal plugin bundle records commands but has no Vulkan/PM4 translation,
+  compute, blit or presentation path; it is not wired to the dext
 - Display output limited to firmware framebuffer level (if any)
 - Only tested on RDNA 3 sub-models reported by testers
 - No stability guarantee; may cause hangs or panics
