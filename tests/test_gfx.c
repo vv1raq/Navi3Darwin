@@ -95,6 +95,13 @@ int main(void)
 
     assert(rdna3_gfx_load_ucode(&c, &gfx, RDNA3_FW_PFP, slot, 64) == RDNA3_OK);
     assert(gfx.pfp_loaded && gfx.stage == RDNA3_GFX_STAGE_ME);
+    assert(rdna3_gfx_load_ucode(&c, &gfx, RDNA3_FW_MEC, slot, 64) == RDNA3_OK);
+    assert(gfx.mec_loaded);
+    /* MEC image is programmed into both GC11 MEC instruction memories. */
+    assert(g_regs[0x2000 + 0x0cb8] == 0);
+    assert(g_regs[0x2000 + 0x0ccc] == 0);
+    assert(g_regs[0x2000 + 0x0cb9] == 0x706f6e6du);
+    assert(g_regs[0x2000 + 0x0ccd] == 0x706f6e6du);
 
     /* the ring size must be a power of two, at least one page */
     assert(rdna3_gfx_init_ring(&c, &gfx, 3000) == RDNA3_E_INVAL);

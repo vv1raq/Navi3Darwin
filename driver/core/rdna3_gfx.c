@@ -130,8 +130,16 @@ int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,
             return RDNA3_E_UNSUPP;
     }
 
+    if (fw.ucode_size & 3u) return RDNA3_E_DATA;
     rc = write_ucode(c, gfx, addr_off, data_off, payload, fw.ucode_size);
     if (rc) return rc;
+    /* GC 11 exposes two MEC instruction memories.  The same MEC image is
+     * loaded into both ME1 and ME2 before MEC is considered ready. */
+    if (kind == RDNA3_FW_MEC) {
+        rc = write_ucode(c, gfx, GC_CP_MEC_ME2_UCODE_ADDR,
+                         GC_CP_MEC_ME2_UCODE_DATA, payload, fw.ucode_size);
+        if (rc) return rc;
+    }
 
     if (kind == RDNA3_FW_RLC) { gfx->rlc_loaded = 1; gfx->stage = RDNA3_GFX_STAGE_PFP; }
     if (kind == RDNA3_FW_PFP) { gfx->pfp_loaded = 1; gfx->stage = RDNA3_GFX_STAGE_ME; }
@@ -223,6 +231,26 @@ int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
     W(GC_CP_RB0_BASE, (uint32_t)rb_addr);
     W(GC_CP_RB0_BASE_HI, (uint32_t)(rb_addr >> 32));
     W(GC_CP_RB_ACTIVE, 1);
+
+    /* Do not report a successful CP start merely because the register writes
+     * were accepted by the host bridge.  GC 11 exposes the active bit here;
+     * poll it with a finite timeout and fail closed if the engine never arms. */
+    {
+        uint32_t active = 0;
+        int armed = 0;
+        for (uint32_t i = 0; i < 100u; i++) {
+            if (rdna3_reg_read(c, gc_reg(gfx, GC_CP_RB_ACTIVE), &active))
+                return RDNA3_E_IO;
+            if (active == 0xFFFFFFFFu) return RDNA3_E_NODEV;
+            if (active & 1u) { armed = 1; break; }
+            if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+        }
+        if (!armed) {
+            rdna3_reg_write(c, gc_reg(gfx, GC_CP_RB_ACTIVE), 0);
+            rdna3_reg_write(c, gc_reg(gfx, GC_CP_RB0_CNTL), 0);
+            return RDNA3_E_TIMEDOUT;
+        }
+    }
 
     /* doorbell: the CP watches this dword index inside the doorbell BAR */
     if (gfx->doorbell_index) {
