@@ -1,8 +1,13 @@
 //! Disassemble AIR bitcode to textual LLVM IR via `llvm-dis`.
-//! Metal emits AIR as bitcode; the emitter works on textual IR.
+//! Metal emits AIR as bitcode; the emitter works on textual IR. Bitcode input
+//! is written to uniquely named temporary files under `scratch`, and
+//! `llvm-dis` must be on PATH.
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
 /// Returns true if the input looks like LLVM bitcode: either the raw magic
 /// `BC 0xC0DE` or the bitcode wrapper magic `0x0B17C0DE` (little-endian).
@@ -20,7 +25,8 @@ pub fn to_textual(input: &[u8], scratch: &Path) -> Result<String, String> {
     }
 
     std::fs::create_dir_all(scratch).map_err(|e| format!("scratch dir: {e}"))?;
-    let stem = format!("navi3_{}", std::process::id());
+    let serial = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+    let stem = format!("navi3_{}_{}", std::process::id(), serial);
     let in_path = scratch.join(format!("{stem}.bc"));
     let out_path = scratch.join(format!("{stem}.ll"));
     std::fs::write(&in_path, input).map_err(|e| format!("write bitcode failed: {e}"))?;

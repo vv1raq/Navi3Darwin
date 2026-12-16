@@ -35,6 +35,9 @@ not implemented.
 - The Metal plugin (`runtime/metal_plugin/`) allocates only host memory and does
   not submit GPU work. `navi3_submit()` accepts empty submissions and refuses
   non-empty ones; no `vkQueueSubmit`, PM4 or scanout path is connected.
+- The shader translator (`runtime/src/shader/`, `accel` feature) only parses a
+  strict LLVM IR subset and emits SPIR-V bytes; it does not load shaders into a
+  driver, submit pipelines or execute code on the GPU.
 - No PCI BAR resizing: `rdna3_rebar_resize()` exists but is not wired to
   `bar_reassign` (PCIDriverKit cannot move a BAR).
 
@@ -49,6 +52,13 @@ not implemented.
   (required by the PSP protocol).
 - The safe VRAM offset is a user-provided parameter; choosing one that overlaps
   the VBIOS framebuffer/display region is the caller's responsibility.
+- The shader translator rejects unsupported AIR/LLVM metadata, instructions,
+  types, globals, initializers and CFG shapes instead of skipping them, and
+  `shader::compile` validates the emitted SPIR-V with `spirv-val`. `llvm-dis`
+  and `spirv-val` are external host tools run on uniquely named temporary
+  files; validation is core SPIR-V 1.3 only (no Vulkan/GPU check). The
+  translator is not a full Metal AIR frontend and is not connected to the Metal
+  plugin.
 
 ## Known gaps (unverified on hardware)
 
@@ -56,6 +66,10 @@ not implemented.
   macOS SDK). Their input handling should be audited when Xcode is available.
 - The Metal plugin bundle has not been compiled or run. It is a command-recording
   skeleton, not a Metal driver.
+- The AIR -> SPIR-V translator only handles a strict textual LLVM IR subset with
+  one AIR stage metadata line. Real Metal AIR metadata, stage I/O and MSL
+  builtins are unsupported; emitted SPIR-V has not been loaded by a Vulkan
+  driver or run on hardware.
 - The safe VRAM offset depends on the card; see [docs/DRIVER.md](DRIVER.md#where-the-sos-has-to-live).
 - Firmware blobs must not be committed; only names/versions are listed in the
   catalog.

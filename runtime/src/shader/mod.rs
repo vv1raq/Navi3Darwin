@@ -1,9 +1,14 @@
-//! AIR -> SPIR-V translation for the Metal acceleration path.
-//! Only compiled with the `accel` feature.
-//! Pure Rust for parsing/emission; calls `llvm-dis`/`spirv-val` externally.
+//! Minimal AIR/LLVM-IR -> SPIR-V 1.3 translator for the `accel` feature.
+//!
+//! This is not a complete Metal AIR frontend: only one AIR stage metadata
+//! declaration and a strict subset of textual LLVM IR are accepted, with no
+//! stage I/O or descriptor-metadata lowering. Unsupported input is rejected
+//! instead of skipped. See `docs/DRIVER.md#air-to-spir-v-shader-translator`.
+//! Pure Rust parsing/emission; calls `llvm-dis`/`spirv-val` externally.
 
 pub mod air;
 pub mod emit;
+pub mod ir;
 pub mod llvm;
 pub mod validate;
 
@@ -17,8 +22,11 @@ pub enum ShaderError {
     Tool(String),
 }
 
-/// Compile a Metal AIR shader (textual LLVM IR or bitcode) to a Vulkan
-/// SPIR-V module. `stage` is one of "vertex", "fragment", "kernel".
+/// Compile a Metal AIR input (textual LLVM IR or LLVM bitcode) to a SPIR-V 1.3
+/// module. `stage` is one of "vertex", "fragment" or "kernel" and must match
+/// the single `!air.<stage>` metadata declaration. The LLVM IR must be inside
+/// the strict subset described in `docs/DRIVER.md`; the emitted module is
+/// checked with `spirv-val` before it is returned.
 pub fn compile(air_ir: &[u8], stage: &str, scratch: &Path)
     -> Result<Vec<u8>, ShaderError>
 {

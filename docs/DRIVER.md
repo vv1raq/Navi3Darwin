@@ -202,6 +202,37 @@ Implemented selectors (v1.0 ABI; Hello and QueryInfo report minor 0): Hello (0),
 
 **Not verified.** The server is host-tested against a mock GPU (`tests/test_n48n.c`, and `tests/mesa_loopback.c` through Mesa's own `ac_darwin_kext.c` with `make test-mesa MESA_DIR=/path/to/patched/mesa`). Nothing has been compiled on macOS (neither the dext nor RADV/Mesa) or run on hardware, and the register/firmware sequences, canned device info and IOKit glue are unvalidated on a real card.
 
+## AIR to SPIR-V shader translator
+
+`runtime/src/shader/` (compiled with the Cargo `accel` feature) is a strict, minimal lowerer from textual LLVM IR to SPIR-V 1.3. It is not a Metal AIR frontend, has no stage-interface or descriptor-metadata lowering, and is not connected to `runtime/metal_plugin/` or the GPU submission path.
+
+The `shader::compile(input, stage, scratch)` pipeline:
+
+1. Textual UTF-8 input passes through; LLVM bitcode (raw magic or wrapper) is disassembled with `llvm-dis` into a unique temporary file under a scratch directory.
+2. Exactly one AIR stage declaration is removed: `!air.vertex = !{!"name"}`, `!air.fragment = !{!"name"}`, or `!air.kernel = !{!"name"}`, matching the requested `vertex`/`fragment`/`kernel` stage. Every other metadata line (`!air.buffer`, `!llvm.*`, debug metadata, ...) and unknown/mismatched stages are rejected.
+3. The remaining textual LLVM IR is parsed by a strict subset parser. Unsupported types, metadata, attributes, instructions, calling conventions, globals, initializers and CFG shapes are errors, never skipped or replaced with zeros.
+4. SPIR-V 1.3 words are emitted.
+5. The module is written to a unique temporary `.spv` file and checked with `spirv-val`. A missing validator or a validation failure fails compilation. Validation is core SPIR-V 1.3, not a Vulkan target-environment or GPU check. The host `accel` tests skip tool-dependent validation when `spirv-val` is absent, but `shader::compile` itself requires `spirv-val` (and `llvm-dis` for bitcode) on `PATH`.
+
+**Supported IR subset**
+
+- Types: `void`, `bool`/`i1`, `i8`, `i16`, `i32`, `i64`, `float`, `double`, `half`, opaque `ptr` (default or `addrspace(1/2/3)` where globals require it), literal/named structs, arrays, and 2–4 component vectors. Pointers are usable only through globals, `alloca`, GEP and load/store operands; pointer parameters, returns, phis and pointer-to-scalar or address-space-changing conversions are rejected (the default-address-space identity `bitcast ptr %p to ptr` is accepted).
+- Functions: non-entry functions with non-pointer parameters/returns and calls between defined functions (emitted in callee-first order). Recursion, calls to declarations/intrinsics, function attributes, parameter attributes and pointer signatures are rejected. An optional `fastcc`/`ccc` prefix on a call is accepted; definitions accept no linkage, calling-convention or attribute qualifiers. Unused `declare` signatures are only parsed and validated.
+- Entry point: must be `void ()`. `vertex` emits `Vertex`, `fragment` emits `Fragment` with `OriginUpperLeft`, and `kernel` emits `GLCompute` with fixed `LocalSize 1 1 1`. The SPIR-V 1.3 entry-point interface list is empty because no Input/Output variables are lowered.
+- Globals: `addrspace(0)` → `Private`; `addrspace(1)` and `addrspace(2)` → `StorageBuffer` at `DescriptorSet 0` with sequential `Binding 0..N-1` in global declaration order; `addrspace(3)` → `Workgroup`. Only `zeroinitializer` and `undef` initializers are accepted; constant globals, non-zero initializers, `null`, `poison` and unsupported address spaces are rejected. Private `zeroinitializer` becomes `OpConstantNull`; StorageBuffer and Workgroup initializers are ignored (descriptor contents come from the bound resource and Workgroup memory starts undefined). Binding numbers are not read from AIR metadata.
+- Storage layout: explicit `Offset`/`MemberDecorate` and `ArrayStride` decorations are computed for supported scalar/vector/array/struct storage (std430-style, with `bool` as 4 bytes). Each StorageBuffer global is wrapped in a one-member `Block` struct; there are no uniform-buffer, push-constant, sampler, texture or image types.
+- Instructions: integer `add`/`sub`/`mul`/`udiv`/`sdiv`/`urem`/`srem`/`and`/`or`/`xor`/`shl`/`lshr`/`ashr`/`neg`, floating `fadd`/`fsub`/`fmul`/`fdiv`/`frem`/`fmod`/`fneg`, `icmp`/`fcmp`, `select`, `trunc`/`zext`/`sext`/`fptrunc`/`fpext`/`sitofp`/`uitofp`/`fptosi`/`fptoui`, scalar `bitcast`, default-address-space pointer identity `bitcast`, entry-block `alloca`, `getelementptr` (constant zero first index; array/struct traversal only; no vector GEP), non-volatile/non-atomic `load`/`store` (optional power-of-two `align N` hint accepted), calls, `ret`, `br` and `switch` on `i32`.
+- Comparisons: integer `eq`/`ne`/signed and unsigned relational predicates map to the corresponding `OpIEqual`/`OpINotEqual`/`OpSLessThan`... opcodes; `i1` uses logical equality. Floating predicates cover the ordered/unordered comparisons; `ord`/`uno` use NaN self-probes and logical combine because `OpOrdered`/`OpUnordered` require the Kernel capability. `fcmp true`/`false` emit boolean constants.
+- Integer signedness: textual LLVM integers are stored as canonical signed SPIR-V integers. Operations requiring unsigned operands or results (`udiv`, `urem`, unsigned comparisons, `zext`/`trunc`, `lshr`, `shl`, `uitofp`, `fptoui`) transiently bitcast to unsigned SPIR-V widths and back so phis/selects/calls stay type-consistent.
+- Control flow: reducible structured CFGs with reachable blocks, structured selections (`OpSelectionMerge`) and natural loops (`OpLoopMerge`, including nested loops). Self-loops, irreducible loops, loops without exits, multiple loop exits, unreachable blocks, phis after non-phi instructions, switch in a loop header, dynamic/out-of-entry-block `alloca`, recursion and malformed edges are rejected. `spirv-val` is the final backstop for CFG/phi shapes the emitter cannot express (for example a conditional loop latch that also targets the loop exit); `shader::compile` fails if validation rejects the module.
+- Capabilities are emitted on demand: `Shader`, `Int8`, `Int16`, `Int64`, `Float16`, `Float64`; the module uses `Logical`/`GLSL450`.
+
+**Metal AIR / hardware gaps**
+
+- Real Metal AIR bitcode contains argument-buffer and buffer/texture/sampler binding metadata, stage input/output attributes, builtins, interpolation, vertex layouts and other `!air.*` metadata; this translator rejects those, so it does not consume real Metal shaders. There is no AIR metadata parser beyond the single stage declaration.
+- No stage Input/Output variables are emitted (entry interface list is empty), no vertex attribute/fragment output layout, no render-target or compute workgroup-size specialization, no textures/samplers/images, no atomics/barriers/MSL intrinsics, no vector arithmetic/matrices, and no pointer variables/phis/calls.
+- Bindings are synthetic sequential `DescriptorSet 0` bindings, not Metal buffer indices or argument-buffer tables. The module has not been loaded by a Vulkan driver/Mesa, translated to PM4, or executed on RDNA 3 hardware. Host validation only checks `spirv-val` with whichever LLVM/SPIRV-Tools version is on `PATH`; 8/16-bit storage capabilities and Vulkan target-environment constraints remain unverified.
+
 ## Metal plugin (skeleton)
 
 `runtime/metal_plugin/` is an Objective-C `MTLDevice` / `MTLCommandQueue`

@@ -1,69 +1,96 @@
-//! Parse Metal AIR metadata from LLVM IR text.
-//! AIR embeds entry point and buffer bindings in !air.* metadata nodes.
+//! Parse the minimal Metal AIR metadata accepted by this translator.
+//!
+//! The supported input is textual LLVM IR (after bitcode disassembly) with
+//! one named metadata declaration of the form `!air.<stage> = !{!"<entry>"}`.
+//! Any other `!air.*` metadata (argument buffers, buffer bindings,
+//! vertex/fragment attributes, compile options, debug metadata, ...) and any
+//! other `!` metadata line is rejected rather than silently discarded.
 
+#[derive(Debug)]
 pub struct ParsedAir {
     pub llvm_ir: String,
     pub entry_point: String,
     pub stage: Stage,
-    pub buffers: Vec<BufferBinding>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Stage { Vertex, Fragment, Kernel }
-
-#[derive(Debug, Clone)]
-pub struct BufferBinding {
-    pub index: u32,
-    pub arg_name: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Vertex,
+    Fragment,
+    Kernel,
 }
 
 pub fn parse(air_ir: &str, stage_hint: &str) -> Result<ParsedAir, String> {
-    let stage = match stage_hint {
-        "vertex"   => Stage::Vertex,
+    let hint = match stage_hint {
+        "vertex" => Stage::Vertex,
         "fragment" => Stage::Fragment,
-        "kernel"   => Stage::Kernel,
-        _ => detect_stage(air_ir)?,
+        "kernel" => Stage::Kernel,
+        other => {
+            return Err(format!(
+                "unsupported shader stage '{other}' (expected vertex, fragment or kernel)"
+            ))
+        }
     };
-    let entry_point = extract_entry_point(air_ir, stage)?;
-    let buffers = extract_buffers(air_ir);
-    let llvm_ir = sanitize(air_ir);
-    Ok(ParsedAir { llvm_ir, entry_point, stage, buffers })
-}
-
-fn detect_stage(ir: &str) -> Result<Stage, String> {
-    if ir.contains("!air.vertex") { Ok(Stage::Vertex) }
-    else if ir.contains("!air.fragment") { Ok(Stage::Fragment) }
-    else if ir.contains("!air.kernel") { Ok(Stage::Kernel) }
-    else { Err("unknown AIR stage".into()) }
-}
-
-fn extract_entry_point(ir: &str, stage: Stage) -> Result<String, String> {
-    let tag = match stage {
-        Stage::Vertex   => "!air.vertex",
-        Stage::Fragment => "!air.fragment",
-        Stage::Kernel   => "!air.kernel",
-    };
-    for line in ir.lines() {
-        if line.contains(tag) {
-            if let Some(s) = line.find('"') {
-                if let Some(e) = line[s + 1..].find('"') {
-                    return Ok(line[s + 1..s + 1 + e].to_string());
+    let mut found: Option<(Stage, String)> = None;
+    let mut kept = Vec::new();
+    for line in air_ir.lines() {
+        match parse_stage_metadata(line)? {
+            Some((stage, name)) => {
+                if found.is_some() {
+                    return Err("multiple AIR stage metadata declarations".into());
                 }
+                found = Some((stage, name));
             }
+            None => kept.push(line),
         }
     }
-    Err("entry point not found".into())
+    let (meta_stage, entry_point) = found.ok_or_else(|| {
+        "AIR stage metadata not found (expected !air.vertex, !air.fragment or !air.kernel)".to_string()
+    })?;
+    if hint != meta_stage {
+        return Err(format!(
+            "AIR metadata declares {meta_stage:?}, but stage {hint:?} was requested"
+        ));
+    }
+    Ok(ParsedAir {
+        llvm_ir: kept.join("\n"),
+        entry_point,
+        stage: meta_stage,
+    })
 }
 
-fn extract_buffers(_ir: &str) -> Vec<BufferBinding> {
-    // Real parser should walk LLVM metadata nodes:
-    //   !air.buffer = !{!{i32 0, !"vertexBuffer"}}
-    Vec::new()
-}
-
-fn sanitize(ir: &str) -> String {
-    ir.lines()
-        .filter(|l| !l.contains("!air.") && !l.contains("!llvm.dbg"))
-        .collect::<Vec<_>>()
-        .join("\n")
+/// Returns `Ok(None)` for non-metadata lines, `Ok(Some(..))` for the one
+/// recognized AIR stage declaration, and an error for every other metadata
+/// line.
+fn parse_stage_metadata(line: &str) -> Result<Option<(Stage, String)>, String> {
+    let t = line.trim();
+    if !t.starts_with('!') {
+        return Ok(None);
+    }
+    if !t.starts_with("!air.") {
+        return Err(format!("unsupported LLVM metadata line: {t}"));
+    }
+    let (lhs, rhs) = t
+        .split_once('=')
+        .ok_or_else(|| format!("malformed AIR metadata: {t}"))?;
+    let stage = match lhs.trim() {
+        "!air.vertex" => Stage::Vertex,
+        "!air.fragment" => Stage::Fragment,
+        "!air.kernel" => Stage::Kernel,
+        _ => return Err(format!("unsupported AIR metadata: {t}")),
+    };
+    let inner = rhs
+        .trim()
+        .strip_prefix("!{")
+        .and_then(|r| r.strip_suffix('}'))
+        .ok_or_else(|| format!("unsupported AIR stage metadata payload: {t}"))?
+        .trim();
+    let name = inner
+        .strip_prefix("!\"")
+        .and_then(|r| r.strip_suffix('"'))
+        .ok_or_else(|| format!("unsupported AIR stage metadata payload: {t}"))?;
+    if name.is_empty() || name.contains('"') || name.contains(',') || name.contains('!') {
+        return Err(format!("unsupported AIR entry point name in: {t}"));
+    }
+    Ok(Some((stage, name.to_string())))
 }

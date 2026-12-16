@@ -16,7 +16,7 @@ The driver is split into two independent components:
 
 **Kernel-mode driver** — claims the PCIe device, maps MMIO BARs, allocates DMA memory, and loads PSP firmware. Implemented as a DriverKit extension holding the `com.apple.developer.driverkit.transport.pci` entitlement.
 
-**User-mode runtime** — generates PM4 command packets, translates AIR to SPIR-V (the `accel` feature), and submits work through an `IOUserClient` interface exposed by the kernel driver.
+**User-mode runtime** — generates PM4 command packets, includes a minimal AIR/LLVM-IR to SPIR-V translator (the `accel` feature), and submits work through an `IOUserClient` interface exposed by the kernel driver. The shader translator is a strict subset and is not wired to the Metal skeleton or the GPU submission path.
 
 Core work:
 
@@ -47,7 +47,7 @@ cd Navi3Darwin
 make test
 ```
 
-`make test` runs the C host tests and the Rust tests (including the `accel` feature: AIR -> SPIR-V translation and the `navi3_*` Metal FFI lifecycle/refusal tests). The Objective-C Metal plugin is a recording skeleton and is not built here. The shader tests use `llvm-as`/`llvm-dis` and `spirv-val` when they are installed and skip those checks otherwise.
+`make test` runs the C host tests and the Rust tests (including the `accel` feature: the minimal AIR/LLVM-IR -> SPIR-V translator and the `navi3_*` Metal FFI lifecycle/refusal tests). The Objective-C Metal plugin is a recording skeleton and is not built here. The shader tests use `llvm-as`/`llvm-dis` and `spirv-val` when they are installed and skip those checks otherwise. `shader::compile` itself requires `spirv-val`, and `llvm-dis` for bitcode input, on `PATH`; see [docs/DRIVER.md](docs/DRIVER.md#air-to-spir-v-shader-translator) for the supported IR subset and the Metal AIR gaps.
 
 The driver is a DriverKit extension, not a kext. There is no Xcode project in the repository yet; see [docs/DRIVER.md](docs/DRIVER.md#build) for how to create one. Hardware initialization is enabled by the `RDNA3Bringup` property in `driver/dext/Info.plist` (default `false`).
 
@@ -56,6 +56,10 @@ The driver is a DriverKit extension, not a kext. There is no Xcode project in th
 - No graphics acceleration, no Metal, no WindowServer compositing
 - The Metal plugin bundle records commands but has no Vulkan/PM4 translation,
   compute, blit or presentation path; it is not wired to the dext
+- The shader translator handles only a strict textual LLVM IR subset with one
+  AIR stage metadata line; it does not consume real Metal AIR metadata,
+  arguments, stage interfaces or MSL intrinsics, and emitted SPIR-V is not
+  connected to any driver or GPU path
 - Display output limited to firmware framebuffer level (if any)
 - Only tested on RDNA 3 sub-models reported by testers
 - No stability guarantee; may cause hangs or panics

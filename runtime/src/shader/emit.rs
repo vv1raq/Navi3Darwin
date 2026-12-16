@@ -1,32 +1,80 @@
-//! Emit Vulkan SPIR-V 1.3 words from sanitized AIR LLVM IR.
-//! Walks the textual IR and lowers a basic instruction set.
+//! Lower the supported subset of textual LLVM IR from Metal AIR to SPIR-V
+//! 1.3. Unsupported instructions, types, CFG shapes and globals are reported
+//! as errors instead of being skipped or replaced with zero.
 //!
-//! The module is assembled in the section order SPIR-V requires:
-//! capabilities, memory model, entry point, execution modes,
-//! types/constants, function bodies.
+//! This is not an AIR metadata or Metal ABI frontend: stage metadata is
+//! stripped by `air::parse`, entry-point interface lists are empty, and
+//! `addrspace(1)`/`addrspace(2)` globals receive synthetic sequential bindings.
+//! `shader::compile` validates the result with `spirv-val`.
 
 use crate::shader::air::{ParsedAir, Stage};
-use std::collections::HashMap;
+use crate::shader::ir::{self, Function, Global, Ty};
+use std::collections::{HashMap, HashSet};
+
+mod cfg;
+mod inst;
+
+#[derive(Clone, Debug)]
+pub(super) struct Val {
+    pub id: u32,
+    pub ty: Ty,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct GlobalInfo {
+    pub var_id: u32,
+    pub ty: Ty,
+    pub sc: u32,
+    pub addrspace: u32,
+    pub descriptor: bool,
+}
+
+pub(super) struct LoopInfo {
+    pub merge: usize,
+    pub cont: usize,
+}
 
 pub fn emit(parsed: &ParsedAir) -> Result<Vec<u8>, String> {
-    let module = parse_module(&parsed.llvm_ir)?;
-
+    let module = ir::parse_module(&parsed.llvm_ir)?;
     let mut e = Emitter::new();
-    e.capability(1); // Shader (Vulkan has no Kernel capability)
+    e.named = module.named_types.clone();
+    e.capability(1); // Shader
     e.memory_model(0, 1); // Logical, GLSL450
 
-    let void_ty = e.op_type_void();
-    let i32_ty = e.op_type_int(32, 1);
-    let f32_ty = e.op_type_float(32);
-    let fn_ty = e.op_type_function(void_ty, &[]);
+    for f in &module.functions {
+        if e.func_ids.contains_key(&f.name) {
+            return Err(format!("duplicate function @{}", f.name));
+        }
+        let id = e.id();
+        e.func_ids.insert(f.name.clone(), id);
+        e.functions.insert(f.name.clone(), f.clone());
+    }
+    let entry_idx = module
+        .functions
+        .iter()
+        .position(|f| f.name == parsed.entry_point)
+        .ok_or_else(|| format!("entry point @{} not defined", parsed.entry_point))?;
+    let entry_fn = &module.functions[entry_idx];
+    if entry_fn.ret != Ty::Void || !entry_fn.params.is_empty() {
+        return Err(format!(
+            "entry point @{} must have signature void () for SPIR-V",
+            parsed.entry_point
+        ));
+    }
 
-    // Execution models: Vertex = 0, Fragment = 4, GLCompute = 5.
+    for g in &module.globals {
+        e.add_global(g)?;
+    }
+
+    let entry_id = e.func_ids[&parsed.entry_point];
     let exec = match parsed.stage {
         Stage::Vertex => 0,
         Stage::Fragment => 4,
         Stage::Kernel => 5,
     };
-    let entry_id = e.id();
+    // SPIR-V 1.3 only permits Input/Output variables in the entry point
+    // interface. This translator does not yet lower stage input/output
+    // variables, so the interface list is empty.
     e.entry_point(exec, &parsed.entry_point, entry_id);
     match parsed.stage {
         Stage::Fragment => e.execution_mode(entry_id, 7, &[]), // OriginUpperLeft
@@ -34,134 +82,91 @@ pub fn emit(parsed: &ParsedAir) -> Result<Vec<u8>, String> {
         Stage::Vertex => {}
     }
 
-    e.begin_function(void_ty, fn_ty, entry_id);
-    e.op_label();
-
-    for func in &module.functions {
-        if func.name != parsed.entry_point {
-            continue;
-        }
-        for inst in &func.body {
-            e.lower_instruction(inst, i32_ty, f32_ty)?;
-        }
+    let order = cfg::call_order(&module.functions)?;
+    for idx in order {
+        e.emit_function(&module.functions[idx])?;
     }
-
-    if !e.terminated {
-        e.op_return();
-    }
-    e.op_function_end();
     Ok(e.into_bytes())
 }
 
-// --- Minimal textual LLVM IR parser ---
-
-struct Module {
-    functions: Vec<Function>,
-}
-
-struct Function {
-    name: String,
-    body: Vec<String>,
-}
-
-fn parse_module(ir: &str) -> Result<Module, String> {
-    let mut functions = Vec::new();
-    let mut current: Option<Function> = None;
-
-    for line in ir.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with(';') {
-            continue;
-        }
-        if t.starts_with("define ") {
-            // define void @name(...) {
-            let name = t
-                .split('@')
-                .nth(1)
-                .and_then(|s| s.split('(').next())
-                .unwrap_or("")
-                .trim_matches('"')
-                .to_string();
-            current = Some(Function { name, body: Vec::new() });
-        } else if t == "}" {
-            if let Some(f) = current.take() {
-                functions.push(f);
-            }
-        } else if let Some(f) = current.as_mut() {
-            f.body.push(t.to_string());
-        }
-    }
-    if current.is_some() {
-        return Err("unterminated function body".into());
-    }
-    Ok(Module { functions })
-}
-
-// --- SPIR-V emitter ---
-
-#[derive(Default)]
-struct Emitter {
-    caps: Vec<u32>,
-    mem_model: Vec<u32>,
-    entry: Vec<u32>,
-    modes: Vec<u32>,
-    decls: Vec<u32>, // types and constants
-    body: Vec<u32>,  // function bodies
-    next_id: u32,
-    terminated: bool,
-    values: HashMap<String, u32>,
-    consts: HashMap<(u32, String), u32>,
+pub(super) struct Emitter {
+    pub named: HashMap<String, Ty>,
+    pub functions: HashMap<String, Function>,
+    pub caps: Vec<u32>,
+    pub cap_set: HashSet<u32>,
+    pub mem_model: Vec<u32>,
+    pub entry: Vec<u32>,
+    pub modes: Vec<u32>,
+    pub annot: Vec<u32>,
+    pub decls: Vec<u32>,
+    pub body: Vec<u32>,
+    pub next_id: u32,
+    pub func_ids: HashMap<String, u32>,
+    pub globals: HashMap<String, GlobalInfo>,
+    pub next_binding: u32,
+    pub type_cache: HashMap<Ty, u32>,
+    pub const_cache: HashMap<(Ty, String), u32>,
+    pub null_cache: HashMap<u32, u32>,
+    pub undef_cache: HashMap<u32, u32>,
+    pub decorated_arrays: HashSet<u32>,
+    pub decorated_structs: HashSet<u32>,
+    // Current function state.
+    pub vals: HashMap<String, Val>,
+    pub prevals: HashMap<String, Val>,
+    pub ids: HashMap<String, u32>,
+    pub labels: HashMap<String, u32>,
+    pub allocas: Vec<(u32, u32)>, // (pointer type id, variable id)
+    pub cur_ret: Ty,
 }
 
 impl Emitter {
     fn new() -> Self {
-        Self { next_id: 1, ..Default::default() }
+        Self {
+            named: HashMap::new(),
+            functions: HashMap::new(),
+            caps: Vec::new(),
+            cap_set: HashSet::new(),
+            mem_model: Vec::new(),
+            entry: Vec::new(),
+            modes: Vec::new(),
+            annot: Vec::new(),
+            decls: Vec::new(),
+            body: Vec::new(),
+            next_id: 1,
+            func_ids: HashMap::new(),
+            globals: HashMap::new(),
+            next_binding: 0,
+            type_cache: HashMap::new(),
+            const_cache: HashMap::new(),
+            null_cache: HashMap::new(),
+            undef_cache: HashMap::new(),
+            decorated_arrays: HashSet::new(),
+            decorated_structs: HashSet::new(),
+            vals: HashMap::new(),
+            prevals: HashMap::new(),
+            ids: HashMap::new(),
+            labels: HashMap::new(),
+            allocas: Vec::new(),
+            cur_ret: Ty::Void,
+        }
     }
 
-    fn id(&mut self) -> u32 {
+    pub(super) fn id(&mut self) -> u32 {
         let i = self.next_id;
         self.next_id += 1;
         i
     }
 
-    fn capability(&mut self, cap: u32) {
-        self.caps.push(hdr(17, 2));
-        self.caps.push(cap);
+    pub(super) fn capability(&mut self, cap: u32) {
+        if self.cap_set.insert(cap) {
+            self.caps.push(hdr(17, 2));
+            self.caps.push(cap);
+        }
     }
 
     fn memory_model(&mut self, addr: u32, model: u32) {
         self.mem_model.push(hdr(14, 3));
         self.mem_model.extend([addr, model]);
-    }
-
-    fn op_type_void(&mut self) -> u32 {
-        let id = self.id();
-        self.decls.push(hdr(19, 2)); // OpTypeVoid
-        self.decls.push(id);
-        id
-    }
-
-    fn op_type_int(&mut self, width: u32, signed: u32) -> u32 {
-        let id = self.id();
-        self.decls.push(hdr(21, 4)); // OpTypeInt
-        self.decls.extend([id, width, signed]);
-        id
-    }
-
-    fn op_type_float(&mut self, width: u32) -> u32 {
-        let id = self.id();
-        self.decls.push(hdr(22, 3)); // OpTypeFloat
-        self.decls.extend([id, width]);
-        id
-    }
-
-    fn op_type_function(&mut self, ret: u32, params: &[u32]) -> u32 {
-        let id = self.id();
-        self.decls.push(hdr(33, 3 + params.len() as u32)); // OpTypeFunction
-        self.decls.push(id);
-        self.decls.push(ret);
-        self.decls.extend(params);
-        id
     }
 
     fn entry_point(&mut self, model: u32, name: &str, entry_id: u32) {
@@ -172,116 +177,472 @@ impl Emitter {
         self.entry.extend(enc);
     }
 
-    fn execution_mode(&mut self, entry_id: u32, mode: u32, operands: &[u32]) {
-        self.modes.push(hdr(16, 3 + operands.len() as u32)); // OpExecutionMode
+    fn execution_mode(&mut self, entry_id: u32, mode: u32, ops: &[u32]) {
+        self.modes.push(hdr(16, 3 + ops.len() as u32));
         self.modes.push(entry_id);
         self.modes.push(mode);
-        self.modes.extend(operands);
+        self.modes.extend(ops);
     }
 
-    fn begin_function(&mut self, ret_ty: u32, fn_ty: u32, fn_id: u32) {
-        self.body.push(hdr(54, 5)); // OpFunction
-        self.body.extend([ret_ty, fn_id, 0, fn_ty]);
-    }
-
-    fn op_label(&mut self) -> u32 {
+    pub(super) fn ty_id(&mut self, ty: &Ty) -> Result<u32, String> {
+        if let Some(id) = self.type_cache.get(ty) {
+            return Ok(*id);
+        }
         let id = self.id();
-        self.body.push(hdr(248, 2)); // OpLabel
-        self.body.push(id);
-        self.terminated = false;
-        id
+        let mut ins = Vec::new();
+        match ty {
+            Ty::Void => {
+                ins.push(hdr(19, 2));
+                ins.push(id);
+            }
+            Ty::Bool => {
+                ins.push(hdr(20, 2));
+                ins.push(id);
+            }
+            Ty::Int(w, signed) => {
+                match w {
+                    8 => self.capability(39),  // Int8
+                    16 => self.capability(22), // Int16
+                    64 => self.capability(11), // Int64
+                    _ => {}
+                }
+                ins.extend([hdr(21, 4), id, *w, if *signed { 1 } else { 0 }]);
+            }
+            Ty::Float(w) => {
+                match w {
+                    16 => self.capability(9), // Float16
+                    64 => self.capability(10), // Float64
+                    _ => {}
+                }
+                ins.extend([hdr(22, 3), id, *w]);
+            }
+            Ty::Ptr(pointee, sc) => {
+                let p = self.ty_id(pointee)?;
+                ins.extend([hdr(32, 4), id, *sc, p]);
+            }
+            Ty::Array(elem, n) => {
+                if *n == 0 || *n > i32::MAX as u32 {
+                    return Err(format!("unsupported array length {n}"));
+                }
+                let e = self.ty_id(elem)?;
+                let len = self.const_i32(*n as i32)?;
+                ins.extend([hdr(28, 4), id, e, len]);
+            }
+            Ty::Vector(elem, n) => {
+                if !(2..=4).contains(n) {
+                    return Err(format!("unsupported vector component count {n}"));
+                }
+                let e = self.ty_id(elem)?;
+                ins.extend([hdr(23, 4), id, e, *n]);
+            }
+            Ty::Struct(fields) => {
+                let mut fs = Vec::new();
+                for f in fields {
+                    fs.push(self.ty_id(f)?);
+                }
+                ins.push(hdr(30, 2 + fs.len() as u32));
+                ins.push(id);
+                ins.extend(fs);
+            }
+            Ty::OpaquePtr(_) => return Err("opaque pointer type cannot be emitted".into()),
+        }
+        // Synthetic type ids are allocated before children in some branches;
+        // insert only after children are emitted, then append definitions.
+        self.type_cache.insert(ty.clone(), id);
+        self.decls.extend(ins);
+        Ok(id)
     }
 
-    fn op_return(&mut self) {
-        self.body.push(hdr(253, 1)); // OpReturn
-        self.terminated = true;
+    pub(super) fn const_i32(&mut self, v: i32) -> Result<u32, String> {
+        self.const_of(&Ty::Int(32, true), &v.to_string())
     }
 
-    fn op_function_end(&mut self) {
-        self.body.push(hdr(56, 1)); // OpFunctionEnd
+    pub(super) fn null_const(&mut self, ty: &Ty) -> Result<u32, String> {
+        if matches!(ty, Ty::Ptr(..) | Ty::OpaquePtr(_) | Ty::Void) {
+            return Err(format!("null constant of type {ty:?} is not supported"));
+        }
+        let tid = self.ty_id(ty)?;
+        if let Some(id) = self.null_cache.get(&tid) {
+            return Ok(*id);
+        }
+        let id = self.id();
+        self.decls.extend([hdr(46, 3), tid, id]);
+        self.null_cache.insert(tid, id);
+        Ok(id)
     }
 
-    /// Lower one textual LLVM IR instruction to SPIR-V.
-    fn lower_instruction(&mut self, inst: &str, i32_ty: u32, f32_ty: u32) -> Result<(), String> {
-        let inst = inst.trim();
-        if self.terminated {
-            // Nothing may follow a terminator within a block.
-            return Ok(());
+    pub(super) fn undef_value(&mut self, ty: &Ty) -> Result<u32, String> {
+        let tid = self.ty_id(ty)?;
+        if let Some(id) = self.undef_cache.get(&tid) {
+            return Ok(*id);
         }
-        if inst.is_empty() || inst.starts_with("br ") || inst.starts_with("call ") {
-            // Control flow and calls: not lowered yet; acceptable for bring-up.
-            return Ok(());
+        let id = self.id();
+        self.decls.extend([hdr(1, 3), tid, id]);
+        self.undef_cache.insert(tid, id);
+        Ok(id)
+    }
+
+    pub(super) fn const_of(&mut self, ty: &Ty, text: &str) -> Result<u32, String> {
+        let text = text.trim();
+        let key = (ty.clone(), text.to_string());
+        if let Some(id) = self.const_cache.get(&key) {
+            return Ok(*id);
         }
-        if inst.starts_with("ret ") || inst == "ret void" {
-            self.op_return();
-            return Ok(());
+        let id = if text == "undef" {
+            self.undef_value(ty)?
+        } else if text == "poison" {
+            return Err(format!("poison constant of type {ty:?} is unsupported"));
+        } else if text == "zeroinitializer" {
+            self.null_const(ty)?
+        } else if text == "null" {
+            return Err(format!("null constant of type {ty:?} is unsupported"));
+        } else {
+            match ty {
+                Ty::Bool => {
+                    let v = match text {
+                        "true" | "1" => 41u32,
+                        "false" | "0" => 42u32,
+                        _ => return Err(format!("bad bool constant: {text}")),
+                    };
+                    let tid = self.ty_id(ty)?;
+                    let id = self.id();
+                    self.decls.extend([hdr(v, 3), tid, id]);
+                    id
+                }
+                Ty::Int(w, signed) => {
+                    let v = parse_int(text)?;
+                    let mask = if *w >= 128 { u128::MAX } else { (1u128 << *w) - 1 };
+                    let mut bits = (v as u128) & mask;
+                    if *signed && *w < 32 && (bits & (1u128 << (*w - 1))) != 0 {
+                        // SPIR-V requires high-order literal bits to be sign
+                        // extended for signed integer types narrower than 32.
+                        bits |= !mask;
+                    }
+                    let nwords = if *w <= 32 { 1 } else { 2 };
+                    let tid = self.ty_id(ty)?;
+                    let id = self.id();
+                    self.decls.push(hdr(43, 3 + nwords as u32));
+                    self.decls.extend([tid, id]);
+                    self.decls.push(bits as u32);
+                    if nwords == 2 {
+                        self.decls.push((bits >> 32) as u32);
+                    }
+                    id
+                }
+                Ty::Float(w) => {
+                    let (bits, nwords) = parse_float_bits(text, *w)?;
+                    let tid = self.ty_id(ty)?;
+                    let id = self.id();
+                    self.decls.push(hdr(43, 3 + nwords as u32));
+                    self.decls.extend([tid, id, bits as u32]);
+                    if nwords == 2 {
+                        self.decls.push((bits >> 32) as u32);
+                    }
+                    id
+                }
+                Ty::Struct(fields) => {
+                    let inner = text
+                        .strip_prefix('{')
+                        .and_then(|s| s.strip_suffix('}'))
+                        .ok_or_else(|| format!("bad struct constant: {text}"))?;
+                    let parts = ir::split_top_level(inner, ',');
+                    if parts.iter().filter(|p| !p.trim().is_empty()).count() != fields.len() {
+                        return Err(format!("struct constant field count mismatch: {text}"));
+                    }
+                    let mut elems = Vec::new();
+                    for (field, part) in fields.iter().zip(parts.iter().filter(|p| !p.trim().is_empty())) {
+                        let value = strip_optional_const_type(&self.named, field, part)?;
+                        elems.push(self.const_of(field, value)?);
+                    }
+                    let tid = self.ty_id(ty)?;
+                    let id = self.id();
+                    self.decls.push(hdr(44, 3 + elems.len() as u32));
+                    self.decls.extend([tid, id]);
+                    self.decls.extend(elems);
+                    id
+                }
+                Ty::Array(elem, n) => {
+                    let inner = text
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .ok_or_else(|| format!("bad array constant: {text}"))?;
+                    let parts: Vec<&str> = ir::split_top_level(inner, ',').into_iter().filter(|p| !p.trim().is_empty()).collect();
+                    if parts.len() != *n as usize {
+                        return Err(format!("array constant length mismatch: {text}"));
+                    }
+                    let mut elems = Vec::new();
+                    for part in parts {
+                        let value = strip_optional_const_type(&self.named, elem, part)?;
+                        elems.push(self.const_of(elem, value)?);
+                    }
+                    let tid = self.ty_id(ty)?;
+                    let id = self.id();
+                    self.decls.push(hdr(44, 3 + elems.len() as u32));
+                    self.decls.extend([tid, id]);
+                    self.decls.extend(elems);
+                    id
+                }
+                Ty::Vector(elem, n) => {
+                    let inner = text
+                        .strip_prefix('<')
+                        .and_then(|s| s.strip_suffix('>'))
+                        .ok_or_else(|| format!("bad vector constant: {text}"))?;
+                    let parts: Vec<&str> = ir::split_top_level(inner, ',').into_iter().filter(|p| !p.trim().is_empty()).collect();
+                    if parts.len() != *n as usize {
+                        return Err(format!("vector constant length mismatch: {text}"));
+                    }
+                    let mut elems = Vec::new();
+                    for part in parts {
+                        let value = strip_optional_const_type(&self.named, elem, part)?;
+                        elems.push(self.const_of(elem, value)?);
+                    }
+                    let tid = self.ty_id(ty)?;
+                    let id = self.id();
+                    self.decls.push(hdr(44, 3 + elems.len() as u32));
+                    self.decls.extend([tid, id]);
+                    self.decls.extend(elems);
+                    id
+                }
+                Ty::Ptr(..) | Ty::OpaquePtr(_) | Ty::Void => {
+                    return Err(format!("constant of type {ty:?} is not supported: {text}"));
+                }
+            }
+        };
+        self.const_cache.insert(key, id);
+        Ok(id)
+    }
+
+    pub(super) fn add_global(&mut self, g: &Global) -> Result<(), String> {
+        let sc = match g.addrspace {
+            0 => 6,       // Private
+            1 | 2 => 12,  // StorageBuffer
+            3 => 4,       // Workgroup
+            n => return Err(format!("unsupported global address space {n} on @{}", g.name)),
+        };
+        if matches!(g.ty, Ty::OpaquePtr(_) | Ty::Void | Ty::Ptr(..)) {
+            return Err(format!("unsupported global type on @{}", g.name));
         }
-
-        // Assignment form: `%dst = op ...`
-        let (dst, rhs) = match inst.split_once('=') {
-            Some((l, r)) => (l.trim(), r.trim()),
-            None => return Ok(()),
+        let descriptor = sc == 12;
+        self.decorate_layout(&g.ty)?;
+        let var_ty = if descriptor {
+            let block = Ty::Struct(vec![g.ty.clone()]);
+            let block_id = self.ty_id(&block)?;
+            if self.decorated_structs.insert(block_id) {
+                self.annot.push(hdr(71, 3));
+                self.annot.extend([block_id, 2]); // Block
+                self.annot.push(hdr(72, 5));
+                self.annot.extend([block_id, 0, 35, 0]); // member 0 Offset 0
+            }
+            Ty::Ptr(Box::new(block), sc)
+        } else {
+            Ty::Ptr(Box::new(g.ty.clone()), sc)
         };
-
-        let (op, rest) = match rhs.split_once(' ') {
-            Some((o, r)) => (o, r.trim()),
-            None => (rhs, ""),
+        let ptr_ty = self.ty_id(&var_ty)?;
+        let var_id = self.id();
+        // SPIR-V allows initializers only for Private/Function variables.
+        // Workgroup and StorageBuffer contents come from the execution
+        // environment (and cannot be zeroed by OpVariable).
+        let init_id = if sc == 6 && g.zero_init {
+            Some(self.const_of(&g.ty, "zeroinitializer")?)
+        } else {
+            None
         };
-
-        // SPIR-V arithmetic opcodes:
-        // OpIAdd 128, OpFAdd 129, OpISub 130, OpFSub 131, OpIMul 132,
-        // OpFMul 133, OpUDiv 134, OpSDiv 135, OpFDiv 136.
-        let spv_op: u32 = match op {
-            "add" => 128,
-            "fadd" => 129,
-            "sub" => 130,
-            "fsub" => 131,
-            "mul" => 132,
-            "fmul" => 133,
-            "udiv" => 134,
-            "sdiv" => 135,
-            "fdiv" => 136,
-            // load/store/getelementptr and unknown ops: not lowered yet;
-            // acceptable for bring-up.
-            _ => return Ok(()),
-        };
-
-        let is_float = op.starts_with('f');
-        let ty = if is_float { f32_ty } else { i32_ty };
-        let (a, b) = parse_two_operands(rest)?;
-        let a_id = self.value_id(&a, ty, is_float);
-        let b_id = self.value_id(&b, ty, is_float);
-        let result = self.id();
-        self.body.push(hdr(spv_op, 5));
-        self.body.extend([ty, result, a_id, b_id]);
-        self.values.insert(dst.to_string(), result);
+        let wc = if init_id.is_some() { 5 } else { 4 };
+        self.decls.push(hdr(59, wc));
+        self.decls.extend([ptr_ty, var_id, sc]);
+        if let Some(i) = init_id {
+            self.decls.push(i);
+        }
+        if descriptor {
+            let binding = self.next_binding;
+            self.next_binding += 1;
+            self.annot.extend([hdr(71, 4), var_id, 34, 0]); // DescriptorSet 0
+            self.annot.extend([hdr(71, 4), var_id, 33, binding]); // Binding
+        }
+        self.globals.insert(g.name.clone(), GlobalInfo {
+            var_id,
+            ty: g.ty.clone(),
+            sc,
+            addrspace: g.addrspace,
+            descriptor,
+        });
         Ok(())
     }
 
-    fn value_id(&mut self, operand: &str, ty: u32, is_float: bool) -> u32 {
-        let name = operand.trim();
-        if let Some(id) = self.values.get(name) {
-            return *id;
+    pub(super) fn size_align(&self, ty: &Ty) -> Result<(u32, u32), String> {
+        match ty {
+            Ty::Bool | Ty::Int(32, _) | Ty::Float(32) => Ok((4, 4)),
+            Ty::Int(8, _) => Ok((1, 1)),
+            Ty::Int(16, _) | Ty::Float(16) => Ok((2, 2)),
+            Ty::Int(64, _) | Ty::Float(64) => Ok((8, 8)),
+            Ty::Vector(e, n) => {
+                let (s, a) = self.size_align(e)?;
+                let size = s.checked_mul(*n).ok_or("vector size overflow")?;
+                let factor = if *n == 2 { 2 } else { 4 };
+                let align = a.checked_mul(factor).ok_or("vector alignment overflow")?;
+                Ok((size, align))
+            }
+            Ty::Array(e, n) => {
+                let (s, a) = self.size_align(e)?;
+                let stride = round_up(s, a)?;
+                let size = stride.checked_mul(*n).ok_or("array size overflow")?;
+                Ok((size, a))
+            }
+            Ty::Struct(fields) => {
+                let mut off = 0u32;
+                let mut maxa = 1u32;
+                for f in fields {
+                    let (s, a) = self.size_align(f)?;
+                    off = round_up(off, a)?.checked_add(s).ok_or("struct size overflow")?;
+                    maxa = maxa.max(a);
+                }
+                Ok((round_up(off, maxa)?, maxa))
+            }
+            _ => Err(format!("type {ty:?} has no storage layout")),
         }
-        let word = if is_float {
-            parse_float(name).unwrap_or(0)
-        } else {
-            name.parse::<i64>().map(|n| n as u32).unwrap_or(0)
-        };
-        // Unknown operands (e.g. undefined %names) fall back to constant 0.
-        self.constant(ty, name, word)
     }
 
-    /// Emit (or reuse) an OpConstant in the types/constants section.
-    fn constant(&mut self, ty: u32, key: &str, word: u32) -> u32 {
-        if let Some(id) = self.consts.get(&(ty, key.to_string())) {
-            return *id;
+    pub(super) fn decorate_layout(&mut self, ty: &Ty) -> Result<(), String> {
+        match ty {
+            Ty::Array(elem, _) => {
+                self.decorate_layout(elem)?;
+                let (s, a) = self.size_align(elem)?;
+                let stride = round_up(s, a)?;
+                let id = self.ty_id(ty)?;
+                if self.decorated_arrays.insert(id) {
+                    self.annot.push(hdr(71, 4));
+                    self.annot.extend([id, 6, stride]); // ArrayStride
+                }
+                Ok(())
+            }
+            Ty::Struct(fields) => {
+                let id = self.ty_id(ty)?;
+                if self.decorated_structs.contains(&id) {
+                    return Ok(());
+                }
+                if fields.is_empty() {
+                    return Err("empty structs in interface storage are unsupported".into());
+                }
+                let mut off = 0u32;
+                for (i, f) in fields.iter().enumerate() {
+                    self.decorate_layout(f)?;
+                    let (s, a) = self.size_align(f)?;
+                    off = round_up(off, a)?;
+                    self.annot.push(hdr(72, 5));
+                    self.annot.extend([id, i as u32, 35, off]); // Member Offset
+                    off = off.checked_add(s).ok_or("struct layout overflow")?;
+                }
+                self.decorated_structs.insert(id);
+                Ok(())
+            }
+            Ty::Vector(..) => Ok(()),
+            Ty::OpaquePtr(_) | Ty::Void | Ty::Ptr(..) => {
+                Err(format!("type {ty:?} is not valid in a storage buffer block"))
+            }
+            _ => Ok(()),
         }
-        let id = self.id();
-        self.decls.push(hdr(43, 4)); // OpConstant
-        self.decls.extend([ty, id, word]);
-        self.consts.insert((ty, key.to_string()), id);
-        id
+    }
+
+    pub(super) fn emit_function(&mut self, f: &Function) -> Result<(), String> {
+        for p in &f.params {
+            if matches!(p.ty, Ty::OpaquePtr(_) | Ty::Ptr(..)) {
+                return Err(format!("pointer parameter in function @{} is unsupported", f.name));
+            }
+            if matches!(p.ty, Ty::Void) {
+                return Err(format!("void parameter in function @{}", f.name));
+            }
+        }
+        if matches!(f.ret, Ty::OpaquePtr(_) | Ty::Ptr(..)) {
+            return Err(format!("pointer return type in function @{} is unsupported", f.name));
+        }
+        self.vals.clear();
+        self.prevals.clear();
+        self.ids.clear();
+        self.labels.clear();
+        self.allocas.clear();
+        self.cur_ret = f.ret.clone();
+
+        let fn_id = *self.func_ids.get(&f.name).ok_or("missing function id")?;
+        let ret_id = self.ty_id(&f.ret)?;
+        let mut param_types = Vec::new();
+        let mut param_ids = Vec::new();
+        for p in &f.params {
+            param_types.push(self.ty_id(&p.ty)?);
+            let id = self.id();
+            param_ids.push(id);
+            if let Some(n) = &p.name {
+                if self.vals.contains_key(n) {
+                    return Err(format!("duplicate parameter %{n} in @{}", f.name));
+                }
+                self.vals.insert(n.clone(), Val { id, ty: p.ty.clone() });
+            }
+        }
+        let mut fn_words = vec![ret_id];
+        fn_words.extend(&param_types);
+        let fn_ty = self.id();
+        self.decls.push(hdr(33, 3 + param_types.len() as u32));
+        self.decls.push(fn_ty);
+        self.decls.extend(fn_words);
+
+        // Reserve block label ids.
+        for b in &f.blocks {
+            if self.labels.contains_key(&b.label) {
+                return Err(format!("duplicate block label %{} in @{}", b.label, f.name));
+            }
+            let id = self.id();
+            self.labels.insert(b.label.clone(), id);
+        }
+
+        // Pre-scan allocas and assignment result names.
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for inst in &b.insts {
+                if let Some((lhs, rhs)) = split_assign(inst) {
+                    let name = parse_name(lhs)?;
+                    if self.ids.contains_key(&name) || self.vals.contains_key(&name) {
+                        return Err(format!("duplicate SSA name %{name} in @{}", f.name));
+                    }
+                    let id = self.id();
+                    self.ids.insert(name.clone(), id);
+                    if let Some(rest) = rhs.strip_prefix("alloca ") {
+                        if bi != 0 {
+                            return Err(format!(
+                                "alloca outside the entry block is unsupported in @{}",
+                                f.name
+                            ));
+                        }
+                        let (ty, count) = parse_alloca(rest, &self.named)?;
+                        if matches!(ty, Ty::Void | Ty::OpaquePtr(_) | Ty::Ptr(..)) {
+                            return Err(format!("unsupported alloca type {ty:?} in @{}", f.name));
+                        }
+                        let alloc_ty = if count == 1 {
+                            ty
+                        } else {
+                            Ty::Array(Box::new(ty), count)
+                        };
+                        let pty = Ty::Ptr(Box::new(alloc_ty), 7); // Function
+                        let ptr_ty_id = self.ty_id(&pty)?;
+                        self.allocas.push((ptr_ty_id, id));
+                        let v = Val { id, ty: pty };
+                        self.vals.insert(name, v);
+                    } else if let Some(ty) = infer_result_ty(&rhs, &self.named) {
+                        if !matches!(ty, Ty::OpaquePtr(_) | Ty::Void) {
+                            self.prevals.insert(name, Val { id, ty });
+                        }
+                    }
+                }
+            }
+        }
+
+        self.body.push(hdr(54, 5));
+        self.body.extend([ret_id, fn_id, 0, fn_ty]);
+        for (id, p) in param_ids.iter().zip(f.params.iter()) {
+            let tid = self.ty_id(&p.ty)?;
+            self.body.push(hdr(55, 3));
+            self.body.extend([tid, *id]);
+        }
+        let result = self.lower_function_body(f);
+        self.body.push(hdr(56, 1)); // OpFunctionEnd
+        result
     }
 
     fn into_bytes(self) -> Vec<u8> {
@@ -292,6 +653,7 @@ impl Emitter {
             .chain(&self.mem_model)
             .chain(&self.entry)
             .chain(&self.modes)
+            .chain(&self.annot)
             .chain(&self.decls)
             .chain(&self.body)
             .flat_map(|w| w.to_le_bytes())
@@ -299,30 +661,17 @@ impl Emitter {
     }
 }
 
-/// First word of a SPIR-V instruction: word count in the high 16 bits,
-/// opcode in the low 16 bits.
-fn hdr(opcode: u32, word_count: u32) -> u32 {
-    (word_count << 16) | opcode
-}
-
-/// Parse an LLVM float literal to f32 bits. Accepts decimal ("1.5") and
-/// LLVM's 64-bit hex form ("0x3FF8000000000000").
-fn parse_float(s: &str) -> Option<u32> {
-    if let Some(hex) = s.strip_prefix("0x") {
-        let bits = u64::from_str_radix(hex, 16).ok()?;
-        return Some((f64::from_bits(bits) as f32).to_bits());
+fn round_up(v: u32, a: u32) -> Result<u32, String> {
+    if a <= 1 {
+        Ok(v)
+    } else {
+        let x = v.checked_add(a - 1).ok_or("layout overflow")?;
+        Ok(x / a * a)
     }
-    s.parse::<f32>().ok().map(f32::to_bits)
 }
 
-fn parse_two_operands(rest: &str) -> Result<(String, String), String> {
-    // `i32 %a, %b` or `i32 1, %b` → strip the type token first.
-    let mut parts = rest.splitn(2, ',');
-    let first = parts.next().unwrap_or("").trim();
-    let second = parts.next().unwrap_or("").trim();
-    let a = first.split_whitespace().last().unwrap_or("");
-    let b = second.split_whitespace().last().unwrap_or("");
-    Ok((a.to_string(), b.to_string()))
+pub(super) fn hdr(opcode: u32, word_count: u32) -> u32 {
+    (word_count << 16) | opcode
 }
 
 fn encode_str(s: &str) -> Vec<u32> {
@@ -334,4 +683,230 @@ fn encode_str(s: &str) -> Vec<u32> {
     b.chunks(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
+}
+
+pub(super) fn split_assign(line: &str) -> Option<(&str, String)> {
+    let (l, r) = line.split_once('=')?;
+    let l = l.trim();
+    if l.starts_with('%') {
+        Some((l, r.trim().to_string()))
+    } else {
+        None
+    }
+}
+
+pub(super) fn parse_name(tok: &str) -> Result<String, String> {
+    let t = tok.trim();
+    if !t.starts_with('%') {
+        return Err(format!("expected SSA name, got {tok}"));
+    }
+    let n = t.trim_start_matches('%').trim_matches('"');
+    if n.is_empty() {
+        return Err("empty SSA name".into());
+    }
+    Ok(n.to_string())
+}
+
+fn parse_alloca(rest: &str, named: &HashMap<String, Ty>) -> Result<(Ty, u32), String> {
+    let parts = ir::split_top_level(rest, ',');
+    let (ty, tail) = ir::parse_type(parts[0].trim(), named)?;
+    if !tail.trim().is_empty() {
+        return Err(format!("bad alloca type: {rest}"));
+    }
+    let mut count = 1u32;
+    let mut explicit_count = false;
+    for p in &parts[1..] {
+        let p = p.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some(a) = p.strip_prefix("align ") {
+            let n = a
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("bad alloca alignment: {p}"))?;
+            if n == 0 || !n.is_power_of_two() {
+                return Err(format!("bad alloca alignment: {p}"));
+            }
+            continue;
+        }
+        if explicit_count {
+            return Err("alloca has multiple count operands".into());
+        }
+        explicit_count = true;
+        if p.starts_with('%') {
+            return Err("dynamic alloca is unsupported".into());
+        }
+        let (cty, cv) = ir::parse_type(p, named)?;
+        if !matches!(cty, Ty::Int(..)) {
+            return Err(format!("unsupported alloca count type: {p}"));
+        }
+        let cv = cv.trim();
+        if cv.starts_with('%') {
+            return Err("dynamic alloca is unsupported".into());
+        }
+        let n = parse_int(cv)?;
+        if n <= 0 || n > u32::MAX as i128 {
+            return Err("invalid alloca count".into());
+        }
+        if n != 1 {
+            return Err("alloca element counts other than 1 are unsupported; allocate an array type instead".into());
+        }
+        count = n as u32;
+    }
+    Ok((ty, count))
+}
+
+fn strip_optional_const_type<'a>(
+    named: &HashMap<String, Ty>,
+    ty: &Ty,
+    part: &'a str,
+) -> Result<&'a str, String> {
+    let p = part.trim();
+    let Ok((ann, rest)) = ir::parse_type(p, named) else {
+        return Ok(p);
+    };
+    if rest.trim().is_empty() {
+        return Ok(p);
+    }
+    if &ann != ty {
+        return Err(format!("constant element type mismatch: expected {ty:?}, got {ann:?}"));
+    }
+    Ok(rest.trim())
+}
+
+fn parse_int(s: &str) -> Result<i128, String> {
+    let t = s.trim().trim_end_matches(',');
+    t.parse::<i128>()
+        .or_else(|_| t.parse::<u128>().map(|v| v as i128))
+        .map_err(|_| format!("bad integer literal: {s}"))
+}
+
+fn parse_float_bits(s: &str, width: u32) -> Result<(u64, u32), String> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0xH") {
+        if width != 16 || hex.len() != 4 {
+            return Err(format!("bad half hex float: {s}"));
+        }
+        let bits = u16::from_str_radix(hex, 16).map_err(|_| format!("bad half hex float: {s}"))?;
+        return Ok((bits as u64, 1));
+    }
+    if let Some(hex) = t.strip_prefix("0x") {
+        // LLVM textual IR encodes hex floating-point literals as a 64-bit
+        // double bit pattern for float, double and half types.
+        if hex.is_empty() || hex.len() > 16 {
+            return Err(format!("bad hex float: {s}"));
+        }
+        let bits = u64::from_str_radix(hex, 16).map_err(|_| format!("bad hex float: {s}"))?;
+        match width {
+            64 => Ok((bits, 2)),
+            32 => Ok(((f64::from_bits(bits) as f32).to_bits() as u64, 1)),
+            16 => Ok((f32_to_f16(f64::from_bits(bits) as f32) as u64, 1)),
+            _ => Err(format!("unsupported float width {width}")),
+        }
+    } else {
+        match width {
+            64 => Ok((t.parse::<f64>().map_err(|_| format!("bad float: {s}"))?.to_bits(), 2)),
+            32 => Ok((t.parse::<f32>().map_err(|_| format!("bad float: {s}"))?.to_bits() as u64, 1)),
+            16 => Ok((f32_to_f16(t.parse::<f32>().map_err(|_| format!("bad float: {s}"))?) as u64, 1)),
+            _ => Err(format!("unsupported float width {width}")),
+        }
+    }
+}
+
+fn f32_to_f16(v: f32) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let mant = b & 0x7f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if mant != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    let sig = (mant | 0x80_0000) as u64;
+    if e >= 1 {
+        let mut m = round_shift(sig, 13) as u32;
+        let mut e = e;
+        if m >= 0x800 {
+            e += 1;
+            m = 0x400;
+        }
+        if e >= 31 {
+            return sign | 0x7c00;
+        }
+        return sign | ((e as u16) << 10) | ((m & 0x3ff) as u16);
+    }
+    let shift = (14 - e) as u32;
+    let m = round_shift(sig, shift);
+    // m == 0x400 is exactly the minimum normal half encoding.
+    sign | (m as u16)
+}
+
+fn round_shift(v: u64, shift: u32) -> u64 {
+    if shift == 0 {
+        return v;
+    }
+    if shift >= 64 {
+        return 0;
+    }
+    let q = v >> shift;
+    let rem = v & ((1u64 << shift) - 1);
+    let half = 1u64 << (shift - 1);
+    if rem > half || (rem == half && (q & 1) == 1) {
+        q + 1
+    } else {
+        q
+    }
+}
+
+/// Infer result types for SSA values that may be referenced by phis before
+/// their defining block is lowered. All integer results are canonical signed
+/// SPIR-V integers; unsigned types are emitted only transiently inside the
+/// instruction that requires them.
+fn infer_result_ty(rhs: &str, named: &HashMap<String, Ty>) -> Option<Ty> {
+    let (op, rest) = rhs.trim().split_once(' ').unwrap_or((rhs.trim(), ""));
+    let rest = rest.trim();
+    let usable = |t: &Ty| !matches!(t, Ty::OpaquePtr(_) | Ty::Void | Ty::Ptr(..));
+    let first_ty = |s: &str| -> Option<Ty> {
+        let (t, _) = ir::parse_type(s.trim(), named).ok()?;
+        if usable(&t) { Some(t) } else { None }
+    };
+    match op {
+        "add" | "sub" | "mul" | "and" | "or" | "xor" | "fadd" | "fsub" | "fmul"
+        | "fdiv" | "frem" | "fmod" | "neg" | "fneg" | "udiv" | "sdiv" | "urem"
+        | "srem" | "shl" | "lshr" | "ashr" | "phi" => first_ty(rest),
+        "icmp" | "fcmp" => Some(Ty::Bool),
+        "select" => {
+            let parts = ir::split_top_level(rest, ',');
+            if parts.len() != 3 {
+                return None;
+            }
+            let (t, tail) = ir::parse_type(parts[1].trim(), named).ok()?;
+            if tail.trim().is_empty() || !usable(&t) {
+                return None;
+            }
+            Some(t)
+        }
+        "load" => first_ty(rest.strip_prefix("volatile ").unwrap_or(rest)),
+        "trunc" | "zext" | "sext" | "fptrunc" | "fpext" | "sitofp" | "uitofp"
+        | "fptosi" | "fptoui" | "bitcast" => {
+            let p = rest.split_once(" to ")?.1.trim();
+            let (t, tail) = ir::parse_type(p, named).ok()?;
+            if tail.trim().is_empty() && usable(&t) { Some(t) } else { None }
+        }
+        "call" | "tail" | "musttail" | "notail" => {
+            let mut r = if op == "call" { rest } else { rest.strip_prefix("call ")?.trim() };
+            r = r
+                .strip_prefix("fastcc ")
+                .or_else(|| r.strip_prefix("ccc "))
+                .unwrap_or(r)
+                .trim();
+            let (t, tail) = ir::parse_type(r, named).ok()?;
+            if tail.trim_start().starts_with('@') && usable(&t) { Some(t) } else { None }
+        }
+        _ => None,
+    }
 }
