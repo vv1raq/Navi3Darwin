@@ -501,10 +501,31 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
     rdna3_fw_kind_t fwKind = (rdna3_fw_kind_t)kind;
     int rc;
     if (fwKind == RDNA3_FW_MES) {
+        /* Reloading replaces the staged firmware/ring buffers, so stop the running scheduler first. */
+        rdna3_mes_stop(&ivars->core, &ivars->mes);
         rc = rdna3_mes_load_fw(&ivars->core, &ivars->mes, slot, size);
         if (!rc)
             rc = rdna3_mes_init_ring(&ivars->core, &ivars->mes,
                                      RDNA3_GFX_RING_SIZE);
+        if (!rc) {
+            uint8_t doorbellBar = 0;
+            if (rdna3_ring_find_doorbell_bar(&ivars->core, &doorbellBar) != RDNA3_OK) {
+                LOG("MES: doorbell BAR not found");
+                rc = RDNA3_E_UNSUPP;
+            } else {
+                rc = rdna3_mes_set_doorbell(&ivars->mes, doorbellBar,
+                                            RDNA3_MES_DOORBELL_OFFSET);
+            }
+        }
+        if (!rc)
+            rc = rdna3_mes_start(&ivars->core, &ivars->mes);
+        if (!rc) {
+            LOG("MES: pipe 0 booted from 0x%llx (ucode 0x%08x, data 0x%08x)",
+                ivars->mes.mes_uc_start_addr, ivars->mes.mes_ucode_version,
+                ivars->mes.mes_data_version);
+        } else {
+            LOG("MES: firmware load/start failed: %d", rc);
+        }
     } else {
         rc = rdna3_gfx_load_ucode(&ivars->core, &ivars->gfx,
                                   fwKind, slot, size);

@@ -20,6 +20,11 @@ extern "C" {
 #define RDNA3_MES_WB_FENCE_OFF RDNA3_MES_WB_API_FENCE_OFF
 #define RDNA3_MES_DEFAULT_TIMEOUT_MS 2100u
 
+/* Doorbell: AMDGPU_NAVI10_DOORBELL_MES_RING0 is 0x00B (64-bit slots); amdgpu
+ * uses the dword index (<< 1). Byte offset inside BAR2 = index * 4. */
+#define RDNA3_MES_DOORBELL_INDEX (0x00Bu << 1)
+#define RDNA3_MES_DOORBELL_OFFSET (RDNA3_MES_DOORBELL_INDEX * 4u)
+
 typedef enum {
     RDNA3_MES_QUEUE_GFX = 0,
     RDNA3_MES_QUEUE_COMPUTE = 1,

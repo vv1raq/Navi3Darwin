@@ -11,6 +11,8 @@ static uint64_t g_last_dma_size;
 static uint64_t g_next_iova = 0x2000000;
 static uint64_t g_fence_value;
 static int g_mes_started;
+static uint8_t g_db_bar = 0xFF;
+static uint32_t g_db_off;
 static int cfg_r(void* c, uint16_t o, uint16_t* v) { (void)c; if (o == 0) *v = 0x1002; else if (o == 2) *v = 0x747E; else *v = 0; return 0; }
 static int cfg_w(void* c, uint16_t o, uint16_t v) { (void)c; (void)o; (void)v; return 0; }
 static int bar(void* c, uint8_t i, uint8_t* idx, uint64_t* sz, uint8_t* t) { (void)c; if (i == 5) { *idx = 5; *sz = 512u << 10; *t = 0; return 0; } if (i == 2) { *idx = 2; *sz = 2u << 20; *t = 0; return 0; } if (i == 0) { *idx = 0; *sz = 16ull << 30; *t = 0; return 0; } return -1; }
@@ -26,7 +28,9 @@ static int mw(void* c, uint8_t b, uint32_t o, uint32_t v) {
     return 0;
 }
 static int mw64(void* c, uint8_t b, uint32_t o, uint64_t v) {
-    (void)c; (void)b; (void)o; (void)v;
+    (void)c;
+    g_db_bar = b;
+    g_db_off = o;
     if (g_last_dma && g_last_dma_size >= 8192) {
         uint32_t* ring = (uint32_t*)g_last_dma;
         uint8_t* wb = g_last_dma + g_last_dma_size - 4096;
@@ -105,10 +109,13 @@ int main(void)
 
     assert(rdna3_mes_init_ring(&c, &mes, 4096) == RDNA3_OK);
     assert(rdna3_mes_add_queue(&c, &mes, &q) == RDNA3_E_NOTREADY);
-    assert(rdna3_mes_set_doorbell(&mes, 2, 0x100) == RDNA3_OK);
+    assert(rdna3_mes_start(&c, &mes) == RDNA3_E_NOTREADY);
+    assert(rdna3_mes_set_doorbell(&mes, 2, RDNA3_MES_DOORBELL_OFFSET + 4u) == RDNA3_E_INVAL);
+    assert(rdna3_mes_set_doorbell(&mes, 2, RDNA3_MES_DOORBELL_OFFSET) == RDNA3_OK);
     assert(rdna3_mes_start(&c, &mes) == RDNA3_OK);
     assert(mes.booted && mes.running);
     assert(rdna3_mes_add_queue(&c, &mes, &q) == RDNA3_OK);
+    assert(g_db_bar == 2 && g_db_off == RDNA3_MES_DOORBELL_OFFSET);
     assert(mes.compute_mapped == 1);
     assert(rdna3_mes_add_queue(&c, &mes, &q) == RDNA3_E_REJECT);
     assert(rdna3_mes_remove_queue(&c, &mes, RDNA3_MES_QUEUE_COMPUTE, 2, 3) == RDNA3_OK);
