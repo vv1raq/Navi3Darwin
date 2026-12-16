@@ -1,0 +1,72 @@
+From 522f5e7fe9fbb7b13717c2343536ef873abc5a5b Mon Sep 17 00:00:00 2001
+From: vv1raq <bmackov9@gmail.com>
+Date: Wed, 16 Dec 2026 07:28:00 +0000
+Subject: [PATCH] radv/darwin: select the canned chip at run time (navi31
+ default, navi33, gfx1201); GB_ADDR_CONFIG check no longer hard-wired to
+ gfx1201
+
+The Darwin backend only knew the Navi 48 (gfx1201) canned device. RADV_DARWIN_CHIP picks
+navi31 (gfx1100, default), navi33 (gfx1102) or gfx1201. For RDNA 3 the expected
+GB_ADDR_CONFIG is unknown without hardware: it is logged, and enforced only when
+RADV_DARWIN_GB_ADDR_CONFIG is set. Navi32 (gfx1101) has no canned entry in Mesa yet.
+---
+ src/amd/common/darwin/ac_darwin_drm.c | 27 ++++++++++++++++++++++-----
+ 1 file changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/src/amd/common/darwin/ac_darwin_drm.c b/src/amd/common/darwin/ac_darwin_drm.c
+index 9e35f84..276c890 100644
+--- a/src/amd/common/darwin/ac_darwin_drm.c
++++ b/src/amd/common/darwin/ac_darwin_drm.c
+@@ -153,10 +153,22 @@ acd_native_handshake(struct acd_kext *kext, const struct amdgpu_device *canned,
+          return r;
+       }
+    }
+-   if (gb != ACD_GB_ADDR_CONFIG_GFX1201 && !env_is_1("RADV_DARWIN_ALLOW_ADDRCFG")) {
+-      fprintf(stderr, "radv-darwin: live GB_ADDR_CONFIG 0x%08x != canned gfx1201 0x%08x (set "
++   /* The tiling layout of the canned info must match the live hardware. Only the gfx1201 value is known (it was
++    * read from a card); for RDNA 3 the live value is logged and, if the caller knows the right one, enforced with
++    * RADV_DARWIN_GB_ADDR_CONFIG=0x.... A wrong value means RADV would compute wrong tiling, so check it on the
++    * first run on a real card. */
++   uint32_t expect = 0;
++   const char *want = getenv("RADV_DARWIN_GB_ADDR_CONFIG");
++   if (want && want[0])
++      expect = (uint32_t)strtoul(want, NULL, 0);
++   else if (canned->dev.family == AMDGPU_FAMILY_GC_12_0_0)
++      expect = ACD_GB_ADDR_CONFIG_GFX1201;
++   if (!expect)
++      fprintf(stderr, "radv-darwin: live GB_ADDR_CONFIG 0x%08x (no expected value for this chip, not checked)\n", gb);
++   else if (gb != expect && !env_is_1("RADV_DARWIN_ALLOW_ADDRCFG")) {
++      fprintf(stderr, "radv-darwin: live GB_ADDR_CONFIG 0x%08x != expected 0x%08x (set "
+                       "RADV_DARWIN_ALLOW_ADDRCFG=1 to override)\n",
+-              gb, ACD_GB_ADDR_CONFIG_GFX1201);
++              gb, expect);
+       return -ENODEV;
+    }
+ 
+@@ -229,7 +241,7 @@ acd_core_create(const struct amdgpu_device *canned, bool host_bo, struct acd_cor
+    }
+ 
+    const struct drm_amdgpu_info_device *di = &canned->dev;
+-   /* gfx12: RADV needs half of the VA range reserved for PRT, as on Linux. */
++   /* RADV needs half of the VA range reserved for PRT on gfx6..gfx12 except gfx9, as on Linux (virtio does the same). */
+    amdgpu_va_manager_init2(c->va_mgr, di->virtual_address_offset, di->virtual_address_max, di->high_va_offset,
+                            di->high_va_max, di->virtual_address_alignment, AMDGPU_VA_MGR_RESERVE_HALF_VA_FOR_PRT);
+    *out = c;
+@@ -257,8 +269,13 @@ acd_device_initialize(uint32_t *drm_major, uint32_t *drm_minor, acd_device_handl
+    if (!dev)
+       return -ENOMEM;
+ 
+-   dev->canned = find_canned("gfx1201");
++   /* Chip selection: RDNA 3 by default (navi31 = gfx1100, navi33 = gfx1102); RADV_DARWIN_CHIP overrides, e.g. gfx1201
++    * for the Navi 48 kext this backend was written for. There is no canned navi32 (gfx1101) in Mesa yet. */
++   const char *chip = getenv("RADV_DARWIN_CHIP");
++   dev->canned = find_canned(chip && chip[0] ? chip : "navi31");
+    if (!dev->canned) {
++      fprintf(stderr, "radv-darwin: no canned device info for chip '%s' (navi31, navi33, gfx1201)\n",
++              chip && chip[0] ? chip : "navi31");
+       free(dev);
+       return -ENODEV;
+    }
+-- 
+2.43.0
+

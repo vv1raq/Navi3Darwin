@@ -61,3 +61,7 @@ The driver is a DriverKit extension, not a kext. There is no Xcode project in th
 ## License
 
 BSD-3-Clause.
+
+## RADV (Mesa) Darwin patches
+
+`mesa-patches/` holds the RADV macOS backend as a patch series on a pinned Mesa commit. Patches 0001-0009 come from [Cobalt64](https://github.com/Almosst-DEV/Cobalt64) (MIT) and are not this project's own work; 0010 selects the RDNA 3 chip. See `mesa-patches/README.txt` for the status: the patches apply, the Darwin layer's host tests pass on Linux, but nothing has been built on macOS or run on hardware, and the kernel side does not implement the ABI the backend expects yet. This replaces the earlier statement that the project reuses no third-party code for this part.
