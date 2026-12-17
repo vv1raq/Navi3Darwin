@@ -1,4 +1,4 @@
-//! Smoke-test tool:  rdna3ctl [info | ip | smu | gmc | psp | dcn | ih | scanout <pipe> <mc> | fw <file.bin> [vram-offset] | fw-gc <type> <file.bin> | reg <hex-offset> | submit <ring> [count]]
+﻿//! Smoke-test tool:  rdna3ctl [info | ip | smu | gmc | psp | dcn | ih | scanout <pipe> <mc> | fw <file.bin> [vram-offset] | fw-gc <type> <file.bin> | reg <hex-offset> | submit <ring> [count]]
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -167,6 +167,24 @@ fn main() {
         return;
     }
 
+    if args.get(1).map(String::as_str) == Some("gfx-smoke") {
+        let bringup = args.iter().any(|a| a == "--bringup");
+        if !bringup {
+            eprintln!("usage: rdna3ctl gfx-smoke --bringup [timeout_ms]");
+            eprintln!("  Runs a minimal PM4 smoke on the real GFX ring (NOP + WRITE_DATA + RELEASE_MEM/EOP).");
+            eprintln!("  Requires explicit --bringup flag; bring-up mode must be enabled in the driver.");
+            std::process::exit(2);
+        }
+        let timeout_ms: u32 = args.get(3).and_then(|s| s.parse().ok())
+            .or_else(|| args.get(2).and_then(|s| if s != "--bringup" { s.parse().ok() } else { None }))
+            .unwrap_or(2000);
+        match dev.gfx_smoke(timeout_ms) {
+            Ok(fence) => println!("GFX smoke OK (fence={fence}, timeout_ms={timeout_ms})"),
+            Err(e) => { eprintln!("error: gfx smoke failed: {e}"); std::process::exit(1); }
+        }
+        return;
+    }
+
     if args.get(1).map(String::as_str) == Some("submit") {
         let Some(ring_s) = args.get(2) else {
             eprintln!("usage: rdna3ctl submit <ring_index>");
@@ -304,3 +322,4 @@ fn print_ih_stats(s: &rdna3::proto::IhStats) {
 fn main() {
     eprintln!("rdna3ctl works only on macOS (IOKit).");
 }
+

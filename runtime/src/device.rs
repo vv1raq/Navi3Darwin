@@ -237,6 +237,19 @@ impl Device {
         Ok(out[0] as u32)
     }
 
+    /// Hardware bring-up smoke: NOP + WRITE_DATA + RELEASE_MEM/EOP on the real GFX ring.
+    /// Only valid in bring-up mode; no userspace register writes.
+    pub fn gfx_smoke(&self, timeout_ms: u32) -> Result<u64, Error> {
+        let inp = [timeout_ms as u64];
+        let mut out = [0u64; 1];
+        let mut cnt = 1u32;
+        check(unsafe {
+            IOConnectCallScalarMethod(self.conn, Selector::GfxSmoke as u32,
+                                      inp.as_ptr(), 1, out.as_mut_ptr(), &mut cnt)
+        })?;
+        Ok(out[0])
+    }
+
     pub fn dcn_info(&self) -> Result<DcnInfo, Error> {
         let mut info = DcnInfo::default();
         let mut sz = std::mem::size_of::<DcnInfo>();

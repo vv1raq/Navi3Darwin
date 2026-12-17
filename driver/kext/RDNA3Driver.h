@@ -60,6 +60,7 @@ public:
     kern_return_t GetDCNInfo(void* out);
     kern_return_t DCNSetScanout(uint32_t pipe, uint64_t mcAddr);
     kern_return_t GetIHStats(void* out);
+    kern_return_t GfxSmoke(uint32_t timeoutMs, uint64_t* fenceOut);
     kern_return_t GPUReset();
     kern_return_t GPURecovery();
 
@@ -69,3 +70,4 @@ private:
 };
 
 #endif
+

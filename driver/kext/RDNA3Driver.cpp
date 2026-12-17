@@ -1090,6 +1090,31 @@ kern_return_t RDNA3Driver::GetIHStats(void* out)
     return kIOReturnSuccess;
 }
 
+kern_return_t RDNA3Driver::GfxSmoke(uint32_t timeoutMs, uint64_t* fenceOut)
+{
+    if (!fenceOut) return kIOReturnBadArgument;
+    *fenceOut = 0;
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    if (!ivars || !ivars->mmioMapped) return kIOReturnNotReady;
+
+    /* Ensure ring backend is bound to current gfx state. */
+    (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+
+    uint32_t timeout = timeoutMs ? timeoutMs : 2000u;
+    uint64_t fence = 0;
+    int rc = rdna3_gfx_smoke_submit(&ivars->core, &ivars->gfx, &ivars->gfx_ring, timeout, &fence);
+    if (rc) {
+        rdna3_gfx_status_t st = {};
+        (void)rdna3_gfx_get_status(&ivars->core, &ivars->gfx, &st);
+        LOG("GFX smoke failed: rc=%d stage=%u fail=%u cp_stat=0x%x rb_active=0x%x rb_cntl=0x%x",
+            rc, (unsigned)st.stage, (unsigned)st.fail_stage, st.cp_stat, st.rb_active, st.rb_cntl);
+        return K(rc);
+    }
+    *fenceOut = fence;
+    LOG("GFX smoke OK: fence=%llu", (unsigned long long)fence);
+    return kIOReturnSuccess;
+}
+
 // Engine reset of the GFX/CP block using GRBM_SOFT_RESET (same path as rdna3_gfx_soft_reset).
 // This is a last-resort CP/GFX reset, not a full PSP/GMC reset; CP firmware must be reloaded.
 kern_return_t RDNA3Driver::GPUReset()
@@ -1142,6 +1167,7 @@ kern_return_t RDNA3Driver::GPURecovery()
     }
     return kIOReturnSuccess;
 }
+
 
 
 

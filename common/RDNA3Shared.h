@@ -39,6 +39,7 @@ enum RDNA3Selector {
     kRDNA3GetDCNInfo,    // out: struct RDNA3DCNInfo (read-only DCN 3.2 probe)
     kRDNA3DCNSetScanout, // in: scalar[0]=pipe, scalar[1]=GPU (MC) address
     kRDNA3GetIHStats,    // out: struct RDNA3IHStats (kIOReturnNotReady if IH is not set up)
+    kRDNA3GfxSmoke,      // in: scalar[0]=timeout_ms (0 => default). out: scalar[0]=fence. Bring-up only.
     kRDNA3SelectorCount
 };
 

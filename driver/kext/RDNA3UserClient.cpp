@@ -281,6 +281,18 @@ static IOReturn sGetIHStats(OSObject* target, void*, IOExternalMethodArguments* 
     return kIOReturnSuccess;
 }
 
+static IOReturn sGfxSmoke(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    uint64_t fence = 0;
+    IOReturn ret = uc->driver()->GfxSmoke((uint32_t)a->scalarInput[0], &fence);
+    if (ret != kIOReturnSuccess) return ret;
+    a->scalarOutput[0] = fence;
+    a->scalarOutputCount = 1;
+    return kIOReturnSuccess;
+}
+
 // Kernel IOExternalMethodDispatch has 5 fields.
 #define RDNA3_METHOD(fn, scIn, stIn, scOut, stOut) \
     { (fn), (scIn), (stIn), (scOut), (stOut) }
@@ -310,6 +322,7 @@ static const IOExternalMethodDispatch kMethods[] = {
     /* kRDNA3GetDCNInfo      */ RDNA3_METHOD(sGetDCNInfo,       0, 0, 0, sizeof(RDNA3DCNInfo)),
     /* kRDNA3DCNSetScanout   */ RDNA3_METHOD(sDCNSetScanout,    2, 0, 0, 0),
     /* kRDNA3GetIHStats      */ RDNA3_METHOD(sGetIHStats,       0, 0, 0, sizeof(RDNA3IHStats)),
+    /* kRDNA3GfxSmoke        */ RDNA3_METHOD(sGfxSmoke,         1, 0, 1, 0),
 };
 
 static_assert(sizeof(kMethods) / sizeof(kMethods[0]) == kRDNA3SelectorCount,
@@ -333,3 +346,5 @@ IOReturn RDNA3UserClient::clientMemoryForType(UInt32 type, IOOptionBits* options
     if (options) *options = 0;
     return fDriver->CopyDMAMemory((uint32_t)type, memory);
 }
+
+

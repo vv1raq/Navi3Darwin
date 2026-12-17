@@ -1,4 +1,4 @@
-#include <os/log.h>
+﻿#include <os/log.h>
 #include <DriverKit/DriverKit.h>
 
 #include "RDNA3UserClient.h"
@@ -217,6 +217,16 @@ static kern_return_t sGetIHStats(OSObject* t, void*, IOUserClientMethodArguments
     return a->structureOutput ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
+static kern_return_t sGfxSmoke(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    uint64_t fence = 0;
+    kern_return_t ret = D(t)->GfxSmoke((uint32_t)a->scalarInput[0], &fence);
+    if (ret != kIOReturnSuccess) return ret;
+    a->scalarOutput[0] = fence;
+    a->scalarOutputCount = 1;
+    return kIOReturnSuccess;
+}
+
 // IOUserClientMethodDispatch has six fields: function, checkCompletionExists,
 // checkScalarInputCount, checkStructureInputSize, checkScalarOutputCount,
 // checkStructureOutputSize. Named initializers keep the counts from shifting.
@@ -251,6 +261,7 @@ static const IOUserClientMethodDispatch kMethods[] = {
     /* kRDNA3GetDCNInfo      */ RDNA3_METHOD(sGetDCNInfo,       0, 0, 0, sizeof(RDNA3DCNInfo)),
     /* kRDNA3DCNSetScanout   */ RDNA3_METHOD(sDCNSetScanout,    2, 0, 0, 0),
     /* kRDNA3GetIHStats      */ RDNA3_METHOD(sGetIHStats,       0, 0, 0, sizeof(RDNA3IHStats)),
+    /* kRDNA3GfxSmoke        */ RDNA3_METHOD(sGfxSmoke,         1, 0, 1, 0),
 };
 
 static_assert(sizeof(kMethods) / sizeof(kMethods[0]) == kRDNA3SelectorCount,
@@ -270,3 +281,5 @@ kern_return_t IMPL(RDNA3UserClient, CopyClientMemoryForType)
     *options = 0;
     return ivars->driver->CopyDMAMemory((uint32_t)type, memory);
 }
+
+

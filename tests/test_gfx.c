@@ -1,4 +1,4 @@
-#include <assert.h>
+﻿#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +20,25 @@ static int g_rb_active_stuck;
 static int g_stuck;
 static uint32_t g_mdbase_sel[8];
 static int g_mdbase_n;
+
+/* Mock "CP" completion for smoke tests: delay_ms completes the fence/scratch. */
+static rdna3_gfx_t* g_smoke_gfx;
+static rdna3_core_t* g_smoke_core;
+static void mock_delay_ms(void* ctx, uint32_t ms)
+{
+    (void)ctx; (void)ms;
+    if (!g_smoke_gfx || !g_smoke_core || g_smoke_gfx->ring_slot >= RDNA3_MAX_DMA) return;
+    void* op = NULL;
+    if (rdna3_dma_get(g_smoke_core, g_smoke_gfx->ring_slot, &op) != RDNA3_OK || !op) return;
+    uint8_t* base = (uint8_t*)op;
+    volatile uint64_t* fence = (volatile uint64_t*)(base + g_smoke_gfx->ring_size + RDNA3_GFX_WB_FENCE_OFF);
+    volatile uint64_t* scratch = (volatile uint64_t*)(base + g_smoke_gfx->ring_size + RDNA3_GFX_WB_SCRATCH_OFF);
+    /* smoke_submit clears fence/scratch to 0 then emits seq=1. Complete it. */
+    if (*fence == 0 && *scratch == 0) {
+        *scratch = 0xCAFEBABE00000001ull;
+        *fence = 1;
+    }
+}
 
 static uint32_t g_wr_reg[256];
 static uint32_t g_wr_val[256];
@@ -402,12 +421,141 @@ static void test_rlc(rdna3_core_t* c)
     rdna3_dma_free(c, slot);
 }
 
+static void test_full_sequence_smoke_submit(void)
+{
+    rdna3_hal_t h = {
+        .cfg_read16 = cfg_r, .cfg_write16 = cfg_w,
+        .bar_info = bar, .mmio_read32 = mr, .mmio_write32 = mw,
+        .dma_alloc = da, .dma_free = df, .dma_cpu = dc,
+        .delay_ms = mock_delay_ms
+    };
+    rdna3_core_t c;
+    assert(rdna3_core_init(&c, &h) == RDNA3_OK);
+    assert(rdna3_core_probe(&c) == RDNA3_OK);
+
+    c.ip_valid = 1;
+    c.ip_info.numIPs = 1;
+    c.ip[0].hwID = RDNA3_HWID_GC;
+    c.ip[0].numBase = 2;
+    c.ip[0].base[0] = B0;
+    c.ip[0].base[1] = B1;
+    c.ip[0].major = 11;
+    c.ip[0].minor = 0;
+    c.ip[0].revision = 3;
+
+    memset(g_mmio, 0, sizeof(g_mmio));
+    memset(g_doorbell, 0, sizeof(g_doorbell));
+    g_gone = 0; g_rb_active_stuck = 0; g_stuck = 0; g_wr_n = 0; g_grbm_n = 0;
+
+    rdna3_gfx_t gfx;
+    assert(rdna3_gfx_probe(&c, &gfx) == RDNA3_OK);
+    gfx.mapper.map = gpu_map;
+    gfx.mapper.unmap = gpu_unmap;
+    gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
+
+    /* Full sequence: RLC -> PFP -> ME -> MEC -> ring -> start. */
+    uint8_t rlc[RLC23_LEN];
+    build_rlc23(rlc);
+    uint32_t slot_rlc = 0; uint64_t iova = 0; void* op = NULL;
+    assert(rdna3_dma_alloc(&c, 4096, &slot_rlc, &iova) == RDNA3_OK);
+    assert(rdna3_dma_get(&c, slot_rlc, &op) == RDNA3_OK);
+    memcpy(op, rlc, RLC23_LEN);
+    assert(rdna3_gfx_load_ucode(&c, &gfx, RDNA3_FW_RLC, slot_rlc, RLC23_LEN) == RDNA3_OK);
+    assert(gfx.stage == RDNA3_GFX_STAGE_PFP);
+
+    static uint8_t rs64[RS64_LEN];
+    build_rs64(rs64);
+    uint32_t slot_fw = 0; uint64_t iova2 = 0; void* op2 = NULL;
+    assert(rdna3_dma_alloc(&c, RS64_LEN, &slot_fw, &iova2) == RDNA3_OK);
+    assert(rdna3_dma_get(&c, slot_fw, &op2) == RDNA3_OK);
+    memcpy(op2, rs64, RS64_LEN);
+
+    assert(rdna3_gfx_load_ucode(&c, &gfx, RDNA3_FW_PFP, slot_fw, RS64_LEN) == RDNA3_OK);
+    assert(gfx.stage == RDNA3_GFX_STAGE_ME);
+    assert(rdna3_gfx_load_ucode(&c, &gfx, RDNA3_FW_ME, slot_fw, RS64_LEN) == RDNA3_OK);
+    assert(gfx.stage == RDNA3_GFX_STAGE_MEC);
+    assert(rdna3_gfx_load_ucode(&c, &gfx, RDNA3_FW_MEC, slot_fw, RS64_LEN) == RDNA3_OK);
+    assert(gfx.stage == RDNA3_GFX_STAGE_RING);
+    assert(gfx.rlc_loaded && gfx.pfp_loaded && gfx.me_loaded && gfx.mec_loaded);
+
+    assert(rdna3_gfx_init_ring(&c, &gfx, RDNA3_GFX_RING_SIZE) == RDNA3_OK);
+    assert(gfx.ring_slot < RDNA3_MAX_DMA);
+    assert(gfx.ring_size == RDNA3_GFX_RING_SIZE);
+    assert(gfx.wb_iova == gfx.ring_iova + RDNA3_GFX_RING_SIZE);
+
+    /* Start must program CP_RB regs and make ring active. */
+    g_mmio[B0 + 0x0f40] = 0;
+    assert(rdna3_gfx_start(&c, &gfx) == RDNA3_OK);
+    assert(gfx.stage == RDNA3_GFX_STAGE_READY);
+    assert(gfx.gfx_enabled == 1);
+    assert(g_mmio[B0 + 0x1f40] == 1); /* CP_RB_ACTIVE */
+    assert(g_mmio[B0 + 0x1df4] == 0); /* RB0_WPTR */
+    assert(g_mmio[B0 + 0x1df5] == 0); /* RB0_WPTR_HI */
+    /* WPTR poll / RPTR writeback addresses programmed */
+    {
+        uint64_t wb = rdna3_gfx_wb_addr(&gfx);
+        uint64_t rptr_addr = wb + RDNA3_GFX_WB_RPTR_OFF;
+        uint64_t wptr_poll = wb + RDNA3_GFX_WB_WPTR_OFF;
+        assert(g_mmio[B0 + 0x1de3] == (uint32_t)(rptr_addr & ~3u));
+        assert(g_mmio[B0 + 0x1e8b] == (uint32_t)wptr_poll);
+        assert(g_mmio[B0 + 0x1e8c] == (uint32_t)(wptr_poll >> 32));
+    }
+    /* doorbell control enabled */
+    assert(g_mmio[B0 + 0x1e8d] & 0x40000000u);
+
+    rdna3_gfx_ring_t ring;
+    assert(rdna3_gfx_ring_init(&ring, &c, &gfx) == RDNA3_OK);
+    assert(ring.doorbell_bar_valid);
+
+    /* Emit must be gated on active CP. */
+    assert(rdna3_gfx_ring_active(&c, &gfx) == RDNA3_OK);
+    {
+        rdna3_gfx_t inactive = gfx;
+        inactive.gfx_enabled = 0;
+        inactive.stage = RDNA3_GFX_STAGE_RING;
+        assert(rdna3_gfx_ring_active(&c, &inactive) == RDNA3_E_NOTREADY);
+    }
+
+    /* Minimal PM4 smoke: NOP + WRITE_DATA + RELEASE_MEM/EOP, fence completion. */
+    g_smoke_core = &c;
+    g_smoke_gfx = &gfx;
+    uint64_t fence = 0;
+    assert(rdna3_gfx_smoke_submit(&c, &gfx, &ring, 100, &fence) == RDNA3_OK);
+    assert(fence == 1);
+    assert(ring.wptr > 0);
+    /* doorbell was rung */
+    assert(g_doorbell[RDNA3_GFX_DOORBELL_INDEX] == ring.wptr);
+
+    /* Verify WB contents from the smoke. */
+    {
+        void* rop = NULL;
+        assert(rdna3_dma_get(&c, gfx.ring_slot, &rop) == RDNA3_OK);
+        uint8_t* base = (uint8_t*)rop;
+        volatile uint64_t* wf = (volatile uint64_t*)(base + gfx.ring_size + RDNA3_GFX_WB_FENCE_OFF);
+        volatile uint64_t* ws = (volatile uint64_t*)(base + gfx.ring_size + RDNA3_GFX_WB_SCRATCH_OFF);
+        assert(*wf == 1);
+        assert(*ws == (0xCAFEBABE00000000ull | 1u));
+    }
+
+    /* Stop cleans up. */
+    assert(rdna3_gfx_stop(&c, &gfx) == RDNA3_OK);
+    assert(!gfx.gfx_enabled);
+    assert(gfx.stage == RDNA3_GFX_STAGE_NONE);
+
+    g_smoke_core = NULL;
+    g_smoke_gfx = NULL;
+    rdna3_dma_free(&c, slot_fw);
+    rdna3_dma_free(&c, slot_rlc);
+    rdna3_core_shutdown(&c);
+}
+
 static void test_start_order_and_errors(void)
 {
     rdna3_hal_t h = {
         .cfg_read16 = cfg_r, .cfg_write16 = cfg_w,
         .bar_info = bar, .mmio_read32 = mr, .mmio_write32 = mw,
-        .dma_alloc = da, .dma_free = df, .dma_cpu = dc
+        .dma_alloc = da, .dma_free = df, .dma_cpu = dc,
+        .delay_ms = mock_delay_ms
     };
     rdna3_core_t c;
     assert(rdna3_core_init(&c, &h) == RDNA3_OK);
@@ -525,7 +673,8 @@ int main(void)
     rdna3_hal_t h = {
         .cfg_read16 = cfg_r, .cfg_write16 = cfg_w,
         .bar_info = bar, .mmio_read32 = mr, .mmio_write32 = mw,
-        .dma_alloc = da, .dma_free = df, .dma_cpu = dc
+        .dma_alloc = da, .dma_free = df, .dma_cpu = dc,
+        .delay_ms = mock_delay_ms
     };
     rdna3_core_t c;
     assert(rdna3_core_init(&c, &h) == RDNA3_OK);
@@ -745,6 +894,7 @@ int main(void)
     test_start_order_and_errors();
     test_rlc(&c);
     test_rs64(&c);
+    test_full_sequence_smoke_submit();
 
     rdna3_dma_free(&c, slot_rlc);
     rdna3_dma_free(&c, slot_pfp);
@@ -754,3 +904,7 @@ int main(void)
     puts("gfx: OK");
     return 0;
 }
+
+
+
+

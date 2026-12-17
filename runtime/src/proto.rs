@@ -34,6 +34,7 @@ pub enum Selector {
     GetDcnInfo = 21,
     DcnSetScanout = 22,
     GetIhStats = 23,
+    GfxSmoke = 24,
 }
 
 /// Firmware kind for `Selector::LoadGcFirmware` (kRDNA3LoadGCFirmware, selector 16).
@@ -460,6 +461,7 @@ mod tests {
         assert_eq!(Selector::GetDcnInfo as u32, 21);
         assert_eq!(Selector::DcnSetScanout as u32, 22);
         assert_eq!(Selector::GetIhStats as u32, 23);
+        assert_eq!(Selector::GfxSmoke as u32, 24);
 
         let mut p = PspInfo::default();
         assert!(!p.valid() && !p.sos_alive() && !p.fw_loaded());

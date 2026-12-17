@@ -16,11 +16,13 @@ extern "C" {
 /* The ring is followed by one writeback page the CP writes into / polls:
  *   +0x00  u32  rptr    (CP -> CPU, CP_RB0_RPTR_ADDR)
  *   +0x08  u64  wptr    (CPU -> CP, CP_RB_WPTR_POLL_ADDR; written before the doorbell)
- *   +0x10  u64  fence   (RELEASE_MEM target, see rdna3_n48n / rdna3_submit) */
+ *   +0x10  u64  fence   (RELEASE_MEM target, see rdna3_n48n / rdna3_submit)
+ *   +0x20  u64  scratch (WRITE_DATA smoke target) */
 #define RDNA3_GFX_WB_SIZE       4096u
 #define RDNA3_GFX_WB_RPTR_OFF   0x00u
 #define RDNA3_GFX_WB_WPTR_OFF   0x08u
 #define RDNA3_GFX_WB_FENCE_OFF  0x10u
+#define RDNA3_GFX_WB_SCRATCH_OFF 0x20u
 
 /* Doorbell: AMDGPU_NAVI10_DOORBELL_GFX_RING0 is 0x8B (64-bit slots); the CP and
  * amdgpu use the dword index (<< 1). Byte offset inside BAR2 = index * 4. */
@@ -149,9 +151,19 @@ int rdna3_gfx_get_status(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_status_t* 
 /* Bind an emit backend to a probed core/gfx pair. Does not touch hardware. */
 int rdna3_gfx_ring_init(rdna3_gfx_ring_t* r, rdna3_core_t* c, rdna3_gfx_t* gfx);
 /* rdna3_n48n_ring_t.emit: append ndw PM4 dwords to the GFX ring and ring the
- * doorbell. Fails with RDNA3_E_NOTREADY while the GFX ring is not enabled. */
+ * doorbell. Fails with RDNA3_E_NOTREADY while the GFX ring/CP is not active. */
 int rdna3_gfx_ring_emit(void* ctx, const uint32_t* dw, uint32_t ndw);
 void rdna3_gfx_ring_fini(rdna3_gfx_ring_t* r);
+
+/* Returns RDNA3_OK only when the GFX ring is programmed and CP_RB_ACTIVE indicates
+ * the CP is actually running. Does not modify state. */
+int rdna3_gfx_ring_active(rdna3_core_t* c, rdna3_gfx_t* gfx);
+
+/* Minimal PM4 smoke submit on the real GFX ring:
+ *   NOP + WRITE_DATA (memory) to WB scratch + RELEASE_MEM writing fence.
+ * Polls the WB fence for completion. No userspace register writes. */
+int rdna3_gfx_smoke_submit(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t* ring,
+                           uint32_t timeout_ms, uint64_t* fence_out);
 
 #ifdef __cplusplus
 }

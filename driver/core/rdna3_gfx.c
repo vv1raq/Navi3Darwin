@@ -1004,6 +1004,21 @@ static int gfx_ring_cpu(rdna3_core_t* c, const rdna3_gfx_t* gfx,
     return RDNA3_OK;
 }
 
+int rdna3_gfx_ring_active(rdna3_core_t* c, rdna3_gfx_t* gfx)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    if (!gfx->gfx_enabled || gfx->stage != RDNA3_GFX_STAGE_READY) return RDNA3_E_NOTREADY;
+    if (gfx->ring_slot >= RDNA3_MAX_DMA || gfx->ring_size < 16u) return RDNA3_E_NOTREADY;
+    if (!gfx->gc_num_base) return RDNA3_E_NOTREADY;
+
+    uint32_t active = 0;
+    int rc = gfx_read_reg(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), &active);
+    if (rc) return rc;
+    if (active == 0xFFFFFFFFu) return RDNA3_E_NODEV;
+    if (!(active & 1u)) return RDNA3_E_NOTREADY;
+    return RDNA3_OK;
+}
+
 int rdna3_gfx_ring_emit(void* ctx, const uint32_t* dw, uint32_t ndw)
 {
     rdna3_gfx_ring_t* r = (rdna3_gfx_ring_t*)ctx;
@@ -1015,6 +1030,14 @@ int rdna3_gfx_ring_emit(void* ctx, const uint32_t* dw, uint32_t ndw)
     if (!gfx->gfx_enabled) return RDNA3_E_NOTREADY;
     if (gfx->ring_slot >= RDNA3_MAX_DMA || gfx->ring_size < 16u) return RDNA3_E_NOTREADY;
     if ((gfx->ring_size & 3u) != 0) return RDNA3_E_INVAL;
+    if (gfx->stage != RDNA3_GFX_STAGE_READY) return RDNA3_E_NOTREADY;
+    if (!gfx->doorbell_index) return RDNA3_E_NOTREADY;
+
+    /* Guarantee: only emit when CP is really active. */
+    {
+        int arc = rdna3_gfx_ring_active(c, gfx);
+        if (arc) return arc == RDNA3_E_INVAL ? RDNA3_E_NOTREADY : arc;
+    }
 
     const uint32_t ring_dw = gfx->ring_size / 4u;
     if (ndw > ring_dw - 2u) return RDNA3_E_NOSPC; /* must leave room; rptr==wptr means empty */
@@ -1041,15 +1064,118 @@ int rdna3_gfx_ring_emit(void* ctx, const uint32_t* dw, uint32_t ndw)
 
     uint32_t new_wptr = wptr + ndw;
     /* Publish wptr to WB before ringing the doorbell (matches amdgpu). */
+    __sync_synchronize();
     volatile uint64_t* wb_wptr = (volatile uint64_t*)(wb_cpu + RDNA3_GFX_WB_WPTR_OFF);
     *wb_wptr = (uint64_t)new_wptr;
+    __sync_synchronize();
 
-    if (gfx->doorbell_index) {
-        if (!r->doorbell_bar_valid) return RDNA3_E_UNSUPP;
-        rc = rdna3_bar_write64(c, r->doorbell_bar, gfx->doorbell_index * 4u, (uint64_t)new_wptr);
-        if (rc) return rc;
-    }
+    if (!r->doorbell_bar_valid) return RDNA3_E_UNSUPP;
+    rc = rdna3_bar_write64(c, r->doorbell_bar, gfx->doorbell_index * 4u, (uint64_t)new_wptr);
+    if (rc) return rc;
 
     r->wptr = new_wptr;
     return RDNA3_OK;
+}
+/* ---- minimal PM4 smoke submit (GFX ring) ---- */
+
+#define GFX_PM4_PKT3(op, count) (0xC0000000u | (((uint32_t)(count) & 0x3FFFu) << 16) | (((uint32_t)(op) & 0xFFu) << 8))
+#define GFX_PM4_NOP             0x10u
+#define GFX_PM4_WRITE_DATA      0x37u
+#define GFX_PM4_RELEASE_MEM     0x49u
+#define GFX_PM4_WRITE_DATA_DST_MEM 5u
+/* RELEASE_MEM: event_type=0x14 (CACHE_FLUSH_AND_INV_TS_EVENT) style used by n48n;
+ * int_sel/data_sel bits match the existing n48n fence emission. */
+#define GFX_PM4_RELMEM_CNTL     (0x14u | (5u << 8) | (1u << 12) | (1u << 13) | (1u << 21) | (1u << 22) | (3u << 25))
+#define GFX_PM4_RELMEM_DATA64   (2u << 29)
+
+static uint32_t* pm4_push_nop(uint32_t* p, uint32_t body_dwords)
+{
+    if (body_dwords == 0) body_dwords = 1;
+    *p++ = GFX_PM4_PKT3(GFX_PM4_NOP, body_dwords);
+    for (uint32_t i = 0; i < body_dwords; i++) *p++ = 0;
+    return p;
+}
+
+static uint32_t* pm4_push_write_data_u64(uint32_t* p, uint64_t addr, uint64_t value)
+{
+    /* WRITE_DATA, dst_sel=memory, wr_confirm=1, 2 dwords of data */
+    *p++ = GFX_PM4_PKT3(GFX_PM4_WRITE_DATA, 3u + 2u);
+    *p++ = (GFX_PM4_WRITE_DATA_DST_MEM << 8) | (1u << 20);
+    *p++ = (uint32_t)addr;
+    *p++ = (uint32_t)(addr >> 32);
+    *p++ = (uint32_t)value;
+    *p++ = (uint32_t)(value >> 32);
+    return p;
+}
+
+static uint32_t* pm4_push_release_mem_fence(uint32_t* p, uint64_t addr, uint64_t value)
+{
+    *p++ = GFX_PM4_PKT3(GFX_PM4_RELEASE_MEM, 6u);
+    *p++ = GFX_PM4_RELMEM_CNTL;
+    *p++ = GFX_PM4_RELMEM_DATA64;
+    *p++ = (uint32_t)addr;
+    *p++ = (uint32_t)(addr >> 32);
+    *p++ = (uint32_t)value;
+    *p++ = (uint32_t)(value >> 32);
+    *p++ = 0;
+    return p;
+}
+
+int rdna3_gfx_smoke_submit(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t* ring,
+                           uint32_t timeout_ms, uint64_t* fence_out)
+{
+    if (fence_out) *fence_out = 0;
+    if (!c || !gfx || !ring) return RDNA3_E_INVAL;
+    if (!c->hal.delay_ms) return RDNA3_E_UNSUPP;
+
+    int rc = rdna3_gfx_ring_active(c, gfx);
+    if (rc) return rc;
+
+    uint8_t* ring_cpu = NULL;
+    uint8_t* wb_cpu = NULL;
+    rc = gfx_ring_cpu(c, gfx, &ring_cpu, &wb_cpu);
+    if (rc) return rc;
+
+    volatile uint64_t* fence = (volatile uint64_t*)(wb_cpu + RDNA3_GFX_WB_FENCE_OFF);
+    volatile uint64_t* scratch = (volatile uint64_t*)(wb_cpu + RDNA3_GFX_WB_SCRATCH_OFF);
+    uint64_t seq = *fence + 1u;
+    if (seq == 0) seq = 1;
+    const uint64_t scratch_val = 0xCAFEBABE00000000ull | (seq & 0xFFFFFFFFu);
+
+    /* Clear targets before submit so completion is observable. */
+    *scratch = 0;
+    *fence = 0;
+    __sync_synchronize();
+
+    uint64_t wb_gpu = rdna3_gfx_wb_addr(gfx);
+    uint64_t fence_addr = wb_gpu + RDNA3_GFX_WB_FENCE_OFF;
+    uint64_t scratch_addr = wb_gpu + RDNA3_GFX_WB_SCRATCH_OFF;
+
+    uint32_t pm4[32];
+    uint32_t* p = pm4;
+    p = pm4_push_nop(p, 1);
+    p = pm4_push_write_data_u64(p, scratch_addr, scratch_val);
+    p = pm4_push_release_mem_fence(p, fence_addr, seq);
+    /* pad to 8-dword alignment (harmless NOPs) */
+    while (((uint32_t)(p - pm4) & 7u) != 0)
+        p = pm4_push_nop(p, 1);
+
+    rc = rdna3_gfx_ring_emit(ring, pm4, (uint32_t)(p - pm4));
+    if (rc) return rc;
+
+    for (uint32_t i = 0; i <= timeout_ms; i++) {
+        uint64_t v = *fence;
+        uint64_t s = *scratch;
+        if (v == seq && s == scratch_val) {
+            if (fence_out) *fence_out = v;
+            return RDNA3_OK;
+        }
+        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+    }
+
+    /* Snapshot for diagnostics on timeout. */
+    gfx->last_error = RDNA3_E_TIMEDOUT;
+    gfx->fail_stage = RDNA3_GFX_STAGE_READY;
+    gfx_snapshot(c, gfx);
+    return RDNA3_E_TIMEDOUT;
 }

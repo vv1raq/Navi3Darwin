@@ -1,4 +1,4 @@
-#ifndef RDNA3Driver_h
+﻿#ifndef RDNA3Driver_h
 #define RDNA3Driver_h
 
 #include <Availability.h>
@@ -57,8 +57,10 @@ public:
     kern_return_t GetDCNInfo(void* out) LOCALONLY;
     kern_return_t DCNSetScanout(uint32_t pipe, uint64_t mcAddr) LOCALONLY;
     kern_return_t GetIHStats(void* out) LOCALONLY;
+    kern_return_t GfxSmoke(uint32_t timeoutMs, uint64_t* fenceOut) LOCALONLY;
     kern_return_t GPUReset() LOCALONLY;
     kern_return_t GPURecovery() LOCALONLY;
 };
 
 #endif
+
