@@ -41,10 +41,9 @@ Status
   the GFX doorbell. Submit is usable only after rdna3_gfx_start() succeeds (RLC/PFP/ME/MEC
   loaded and CP programmed); without a ring callback or while the CP is not enabled Submit
   answers NotReady, and with no ring room it answers NoResources.
-- Firmware caveat: current linux-firmware gc_11_0_0_pfp.bin, gc_11_0_0_me.bin and
-  gc_11_0_0_mec.bin are RS64 (v2) images, which the v1 direct loader intentionally rejects.
-  RLC v2.3 direct load is supported. With those blobs the CP cannot be started through the
-  current loader, so Submit remains NotReady; that loader gap is not fixed here.
+- Firmware: current linux-firmware gc_11_0_0_pfp/me/mec.bin are RS64 (v2.0) images and go
+  through the RS64 direct loader (docs/DRIVER.md, "Queue bring-up status"). RLC start-up is
+  not handled and the whole path is untested on hardware.
 - Still missing (needs macOS/hardware work): physical VRAM allocation with CPU BAR0 mapping,
   selector 2 ReadRegs (if user space ever needs it), host-memory import, sparse/PRT,
   scanout/WSI, compute/SDMA queues, MES queue submission through N48N, and validating the
