@@ -169,6 +169,12 @@ int rdna3_mes_load_fw(rdna3_core_t* c, rdna3_mes_t* mes,
     /* Replace any previously staged image only after the new image is complete. */
     if (mes->mes_fw_slot < RDNA3_MAX_DMA) { (void)rdna3_dma_unpin(c, mes->mes_fw_slot); rdna3_dma_free(c, mes->mes_fw_slot); }
     if (mes->mes_data_slot < RDNA3_MAX_DMA) { (void)rdna3_dma_unpin(c, mes->mes_data_slot); rdna3_dma_free(c, mes->mes_data_slot); }
+    /* The old image is gone: never leave handles to freed slots on an error path. */
+    mes->mes_fw_slot = 0xFFFFFFFFu;
+    mes->mes_data_slot = 0xFFFFFFFFu;
+    mes->mes_fw_iova = mes->mes_data_iova = 0;
+    mes->mes_fw_size = mes->mes_data_size = 0;
+    mes->ready = 0;
     if (rdna3_dma_pin(c, code_slot) || rdna3_dma_pin(c, data_slot)) {
         if (c->dma[code_slot].pins) (void)rdna3_dma_unpin(c, code_slot);
         rdna3_dma_free(c, data_slot); rdna3_dma_free(c, code_slot); return RDNA3_E_NOSPC;
@@ -196,6 +202,12 @@ int rdna3_mes_init_ring(rdna3_core_t* c, rdna3_mes_t* mes,
         return RDNA3_E_INVAL;
     if (!mes->ready) return RDNA3_E_NOTREADY;
     if (mes->mes_ring_slot < RDNA3_MAX_DMA) { (void)rdna3_dma_unpin(c, mes->mes_ring_slot); rdna3_dma_free(c, mes->mes_ring_slot); }
+    /* The old ring is gone: clear its handle before any fallible step. */
+    mes->mes_ring_slot = 0xFFFFFFFFu;
+    mes->mes_ring_iova = 0;
+    mes->mes_ring_size = 0;
+    mes->mes_wptr = 0;
+    mes->running = 0;
 
     uint32_t slot = 0;
     uint64_t iova = 0;

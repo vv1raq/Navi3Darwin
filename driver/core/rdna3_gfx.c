@@ -769,6 +769,7 @@ int rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx)
     gfx->ring_iova = 0;
     gfx->wb_iova = 0;
     gfx->ring_gpu = 0;
+    gfx->wb_gpu = 0;
     gfx->ring_size = 0;
     gfx->doorbell_index = 0;
     gfx->stage = RDNA3_GFX_STAGE_NONE;

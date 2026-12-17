@@ -108,6 +108,10 @@ int main(void)
     assert(rdna3_mes_build_add_queue(&mes, &(rdna3_mes_queue_t){.queue_type = 99}, packet) == RDNA3_E_INVAL);
 
     assert(rdna3_mes_init_ring(&c, &mes, 4096) == RDNA3_OK);
+    /* A failed re-init must not leave a stale slot handle behind. */
+    assert(rdna3_mes_init_ring(&c, &mes, RDNA3_DMA_MAX_SIZE) == RDNA3_E_INVAL);
+    assert(mes.mes_ring_slot == 0xFFFFFFFFu && mes.mes_ring_iova == 0 && mes.mes_ring_size == 0);
+    assert(rdna3_mes_init_ring(&c, &mes, 4096) == RDNA3_OK);
     assert(rdna3_mes_add_queue(&c, &mes, &q) == RDNA3_E_NOTREADY);
     assert(rdna3_mes_start(&c, &mes) == RDNA3_E_NOTREADY);
     assert(rdna3_mes_set_doorbell(&mes, 2, RDNA3_MES_DOORBELL_OFFSET + 4u) == RDNA3_E_INVAL);

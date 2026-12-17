@@ -593,6 +593,7 @@ int main(void)
     assert(rdna3_gfx_stop(&c, &gfx) == RDNA3_OK);
     assert(g_mmio[B0 + 0x1de1] == 0 && g_mmio[B0 + 0x1f40] == 0);
     assert(!gfx.gfx_enabled && gfx.ring_slot == 0xFFFFFFFFu);
+    assert(gfx.wb_gpu == 0 && gfx.wb_iova == 0);
 
     test_rlc(&c);
     test_rs64(&c);

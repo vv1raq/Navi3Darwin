@@ -142,6 +142,7 @@ bool RDNA3Driver::init()
         ivars->gfx.ring_slot = 0xFFFFFFFFu;
         ivars->ihLogBudget = RDNA3_IH_LOG_BUDGET;
         ivars->mes.mes_fw_slot = 0xFFFFFFFFu;
+        ivars->mes.mes_data_slot = 0xFFFFFFFFu;
         ivars->mes.mes_ring_slot = 0xFFFFFFFFu;
     }
     return ivars != nullptr;
@@ -518,13 +519,17 @@ kern_return_t RDNA3Driver::LoadFirmwareVram(uint32_t slot, uint32_t size, uint64
     if (dcnRc) return K(dcnRc);
     for (uint32_t i = 0; i < dcn.npipes && i < 4u; i++) {
         const rdna3_dcn_pipe_t& p = dcn.pipe[i];
-        if (!p.hubp_active || !p.in_vram || !p.bpp || !p.pitch_pixels) continue;
+        if (!p.hubp_active || !p.in_vram) continue;
+        /* An active VRAM surface whose footprint cannot be computed fails closed. */
         uint64_t rows = p.v_active ? p.v_active : p.viewport_h;
-        uint64_t row = (uint64_t)p.pitch_pixels * (p.bpp / 8u);
-        if (!rows || !row || rows > UINT64_MAX / row) continue;
+        uint64_t bpp = p.bpp / 8u;
+        if (!bpp || !rows || !p.pitch_pixels || (uint64_t)p.pitch_pixels > UINT64_MAX / bpp)
+            return kIOReturnBadArgument;
+        uint64_t row = (uint64_t)p.pitch_pixels * bpp;
+        if (rows > UINT64_MAX / row) return kIOReturnBadArgument;
         uint64_t bytes = rows * row;
         if (p.vram_offset >= ivars->core.vram_visible ||
-            bytes > ivars->core.vram_visible - p.vram_offset) continue;
+            bytes > ivars->core.vram_visible - p.vram_offset) continue; /* outside the BAR0 window */
         uint32_t n = ivars->core.vram_reserved_count++;
         ivars->core.vram_reserved[n].offset = p.vram_offset;
         ivars->core.vram_reserved[n].size = bytes;
@@ -663,10 +668,12 @@ void RDNA3Driver::InitGMC()
 
 kern_return_t IMPL(RDNA3Driver, Stop)
 {
+    /* Teardown is best-effort: a failed engine halt must not leave the driver half-stopped
+     * (the system unloads the dext and releases its memory regardless). */
     int mesRc = rdna3_mes_stop(&ivars->core, &ivars->mes);
-    if (mesRc) return K(mesRc);
+    if (mesRc) LOG("MES stop failed during teardown: %d", mesRc);
     int gfxRc = rdna3_gfx_stop(&ivars->core, &ivars->gfx);
-    if (gfxRc) return K(gfxRc);
+    if (gfxRc) LOG("GFX stop failed during teardown: %d", gfxRc);
     StopIH();                       // before the GMC: the ring may be mapped in the GART
     UnmapGfxRing(ivars);            // CP is halted before its GART mapping is removed
     int rc = rdna3_gmc_fini(&ivars->core, &ivars->gmc);
@@ -933,9 +940,9 @@ kern_return_t RDNA3Driver::GPUReset()
 kern_return_t RDNA3Driver::GPURecovery()
 {
     int mesRc = rdna3_mes_stop(&ivars->core, &ivars->mes);
-    if (mesRc) return K(mesRc);
+    if (mesRc) { LOG("MES stop failed during recovery: %d", mesRc); return K(mesRc); }
     int gfxRc = rdna3_gfx_stop(&ivars->core, &ivars->gfx);
-    if (gfxRc) return K(gfxRc);
+    if (gfxRc) { LOG("GFX stop failed during recovery: %d", gfxRc); return K(gfxRc); }
     StopIH();
     UnmapGfxRing(ivars);
     if (!ivars->gmc.ready) {
