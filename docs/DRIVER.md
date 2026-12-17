@@ -34,7 +34,13 @@ The project already contains the `.c`/`.h` sources from `driver/core/`, `driver/
 `CODE_SIGNING_ALLOWED = NO` is set so the project compiles without an Apple account; that produces an unsigned `.dext`, which cannot be loaded. For installation enable signing with your development team and a provisioning profile containing `com.apple.developer.driverkit.transport.pci` (granted by Apple). A host app using `SystemExtensions` activates the dext. For development: `systemextensionsctl developer on` and relaxed SIP/AMFI.
 
 ### Runtime
-`cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `dcn`, `ih`, `scanout <pipe> <mc>`, `fw <file.bin> [vram-offset]` (PSP SOS only), `submit <ring> [count]`, `reg <hex>`). `rdna3ctl` has no command for GC firmware yet: use `kRDNA3LoadGCFirmware` (selector 16). The `runtime/metal_plugin` bundle is a skeleton with no build target yet; see the Metal plugin section below.
+cd runtime && cargo build --release on macOS, then 	arget/release/rdna3ctl (info, ip, smu, gmc, psp, dcn, ih, scanout <pipe> <mc>, w <file.bin> [vram-offset] (PSP SOS only), w-gc <type> <file.bin> (GC/MES firmware: 
+lc|pfp|me|mec|mes, selector 16), submit <ring>, 
+eg <hex>). The 
+untime/metal_plugin bundle is a skeleton with no build target yet; see the Metal plugin section below.
+
+w-gc reads the firmware file, uploads it to a DMA slot, and issues kRDNA3LoadGCFirmware (selector 16) with the selected 
+dna3_fw_kind_t. It does not write MMIO registers from userspace; the kernel driver validates and loads the image (and, for MES, boots pipe 0 / starts MEC as implemented by the driver). Use the PSP w command for psp_*_sos.bin.
 
 ## Verified / not verified
 - Verified on Linux: the C core (mock HAL), IP discovery (see below), and the Rust PM4/cmdbuf/proto modules.

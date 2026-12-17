@@ -1,6 +1,9 @@
 //! Safe wrapper around the dext's IOUserClient.
 
-use crate::proto::{DcnInfo, GmcInfo, IhStats, Info, IpEntry, IpSummary, PspInfo, RingSummary, Selector, SmuInfo};
+use crate::proto::{
+    DcnInfo, FwKind, GmcInfo, IhStats, Info, IpEntry, IpSummary, PspInfo, RingSummary, Selector,
+    SmuInfo,
+};
 use crate::sys::*;
 use std::ffi::CString;
 use std::fmt;
@@ -12,6 +15,8 @@ pub enum Error {
     DriverNotFound,
     Kern(i32),
     FirmwareTooLarge,
+    EmptyFirmware,
+    InvalidFirmwareKind(u32),
 }
 
 impl fmt::Display for Error {
@@ -20,6 +25,8 @@ impl fmt::Display for Error {
             Error::DriverNotFound => write!(f, "RDNA3Driver not found (is the dext loaded?)"),
             Error::Kern(k) => write!(f, "IOKit error 0x{:x}", *k as u32),
             Error::FirmwareTooLarge => write!(f, "firmware image is larger than 2 MB"),
+            Error::EmptyFirmware => write!(f, "firmware image is empty"),
+            Error::InvalidFirmwareKind(k) => write!(f, "invalid firmware kind {k} (expected 0..{})", FwKind::COUNT - 1),
         }
     }
 }
@@ -161,12 +168,31 @@ impl Device {
         })
     }
 
-    pub fn load_gc_firmware(&self, slot: u32, size: u32, kind: u32) -> Result<(), Error> {
-        let inp = [slot as u64, size as u64, kind as u64];
+    /// Load a GC/MES firmware image already placed in a DMA slot via
+    /// kRDNA3LoadGCFirmware (selector 16). `kind` must match `rdna3_fw_kind_t`.
+    pub fn load_gc_firmware(&self, slot: u32, size: u32, kind: FwKind) -> Result<(), Error> {
+        let inp = [slot as u64, size as u64, kind as u32 as u64];
         check(unsafe {
             IOConnectCallScalarMethod(self.conn, Selector::LoadGcFirmware as u32,
                                       inp.as_ptr(), 3, ptr::null_mut(), ptr::null_mut())
         })
+    }
+
+    /// Upload a GC/MES firmware blob to a DMA slot and load it through
+    /// kRDNA3LoadGCFirmware (selector 16). The driver validates and consumes the
+    /// image; the returned DMA buffer may be dropped after this call returns.
+    pub fn load_gc_firmware_blob(&self, kind: FwKind, blob: &[u8]) -> Result<DmaBuffer<'_>, Error> {
+        const SLOT_SIZE: usize = 2 * 1024 * 1024;
+        if blob.is_empty() {
+            return Err(Error::EmptyFirmware);
+        }
+        if blob.len() > SLOT_SIZE {
+            return Err(Error::FirmwareTooLarge);
+        }
+        let mut buf = self.alloc_dma(SLOT_SIZE)?;
+        buf.as_bytes_mut()[..blob.len()].copy_from_slice(blob);
+        self.load_gc_firmware(buf.slot(), blob.len() as u32, kind)?;
+        Ok(buf)
     }
 
     pub fn mes_map_queue(&self, type_: u32, pipe: u32, queue: u32,

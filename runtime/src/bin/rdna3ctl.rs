@@ -1,4 +1,4 @@
-//! Smoke-test tool:  rdna3ctl [info | ip | smu | gmc | psp | dcn | ih | scanout <pipe> <mc> | fw <file.bin> [vram-offset] | reg <hex-offset> | submit <ring> [count]]
+//! Smoke-test tool:  rdna3ctl [info | ip | smu | gmc | psp | dcn | ih | scanout <pipe> <mc> | fw <file.bin> [vram-offset] | fw-gc <type> <file.bin> | reg <hex-offset> | submit <ring> [count]]
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -90,6 +90,44 @@ fn main() {
             Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
         }
         if let Ok(p) = dev.psp_info() { print_psp(&p); }
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("fw-gc") {
+        let (Some(kind_arg), Some(path)) = (args.get(2), args.get(3)) else {
+            eprintln!("usage: rdna3ctl fw-gc <type> <file.bin>");
+            eprintln!("  type: rlc | pfp | me | mec | mes  (GC/MES firmware kind for selector 16)");
+            eprintln!("  Loads firmware through kRDNA3LoadGCFirmware (no userspace register writes).");
+            std::process::exit(1);
+        };
+        let kind = match rdna3::proto::FwKind::parse(kind_arg) {
+            Some(k) => k,
+            None => {
+                eprintln!("error: unknown GC/MES firmware type '{kind_arg}'");
+                eprintln!("  expected one of: rlc, pfp, me, mec, mes");
+                std::process::exit(1);
+            }
+        };
+        if !kind.is_gc_or_mes() {
+            eprintln!("error: firmware type '{}' is not a GC/MES type for fw-gc", kind.name());
+            eprintln!("  expected one of: rlc, pfp, me, mec, mes");
+            eprintln!("  (use `fw` for PSP SOS blobs)");
+            std::process::exit(1);
+        }
+        let blob = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => { eprintln!("error: cannot read {path}: {e}"); std::process::exit(1); }
+        };
+        match dev.load_gc_firmware_blob(kind, &blob) {
+            Ok(_buf) => {
+                println!(
+                    "loaded {} bytes of {} firmware from {path} (selector kRDNA3LoadGCFirmware/16)",
+                    blob.len(),
+                    kind.name()
+                );
+            }
+            Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+        }
         return;
     }
 

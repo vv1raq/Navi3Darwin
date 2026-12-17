@@ -36,6 +36,84 @@ pub enum Selector {
     GetIhStats = 23,
 }
 
+/// Firmware kind for `Selector::LoadGcFirmware` (kRDNA3LoadGCFirmware, selector 16).
+/// Values must stay in sync with `rdna3_fw_kind_t` in `driver/core/rdna3_fw.h`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FwKind {
+    Sos = 0,
+    Smu = 1,
+    Sdma = 2,
+    Rlc = 3,
+    Mec = 4,
+    Pfp = 5,
+    Me = 6,
+    Mes = 7,
+    Vcn = 8,
+}
+
+impl FwKind {
+    pub const COUNT: u32 = 9;
+
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Sos),
+            1 => Some(Self::Smu),
+            2 => Some(Self::Sdma),
+            3 => Some(Self::Rlc),
+            4 => Some(Self::Mec),
+            5 => Some(Self::Pfp),
+            6 => Some(Self::Me),
+            7 => Some(Self::Mes),
+            8 => Some(Self::Vcn),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Sos => "sos",
+            Self::Smu => "smu",
+            Self::Sdma => "sdma",
+            Self::Rlc => "rlc",
+            Self::Mec => "mec",
+            Self::Pfp => "pfp",
+            Self::Me => "me",
+            Self::Mes => "mes",
+            Self::Vcn => "vcn",
+        }
+    }
+
+    /// Parse a firmware kind name (case-insensitive). Accepts common aliases
+    /// such as `gc_rlc` / `gc-rlc`. Also accepts a numeric kind id.
+    pub fn parse(name: &str) -> Option<Self> {
+        let n = name.trim().to_ascii_lowercase();
+        if let Ok(v) = n.parse::<u32>() {
+            return Self::from_u32(v);
+        }
+        let n = n
+            .strip_prefix("gc_")
+            .or_else(|| n.strip_prefix("gc-"))
+            .unwrap_or(&n);
+        match n {
+            "sos" | "psp_sos" | "psp-sos" => Some(Self::Sos),
+            "smu" => Some(Self::Smu),
+            "sdma" => Some(Self::Sdma),
+            "rlc" => Some(Self::Rlc),
+            "mec" => Some(Self::Mec),
+            "pfp" => Some(Self::Pfp),
+            "me" => Some(Self::Me),
+            "mes" => Some(Self::Mes),
+            "vcn" => Some(Self::Vcn),
+            _ => None,
+        }
+    }
+
+    pub const fn is_gc_or_mes(self) -> bool {
+        matches!(self, Self::Rlc | Self::Mec | Self::Pfp | Self::Me | Self::Mes)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Info {
@@ -290,6 +368,63 @@ mod tests {
         assert_eq!(Selector::FreeDma as u32, 4);
         assert_eq!(Selector::GetIpSummary as u32, 5);
         assert_eq!(Selector::GetIpEntry as u32, 6);
+    }
+
+    #[test]
+    fn fw_kind_values_match_c() {
+        assert_eq!(FwKind::Sos as u32, 0);
+        assert_eq!(FwKind::Smu as u32, 1);
+        assert_eq!(FwKind::Sdma as u32, 2);
+        assert_eq!(FwKind::Rlc as u32, 3);
+        assert_eq!(FwKind::Mec as u32, 4);
+        assert_eq!(FwKind::Pfp as u32, 5);
+        assert_eq!(FwKind::Me as u32, 6);
+        assert_eq!(FwKind::Mes as u32, 7);
+        assert_eq!(FwKind::Vcn as u32, 8);
+        assert_eq!(FwKind::COUNT, 9);
+    }
+
+    #[test]
+    fn fw_kind_names_round_trip() {
+        let all = [
+            FwKind::Sos,
+            FwKind::Smu,
+            FwKind::Sdma,
+            FwKind::Rlc,
+            FwKind::Mec,
+            FwKind::Pfp,
+            FwKind::Me,
+            FwKind::Mes,
+            FwKind::Vcn,
+        ];
+        for kind in all {
+            assert_eq!(FwKind::from_u32(kind as u32), Some(kind));
+            assert_eq!(FwKind::parse(kind.name()), Some(kind));
+            assert_eq!(FwKind::parse(&kind.name().to_ascii_uppercase()), Some(kind));
+            assert_eq!(FwKind::parse(&(kind as u32).to_string()), Some(kind));
+        }
+        assert_eq!(FwKind::from_u32(FwKind::COUNT), None);
+        assert_eq!(FwKind::from_u32(999), None);
+        assert_eq!(FwKind::parse("gc_rlc"), Some(FwKind::Rlc));
+        assert_eq!(FwKind::parse("gc-mes"), Some(FwKind::Mes));
+        assert_eq!(FwKind::parse("psp_sos"), Some(FwKind::Sos));
+        assert_eq!(FwKind::parse(""), None);
+        assert_eq!(FwKind::parse("unknown"), None);
+        assert_eq!(FwKind::parse("gc_"), None);
+        assert_eq!(FwKind::parse("9"), None);
+    }
+
+    #[test]
+    fn fw_kind_gc_or_mes_classification() {
+        assert!(!FwKind::Sos.is_gc_or_mes());
+        assert!(!FwKind::Smu.is_gc_or_mes());
+        assert!(!FwKind::Sdma.is_gc_or_mes());
+        assert!(!FwKind::Vcn.is_gc_or_mes());
+        assert!(FwKind::Rlc.is_gc_or_mes());
+        assert!(FwKind::Mec.is_gc_or_mes());
+        assert!(FwKind::Pfp.is_gc_or_mes());
+        assert!(FwKind::Me.is_gc_or_mes());
+        assert!(FwKind::Mes.is_gc_or_mes());
     }
 
     #[test]
