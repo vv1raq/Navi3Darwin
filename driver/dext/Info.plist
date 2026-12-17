@@ -24,7 +24,7 @@
             <!-- format: 0xDDDDVVVV; Navi31 / Navi32 / Navi33 -->
             <string>0x744c1002 0x747e1002 0x74801002 0x74831002</string>
             <key>IOMatchCategory</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
-            <!-- Bring-up mode: allows the optional hardware writes (currently the SMU v13 mailbox probe).
+            <!-- Bring-up mode: allows the optional hardware writes (PSP, GMC, SMU, IH, GFX/MES bring-up).
                  Leave false for the default read-only behaviour. -->
             <key>RDNA3Bringup</key><false/>
             <!-- Metal plugin: macOS reads these two keys from the IORegistry

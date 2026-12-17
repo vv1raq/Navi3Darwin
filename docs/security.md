@@ -7,31 +7,22 @@ not implemented.
 
 ## What the code does
 
-- Reads PCI configuration space only through `IOPCIDevice` configuration reads.
-  The driver never rewrites PCI config space.
-- Register access goes through explicit bring-up paths:
-  - PSP boot sequence (`psp_v13_0` protocol): bootloader status polling,
-    `C2PMSG_36 = fw_mc_addr >> 20`, `C2PMSG_35 = PSP_BL__LOAD_SOSDRV`,
-    20 ms delay, sign-of-life change poll.
-  - GMC init: aperture/cache/context programming from the amdgpu register maps.
-- DMA slots are allocated with `IODMACommand` and mapped by the user client.
-  The host fills them with firmware blobs.
-- Firmware images are validated before any load: size, header version, SOS
-  descriptor presence, and standard CRC-32 over `[32, size_bytes)`.
-  Nothing is executed or interpreted from the image.
+- Enables bus mastering in PCI configuration space. The Resizable BAR code can
+  also write config space, but the dext does not resize BARs.
+- IP discovery writes `MM_INDEX`/`MM_DATA` to read VRAM, in every mode.
+- With `RDNA3Bringup` set it programs hardware: PSP SOS boot, GMC, SMU queries,
+  interrupts (IH), RLC/CP/MES firmware and rings, and the DCN scanout address.
+- Firmware files are read by user space (`rdna3ctl`, Rust `Device`) into DMA
+  slots; the dext does no disk I/O.
+- Images are checked for structure and bounds before loading. A CRC is enforced
+  only for the PSP SOS. GC and MES microcode is executed by the GPU as supplied;
+  this driver does not authenticate it.
 
 ## What the code does not do
 
-- No disk I/O in the dext. Firmware files are read by the user-space runtime
-  (`rdna3ctl`, Rust `Device`), never by the kernel driver.
-- No user clients can write registers: the `WriteReg` selector was removed; the
-  user-client selectors are read-only info getters, the firmware load selectors
-  (which stage a validated blob) and ring control. `kRDNA3Submit` only enqueues
-  `{DMA slot, dword count}` on a ring and rings its doorbell; it requires
-  `RDNA3Bringup`, a ring with a bound VMID, and a DMA slot that is allocated and
-  large enough for the stated dword count.
-- No arbitrary memory mapping by user clients. DMA slots are allocated by the
-  driver and must be mapped by the caller.
+- The `WriteReg` selector was removed, so user clients cannot write arbitrary
+  registers. They can still cause hardware writes through firmware loading,
+  ring submission, MES queue map/remove and DCN scanout.
 - The Metal plugin (`runtime/metal_plugin/`) allocates only host memory and does
   not submit GPU work. `navi3_submit()` accepts empty submissions and refuses
   non-empty ones; no `vkQueueSubmit`, PM4 or scanout path is connected.
@@ -62,6 +53,10 @@ not implemented.
 
 ## Known gaps (unverified on hardware)
 
+- `kRDNA3MesMapQueue` accepts MQD, write-pointer and page-table addresses from
+  user space without checking that they belong to the caller.
+- `kRDNA3Submit` and the N48N client let user space run PM4 on the GPU; the
+  packets are not inspected.
 - The DriverKit C++ shim and the Rust macOS client are not compiled here (no
   macOS SDK). Their input handling should be audited when Xcode is available.
 - The Metal plugin bundle has not been compiled or run. It is a command-recording

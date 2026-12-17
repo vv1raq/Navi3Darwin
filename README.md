@@ -24,8 +24,10 @@ Core work:
 - **IP discovery** — read the firmware's IP discovery table from VRAM and build the list of IP blocks (GC, SDMA, MMHUB, NBIO, MP0, ...) with their register bases. Printed to the log at start and by `rdna3ctl ip`.
 - **SMU v13 mailbox** — talk to the power management firmware (MP1 v13.x) and read back its firmware version, driver interface version and running features (`rdna3ctl smu`). Read-only queries only, and only in bring-up mode.
 - **Interrupts** — MSI through a DriverKit interrupt dispatch source, IH v6 ring setup and vector dispatch (CP end-of-pipe, CP faults, GPUVM page faults). Only in bring-up mode; see [docs/DRIVER.md](docs/DRIVER.md#interrupts).
-- **GC 11 register map** — establish an access layer for RDNA 3 graphics core registers as a foundation for command processor initialization.
-- **DCN 3.2 boot display** — attempt display controller initialization to obtain basic firmware framebuffer output (non-accelerated).
+- **GMC / GPUVM** — apertures, GART, page tables, VMIDs and TLB flush.
+- **GC 11 command processor** — load and start the RLC, load PFP/ME/MEC (RS64) firmware, set up one graphics ring; MES pipe-0 boot.
+- **RADV backend** — kernel side of the N48N user client used by the patched Mesa (see below).
+- **DCN 3.2 boot display** — read back the framebuffer the firmware already lit and optionally move its scanout address. No modesetting.
 - **Read-only default** — no hardware writes unless explicitly enabled.
 
 ## What Is Needed
@@ -61,7 +63,7 @@ The driver is a DriverKit extension, not a kext. There is no Xcode project in th
   arguments, stage interfaces or MSL intrinsics, and emitted SPIR-V is not
   connected to any driver or GPU path
 - Display output limited to firmware framebuffer level (if any)
-- Only tested on RDNA 3 sub-models reported by testers
+- Nothing has been run on real RDNA 3 hardware; all driver code is tested against mocks only
 - No stability guarantee; may cause hangs or panics
 
 ## License

@@ -22,7 +22,7 @@ make test        # runs make test-c and cargo test
 Individual targets:
 
 ```bash
-make test-c      # host tests of the C core (core, discovery, smu, rebar, vm, gmc, psp, fw)
+make test-c      # host tests of the C code (the TESTS list in the Makefile)
 cd runtime && RUSTUP_TOOLCHAIN=stable cargo test
 ```
 
@@ -30,9 +30,11 @@ cd runtime && RUSTUP_TOOLCHAIN=stable cargo test
 
 | Path | Language | Purpose |
 |---|---|---|
-| `driver/core/` | C | Device probe, BAR lookup, register access, DMA slots, IP discovery, PSP secure-OS boot, firmware image validation |
+| `driver/core/` | C | Device probe, BAR lookup, register access, DMA slots, IP discovery, PSP secure-OS boot, firmware parsing, IH, rings, RLC/CP and MES bring-up |
 | `driver/smu/` | C | SMU v13 mailbox (read-only probe) |
 | `driver/gmc/` | C | Apertures, GART, GPUVM page tables, VMIDs, TLB flush |
+| `driver/dcn/` | C | DCN 3.2 boot display readback and scanout move |
+| `driver/native/` | C | Kernel half of the RADV Darwin backend (N48N) |
 | `driver/dext/` | C++ (.iig) | DriverKit shim: HAL on top of `IOPCIDevice`/`IODMACommand`, plus the `IOUserClient` |
 | `common/RDNA3Shared.h` | C | dext <-> user-space ABI, mirrored in `runtime/src/proto.rs` |
 | `runtime/` | Rust | IOKit client, PM4 encoder, command-buffer builder, `rdna3ctl` |

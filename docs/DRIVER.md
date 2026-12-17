@@ -24,7 +24,7 @@ The C code has no DriverKit dependencies and reaches the hardware only through H
 2. Add the `.c` and `.h` files from `driver/core/`, `driver/smu/`, `driver/gmc/`, `driver/dcn/`, `driver/native/`, `common/RDNA3Shared.h`, and everything in `driver/dext/`. Header Search Paths: `common`, `driver/core`, `driver/smu`, `driver/gmc`, `driver/dcn`, `driver/native`.
 3. Use the provided `Info.plist` and `.entitlements`. You need a provisioning profile with `com.apple.developer.driverkit.transport.pci` (granted by Apple).
 4. A host app using `SystemExtensions` activates the dext. For development: `systemextensionsctl developer on` and relaxed SIP/AMFI.
-5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `dcn`, `ih`, `scanout <pipe> <mc>`, `fw <file.bin> [vram-offset]`, `reg <hex>`). The `runtime/metal_plugin` bundle is a skeleton with no build target yet; see the Metal plugin section below.
+5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `dcn`, `ih`, `scanout <pipe> <mc>`, `fw <file.bin> [vram-offset]` (PSP SOS only), `submit <ring> [count]`, `reg <hex>`). `rdna3ctl` has no command for GC firmware yet: use `kRDNA3LoadGCFirmware` (selector 16). The `runtime/metal_plugin` bundle is a skeleton with no build target yet; see the Metal plugin section below.
 
 ## Verified / not verified
 - Verified on Linux: the C core (mock HAL), IP discovery (see below), and the Rust PM4/cmdbuf/proto modules.
@@ -131,11 +131,13 @@ In both cases the dext parses the image, requires `size_bytes == file length`, f
 | `0x747E` | navi32 | `psp_13_0_0_sos.bin` | `smu_13_0_0.bin` | `gc_11_0_1_*` | `sdma_6_0_1.bin` | `vcn_4_0_2.bin` |
 | `0x7480`, `0x7483` | navi33 | `psp_13_0_0_sos.bin` | `smu_13_0_0.bin` | `gc_11_0_2_*` | `sdma_6_0_2.bin` | `vcn_4_0_3.bin` |
 
+**Known catalog problem:** the Navi32 and Navi33 rows do not match the IP versions amdgpu uses for these chips (for example GC 11.0.3 for Navi32, which the GMC code accepts, while the table says 11.0.1, which it refuses). Trust the IP discovery table printed by `rdna3ctl ip` when choosing firmware files.
+
 `gc_*_*_*` expands to `_rlc`, `_mec`, `_pfp`, `_me`, `_mes` (`rdna3_fw_file_name()`). The IP discovery table is the runtime authority; the table is the fallback and documents what to download.
 
 ### Start order and cleanup
 
-`Start()` now runs IP discovery -> VRAM aperture probe -> PSP probe -> GMC -> SMU. The PSP probe is read-only; if the SOS is not running, GMC and SMU are skipped and `Start()` still succeeds in read-only mode. A successful `kRDNA3LoadFirmwareVram` / `kRDNA3LoadFirmware` runs the deferred GMC/SMU stages once. Probe failure on the PCI device now closes and releases the `IOPCIDevice` before returning.
+`Start()` runs IP discovery -> VRAM aperture probe and, in bring-up mode, PSP probe -> GMC -> SMU -> rings and IH (`InitRings()`). The PSP probe is read-only; if the SOS is not running, GMC and SMU are skipped and `Start()` still succeeds in read-only mode. A successful `kRDNA3LoadFirmwareVram` / `kRDNA3LoadFirmware` runs the deferred GMC/SMU stages once. Probe failure on the PCI device now closes and releases the `IOPCIDevice` before returning.
 
 **Not verified on real RDNA 3 hardware.** The register offsets, protocol, and CRC coverage are taken from amdgpu and the actual `psp_13_0_0_sos.bin`; the loader has only run against a mock MP0 and a mock BAR0. The safe VRAM offset, the BAR0 size, and whether the PSP accepts the staged address still have to be confirmed on a card.
 
@@ -149,7 +151,7 @@ In both cases the dext parses the image, requires `size_bytes == file length`, f
 | top of the lower 47 bits (512 MB) | GART: VMID 0, flat table |
 | VMID 1..7 | per-process 4-level, 4 KB page tables (VMID 8..15 are left to MES) |
 
-All page tables and the dummy (fault) page are in system memory. TLB invalidation uses engine 17 on both hubs, with the semaphore on MMHUB. Setup runs only with `RDNA3Bringup` = true; `rdna3ctl gmc` shows the result. User clients cannot create VMs or map memory yet.
+All page tables and the dummy (fault) page are in system memory. TLB invalidation uses engine 17 on both hubs, with the semaphore on MMHUB. Setup runs only with `RDNA3Bringup` = true; `rdna3ctl gmc` shows the result. The RDNA3 user client cannot create VMs or map memory; the N48N (RADV) client can (`BoCreate`, `GemVa`).
 
 **Resizable BAR.** BAR0 and the ReBAR capability are read and logged, and `rdna3_gmc` reports how much VRAM the CPU can reach. `rdna3_rebar_resize()` exists and is tested, but needs a `bar_reassign` HAL callback: PCIDriverKit cannot move a BAR, so the dext does not resize. Enable Resizable BAR / Above 4G Decoding in the firmware setup.
 
@@ -263,11 +265,15 @@ not built by the host tests.
 
 `rdna3_gfx_ring_emit()` is the PM4 emit backend for `rdna3_n48n_open()`: it copies dwords into the mapped ring, updates the writeback wptr, and rings the GFX doorbell. It refuses while the CP is not enabled. The dext wires this ring into `OpenNative()` and maps the ring/writeback pages through the GART before starting the CP.
 
-This is still a bring-up path: register sequencing has not been validated on physical RDNA 3 hardware. The host tests only validate the register protocol and ring emit behavior against a mock HAL. RLC v2.3 direct load is supported.
+This is still a bring-up path: register sequencing has not been validated on physical RDNA 3 hardware. The host tests only validate the register protocol and ring emit behavior against a mock HAL. 
+
+**RLC.** A v2.x RLC image is handled like `gfx_v11_0_rlc_resume()` with direct load: halt the CP if it was running, stop the RLC, disable clock and power gating, upload RLCG, then the LX6 IRAM/DRAM (v2.2+, and release LX6 from reset) and RLCP/RLCV (v2.3, and enable their threads), tell the RLC not to wait for an SMU handshake (there is no GFXOFF support) and set `RLC_CNTL.RLC_ENABLE_F32`. `rdna3_gfx_stop()` clears that bit again. Success only means the register took the write: nothing checks that the microcode booted. The clear-state buffer (`RLC_CSIB_*`) is **not** set up, and v2.4+ extras (tap delays, second RLC) are not loaded. Load RLC first, then PFP, ME and MEC; the dext starts the GFX ring after MEC.
 
 **RS64 firmware.** PFP/ME/MEC images with a `gfx_firmware_header_v2_0` header (current linux-firmware) follow `gfx_v11_0_cp_gfx_load_{pfp,me}_microcode_rs64()` and `gfx_v11_0_cp_compute_load_microcode_rs64()`. Code and data are copied into one DMA buffer per engine, both 64 KB aligned in GPU address space and mapped through `rdna3_gfx_t::mapper` (the GART in the dext), so the GMC must be up (`RDNA3_E_NOTREADY` otherwise). The loader programs the instruction and data cache bases and the program counter, waits for the cache operations (50 ms timeout) and pulses the pipe reset. As in amdgpu, only graphics pipe 0 is programmed with RS64. The MEC (4 pipes) is left halted: there are no compute queues yet. Buffers live until reload or `rdna3_gfx_stop()`.
 
-Not covered: RLC start-up (the RLC image is uploaded, but `RLC_CNTL` and the other RLC sub-images are not handled), which the CP is likely to need on real hardware. amdgpu normally loads GC 11 firmware through the PSP or RLC autoload rather than directly.
+amdgpu normally loads GC 11 firmware through the PSP or RLC autoload rather than directly, so the direct path as a whole may behave differently on a real card.
+
+The legacy v1 path for PFP/ME/MEC only writes the jump table; it does not copy the full image to memory or program the instruction cache base, so it is not expected to run v1 firmware on hardware.
 
 `rdna3_mes_load_fw()` parses the actual `mes_firmware_header_v1_0` layout (instruction and data segments have independent offsets, sizes, versions, and start addresses), validates both ranges, and stages the instruction payload plus the fixed 512 KiB MES data image in separate DMA allocations. `rdna3_mes_init_ring()` allocates the scheduler ring and writeback area. `rdna3_mes_set_doorbell()` records the MES pipe-0 ring doorbell (BAR2, `AMDGPU_NAVI10_DOORBELL_MES_RING0` = 0x00B, byte offset `RDNA3_MES_DOORBELL_OFFSET`). `rdna3_mes_start()` installs the staged instruction/data images through the GC 11.0 `CP_MES_*` instruction/data cache windows (GRBM ME=3/pipe=0 selection), invalidates and primes the instruction cache, programs the program counter, releases pipe 0, and requires `MINSTRET_LO` to advance before reporting success. The dext's `kRDNA3LoadGCFirmware` MES path now runs `load_fw` -> `init_ring` -> `set_doorbell` -> `start` (stopping any already-booted scheduler before replacing its DMA buffers). ADD_QUEUE/REMOVE_QUEUE packets use the MES v11 64-dword ABI offsets, including pipe/queue IDs. Submission writes an API completion fence and a following QUERY_SCHEDULER_STATUS ring-retirement fence; both must complete before queue state is committed. MES ring rptr/wptr values are 64-bit dword counters.
 

@@ -42,8 +42,8 @@ Status
   loaded and CP programmed); without a ring callback or while the CP is not enabled Submit
   answers NotReady, and with no ring room it answers NoResources.
 - Firmware: current linux-firmware gc_11_0_0_pfp/me/mec.bin are RS64 (v2.0) images and go
-  through the RS64 direct loader (docs/DRIVER.md, "Queue bring-up status"). RLC start-up is
-  not handled and the whole path is untested on hardware.
+  through the RS64 direct loader (docs/DRIVER.md, "Queue bring-up status"). The RLC is loaded and started
+  too (without a clear-state buffer); the whole path is untested on hardware.
 - Still missing (needs macOS/hardware work): physical VRAM allocation with CPU BAR0 mapping,
   selector 2 ReadRegs (if user space ever needs it), host-memory import, sparse/PRT,
   scanout/WSI, compute/SDMA queues, MES queue submission through N48N, and validating the
