@@ -278,6 +278,26 @@ int main(void)
         assert(g_live_dma == 0);
     }
 
+    /* Error paths must not advance wptr or ring the doorbell. */
+    {
+        uint32_t ei = 0;
+        uint32_t w0 = 0, w1 = 0;
+        int db_before = g_doorbell_n;
+        uint32_t dslot = 0; uint64_t diova = 0;
+        assert(rdna3_ring_create(&core, -1, 2, &ei) == RDNA3_OK);
+        assert(rdna3_ring_head(&core, ei, &w0) == RDNA3_OK);
+        assert(rdna3_ring_enqueue(&core, ei, 99, 0) == RDNA3_E_INVAL); /* bad slot */
+        assert(rdna3_ring_enqueue(&core, 99, 0, 0) == RDNA3_E_INVAL);   /* bad ring */
+        /* submit without VMID must fail cleanly (inactive/not ready for submission) */
+        assert(rdna3_dma_alloc(&core, 4096, &dslot, &diova) == RDNA3_OK);
+        assert(rdna3_ring_submit(&core, ei, dslot, 4) == RDNA3_E_NOTREADY);
+        assert(rdna3_ring_head(&core, ei, &w1) == RDNA3_OK);
+        assert(w1 == w0);
+        assert(g_doorbell_n == db_before); /* no doorbell on failed ops */
+        rdna3_dma_free(&core, dslot);
+        rdna3_ring_destroy(&core, ei);
+    }
+
     puts("ring: OK");
     return 0;
 }
