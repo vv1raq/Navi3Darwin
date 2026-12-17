@@ -79,7 +79,31 @@ typedef struct {
     uint32_t doorbell_index;   /* dword index in BAR2; 0 = no doorbell */
     rdna3_gfx_mapper_t mapper; /* set after rdna3_gfx_probe(); required for RS64 firmware */
     rdna3_gfx_fwbuf_t  rs64[RDNA3_GFX_RS64_BUFS];
+
+    /* Diagnostics for the last failed bring-up step (best-effort snapshot). */
+    rdna3_gfx_stage_t fail_stage;
+    int32_t  last_error;
+    uint32_t last_cp_stat;
+    uint32_t last_rb_active;
+    uint32_t last_grbm_soft_reset;
+    uint32_t last_rlc_cntl;
+    uint32_t last_me_cntl;
+    uint32_t last_mec_cntl;
+    uint32_t last_rb_cntl;
 } rdna3_gfx_t;
+
+typedef struct {
+    rdna3_gfx_stage_t stage;
+    rdna3_gfx_stage_t fail_stage;
+    int32_t  error;
+    uint32_t cp_stat;
+    uint32_t rb_active;
+    uint32_t grbm_soft_reset;
+    uint32_t rlc_cntl;
+    uint32_t me_cntl;
+    uint32_t mec_cntl;
+    uint32_t rb_cntl;
+} rdna3_gfx_status_t;
 
 /* Emit backend for rdna3_n48n_ring_t. The dext owns this and passes its address
  * as the ring ctx; it stays valid across gfx stop/start as long as core/gfx do. */
@@ -98,7 +122,11 @@ int rdna3_gfx_probe(rdna3_core_t* c, rdna3_gfx_t* gfx);
  * PFP/ME/MEC accept only v2.0 (RS64) images; legacy v1 images are refused with RDNA3_E_UNSUPP
  * before any register is written. An RS64 image is copied into its own
  * DMA buffer, mapped through gfx->mapper and stays allocated until reload or rdna3_gfx_stop().
- * RDNA3_E_NOTREADY without a mapper. */
+ * RDNA3_E_NOTREADY without a mapper.
+ *
+ * RS64 (GC11) limitations (explicit): graphics pipe 0 only is programmed for PFP/ME;
+ * MEC is loaded then left HALTED with all pipes reset/invalidate state set by the loader
+ * (no compute queues are created/enabled here). Compute bring-up is out of scope. */
 int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,
                          rdna3_fw_kind_t kind, uint32_t dma_slot,
                          uint32_t blob_size);
@@ -114,6 +142,9 @@ int rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx);
  * bits, clears the *_loaded flags (the microcode must be loaded again). The ring memory is
  * kept. RDNA3_E_NODEV if the register reads as all ones, RDNA3_E_IO on a HAL failure. */
 int rdna3_gfx_soft_reset(rdna3_core_t* c, rdna3_gfx_t* gfx);
+
+/* Best-effort snapshot of key CP/GRBM/RLC registers for diagnostics/logging. */
+int rdna3_gfx_get_status(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_status_t* out);
 
 /* Bind an emit backend to a probed core/gfx pair. Does not touch hardware. */
 int rdna3_gfx_ring_init(rdna3_gfx_ring_t* r, rdna3_core_t* c, rdna3_gfx_t* gfx);

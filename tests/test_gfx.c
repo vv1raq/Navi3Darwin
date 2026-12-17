@@ -14,16 +14,37 @@ static uint32_t g_doorbell[0x1000];
 static int g_gone;
 static uint32_t g_grbm[16];
 static int g_grbm_n;
+static int g_rb_active_stuck;
 
 /* RS64 hardware model: cache operations complete at once unless g_stuck. */
 static int g_stuck;
 static uint32_t g_mdbase_sel[8];
 static int g_mdbase_n;
 
+static uint32_t g_wr_reg[256];
+static uint32_t g_wr_val[256];
+static uint32_t g_wr_n;
+static void wr_trace(uint32_t off_dw, uint32_t v)
+{
+    if (g_wr_n < 256) { g_wr_reg[g_wr_n] = off_dw; g_wr_val[g_wr_n] = v; g_wr_n++; }
+}
+static void wr_reset(void) { g_wr_n = 0; }
+static int wr_find(uint32_t off_dw, uint32_t from)
+{
+    for (uint32_t i = from; i < g_wr_n; i++)
+        if (g_wr_reg[i] == off_dw) return (int)i;
+    return -1;
+}
+
 static uint32_t B0 = 0x0000; /* GC base 0 */
 static uint32_t B1 = 0x1000; /* GC base 1 */
 
-static uint32_t mmio_get(uint32_t off_dw) { return g_gone ? 0xFFFFFFFFu : g_mmio[off_dw]; }
+static uint32_t mmio_get(uint32_t off_dw)
+{
+    if (g_gone) return 0xFFFFFFFFu;
+    if (g_rb_active_stuck && off_dw == B0 + 0x1f40) return 0;
+    return g_mmio[off_dw];
+}
 /* Order of RLC writes: E=enable, D=disable, G/I/R/P/V=first word of a sub-image. */
 static char g_rlc[32];
 static void rlc_trace(uint32_t off, uint32_t v)
@@ -41,6 +62,7 @@ static void rlc_trace(uint32_t off, uint32_t v)
 
 static void mmio_set(uint32_t off_dw, uint32_t v)
 {
+    wr_trace(off_dw, v);
     if (off_dw == B0 + 0x0da8) { assert(g_grbm_n < 16); g_grbm[g_grbm_n++] = v; }
     if (!g_stuck) {
         /* writing the PFP/ME IC base registers invalidates the cache */
@@ -177,7 +199,10 @@ static void build_rs64(uint8_t* img)
     memset(img, 0, RS64_LEN);
     put32(img + 0, RS64_LEN);
     put32(img + 4, 60);
-    put16(img + 8, 2);
+    put16(img + 8, 2);   /* header_major */
+    put16(img + 10, 0);  /* header_minor */
+    put16(img + 12, 11); /* ip_major (GC11) */
+    put16(img + 14, 0);  /* ip_minor */
     put32(img + 16, 0xA96);
     put32(img + 32, 0x1d);
     put32(img + 36, RS64_CODE);
@@ -226,6 +251,10 @@ static void test_rs64(rdna3_core_t* c)
     assert(rdna3_fw_parse_rs64(img, RS64_LEN, &fw) == RDNA3_OK);
     assert(fw.ucode_size == RS64_CODE && fw.data_size == RS64_DATA);
     assert(fw.start_addr == 0x0007000000003000ull && fw.ucode_version == 0xA96);
+    /* new: wrong ip_major rejected */
+    put16(img + 12, 10);
+    assert(rdna3_fw_parse_rs64(img, RS64_LEN, &fw) == RDNA3_E_UNSUPP);
+    build_rs64(img);
     assert(rdna3_fw_parse_rs64(img, 59, &fw) == RDNA3_E_DATA);
     assert(rdna3_fw_parse_rs64(img, RS64_LEN - 1, &fw) == RDNA3_E_DATA);
     put32(img + 44, RS64_DATA + 4);                 /* data runs past the end */
@@ -371,6 +400,124 @@ static void test_rlc(rdna3_core_t* c)
     assert(rdna3_gfx_stop(c, &gfx) == RDNA3_OK);
     assert(!(g_mmio[B1 + 0x4c00] & 1u) && !gfx.rlc_running && !gfx.rlc_loaded);
     rdna3_dma_free(c, slot);
+}
+
+static void test_start_order_and_errors(void)
+{
+    rdna3_hal_t h = {
+        .cfg_read16 = cfg_r, .cfg_write16 = cfg_w,
+        .bar_info = bar, .mmio_read32 = mr, .mmio_write32 = mw,
+        .dma_alloc = da, .dma_free = df, .dma_cpu = dc
+    };
+    rdna3_core_t c;
+    assert(rdna3_core_init(&c, &h) == RDNA3_OK);
+    assert(rdna3_core_probe(&c) == RDNA3_OK);
+
+    c.ip_valid = 1;
+    c.ip_info.numIPs = 1;
+    c.ip[0].hwID = RDNA3_HWID_GC;
+    c.ip[0].major = 11;
+    c.ip[0].numBase = 2;
+    c.ip[0].base[0] = B0;
+    c.ip[0].base[1] = B1;
+
+    rdna3_gfx_t gfx;
+    assert(rdna3_gfx_probe(&c, &gfx) == RDNA3_OK);
+    gfx.mapper.map = gpu_map;
+    gfx.mapper.unmap = gpu_unmap;
+
+    static uint8_t img[RS64_LEN];
+    build_rs64(img);
+    uint32_t slot; uint64_t iova; void* op = NULL;
+    assert(rdna3_dma_alloc(&c, RS64_LEN, &slot, &iova) == RDNA3_OK);
+    assert(rdna3_dma_get(&c, slot, &op) == RDNA3_OK);
+    memcpy(op, img, RS64_LEN);
+
+    /* Load error: malformed RS64 must not advance stage or mark loaded. */
+    memset(g_mmio, 0, sizeof(g_mmio));
+    gfx.rlc_loaded = 1;
+    gfx.stage = RDNA3_GFX_STAGE_PFP;
+    uint8_t bad[RS64_LEN];
+    memcpy(bad, img, RS64_LEN);
+    put32(bad + 44, RS64_DATA + 4); /* data runs past end */
+    memcpy(op, bad, RS64_LEN);
+    assert(rdna3_gfx_load_ucode(&c, &gfx, RDNA3_FW_PFP, slot, RS64_LEN) == RDNA3_E_DATA);
+    assert(!gfx.pfp_loaded);
+    assert(gfx.stage == RDNA3_GFX_STAGE_PFP);
+    assert(gfx.fail_stage == RDNA3_GFX_STAGE_PFP);
+    assert(gfx.last_error == RDNA3_E_DATA);
+
+    /* Restore good image and load PFP/ME/MEC. */
+    memcpy(op, img, RS64_LEN);
+    assert(rdna3_gfx_load_ucode(&c, &gfx, RDNA3_FW_PFP, slot, RS64_LEN) == RDNA3_OK);
+    gfx.rlc_loaded = 1; /* RLC is loaded separately in real flow */
+    assert(rdna3_gfx_load_ucode(&c, &gfx, RDNA3_FW_ME, slot, RS64_LEN) == RDNA3_OK);
+    assert(rdna3_gfx_load_ucode(&c, &gfx, RDNA3_FW_MEC, slot, RS64_LEN) == RDNA3_OK);
+    assert(gfx.stage == RDNA3_GFX_STAGE_RING);
+
+    /* Start: verify key register programming order. */
+    assert(rdna3_gfx_init_ring(&c, &gfx, RDNA3_GFX_RING_SIZE) == RDNA3_OK);
+    gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
+    wr_reset();
+    g_mmio[B0 + 0x0f40] = 0; /* CP_STAT idle */
+    assert(rdna3_gfx_start(&c, &gfx) == RDNA3_OK);
+    {
+        int i_cntl = wr_find(B0 + 0x1de1, 0);
+        int i_base = wr_find(B0 + 0x1de0, 0);
+        int i_active = wr_find(B0 + 0x1f40, 0);
+        int i_db = wr_find(B0 + 0x1e8d, 0);
+        int i_unhalt = wr_find(B1 + 0x0803, 0);
+        assert(i_cntl >= 0 && i_base > i_cntl && i_active > i_base);
+        assert(i_db > i_active);
+        assert(i_unhalt > i_db);
+        /* last ME_CNTL write clears halt bits */
+        assert((g_wr_val[i_unhalt] & 0x14000000u) == 0);
+    }
+
+    /* Emit while inactive must fail and not move wptr/doorbell. */
+    {
+        rdna3_gfx_ring_t ring;
+        uint32_t pkt[2] = { 0xC0001000u, 1u };
+        void* rop = NULL;
+        uint8_t* ring_cpu;
+        volatile uint64_t* wb_wptr;
+        uint32_t db_before = g_doorbell[RDNA3_GFX_DOORBELL_INDEX];
+        assert(rdna3_gfx_ring_init(&ring, &c, &gfx) == RDNA3_OK);
+        assert(rdna3_dma_get(&c, gfx.ring_slot, &rop) == RDNA3_OK);
+        ring_cpu = (uint8_t*)h.dma_cpu(h.ctx, rop);
+        wb_wptr = (volatile uint64_t*)(ring_cpu + gfx.ring_size + RDNA3_GFX_WB_WPTR_OFF);
+        gfx.gfx_enabled = 0;
+        *wb_wptr = 0;
+        ring.wptr = 0;
+        assert(rdna3_gfx_ring_emit(&ring, pkt, 2) == RDNA3_E_NOTREADY);
+        assert(ring.wptr == 0);
+        assert(*wb_wptr == 0);
+        assert(g_doorbell[RDNA3_GFX_DOORBELL_INDEX] == db_before);
+        gfx.gfx_enabled = 1;
+    }
+
+    /* Start failure: CP_RB_ACTIVE never becomes 1 => timeout, no false success, safe cleanup. */
+    {
+        rdna3_gfx_t bad = gfx;
+        bad.gfx_enabled = 1;
+        g_rb_active_stuck = 1;
+        g_mmio[B0 + 0x0f40] = 0xDEAD; /* CP_STAT indicates not idle/busy */
+        g_mmio[B1 + 0x0803] = 0;
+        assert(rdna3_gfx_start(&c, &bad) == RDNA3_E_TIMEDOUT);
+        g_rb_active_stuck = 0;
+        assert(!bad.gfx_enabled);
+        assert(bad.fail_stage == RDNA3_GFX_STAGE_RING);
+        assert(bad.last_error == RDNA3_E_TIMEDOUT);
+        assert(bad.last_rb_active == 0);
+        assert(bad.last_cp_stat == 0xDEAD);
+        assert(g_mmio[B0 + 0x1de1] == 0); /* ring disabled */
+        assert(g_mmio[B0 + 0x1f40] == 0); /* RB_ACTIVE cleared by cleanup */
+        assert((g_mmio[B1 + 0x0803] & 0x14000000u) == 0x14000000u); /* CP re-halted */
+    }
+
+    rdna3_gfx_stop(&c, &gfx);
+    rdna3_dma_free(&c, slot);
+    rdna3_core_shutdown(&c);
 }
 
 int main(void)
@@ -595,6 +742,7 @@ int main(void)
     assert(!gfx.gfx_enabled && gfx.ring_slot == 0xFFFFFFFFu);
     assert(gfx.wb_gpu == 0 && gfx.wb_iova == 0);
 
+    test_start_order_and_errors();
     test_rlc(&c);
     test_rs64(&c);
 

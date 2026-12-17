@@ -3,6 +3,7 @@
 #include "rdna3_discovery.h"
 #include "rdna3_ring.h"
 
+#include <stdio.h>
 #include <string.h>
 
 /* GC 11 register offsets (dword indices within a GC base). Values/BASE_IDX from
@@ -161,6 +162,56 @@ static int gfx_read_reg(rdna3_core_t* c, uint32_t reg, uint32_t* v)
     return rdna3_reg_read(c, reg, v) ? RDNA3_E_IO : RDNA3_OK;
 }
 
+static void gfx_note_fail(rdna3_gfx_t* gfx, rdna3_gfx_stage_t stage, int err)
+{
+    if (!gfx) return;
+    gfx->fail_stage = stage;
+    gfx->last_error = err;
+}
+
+static void gfx_clear_diag(rdna3_gfx_t* gfx)
+{
+    if (!gfx) return;
+    gfx->fail_stage = RDNA3_GFX_STAGE_NONE;
+    gfx->last_error = RDNA3_OK;
+    gfx->last_cp_stat = 0;
+    gfx->last_rb_active = 0;
+    gfx->last_grbm_soft_reset = 0;
+    gfx->last_rlc_cntl = 0;
+    gfx->last_me_cntl = 0;
+    gfx->last_mec_cntl = 0;
+    gfx->last_rb_cntl = 0;
+}
+
+static void gfx_read_reg_best_effort(rdna3_core_t* c, uint32_t reg, uint32_t* out)
+{
+    uint32_t v = 0;
+    if (!c || !out) return;
+    if (gfx_read_reg(c, reg, &v) == RDNA3_OK)
+        *out = v;
+}
+
+static void gfx_snapshot(rdna3_core_t* c, rdna3_gfx_t* gfx)
+{
+    if (!c || !gfx || !gfx->gc_num_base) return;
+    gfx_read_reg_best_effort(c, gc_reg0(gfx, GC_CP_STAT), &gfx->last_cp_stat);
+    gfx_read_reg_best_effort(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), &gfx->last_rb_active);
+    gfx_read_reg_best_effort(c, gc_reg0(gfx, GC_GRBM_SOFT_RESET), &gfx->last_grbm_soft_reset);
+    gfx_read_reg_best_effort(c, gc_reg0(gfx, GC_CP_RB0_CNTL), &gfx->last_rb_cntl);
+    if (gc_has_base1(gfx)) {
+        gfx_read_reg_best_effort(c, gc_reg1(gfx, GC_RLC_CNTL), &gfx->last_rlc_cntl);
+        gfx_read_reg_best_effort(c, gc_reg1(gfx, GC_CP_ME_CNTL), &gfx->last_me_cntl);
+        gfx_read_reg_best_effort(c, gc_reg1(gfx, GC_CP_MEC_CNTL), &gfx->last_mec_cntl);
+    }
+}
+
+static int gfx_fail(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_stage_t stage, int err)
+{
+    gfx_note_fail(gfx, stage, err);
+    gfx_snapshot(c, gfx);
+    return err;
+}
+
 static int gfx_ring_cpu(rdna3_core_t* c, const rdna3_gfx_t* gfx,
                         uint8_t** ring_cpu, uint8_t** wb_cpu);
 
@@ -172,6 +223,7 @@ int rdna3_gfx_probe(rdna3_core_t* c, rdna3_gfx_t* gfx)
     gfx->stage = RDNA3_GFX_STAGE_NONE;
     gfx->ring_slot = 0xFFFFFFFFu;
     gfx->ring_index = 0xFFFFFFFFu;
+    gfx_clear_diag(gfx);
 
     int rc = rdna3_ip_find(c, RDNA3_HWID_GC, 0, &gc);
     if (rc) return rc;
@@ -188,6 +240,37 @@ int rdna3_gfx_probe(rdna3_core_t* c, rdna3_gfx_t* gfx)
     return RDNA3_OK;
 }
 
+int rdna3_gfx_get_status(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_status_t* out)
+{
+    if (!out) return RDNA3_E_INVAL;
+    memset(out, 0, sizeof(*out));
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    out->stage = gfx->stage;
+    out->fail_stage = gfx->fail_stage;
+    out->error = gfx->last_error;
+    out->cp_stat = gfx->last_cp_stat;
+    out->rb_active = gfx->last_rb_active;
+    out->grbm_soft_reset = gfx->last_grbm_soft_reset;
+    out->rlc_cntl = gfx->last_rlc_cntl;
+    out->me_cntl = gfx->last_me_cntl;
+    out->mec_cntl = gfx->last_mec_cntl;
+    out->rb_cntl = gfx->last_rb_cntl;
+
+    /* Refresh live values when possible (best effort). */
+    if (gfx->gc_num_base) {
+        gfx_read_reg_best_effort(c, gc_reg0(gfx, GC_CP_STAT), &out->cp_stat);
+        gfx_read_reg_best_effort(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), &out->rb_active);
+        gfx_read_reg_best_effort(c, gc_reg0(gfx, GC_GRBM_SOFT_RESET), &out->grbm_soft_reset);
+        gfx_read_reg_best_effort(c, gc_reg0(gfx, GC_CP_RB0_CNTL), &out->rb_cntl);
+        if (gc_has_base1(gfx)) {
+            gfx_read_reg_best_effort(c, gc_reg1(gfx, GC_RLC_CNTL), &out->rlc_cntl);
+            gfx_read_reg_best_effort(c, gc_reg1(gfx, GC_CP_ME_CNTL), &out->me_cntl);
+            gfx_read_reg_best_effort(c, gc_reg1(gfx, GC_CP_MEC_CNTL), &out->mec_cntl);
+        }
+    }
+    return RDNA3_OK;
+}
+
 static int poll_cp_stat_zero(rdna3_core_t* c, rdna3_gfx_t* gfx)
 {
     uint32_t stat = 0;
@@ -197,6 +280,7 @@ static int poll_cp_stat_zero(rdna3_core_t* c, rdna3_gfx_t* gfx)
         if (stat == 0) return RDNA3_OK;
         if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
     }
+    gfx->last_cp_stat = stat;
     return RDNA3_E_TIMEDOUT;
 }
 
@@ -322,11 +406,20 @@ static int rs64_stage(rdna3_core_t* c, rdna3_gfx_t* gfx, uint32_t i, const uint8
 
     *code = gpu + skew;
     *data = gpu + skew + code_span;
+    fprintf(stderr,
+            "[rdna3_gfx] RS64 stage[%u]: gpu_base=0x%llx code_base=0x%llx data_base=0x%llx "
+            "code_size=%u data_size=%u span=0x%llx total=0x%llx\n",
+            i,
+            (unsigned long long)gpu,
+            (unsigned long long)(*code),
+            (unsigned long long)(*data),
+            fw->ucode_size, fw->data_size,
+            (unsigned long long)code_span,
+            (unsigned long long)total);
     return RDNA3_OK;
 }
 
-/* gfx_v11_0_cp_gfx_load_{pfp,me}_microcode_rs64(). With RS64 firmware amdgpu uses one
- * graphics pipe, so only pipe 0 is programmed. */
+/* gfx_v11_0_cp_gfx_load_{pfp,me}_microcode_rs64(). Limitation (GC11 RS64): graphics pipe 0 only is programmed. */
 static int load_gfx_rs64(rdna3_core_t* c, rdna3_gfx_t* gfx, int is_me,
                          const rdna3_fw_rs64_t* fw, uint64_t code, uint64_t data)
 {
@@ -359,8 +452,7 @@ out:
     return rc;
 }
 
-/* gfx_v11_0_cp_compute_load_microcode_rs64(). The MEC stays halted: there are no compute
- * queues yet, and enabling it is the job of compute bring-up. */
+/* gfx_v11_0_cp_compute_load_microcode_rs64(). Limitation (GC11 RS64): MEC is left halted; no compute queues are enabled here (compute bring-up out of scope). */
 static int load_mec_rs64(rdna3_core_t* c, rdna3_gfx_t* gfx,
                          const rdna3_fw_rs64_t* fw, uint64_t code, uint64_t data)
 {
@@ -397,10 +489,13 @@ static int load_rs64(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_fw_kind_t kind,
                      const uint8_t* file, uint32_t len)
 {
     rdna3_fw_rs64_t fw;
+    rdna3_gfx_stage_t stage = (kind == RDNA3_FW_PFP) ? RDNA3_GFX_STAGE_PFP :
+                              (kind == RDNA3_FW_ME)  ? RDNA3_GFX_STAGE_ME :
+                              (kind == RDNA3_FW_MEC) ? RDNA3_GFX_STAGE_MEC : RDNA3_GFX_STAGE_NONE;
     int rc = rdna3_fw_parse_rs64(file, len, &fw);
-    if (rc) return rc;
-    if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
-    if (!gfx->mapper.map || !gfx->mapper.unmap) return RDNA3_E_NOTREADY;
+    if (rc) return gfx_fail(c, gfx, stage, rc);
+    if (!gc_has_base1(gfx)) return gfx_fail(c, gfx, stage, RDNA3_E_UNSUPP);
+    if (!gfx->mapper.map || !gfx->mapper.unmap) return gfx_fail(c, gfx, stage, RDNA3_E_NOTREADY);
 
     uint32_t i;
     uint32_t* loaded;
@@ -409,24 +504,35 @@ static int load_rs64(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_fw_kind_t kind,
         case RDNA3_FW_PFP: i = 0; loaded = &gfx->pfp_loaded; next = RDNA3_GFX_STAGE_ME;   break;
         case RDNA3_FW_ME:  i = 1; loaded = &gfx->me_loaded;  next = RDNA3_GFX_STAGE_MEC;  break;
         case RDNA3_FW_MEC: i = 2; loaded = &gfx->mec_loaded; next = RDNA3_GFX_STAGE_RING; break;
-        default: return RDNA3_E_UNSUPP;
+        default: return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, RDNA3_E_UNSUPP);
+    }
+
+    {
+        const char* kname = (kind == RDNA3_FW_PFP) ? "PFP" : (kind == RDNA3_FW_ME) ? "ME" : "MEC";
+        fprintf(stderr,
+                "[rdna3_gfx] RS64 %s: start_pc=0x%llx ucode_ver=0x%x feat_ver=0x%x (code_off=%u code_sz=%u data_off=%u data_sz=%u)\n",
+                kname,
+                (unsigned long long)fw.start_addr,
+                fw.ucode_version, fw.feature_version,
+                fw.ucode_offset, fw.ucode_size, fw.data_offset, fw.data_size);
     }
 
     /* halt first: a reload frees the buffer the engine may still be fetching from */
     rc = (kind == RDNA3_FW_MEC) ? halt_mec_rs64(c, gfx) : halt_cp_gfx(c, gfx);
-    if (rc) return rc;
+    if (rc) return gfx_fail(c, gfx, stage, rc);
     if (kind != RDNA3_FW_MEC) gfx->gfx_enabled = 0;
     *loaded = 0;
 
     uint64_t code = 0, data = 0;
     rc = rs64_stage(c, gfx, i, file, &fw, &code, &data);
-    if (rc) return rc;
+    if (rc) return gfx_fail(c, gfx, stage, rc);
     /* on failure the buffer stays owned by gfx: the registers may already point at it */
     rc = (kind == RDNA3_FW_MEC) ? load_mec_rs64(c, gfx, &fw, code, data)
                                 : load_gfx_rs64(c, gfx, kind == RDNA3_FW_ME, &fw, code, data);
-    if (rc) return rc;
+    if (rc) return gfx_fail(c, gfx, stage, rc);
     *loaded = 1;
     gfx->stage = next;
+    gfx_clear_diag(gfx);
     return RDNA3_OK;
 }
 
@@ -477,40 +583,55 @@ static int load_rlc(rdna3_core_t* c, rdna3_gfx_t* gfx, const uint8_t* file, uint
 {
     rdna3_fw_rlc_t fw;
     int rc = rdna3_fw_parse_rlc(file, len, &fw);
-    if (rc) return rc;
-    if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, rc);
+    if (!gc_has_base1(gfx)) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, RDNA3_E_UNSUPP);
 
     if (gfx->gfx_enabled) {          /* no CP may run while its RLC is replaced */
-        TRY(halt_cp_gfx(c, gfx));
+        rc = halt_cp_gfx(c, gfx);
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, rc);
         gfx->gfx_enabled = 0;
     }
     gfx->rlc_loaded = 0;
-    TRY(rlc_stop(c, gfx));
-    TRY(gfx_write_reg(c, gc_reg1(gfx, GC_RLC_CGCG_CGLS_CTRL), 0));   /* no clock gating */
-    TRY(gfx_write_reg(c, gc_reg1(gfx, GC_RLC_PG_CNTL), 0));          /* no power gating */
-    TRY(rlc_load_images(c, gfx, file, &fw));
+    rc = rlc_stop(c, gfx);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, rc);
+    rc = gfx_write_reg(c, gc_reg1(gfx, GC_RLC_CGCG_CGLS_CTRL), 0);   /* no clock gating */
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, rc);
+    rc = gfx_write_reg(c, gc_reg1(gfx, GC_RLC_PG_CNTL), 0);          /* no power gating */
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, rc);
+    rc = rlc_load_images(c, gfx, file, &fw);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, rc);
 
     /* gfx_v11_0_rlc_start(). No GFXOFF support, so the RLC must not wait for the SMU. */
-    TRY(rmw(c, gc_reg1(gfx, GC_RLC_PG_CNTL), 0, RLC_PG_CNTL_SMU_HANDSHAKE_OFF));
-    TRY(rmw(c, gc_reg1(gfx, GC_RLC_CNTL), 0, RLC_CNTL_ENABLE_F32));
+    rc = rmw(c, gc_reg1(gfx, GC_RLC_PG_CNTL), 0, RLC_PG_CNTL_SMU_HANDSHAKE_OFF);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, rc);
+    rc = rmw(c, gc_reg1(gfx, GC_RLC_CNTL), 0, RLC_CNTL_ENABLE_F32);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, rc);
     gfx->rlc_running = 1;
     if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
 
     /* Only proves that the register took the write, not that the microcode booted. */
     uint32_t v = 0;
-    TRY(gfx_read_reg(c, gc_reg1(gfx, GC_RLC_CNTL), &v));
-    if (v == 0xFFFFFFFFu) return RDNA3_E_NODEV;
-    if (!(v & RLC_CNTL_ENABLE_F32)) return RDNA3_E_IO;
+    rc = gfx_read_reg(c, gc_reg1(gfx, GC_RLC_CNTL), &v);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, rc);
+    if (v == 0xFFFFFFFFu) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, RDNA3_E_NODEV);
+    if (!(v & RLC_CNTL_ENABLE_F32)) {
+        gfx->last_rlc_cntl = v;
+        return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, RDNA3_E_IO);
+    }
     gfx->rlc_loaded = 1;
     gfx->stage = RDNA3_GFX_STAGE_PFP;
+    gfx_clear_diag(gfx);
     return RDNA3_OK;
-#undef TRY
 }
 
 int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,
                          rdna3_fw_kind_t kind, uint32_t dma_slot,
                          uint32_t blob_size)
 {
+    rdna3_gfx_stage_t stage = (kind == RDNA3_FW_RLC) ? RDNA3_GFX_STAGE_RLC :
+                              (kind == RDNA3_FW_PFP) ? RDNA3_GFX_STAGE_PFP :
+                              (kind == RDNA3_FW_ME)  ? RDNA3_GFX_STAGE_ME :
+                              (kind == RDNA3_FW_MEC) ? RDNA3_GFX_STAGE_MEC : RDNA3_GFX_STAGE_NONE;
     if (!c || !gfx || dma_slot >= RDNA3_MAX_DMA) return RDNA3_E_INVAL;
     if (!c->dma[dma_slot].used) return RDNA3_E_NOENT;
     if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
@@ -533,7 +654,7 @@ int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,
      * image or programmed the instruction cache base, so it could not start the engine while
      * still reporting success. Refuse it before any register is touched: the CP is not halted
      * and the load stage does not advance. */
-    return RDNA3_E_UNSUPP;
+    return gfx_fail(c, gfx, stage, RDNA3_E_UNSUPP);
 }
 int rdna3_gfx_init_ring(rdna3_core_t* c, rdna3_gfx_t* gfx,
                         uint32_t ring_size)
@@ -613,16 +734,16 @@ static int gfx_enable_cp(rdna3_core_t* c, rdna3_gfx_t* gfx, int enable)
     rc = gfx_write_reg(c, gc_reg1(gfx, GC_CP_ME_CNTL), v);
     if (rc) return rc;
 
-    /* amdgpu polls CP_STAT==0 when halting; on unhalt it also polls but the
-     * ring may start fetching immediately - keep the same bounded poll. */
-    for (uint32_t i = 0; i < 1000u; i++) {
-        uint32_t stat = 0;
-        rc = gfx_read_reg(c, gc_reg0(gfx, GC_CP_STAT), &stat);
+    if (!enable) {
+        /* amdgpu polls CP_STAT==0 when halting. */
+        rc = poll_cp_stat_zero(c, gfx);
         if (rc) return rc;
-        if (stat == 0) return RDNA3_OK;
-        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+        return RDNA3_OK;
     }
-    return RDNA3_E_TIMEDOUT;
+
+    /* On unhalt the CP may start fetching immediately, so CP_STAT is not a
+     * reliable "idle==0" success condition. The caller confirms CP_RB_ACTIVE. */
+    return RDNA3_OK;
 }
 
 /* Sequence of gfx_v11_0_cp_gfx_resume() + gfx_v11_0_cp_gfx_start() (direct load,
@@ -634,13 +755,19 @@ int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
     if (gfx->ring_slot >= RDNA3_MAX_DMA || gfx->ring_iova == 0)
         return RDNA3_E_NOENT;
     if (!gfx->rlc_loaded || !gfx->pfp_loaded || !gfx->me_loaded || !gfx->mec_loaded)
-        return RDNA3_E_UNSUPP;
+        return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RING, RDNA3_E_UNSUPP);
 
     uint64_t ring = rdna3_gfx_ring_addr(gfx);
     uint64_t wb = rdna3_gfx_wb_addr(gfx);
-    if ((ring & 0xFFu) || (wb & 0x7u)) return RDNA3_E_INVAL;     /* 256 B / qword aligned */
+    if ((ring & 0xFFu) || (wb & 0x7u))
+        return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RING, RDNA3_E_INVAL); /* 256 B / qword aligned */
     uint64_t rb_addr = ring >> 8;
-    if (rb_addr > 0xFFFFFFFFFFull) return RDNA3_E_INVAL;          /* 48-bit address space */
+    if (rb_addr > 0xFFFFFFFFFFull)
+        return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RING, RDNA3_E_INVAL); /* 48-bit address space */
+
+    /* Do not report success from a previous run; disable ring while reprogramming. */
+    gfx->gfx_enabled = 0;
+    (void)gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), 0);
 
     /* Reset writeback pointers so a restarted ring starts clean. */
     {
@@ -660,10 +787,10 @@ int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
     uint64_t rptr_addr = wb + RDNA3_GFX_WB_RPTR_OFF;
     uint64_t wptr_addr = wb + RDNA3_GFX_WB_WPTR_OFF;
 
-#define W0(off, val) do { int _rc = gfx_write_reg(c, gc_reg0(gfx, (off)), (val)); if (_rc) return _rc; } while (0)
-#define W1(off, val) do { int _rc = gfx_write_reg(c, gc_reg1(gfx, (off)), (val)); if (_rc) return _rc; } while (0)
-#define R0(off, pv)  do { int _rc = gfx_read_reg(c, gc_reg0(gfx, (off)), (pv)); if (_rc) return _rc; } while (0)
-#define R1(off, pv)  do { int _rc = gfx_read_reg(c, gc_reg1(gfx, (off)), (pv)); if (_rc) return _rc; } while (0)
+#define W0(off, val) do { int _rc = gfx_write_reg(c, gc_reg0(gfx, (off)), (val)); if (_rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RING, _rc); } while (0)
+#define W1(off, val) do { int _rc = gfx_write_reg(c, gc_reg1(gfx, (off)), (val)); if (_rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RING, _rc); } while (0)
+#define R0(off, pv)  do { int _rc = gfx_read_reg(c, gc_reg0(gfx, (off)), (pv)); if (_rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RING, _rc); } while (0)
+#define R1(off, pv)  do { int _rc = gfx_read_reg(c, gc_reg1(gfx, (off)), (pv)); if (_rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RING, _rc); } while (0)
 
     W0(GC_CP_RB_WPTR_DELAY, 0);
     W0(GC_CP_RB_VMID, 0);
@@ -693,7 +820,11 @@ int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
 
     {
         int rc = gfx_set_doorbell(c, gfx);
-        if (rc) return rc;
+        if (rc) {
+            gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), 0);
+            gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB0_CNTL), 0);
+            return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RING, rc);
+        }
     }
 
     /* gfx_v11_0_cp_gfx_start(): set max context/device id, then unhalt CP. */
@@ -701,7 +832,11 @@ int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
     W0(GC_CP_DEVICE_ID, 1);
     {
         int rc = gfx_enable_cp(c, gfx, 1);
-        if (rc) return rc;
+        if (rc) {
+            gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), 0);
+            gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB0_CNTL), 0);
+            return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RING, rc);
+        }
     }
 
     /* Confirm the ring is active. Do not report success on a stuck/disabled CP. */
@@ -709,15 +844,26 @@ int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
         uint32_t active = 0;
         int armed = 0;
         for (uint32_t i = 0; i < 100u; i++) {
-            R0(GC_CP_RB_ACTIVE, &active);
-            if (active == 0xFFFFFFFFu) return RDNA3_E_NODEV;
+            int rc = gfx_read_reg(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), &active);
+            if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RING, rc);
+            if (active == 0xFFFFFFFFu) {
+                gfx->last_rb_active = active;
+                return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RING, RDNA3_E_NODEV);
+            }
             if (active & 1u) { armed = 1; break; }
             if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
         }
         if (!armed) {
-            gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), 0);
-            gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB0_CNTL), 0);
-            return RDNA3_E_TIMEDOUT;
+            gfx->last_rb_active = active;
+            gfx_snapshot(c, gfx);
+            /* Safe stop path: leave CP halted and ring disabled, no false success. */
+            (void)gfx_enable_cp(c, gfx, 0);
+            (void)gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), 0);
+            (void)gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB0_CNTL), 0);
+            if (gfx->doorbell_index)
+                (void)gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB_DOORBELL_CONTROL), 0);
+            gfx->gfx_enabled = 0;
+            return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RING, RDNA3_E_TIMEDOUT);
         }
     }
 
@@ -728,6 +874,8 @@ int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
 
     gfx->gfx_enabled = 1;
     gfx->stage = RDNA3_GFX_STAGE_READY;
+    gfx_clear_diag(gfx);
+    gfx_snapshot(c, gfx); /* capture a healthy snapshot for logs */
     return RDNA3_OK;
 }
 int rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx)
@@ -739,16 +887,16 @@ int rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx)
     if (gfx->gfx_enabled || gfx->pfp_loaded || gfx->me_loaded ||
         gfx->rs64[0].gpu_addr || gfx->rs64[1].gpu_addr) {
         int rc = halt_cp_gfx(c, gfx);
-        if (rc) return rc;
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
         gfx->gfx_enabled = 0;
     }
     if (gfx->rs64[2].gpu_addr) {
         int rc = halt_mec_rs64(c, gfx);
-        if (rc) return rc;
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
     }
     if (gfx->rlc_running) {
         int rc = rlc_stop(c, gfx);
-        if (rc) return rc;
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
     }
 
     if (c->hal.mmio_write32 && gfx->gc_num_base) {
@@ -773,6 +921,7 @@ int rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx)
     gfx->ring_size = 0;
     gfx->doorbell_index = 0;
     gfx->stage = RDNA3_GFX_STAGE_NONE;
+    gfx_clear_diag(gfx);
     return RDNA3_OK;
 }
 
@@ -787,31 +936,31 @@ int rdna3_gfx_soft_reset(rdna3_core_t* c, rdna3_gfx_t* gfx)
 
     uint32_t v = 0;
     int rc = gfx_read_reg(c, gc_reg0(gfx, GC_GRBM_SOFT_RESET), &v);
-    if (rc) return rc;
-    if (v == 0xFFFFFFFFu) return RDNA3_E_NODEV;          /* the device fell off the bus */
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+    if (v == 0xFFFFFFFFu) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, RDNA3_E_NODEV); /* bus/device lost */
 
     /* stop fetching from the ring first */
-    if (gfx->gfx_enabled) {
-        (void)gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), 0);
-        (void)gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB0_CNTL), 0);
-        if (gfx->doorbell_index)
-            (void)gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB_DOORBELL_CONTROL), 0);
-    }
+    (void)gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), 0);
+    (void)gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB0_CNTL), 0);
+    if (gfx->doorbell_index)
+        (void)gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB_DOORBELL_CONTROL), 0);
 
     rc = gfx_write_reg(c, gc_reg0(gfx, GC_GRBM_SOFT_RESET), v | GRBM_SOFT_RESET_GFX_CP);
-    if (rc) return rc;
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
     rc = gfx_read_reg(c, gc_reg0(gfx, GC_GRBM_SOFT_RESET), &v);   /* post the write */
-    if (rc) return rc;
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
     if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
     rc = gfx_write_reg(c, gc_reg0(gfx, GC_GRBM_SOFT_RESET), v & ~GRBM_SOFT_RESET_GFX_CP);
-    if (rc) return rc;
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
     rc = gfx_read_reg(c, gc_reg0(gfx, GC_GRBM_SOFT_RESET), &v);
-    if (rc) return rc;
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
     if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
 
     gfx->gfx_enabled = 0;
     gfx->rlc_loaded = gfx->pfp_loaded = gfx->me_loaded = gfx->mec_loaded = 0;
     gfx->stage = RDNA3_GFX_STAGE_RLC;
+    gfx_clear_diag(gfx);
+    gfx_snapshot(c, gfx);
     return RDNA3_OK;
 }
 

@@ -184,6 +184,8 @@ int rdna3_fw_parse_rs64(const uint8_t* data, uint32_t len, rdna3_fw_rs64_t* out)
     if (le16(data + 8) != 2 || le16(data + 10) != 0) return RDNA3_E_UNSUPP;
     if (len < RS64_HEADER_SIZE || le32(data + 0) != len || le32(data + 4) < RS64_HEADER_SIZE)
         return RDNA3_E_DATA;
+    /* Expect GC11 RS64 (gfx) firmware by IP version in the common header (safely checked). */
+    if (le16(data + 12) != 11) return RDNA3_E_UNSUPP;
 
     out->ucode_version   = le32(data + 16);
     out->feature_version = le32(data + 32);
@@ -194,7 +196,9 @@ int rdna3_fw_parse_rs64(const uint8_t* data, uint32_t len, rdna3_fw_rs64_t* out)
     out->start_addr      = (uint64_t)le32(data + 52) | ((uint64_t)le32(data + 56) << 32);
 
     if (!segment_ok(out->ucode_offset, out->ucode_size, len) ||
-        !segment_ok(out->data_offset, out->data_size, len) || (out->start_addr & 3u))
+        !segment_ok(out->data_offset, out->data_size, len))
+        return RDNA3_E_DATA;
+    if (out->start_addr & 3u)
         return RDNA3_E_DATA;
     return RDNA3_OK;
 }
