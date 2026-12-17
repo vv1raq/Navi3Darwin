@@ -1,0 +1,71 @@
+﻿#ifndef RDNA3Driver_h
+#define RDNA3Driver_h
+
+#include <IOKit/IOService.h>
+#include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODMACommand.h>
+#include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/IOWorkLoop.h>
+
+class RDNA3Driver : public IOService
+{
+    OSDeclareDefaultStructors(RDNA3Driver)
+
+public:
+    virtual bool init(OSDictionary* dictionary = nullptr) override;
+    virtual void free() override;
+    virtual bool start(IOService* provider) override;
+    virtual void stop(IOService* provider) override;
+    virtual IOReturn newUserClient(task_t owningTask, void* securityID, UInt32 type,
+                                   OSDictionary* properties, IOUserClient** handler) override;
+
+    static void InterruptOccurred(OSObject* owner, IOInterruptEventSource* src, int count);
+
+    // Internal API for user clients (in-kernel calls)
+    void DiscoverIPs();
+    void InitRings();
+    bool InitIH();
+    void StopIH();
+    bool BringupRequested();
+    bool InitPSP();
+    void ProbeSMU();
+    void InitGMC();
+    kern_return_t OpenNative(void* server);
+    kern_return_t CopyNativeMemory(void* dmaHandle, IOMemoryDescriptor** mem);
+    kern_return_t LoadFirmware(uint32_t slot, uint32_t size);
+    kern_return_t LoadFirmwareVram(uint32_t slot, uint32_t size, uint64_t vramOffset);
+    kern_return_t GetInfo(void* outInfo);
+    kern_return_t ReadReg(uint32_t offset, uint32_t* value);
+    kern_return_t AllocDMA(uint64_t size, uint32_t* slot, uint64_t* iova);
+    kern_return_t FreeDMA(uint32_t slot);
+    kern_return_t GetIPSummary(void* out);
+    kern_return_t GetIPEntry(uint32_t index, void* out);
+    kern_return_t GetSMUInfo(void* out);
+    kern_return_t GetGMCInfo(void* out);
+    kern_return_t GetPSPInfo(void* out);
+    kern_return_t CopyDMAMemory(uint32_t slot, IOMemoryDescriptor** mem);
+    kern_return_t GetRingInfo(void* out);
+    kern_return_t AllocRing(uint32_t nslots, uint32_t* index);
+    kern_return_t FreeRing(uint32_t index);
+    kern_return_t BindRingVmid(uint32_t index, uint32_t vmid);
+    kern_return_t Submit(uint32_t ringIndex, uint32_t slot, uint32_t dwordCount);
+    kern_return_t GetRingHead(uint32_t ringIndex, uint32_t* wptr);
+    kern_return_t LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t kind);
+    kern_return_t MesMapQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                              uint32_t doorbell, uint64_t mqd, uint64_t wptr,
+                              uint64_t pt, uint32_t vmid);
+    kern_return_t MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t queue);
+    kern_return_t GetDCNInfo(void* out);
+    kern_return_t DCNSetScanout(uint32_t pipe, uint64_t mcAddr);
+    kern_return_t GetIHStats(void* out);
+    kern_return_t GPUReset();
+    kern_return_t GPURecovery();
+
+private:
+    struct IVars;
+    IVars* ivars = nullptr;
+};
+
+#endif

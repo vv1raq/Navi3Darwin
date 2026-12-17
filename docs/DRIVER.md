@@ -1,6 +1,6 @@
-# RDNA3Driver
+﻿# RDNA3Driver
 
-AMD RDNA 3 (RX 7000, Navi 31/32/33) on macOS: a DriverKit extension plus a user-mode runtime.
+AMD RDNA 3 (RX 7000, Navi 31/32/33) on macOS: an IOKit kernel extension (KEXT) plus a user-mode runtime.
 
 ## Layout
 | Path | Language | Purpose |
@@ -10,47 +10,44 @@ AMD RDNA 3 (RX 7000, Navi 31/32/33) on macOS: a DriverKit extension plus a user-
 | `driver/gmc/` | **C** | Apertures, GART, GPUVM page tables, VMIDs, TLB flush. |
 | `driver/dcn/` | **C** | DCN 3.2 boot display: read-only readback of the firmware-lit pipes and an opt-in scanout address move. |
 | `driver/native/` | **C** | Kernel half of the RADV Darwin backend: the N48N user-client server (v1.0 selectors) on top of GMC/GPUVM. |
-| `driver/dext/` | C++ (.iig) | DriverKit shim: HAL on top of `IOPCIDevice`/`IODMACommand`, plus the `IOUserClient`. |
-| `common/RDNA3Shared.h` | C | dext <-> user-space ABI, mirrored in `runtime/src/proto.rs` (`Info` is 72 bytes, `IPSummary` 32, `IPEntry` 72, `SMUInfo` 32, `GMCInfo` 88, `PSPInfo` 32, `DCNInfo` 272, `IHStats` 72, all checked by tests). |
+| `driver/kext/` | C++ | IOKit KEXT shim: HAL on top of `IOPCIDevice`/`IODMACommand`, plus the `IOUserClient`. |
+| `driver/dext/` | C++ (.iig) | Legacy DriverKit (DEXT) shim kept for reference. |
+| `common/RDNA3Shared.h` | C | driver <-> user-space ABI, mirrored in `runtime/src/proto.rs` (`Info` is 72 bytes, `IPSummary` 32, `IPEntry` 72, `SMUInfo` 32, `GMCInfo` 88, `PSPInfo` 32, `DCNInfo` 272, `IHStats` 72, all checked by tests). |
 | `runtime/` | **Rust** | IOKit client, PM4 encoder, command-buffer builder, `rdna3ctl`. |
 | `runtime/metal_plugin/` | Objective-C | Non-functional Metal `MTLDevice`/`MTLCommandQueue` skeleton: records commands, does not submit or present. |
 | `tests/` | **C** | Host tests of the C code against mock hardware (`make test-c`). |
 | `tools/` | Python | `gen_gmc_regs.py` regenerates `rdna3_gmc_regs.h` from the Linux headers. |
-| `RDNA3Driver.xcodeproj/` | Xcode | DriverKit dext target, build settings and shared `RDNA3Driver` scheme. |
+| `RDNA3Driver.xcodeproj/` | Xcode | KEXT target, build settings and shared `RDNA3Driver` scheme. |
 
-The C code has no DriverKit dependencies and reaches the hardware only through HAL callbacks, so it builds both into the dext and into the host tests.
+The C code has no DriverKit/IOKit dependencies and reaches the hardware only through HAL callbacks, so it builds both into the KEXT and into the host tests.
 
 ## Build
 
-### DriverKit extension
-Open `RDNA3Driver.xcodeproj` in Xcode (DriverKit SDK 24.4) and build the `RDNA3Driver` scheme, or run:
+### Kernel extension (KEXT)
+Open `RDNA3Driver.xcodeproj` in Xcode and build the `RDNA3Driver` scheme (KEXT, macOS SDK), or run:
 
 ```bash
 xcodebuild -project RDNA3Driver.xcodeproj -scheme RDNA3Driver -configuration Release build
 ```
 
-The project already contains the `.c`/`.h` sources from `driver/core/`, `driver/smu/`, `driver/gmc/`, `driver/dcn/`, `driver/native/`, `common/RDNA3Shared.h`, everything in `driver/dext/`, the header search paths, `Info.plist` and `.entitlements`.
+The project already contains the `.c`/`.h` sources from `driver/core/`, `driver/smu/`, `driver/gmc/`, `driver/dcn/`, `driver/native/`, `common/RDNA3Shared.h`, everything in `driver/kext/`, the header search paths, and `Info.plist`.
 
-`CODE_SIGNING_ALLOWED = NO` is set so the project compiles without an Apple account; that produces an unsigned `.dext`, which cannot be loaded. For installation enable signing with your development team and a provisioning profile containing `com.apple.developer.driverkit.transport.pci` (granted by Apple). A host app using `SystemExtensions` activates the dext. For development: `systemextensionsctl developer on` and relaxed SIP/AMFI.
+`CODE_SIGNING_ALLOWED = NO` is set so the project compiles without an Apple account; that produces an unsigned `.kext`, which cannot be loaded on a stock system. Loading a KEXT requires appropriate signing and system policy (SIP/kext consent / reduced security depending on macOS version). For development use a VM or a test machine with relaxed kext restrictions.
 
 ### Runtime
-cd runtime && cargo build --release on macOS, then 	arget/release/rdna3ctl (info, ip, smu, gmc, psp, dcn, ih, scanout <pipe> <mc>, w <file.bin> [vram-offset] (PSP SOS only), w-gc <type> <file.bin> (GC/MES firmware: 
-lc|pfp|me|mec|mes, selector 16), submit <ring>, 
-eg <hex>). The 
-untime/metal_plugin bundle is a skeleton with no build target yet; see the Metal plugin section below.
+`cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `dcn`, `ih`, `scanout <pipe> <mc>`, `fw <file.bin> [vram-offset]` (PSP SOS only), `fw-gc <type> <file.bin>` (GC/MES firmware: `rlc|pfp|me|mec|mes`, selector 16), `submit <ring>`, `reg <hex>`). The `runtime/metal_plugin` bundle is a skeleton with no build target yet; see the Metal plugin section below.
 
-w-gc reads the firmware file, uploads it to a DMA slot, and issues kRDNA3LoadGCFirmware (selector 16) with the selected 
-dna3_fw_kind_t. It does not write MMIO registers from userspace; the kernel driver validates and loads the image (and, for MES, boots pipe 0 / starts MEC as implemented by the driver). Use the PSP w command for psp_*_sos.bin.
+`fw-gc` reads the firmware file, uploads it to a DMA slot, and issues `kRDNA3LoadGCFirmware` (selector 16) with the selected `rdna3_fw_kind_t`. It does not write MMIO registers from userspace; the kernel driver validates and loads the image (and, for MES, boots pipe 0 / starts MEC as implemented by the driver). Use the PSP `fw` command for `psp_*_sos.bin`.
 
 ## Verified / not verified
 - Verified on Linux: the C core (mock HAL), IP discovery (see below), and the Rust PM4/cmdbuf/proto modules.
-- Verified build on macOS: the C++ dext compiles with the included Xcode project against DriverKit SDK 24.4; it has not been loaded on a system or run on hardware.
+- Verified build on macOS: the legacy DEXT shim compiled with the included Xcode project against DriverKit SDK 24.4; the KEXT port has been source-converted but has not been built or run on hardware in this environment.
 - **Not verified**: Rust `device.rs`/`sys.rs` and the `accel` feature have not been compiled/run in this environment (no Cargo); verify on a macOS host with Xcode and Cargo.
 - PM4 opcodes and the ACQUIRE_MEM/WRITE_DATA layouts follow amdgpu/Mesa. Verify the bits against RADV before submitting to real hardware.
 
 ## Notes on the original design description
 - On RDNA 3 the MMIO registers are in BAR5 (VRAM is BAR0, doorbell is BAR2 at 2 MB). The lookup picks a BAR between 128 KB and 1 MB so the doorbell is not mistaken for registers; confirm in the log.
-- DriverKit runs in user space, so a KEXT is not an option. PCIe dGPUs are not supported on Apple Silicon.
+- This port targets the IOKit KEXT model (in-kernel). PCIe dGPUs are not supported on Apple Silicon; the practical target is Intel/AMD Hackintosh macOS.
 - User clients cannot write registers: the `WriteReg` selector was removed (number 2 stays reserved). Register writes come only from the driver's own bring-up code.
 
 ## IP discovery
@@ -62,7 +59,7 @@ Implemented the way `amdgpu_discovery.c` does it, so register bases are looked u
 4. VRAM is read through `MM_INDEX` / `MM_INDEX_HI` / `MM_DATA` (same sequence as `amdgpu_device_mm_access`). These are the only registers it writes. The BAR0 aperture cannot be used, since the table is at the end of VRAM, beyond a 256 MB window without resizable BAR.
 5. `rdna3_discovery_parse()` checks the signature, both checksums, version and every offset, then extracts all IP blocks (hw id, instance, version, base addresses). Binary header v1/v2 and IP table v2-v4 (32- and 64-bit bases) are handled.
 
-Lookups: `rdna3_ip_find`, `rdna3_ip_base(core, hw_id, instance, idx, &base)` (bases are in dwords: byte address = `(base + reg) * 4`), `rdna3_ip_count`, `rdna3_ip_get`. The dext logs every IP at start (`log stream --predicate 'eventMessage CONTAINS "RDNA3"'`) and `rdna3ctl ip` prints the table; please attach that output to bring-up issues.
+Lookups: `rdna3_ip_find`, `rdna3_ip_base(core, hw_id, instance, idx, &base)` (bases are in dwords: byte address = `(base + reg) * 4`), `rdna3_ip_count`, `rdna3_ip_get`. The driver logs every IP at start (`log stream --predicate 'eventMessage CONTAINS "RDNA3"'`) and `rdna3ctl ip` prints the table; please attach that output to bring-up issues.
 
 Failure is not fatal: the driver still loads, `GetIPSummary` returns `kIOReturnNotReady`, and the log shows the error code (-2 no device, -6 not found, -7 corrupt data).
 
@@ -83,9 +80,9 @@ The SMU (System Management Unit, MP1 in IP discovery) runs the power management 
 
 Only read-only messages exist in the code, and user space cannot send arbitrary SMU messages. Nothing changes clocks, power limits or SMU features. The mailbox is shared hardware state, so the probe runs once in `Start()` before `RegisterService()`; any later use has to serialise callers.
 
-**It is a hardware write path, so it is opt-in.** The dext only probes when the `RDNA3Bringup` boolean in the IOKit personality (`Info.plist`, default `false`) is `true`; otherwise it logs `SMU probe skipped (read-only mode)`. DriverKit cannot read `boot-args`, which is why the switch is a personality property. `GetSMUInfo` returns `kIOReturnNotReady` when the probe did not run or failed. Look at the result with `rdna3ctl smu`, or in the log: `log stream --predicate 'eventMessage CONTAINS "RDNA3: SMU"'`.
+**It is a hardware write path, so it is opt-in.** The driver only probes when the `RDNA3Bringup` boolean in the IOKit personality (`Info.plist`, default `false`) is `true`; otherwise it logs `SMU probe skipped (read-only mode)`. The switch is a personality property. `GetSMUInfo` returns `kIOReturnNotReady` when the probe did not run or failed. Look at the result with `rdna3ctl smu`, or in the log: `log stream --predicate 'eventMessage CONTAINS "RDNA3: SMU"'`.
 
-Verified: the mailbox protocol ordering, timeouts, rejections, degraded probes and every IP-discovery dependency against a mock MP1 (`tests/test_smu.c`, also clean under ASan/UBSan), and the `SMUInfo` ABI layout on both sides. **Not verified on real RDNA 3 hardware**: the register offsets, the message IDs and the `TestMessage` echo come from the amdgpu source, and the probe has never run on a card. The dext glue is not compiled either. Please attach the `rdna3ctl smu` output (and `rdna3ctl ip`) to bring-up issues.
+Verified: the mailbox protocol ordering, timeouts, rejections, degraded probes and every IP-discovery dependency against a mock MP1 (`tests/test_smu.c`, also clean under ASan/UBSan), and the `SMUInfo` ABI layout on both sides. **Not verified on real RDNA 3 hardware**: the register offsets, the message IDs and the `TestMessage` echo come from the amdgpu source, and the probe has never run on a card. The KEXT glue has not been built in this environment. Please attach the `rdna3ctl smu` output (and `rdna3ctl ip`) to bring-up issues.
 
 ## PSP and firmware
 
@@ -112,7 +109,7 @@ The firmware destination must be 1 MB aligned (the PSP reconstructs `C2PMSG_36 <
 
 Before the GMC/GART is programmed the PSP can only read **VRAM through the MC aperture**, so the payload is staged through BAR0:
 
-- The dext runs `rdna3_gmc_probe_aperture()` after IP discovery and before the PSP probe. It is read-only: it resolves MMHUB through IP discovery, reads `MC_VM_FB_LOCATION_BASE`, and records
+- The driver runs `rdna3_gmc_probe_aperture()` after IP discovery and before the PSP probe. It is read-only: it resolves MMHUB through IP discovery, reads `MC_VM_FB_LOCATION_BASE`, and records
   - `vram_fb_start = (MC_VM_FB_LOCATION_BASE & 0xFFFFFF) << 24` (the MC address of VRAM offset 0), and
   - `vram_visible = min(BAR0 size, VRAM size)`.
 
@@ -134,7 +131,7 @@ The card-specific PSP SOS file (Navi31: `psp_13_0_0_sos.bin`; Navi32: `psp_13_0_
 
 `rdna3ctl fw <file.bin> [vram-offset]` uses selector 11 when an offset is given (`0x...` or decimal) and selector 10 otherwise; the Rust API is `Device::load_sos_vram(blob, offset)` / `Device::load_sos(blob)`.
 
-In both cases the dext parses the image, requires `size_bytes == file length`, finds the SOS descriptor (v1 legacy or v2 packed `fw_type == 1`), checks the standard CRC-32 over `[32, size_bytes)`, and only then touches the hardware. For the VRAM path it copies the payload out of the DMA slot into BAR0 and zero-pads the final dword; nothing is read from disk in the dext and no private staging buffer is allocated. `kRDNA3GetPSPInfo` returns the result (`fwMcAddr`, size, version, flags).
+In both cases the driver parses the image, requires `size_bytes == file length`, finds the SOS descriptor (v1 legacy or v2 packed `fw_type == 1`), checks the standard CRC-32 over `[32, size_bytes)`, and only then touches the hardware. For the VRAM path it copies the payload out of the DMA slot into BAR0 and zero-pads the final dword; nothing is read from disk in the driver and no private staging buffer is allocated. `kRDNA3GetPSPInfo` returns the result (`fwMcAddr`, size, version, flags).
 
 **Caveat:** the VRAM path is implemented and tested against a mock BAR0, but the safe offset depends on the card. Start with a high, otherwise unused 1 MB-aligned offset that still fits inside the BAR0 window, and make sure the VBIOS framebuffer/display region is not touched. Please report the PCI ID and BAR0 size so the catalog and a default offset can be pinned.
 
@@ -170,7 +167,7 @@ In both cases the dext parses the image, requires `size_bytes == file length`, f
 
 All page tables and the dummy (fault) page are in system memory. TLB invalidation uses engine 17 on both hubs, with the semaphore on MMHUB. Setup runs only with `RDNA3Bringup` = true; `rdna3ctl gmc` shows the result. The RDNA3 user client cannot create VMs or map memory; the N48N (RADV) client can (`BoCreate`, `GemVa`).
 
-**Resizable BAR.** BAR0 and the ReBAR capability are read and logged, and `rdna3_gmc` reports how much VRAM the CPU can reach. `rdna3_rebar_resize()` exists and is tested, but needs a `bar_reassign` HAL callback: PCIDriverKit cannot move a BAR, so the dext does not resize. Enable Resizable BAR / Above 4G Decoding in the firmware setup.
+**Resizable BAR.** BAR0 and the ReBAR capability are read and logged, and `rdna3_gmc` reports how much VRAM the CPU can reach. `rdna3_rebar_resize()` exists and is tested, but needs a `bar_reassign` HAL callback: the current KEXT shim does not reassign BARs, so the driver does not resize. Enable Resizable BAR / Above 4G Decoding in the firmware setup.
 
 **Not verified on real hardware.** Tested only against a mock register file. In particular:
 - The default page for out-of-aperture accesses is a VRAM page 64 MB below the end of VRAM. Nothing confirms that the firmware leaves it free; override with `rdna3_gmc_config_t::scratch_vram_offset`.
@@ -183,7 +180,7 @@ The GPU raises one MSI/MSI-X vector and describes the cause in the IH (interrupt
 
 - `rdna3_ih` (C core, host-tested): programs IH ring 0 in OSSSYS plus the NBIF interrupt control (sequence and bit positions from amdgpu `ih_v6_0.c`, `nbio_v4_3.c`, `osssys_6_0_0` / `nbio_4_3_0` headers), drains the ring and dispatches each 32-byte vector to handlers registered per `(client id, source id)`. It handles ring wrap-around, ring overflow (skip to the oldest surviving vector, pulse `WPTR_OVERFLOW_CLEAR`) and bounds the work per call (`RDNA3_IH_MAX_BATCH`). Counters are kept in `rdna3_ih_stats_t`.
 - Default handlers (`rdna3_ih_install_default_handlers()`): CP end-of-pipe from the graphics ME sets `kRDNA3RingFlagIrq` on the GFX ring; CP bad-opcode / privileged-register / privileged-instruction faults also set `kRDNA3RingFlagHung`; GPUVM page faults from the GFXHUB and MMHUB are decoded (address, VMID, PASID, hub) and counted.
-- dext: `RDNA3Driver::InitIH()` finds an MSI vector with `IOInterruptDispatchSource::GetInterruptType()`, arms an `IOInterruptDispatchSource` on the default dispatch queue, and only then enables the ring. `InterruptOccurred()` calls `rdna3_ih_process()` and logs faults (rate limited). Rings attach to the shared vector through the HAL `irq_create` callback once the IH is up. `Stop()` and `GPURecovery()` tear the IH down in the reverse order (ring, interrupt source, GART mapping, memory) and `GPURecovery()` brings it back.
+- KEXT: `RDNA3Driver::InitIH()` attaches an `IOInterruptEventSource` on the driver workloop, installs handlers, maps the IH ring (GART when GMC is ready), and only then enables the ring. `InterruptOccurred()` calls `rdna3_ih_process()` and logs faults (rate limited). Rings attach to the shared vector through the HAL `irq_create` callback once the IH is up. `stop()` and `GPURecovery()` tear the IH down in the reverse order (ring, interrupt source, GART mapping, memory) and `GPURecovery()` brings it back.
 
 Everything runs on the default dispatch queue (`Start`, `Stop`, user-client methods and `InterruptOccurred`), which is why none of it takes a lock.
 
@@ -193,7 +190,7 @@ The IH is only set up in bring-up mode (`RDNA3Bringup`), because enabling it wri
 
 **Not implemented.** IH ring 1 and the retry CAM (retry page faults are enabled in the GMC but are not routed or acknowledged), the IH doorbell (the read pointer is written through the register; `rdna3_ih_init()` rejects a non-zero doorbell index), storm/flood throttling, reading and clearing the L2 protection-fault status register on a page fault, SDMA and MES interrupts, and waking user space on EOP (the ring flag is the only notification). Statistics are exposed through `kRDNA3GetIHStats` (`RDNA3IHStats` / `IhStats` in Rust; `rdna3ctl ih`); it returns `kIOReturnNotReady` until the IH is initialized.
 
-**Not verified.** The register programming has only been run against a mock register file in `tests/test_ih.c`. The DriverKit side (`InitIH`, `InterruptOccurred`) compiles as part of the dext in Xcode but has not been run on hardware; in particular the MSI vector discovery and `IOInterruptDispatchSource` behaviour on a PCIe GPU are untested.
+**Not verified.** The register programming has only been run against a mock register file in `tests/test_ih.c`. The KEXT interrupt side (`InitIH`, `InterruptOccurred`) has been ported to `IOInterruptEventSource` but has not been built or run on hardware; in particular MSI/vector selection on a PCIe GPU is untested.
 
 ## DCN 3.2 boot display
 
@@ -202,14 +199,14 @@ The IH is only set up in bring-up mode (`RDNA3Bringup`), because enabling it wri
 **What it is.** A way to find and reuse the framebuffer the VBIOS/GOP already lit, not a modeset driver. Cold display bring-up (DMUB firmware, DCCG/DIO/HPO, DP AUX/DPCD, PHY training, EDID) is **not implemented**; a card whose firmware did not light a display gives no output through this module.
 
 - `rdna3_dcn_probe()` is read-only. For each of the 4 pipes it reads `OTG_CONTROL` (a pipe runs only if `OTG_MASTER_EN` and `OTG_CURRENT_MASTER_EN_STATE` are both set), the timing (`h_total`/`v_total` registers hold total-1; active = blank_start - blank_end, as in `dcn10_optc.c`), and the HUBP state: pixel format, viewport, pitch (register holds pitch-1, in pixels) and the 48-bit primary surface address. With the GMC aperture probe done, the surface is translated to a VRAM offset (`surface_mc - fb_start`) and flagged `cpu_visible` if it fits inside BAR0's window.
-- `rdna3_dcn_set_scanout()` is the only write path: it requires the complete current surface footprint to fit the discovered VRAM aperture or GMC GART aperture; the dext additionally checks that every GART page is mapped. For an active pipe it sets `SURFACE_UPDATE_LOCK`, writes `PRIMARY_SURFACE_ADDRESS_HIGH` then the low half, and releases the lock (also when a write fails), like `hubp1_program_surface_flip_and_addr`. Address must be 256-byte aligned and below 2^48. Timing, pitch and format are not touched, so the new buffer must match the geometry from the probe. It refuses when the pipe is inactive or another agent holds the update lock.
+- `rdna3_dcn_set_scanout()` is the only write path: it requires the complete current surface footprint to fit the discovered VRAM aperture or GMC GART aperture; the driver additionally checks that every GART page is mapped. For an active pipe it sets `SURFACE_UPDATE_LOCK`, writes `PRIMARY_SURFACE_ADDRESS_HIGH` then the low half, and releases the lock (also when a write fails), like `hubp1_program_surface_flip_and_addr`. Address must be 256-byte aligned and below 2^48. Timing, pitch and format are not touched, so the new buffer must match the geometry from the probe. It refuses when the pipe is inactive or another agent holds the update lock.
 
 Verified: against a mock register file (`tests/test_dcn.c`, also clean under ASan/UBSan): read-only probe, lock/HIGH/LOW/unlock ordering, argument and error paths, version rejection. Register offsets, field masks and the pixel-format codes were checked against the Linux sources.
 
-The dext exposes the module through `kRDNA3GetDCNInfo` (read-only probe, returns `RDNA3DCNInfo`) and `kRDNA3DCNSetScanout` (pipe + GPU address, write path gated by `RDNA3Bringup`). Rust mirrors the ABI in `proto.rs` (`DcnInfo`/`DcnPipe`) with `Device::dcn_info()` / `Device::dcn_set_scanout()`, and `rdna3ctl dcn` / `rdna3ctl scanout` exercise them. On a card the DCN block may be clock/power gated and return all ones (`RDNA3_E_NODEV`), and the effect of moving the address of a live pipe (flip timing, DCC/tiling mode the firmware used, GART vs. MC address) is untested. Linear vs. tiled layout of the firmware surface is not read; a tiled surface (`DCSURF_TILING_CONFIG`) would show garbage through BAR0.
+The driver exposes the module through `kRDNA3GetDCNInfo` (read-only probe, returns `RDNA3DCNInfo`) and `kRDNA3DCNSetScanout` (pipe + GPU address, write path gated by `RDNA3Bringup`). Rust mirrors the ABI in `proto.rs` (`DcnInfo`/`DcnPipe`) with `Device::dcn_info()` / `Device::dcn_set_scanout()`, and `rdna3ctl dcn` / `rdna3ctl scanout` exercise them. On a card the DCN block may be clock/power gated and return all ones (`RDNA3_E_NODEV`), and the effect of moving the address of a live pipe (flip timing, DCC/tiling mode the firmware used, GART vs. MC address) is untested. Linear vs. tiled layout of the firmware surface is not read; a tiled surface (`DCSURF_TILING_CONFIG`) would show garbage through BAR0.
 
 ## N48N (RADV) backend
-`driver/native/rdna3_n48n.c` is the kernel side of RADV's Darwin connection: the dext's `RDNA3NativeClient` forwards ExternalMethod calls to `rdna3_n48n_call()` and maps BOs through `CopyClientMemoryForType`. `driver/native/navi48_native_abi.h` contains the full upstream ABI 1.11 contract, not the subset this server implements.
+driver/native/rdna3_n48n.c is the kernel side of RADV's Darwin connection: the KEXT's RDNA3NativeClient forwards ExternalMethod calls to dna3_n48n_call() and maps BOs through clientMemoryForType / CopyClientMemoryForType. `driver/native/navi48_native_abi.h` contains the full upstream ABI 1.11 contract, not the subset this server implements.
 
 Implemented selectors (v1.0 ABI; Hello and QueryInfo report minor 0): Hello (0), QueryInfo (1), BoCreate (3), BoFree (4), GemVa (5, map/unmap), Ctx (6), Submit (7) and WaitSeq (8). ReadRegs (2) and selectors 9..26 (scanout, DAL/mode trial, Metal nub, host-memory import, instance-2 scanout) return `RDNA3_KR_UNSUPPORTED` before touching hardware. Reporting minor 0 keeps Mesa's ABI >= 1.1 scanout API and ABI >= 1.9 host-memory import gated off.
 
@@ -219,7 +216,7 @@ Implemented selectors (v1.0 ABI; Hello and QueryInfo report minor 0): Hello (0),
 
 **Firmware.** Current linux-firmware `gc_11_0_0_pfp/me/mec.bin` are RS64 (v2.0) images and are loaded by the RS64 direct loader (see Queue bring-up status). Whether the CP actually runs after it has not been tested on hardware.
 
-**Not verified.** The server is host-tested against a mock GPU (`tests/test_n48n.c`, and `tests/mesa_loopback.c` through Mesa's own `ac_darwin_kext.c` with `make test-mesa MESA_DIR=/path/to/patched/mesa`). The dext compiles with the included Xcode project on macOS, but neither RADV/Mesa nor the dext has been run on hardware, and the register/firmware sequences, canned device info and IOKit glue are unvalidated on a real card.
+**Not verified.** The server is host-tested against a mock GPU (`tests/test_n48n.c`, and `tests/mesa_loopback.c` through Mesa's own `ac_darwin_kext.c` with `make test-mesa MESA_DIR=/path/to/patched/mesa`). The KEXT compiles-target is provided by the included Xcode project on macOS, but neither RADV/Mesa nor the KEXT has been run on hardware, and the register/firmware sequences, canned device info and IOKit glue are unvalidated on a real card.
 
 ## AIR to SPIR-V shader translator
 
@@ -235,10 +232,10 @@ The `shader::compile(input, stage, scratch)` pipeline:
 
 **Supported IR subset**
 
-- Types: `void`, `bool`/`i1`, `i8`, `i16`, `i32`, `i64`, `float`, `double`, `half`, opaque `ptr` (default or `addrspace(1/2/3)` where globals require it), literal/named structs, arrays, and 2–4 component vectors. Pointers are usable only through globals, `alloca`, GEP and load/store operands; pointer parameters, returns, phis and pointer-to-scalar or address-space-changing conversions are rejected (the default-address-space identity `bitcast ptr %p to ptr` is accepted).
+- Types: `void`, `bool`/`i1`, `i8`, `i16`, `i32`, `i64`, `float`, `double`, `half`, opaque `ptr` (default or `addrspace(1/2/3)` where globals require it), literal/named structs, arrays, and 2вЂ“4 component vectors. Pointers are usable only through globals, `alloca`, GEP and load/store operands; pointer parameters, returns, phis and pointer-to-scalar or address-space-changing conversions are rejected (the default-address-space identity `bitcast ptr %p to ptr` is accepted).
 - Functions: non-entry functions with non-pointer parameters/returns and calls between defined functions (emitted in callee-first order). Recursion, calls to declarations/intrinsics, function attributes, parameter attributes and pointer signatures are rejected. An optional `fastcc`/`ccc` prefix on a call is accepted; definitions accept no linkage, calling-convention or attribute qualifiers. Unused `declare` signatures are only parsed and validated.
 - Entry point: must be `void ()`. `vertex` emits `Vertex`, `fragment` emits `Fragment` with `OriginUpperLeft`, and `kernel` emits `GLCompute` with fixed `LocalSize 1 1 1`. The SPIR-V 1.3 entry-point interface list is empty because no Input/Output variables are lowered.
-- Globals: `addrspace(0)` → `Private`; `addrspace(1)` and `addrspace(2)` → `StorageBuffer` at `DescriptorSet 0` with sequential `Binding 0..N-1` in global declaration order; `addrspace(3)` → `Workgroup`. Only `zeroinitializer` and `undef` initializers are accepted; constant globals, non-zero initializers, `null`, `poison` and unsupported address spaces are rejected. Private `zeroinitializer` becomes `OpConstantNull`; StorageBuffer and Workgroup initializers are ignored (descriptor contents come from the bound resource and Workgroup memory starts undefined). Binding numbers are not read from AIR metadata.
+- Globals: `addrspace(0)` в†’ `Private`; `addrspace(1)` and `addrspace(2)` в†’ `StorageBuffer` at `DescriptorSet 0` with sequential `Binding 0..N-1` in global declaration order; `addrspace(3)` в†’ `Workgroup`. Only `zeroinitializer` and `undef` initializers are accepted; constant globals, non-zero initializers, `null`, `poison` and unsupported address spaces are rejected. Private `zeroinitializer` becomes `OpConstantNull`; StorageBuffer and Workgroup initializers are ignored (descriptor contents come from the bound resource and Workgroup memory starts undefined). Binding numbers are not read from AIR metadata.
 - Storage layout: explicit `Offset`/`MemberDecorate` and `ArrayStride` decorations are computed for supported scalar/vector/array/struct storage (std430-style, with `bool` as 4 bytes). Each StorageBuffer global is wrapped in a one-member `Block` struct; there are no uniform-buffer, push-constant, sampler, texture or image types.
 - Instructions: integer `add`/`sub`/`mul`/`udiv`/`sdiv`/`urem`/`srem`/`and`/`or`/`xor`/`shl`/`lshr`/`ashr`/`neg`, floating `fadd`/`fsub`/`fmul`/`fdiv`/`frem`/`fmod`/`fneg`, `icmp`/`fcmp`, `select`, `trunc`/`zext`/`sext`/`fptrunc`/`fpext`/`sitofp`/`uitofp`/`fptosi`/`fptoui`, scalar `bitcast`, default-address-space pointer identity `bitcast`, entry-block `alloca`, `getelementptr` (constant zero first index; array/struct traversal only; no vector GEP), non-volatile/non-atomic `load`/`store` (optional power-of-two `align N` hint accepted), calls, `ret`, `br` and `switch` on `i32`.
 - Comparisons: integer `eq`/`ne`/signed and unsigned relational predicates map to the corresponding `OpIEqual`/`OpINotEqual`/`OpSLessThan`... opcodes; `i1` uses logical equality. Floating predicates cover the ordered/unordered comparisons; `ord`/`uno` use NaN self-probes and logical combine because `OpOrdered`/`OpUnordered` require the Kernel capability. `fcmp true`/`false` emit boolean constants.
@@ -255,7 +252,7 @@ The `shader::compile(input, stage, scratch)` pipeline:
 ## Metal plugin (skeleton)
 
 `runtime/metal_plugin/` is an Objective-C `MTLDevice` / `MTLCommandQueue`
-skeleton that the dext advertises through `MetalPluginName` /
+skeleton that the driver advertises through `MetalPluginName` /
 `MetalPluginClassName`. It is not a Metal driver, has no build target, and is
 not built by the host tests.
 
@@ -269,37 +266,39 @@ not built by the host tests.
   (`NAVI3_SUBMIT_UNSUPPORTED`) for non-empty input; null arguments return `-1`.
 - Missing: command translation to Vulkan/PM4, `vkQueueSubmit`, compute/blit
   encoders, shader/pipeline compilation, texture objects, samplers,
-  depth-stencil objects, presentation/scanout/WSI, and any dext DMA/VRAM
+  depth-stencil objects, presentation/scanout/WSI, and any driver DMA/VRAM
   allocation. Buffers are host `malloc` memory; `registryID` and
   `recommendedMaxWorkingSetSize` are placeholders.
 - No code in this repository instantiates `Navi3MetalDevice` or passes it a
-  dext handle, and nothing here has been compiled with the macOS SDK or run on
+  driver handle, and nothing here has been compiled with the macOS SDK or run on
   a GPU. Status: `runtime/metal_plugin/README.md`.
 
 ## Queue bring-up status
 
 `rdna3_gfx_*` validates GC 11, stages RLC/PFP/ME/MEC microcode, allocates GFX ring storage, programs the CP ring, and polls `CP_RB_ACTIVE` with a finite timeout before reporting success. The register programming follows the Linux amdgpu `gfx_v11_0` direct-load/resume sequence (GC 11.0 base indices/offsets): RLC is loaded through `RLC_GPM_UCODE_ADDR/DATA` (v2 header, `ucode_size_bytes` dwords), PFP/ME/MEC are loaded as RS64 (v2.0) images (see below), with `CP_ME_CNTL`/`CP_MEC_CNTL` halted during load and unhalted by `rdna3_gfx_start()`. The CP doorbell range/control, `GRBM_GFX_CNTL` pipe select, and `CP_RB0_CNTL` (`KMD_QUEUE`) are programmed before enable.
 
-`rdna3_gfx_ring_emit()` is the PM4 emit backend for `rdna3_n48n_open()`: it copies dwords into the mapped ring, updates the writeback wptr, and rings the GFX doorbell. It refuses while the CP is not enabled. The dext wires this ring into `OpenNative()` and maps the ring/writeback pages through the GART before starting the CP.
+`rdna3_gfx_ring_emit()` is the PM4 emit backend for `rdna3_n48n_open()`: it copies dwords into the mapped ring, updates the writeback wptr, and rings the GFX doorbell. It refuses while the CP is not enabled. The driver wires this ring into `OpenNative()` and maps the ring/writeback pages through the GART before starting the CP.
 
 This is still a bring-up path: register sequencing has not been validated on physical RDNA 3 hardware. The host tests only validate the register protocol and ring emit behavior against a mock HAL. 
 
-**RLC.** A v2.x RLC image is handled like `gfx_v11_0_rlc_resume()` with direct load: halt the CP if it was running, stop the RLC, disable clock and power gating, upload RLCG, then the LX6 IRAM/DRAM (v2.2+, and release LX6 from reset) and RLCP/RLCV (v2.3, and enable their threads), tell the RLC not to wait for an SMU handshake (there is no GFXOFF support) and set `RLC_CNTL.RLC_ENABLE_F32`. `rdna3_gfx_stop()` clears that bit again. Success only means the register took the write: nothing checks that the microcode booted. The clear-state buffer (`RLC_CSIB_*`) is **not** set up, and v2.4+ extras (tap delays, second RLC) are not loaded. Load RLC first, then PFP, ME and MEC; the dext starts the GFX ring after MEC.
+**RLC.** A v2.x RLC image is handled like `gfx_v11_0_rlc_resume()` with direct load: halt the CP if it was running, stop the RLC, disable clock and power gating, upload RLCG, then the LX6 IRAM/DRAM (v2.2+, and release LX6 from reset) and RLCP/RLCV (v2.3, and enable their threads), tell the RLC not to wait for an SMU handshake (there is no GFXOFF support) and set `RLC_CNTL.RLC_ENABLE_F32`. `rdna3_gfx_stop()` clears that bit again. Success only means the register took the write: nothing checks that the microcode booted. The clear-state buffer (`RLC_CSIB_*`) is **not** set up, and v2.4+ extras (tap delays, second RLC) are not loaded. Load RLC first, then PFP, ME and MEC; the driver starts the GFX ring after MEC.
 
-**RS64 firmware.** PFP/ME/MEC images with a `gfx_firmware_header_v2_0` header (current linux-firmware) follow `gfx_v11_0_cp_gfx_load_{pfp,me}_microcode_rs64()` and `gfx_v11_0_cp_compute_load_microcode_rs64()`. Code and data are copied into one DMA buffer per engine, both 64 KB aligned in GPU address space and mapped through `rdna3_gfx_t::mapper` (the GART in the dext), so the GMC must be up (`RDNA3_E_NOTREADY` otherwise). The loader programs the instruction and data cache bases and the program counter, waits for the cache operations (50 ms timeout) and pulses the pipe reset. As in amdgpu, only graphics pipe 0 is programmed with RS64. The MEC (4 pipes) is left halted: there are no compute queues yet. Buffers live until reload or `rdna3_gfx_stop()`.
+**RS64 firmware.** PFP/ME/MEC images with a `gfx_firmware_header_v2_0` header (current linux-firmware) follow `gfx_v11_0_cp_gfx_load_{pfp,me}_microcode_rs64()` and `gfx_v11_0_cp_compute_load_microcode_rs64()`. Code and data are copied into one DMA buffer per engine, both 64 KB aligned in GPU address space and mapped through `rdna3_gfx_t::mapper` (the GART in the driver), so the GMC must be up (`RDNA3_E_NOTREADY` otherwise). The loader programs the instruction and data cache bases and the program counter, waits for the cache operations (50 ms timeout) and pulses the pipe reset. As in amdgpu, only graphics pipe 0 is programmed with RS64. The MEC (4 pipes) is left halted: there are no compute queues yet. Buffers live until reload or `rdna3_gfx_stop()`.
 
 amdgpu normally loads GC 11 firmware through the PSP or RLC autoload rather than directly, so the direct path as a whole may behave differently on a real card.
 
 Legacy v1 PFP/ME/MEC images are not supported: `rdna3_gfx_load_ucode()` answers `RDNA3_E_UNSUPP` before touching any register (the CP is not halted and the load stage does not advance). The old v1 path only wrote the jump table, without copying the image or programming the instruction cache base, so it could not run on hardware while still reporting success. GC 11 firmware in linux-firmware is RS64 only.
 
-`rdna3_mes_load_fw()` parses the actual `mes_firmware_header_v1_0` layout (instruction and data segments have independent offsets, sizes, versions, and start addresses), validates both ranges, and stages the instruction payload plus the fixed 512 KiB MES data image in separate DMA allocations. `rdna3_mes_init_ring()` allocates the scheduler ring and writeback area. `rdna3_mes_set_doorbell()` records the MES pipe-0 ring doorbell (BAR2, `AMDGPU_NAVI10_DOORBELL_MES_RING0` = 0x00B, byte offset `RDNA3_MES_DOORBELL_OFFSET`). `rdna3_mes_start()` installs the staged instruction/data images through the GC 11.0 `CP_MES_*` instruction/data cache windows (GRBM ME=3/pipe=0 selection), invalidates and primes the instruction cache, programs the program counter, releases pipe 0, and requires `MINSTRET_LO` to advance before reporting success. The dext's `kRDNA3LoadGCFirmware` MES path now runs `load_fw` -> `init_ring` -> `set_doorbell` -> `start` (stopping any already-booted scheduler before replacing its DMA buffers). ADD_QUEUE/REMOVE_QUEUE packets use the MES v11 64-dword ABI offsets, including pipe/queue IDs. The `kRDNA3MesMapQueue` parameters come from user space and are validated in `rdna3_mes_add_queue()` before anything is submitted: queue type and type-specific topology in range (GFX: 2 pipes × 2 queues; compute: 4 pipes × 8 queues); VMID 1..15 (VMID 0 is the kernel's); the doorbell is an 8-byte aligned slot inside the doorbell BAR that is neither the MES ring's doorbell nor already used by a mapped queue; the MQD (4 KiB bound), the wptr writeback (8 bytes) and the page-table root (4 KiB) must each lie wholly inside a DMA slot allocated through `kRDNA3AllocDMA` (never the MES firmware/data/ring buffers or a CP ring) and must not overlap one another. Anything else fails (`kIOReturnBadArgument`; a doorbell that is already in use comes back as `kIOReturnIOError`) and nothing reaches the MES ring. The same principle applies to the ring calls: `kRDNA3BindRingVmid` accepts only 0 (unbind) or 1..15, and `kRDNA3Submit` refuses a ring's own buffer as the submit slot. Submission writes an API completion fence and a following QUERY_SCHEDULER_STATUS ring-retirement fence; both must complete before queue state is committed. MES ring rptr/wptr values are 64-bit dword counters.
+`rdna3_mes_load_fw()` parses the actual `mes_firmware_header_v1_0` layout (instruction and data segments have independent offsets, sizes, versions, and start addresses), validates both ranges, and stages the instruction payload plus the fixed 512 KiB MES data image in separate DMA allocations. `rdna3_mes_init_ring()` allocates the scheduler ring and writeback area. `rdna3_mes_set_doorbell()` records the MES pipe-0 ring doorbell (BAR2, `AMDGPU_NAVI10_DOORBELL_MES_RING0` = 0x00B, byte offset `RDNA3_MES_DOORBELL_OFFSET`). `rdna3_mes_start()` installs the staged instruction/data images through the GC 11.0 `CP_MES_*` instruction/data cache windows (GRBM ME=3/pipe=0 selection), invalidates and primes the instruction cache, programs the program counter, releases pipe 0, and requires `MINSTRET_LO` to advance before reporting success. The dext's `kRDNA3LoadGCFirmware` MES path now runs `load_fw` -> `init_ring` -> `set_doorbell` -> `start` (stopping any already-booted scheduler before replacing its DMA buffers). ADD_QUEUE/REMOVE_QUEUE packets use the MES v11 64-dword ABI offsets, including pipe/queue IDs. The `kRDNA3MesMapQueue` parameters come from user space and are validated in `rdna3_mes_add_queue()` before anything is submitted: queue type and type-specific topology in range (GFX: 2 pipes Г— 2 queues; compute: 4 pipes Г— 8 queues); VMID 1..15 (VMID 0 is the kernel's); the doorbell is an 8-byte aligned slot inside the doorbell BAR that is neither the MES ring's doorbell nor already used by a mapped queue; the MQD (4 KiB bound), the wptr writeback (8 bytes) and the page-table root (4 KiB) must each lie wholly inside a DMA slot allocated through `kRDNA3AllocDMA` (never the MES firmware/data/ring buffers or a CP ring) and must not overlap one another. Anything else fails (`kIOReturnBadArgument`; a doorbell that is already in use comes back as `kIOReturnIOError`) and nothing reaches the MES ring. The same principle applies to the ring calls: `kRDNA3BindRingVmid` accepts only 0 (unbind) or 1..15, and `kRDNA3Submit` refuses a ring's own buffer as the submit slot. Submission writes an API completion fence and a following QUERY_SCHEDULER_STATUS ring-retirement fence; both must complete before queue state is committed. MES ring rptr/wptr values are 64-bit dword counters.
 
 **Important MES limitations:** `rdna3_mes_start()` and the `CP_MES_*` register sequencing have only been validated against a mock register file (`tests/test_mes.c`), not on a physical GPU; the DMA buffers must be GPU-visible at their IOVAs and the GC base index 1 aperture/GRBM selection must be confirmed on each ASIC. KIQ pipe 1 is intentionally held in reset. SET_HW_RESOURCES, scheduler MQD initialization, and per-process VMID/GART queue mapping are not implemented; the API's `vmid` field is encoded only as MES `debug_vmid`, not a complete per-process VM context. The queue transport test uses a mock doorbell and mock firmware completion and is not proof of hardware queue mapping. `rdna3_mes_set_running()` remains a compatibility guard that only accepts `running = 1` after a verified boot.
 
-The dext exposes `kRDNA3LoadGCFirmware` for user-space uploads of RLC/PFP/ME/MEC/MES blobs. Full real-hardware bring-up remains incomplete and gated by `RDNA3Bringup`; no firmware blob is committed to the repository.
+The driver exposes `kRDNA3LoadGCFirmware` for user-space uploads of RLC/PFP/ME/MEC/MES blobs. Full real-hardware bring-up remains incomplete and gated by `RDNA3Bringup`; no firmware blob is committed to the repository.
 
 `GPUReset()` performs an engine reset of the GFX/CP block through `rdna3_gfx_soft_reset()` (`GRBM_SOFT_RESET`); it is not a full PSP/GMC reset. The CP microcode is lost and must be reloaded, and `GPURecovery()` stops the IH/MES, tears down and rebuilds the GART-mapped rings and restartable components.
 
 Ring submission: `kRDNA3Submit` (19, `scalarInput = { ring, dma_slot, dword_count }`) enqueues `{dma_slot, dword_count}`, advances the write pointer and rings the doorbell. It needs `RDNA3Bringup` and returns `kIOReturnNotReady` until `kRDNA3BindRingVmid` has bound a VMID to the ring, `kIOReturnBadArgument` for an unknown or too small DMA slot, and `kIOReturnNoResources` when the ring is full. `kRDNA3GetRingHead` (20, `scalarInput = { ring }`, `scalarOutput = { wptr }`) returns the free-running write pointer. Rust: `Device::submit_pm4()` / `Device::ring_head()`.
 
 Log: `log stream --predicate 'eventMessage CONTAINS "RDNA3"'`
+
+

@@ -1,4 +1,4 @@
-// !$*UTF8*$!
+﻿// !$*UTF8*$!
 {
 	archiveVersion = 1;
 	classes = {
@@ -7,7 +7,7 @@
 	objects = {
 
 /* Begin PBXFileReference section */
-		43FDC63830D3FBBB005AAAD6 /* RDNA3Driver.dext */ = {isa = PBXFileReference; explicitFileType = "wrapper.driver-extension"; includeInIndex = 0; path = RDNA3Driver.dext; sourceTree = BUILT_PRODUCTS_DIR; };
+		43FDC63830D3FBBB005AAAD6 /* RDNA3Driver.kext */ = {isa = PBXFileReference; explicitFileType = "wrapper.kernel-extension"; includeInIndex = 0; path = RDNA3Driver.kext; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -33,6 +33,14 @@
 				docs/MES_BOOT.md,
 				docs/security.md,
 				driver/dext/Info.plist,
+				driver/dext/RDNA3Driver.cpp,
+				driver/dext/RDNA3Driver.entitlements,
+				driver/dext/RDNA3Driver.iig,
+				driver/dext/RDNA3NativeClient.cpp,
+				driver/dext/RDNA3NativeClient.iig,
+				driver/dext/RDNA3UserClient.cpp,
+				driver/dext/RDNA3UserClient.iig,
+				driver/kext/Info.plist,
 				LICENSE,
 				Makefile,
 				"mesa-patches/0001-radv-Darwin-macOS-backend-with-canned-gfx1201-device.patch",
@@ -129,7 +137,7 @@
 		43FDC63930D3FBBB005AAAD6 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				43FDC63830D3FBBB005AAAD6 /* RDNA3Driver.dext */,
+				43FDC63830D3FBBB005AAAD6 /* RDNA3Driver.kext */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -167,8 +175,8 @@
 			packageProductDependencies = (
 			);
 			productName = RDNA3Driver;
-			productReference = 43FDC63830D3FBBB005AAAD6 /* RDNA3Driver.dext */;
-			productType = "com.apple.product-type.driver-extension";
+			productReference = 43FDC63830D3FBBB005AAAD6 /* RDNA3Driver.kext */;
+			productType = "com.apple.product-type.kernel-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -228,7 +236,6 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = NO;
-				CODE_SIGN_ENTITLEMENTS = driver/dext/RDNA3Driver.entitlements;
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
@@ -244,7 +251,7 @@
 					"$(SRCROOT)/driver/dcn",
 					"$(SRCROOT)/driver/native",
 				);
-				INFOPLIST_FILE = driver/dext/Info.plist;
+				INFOPLIST_FILE = driver/kext/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = RDNA3Driver;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				MARKETING_VERSION = 0.0.1;
@@ -260,7 +267,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				RUN_CLANG_STATIC_ANALYZER = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
-				WRAPPER_EXTENSION = dext;
+				WRAPPER_EXTENSION = kext;
 			};
 			name = Debug;
 		};
@@ -268,7 +275,6 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = NO;
-				CODE_SIGN_ENTITLEMENTS = driver/dext/RDNA3Driver.entitlements;
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
@@ -284,7 +290,7 @@
 					"$(SRCROOT)/driver/dcn",
 					"$(SRCROOT)/driver/native",
 				);
-				INFOPLIST_FILE = driver/dext/Info.plist;
+				INFOPLIST_FILE = driver/kext/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = RDNA3Driver;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				MARKETING_VERSION = 0.0.1;
@@ -300,7 +306,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				RUN_CLANG_STATIC_ANALYZER = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
-				WRAPPER_EXTENSION = dext;
+				WRAPPER_EXTENSION = kext;
 			};
 			name = Release;
 		};
@@ -448,3 +454,5 @@
 	};
 	rootObject = 43FDC62F30D3FBBB005AAAD6 /* Project object */;
 }
+
+
