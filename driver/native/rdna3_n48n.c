@@ -400,7 +400,7 @@ uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
         sout[1] = 0;
         sout[2] = N48N_MAX_IBS;
         sout[3] = s->vmid;
-        *nsout = 4;
+        if (nsout) *nsout = 4;
         s->hello = 1;
         return RDNA3_KR_SUCCESS;
     }
@@ -416,7 +416,7 @@ uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
         struct n48n_info i;
         query_info(s, &i);
         memcpy(stout, &i, sizeof(i));
-        *stoutsz = sizeof(i);
+        if (stoutsz) *stoutsz = sizeof(i);
         return RDNA3_KR_SUCCESS;
     }
     case N48N_SEL_BOCREATE: {
@@ -424,7 +424,7 @@ uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
         struct n48n_gem_create_in in;
         memcpy(&in, stin, sizeof(in));
         uint32_t kr = bo_create(s, &in, sout);
-        if (!kr) *nsout = 4;
+        if (!kr && nsout) *nsout = 4;
         return kr;
     }
     case N48N_SEL_BOFREE:
@@ -441,13 +441,13 @@ uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
         struct n48n_ctx in, out;
         memcpy(&in, stin, sizeof(in));
         uint32_t kr = ctx_op(s, &in, &out);
-        if (!kr) { memcpy(stout, &out, sizeof(out)); *stoutsz = sizeof(out); }
+        if (!kr) { memcpy(stout, &out, sizeof(out)); if (stoutsz) *stoutsz = sizeof(out); }
         return kr;
     }
     case N48N_SEL_SUBMIT: {
         if (nsin || ncap < 1) return RDNA3_KR_BAD_ARGUMENT;
         uint32_t kr = submit(s, stin, stinsz, sout);
-        if (!kr) *nsout = 1;
+        if (!kr && nsout) *nsout = 1;
         return kr;
     }
     default: {                               /* WaitSeq */
@@ -458,7 +458,7 @@ uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
         sout[0] = (uint64_t)wait_seq(s, seq, ns / 1000000u);
         sout[1] = retired(s);
         sout[2] = s->seq;
-        *nsout = 3;
+        if (nsout) *nsout = 3;
         return RDNA3_KR_SUCCESS;
     }
     }

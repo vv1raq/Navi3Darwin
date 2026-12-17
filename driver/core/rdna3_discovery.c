@@ -126,7 +126,7 @@ static int vram_read(rdna3_core_t* c, uint64_t pos, uint8_t* dst, uint32_t size)
     uint32_t hi = ~0u;
     if ((pos & 3) || (size & 3)) return RDNA3_E_INVAL;
     for (uint64_t last = pos + size; pos < last; pos += 4, dst += 4) {
-        uint32_t tmp = (uint32_t)(pos >> 31), v;
+        uint32_t tmp = (uint32_t)(pos >> 31), v = 0;
         int rc = rdna3_reg_write(c, RDNA3_REG_MM_INDEX, (uint32_t)pos | 0x80000000u);
         if (!rc && tmp != hi) { rc = rdna3_reg_write(c, RDNA3_REG_MM_INDEX_HI, tmp); hi = tmp; }
         if (!rc) rc = rdna3_reg_read(c, RDNA3_REG_MM_DATA, &v);

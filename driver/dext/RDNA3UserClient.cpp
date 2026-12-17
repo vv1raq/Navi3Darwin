@@ -36,11 +36,6 @@ kern_return_t IMPL(RDNA3UserClient, Stop)
     return Stop(provider, SUPERDISPATCH);
 }
 
-kern_return_t IMPL(RDNA3UserClient, ClientClose)
-{
-    return Terminate(0);
-}
-
 static RDNA3Driver* D(OSObject* t) { return ((RDNA3UserClient*)t)->ivars->driver; }
 
 static kern_return_t sGetInfo(OSObject* t, void*, IOUserClientMethodArguments* a)

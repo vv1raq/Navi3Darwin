@@ -50,11 +50,6 @@ kern_return_t IMPL(RDNA3NativeClient, Stop)
     return Stop(provider, SUPERDISPATCH);
 }
 
-kern_return_t IMPL(RDNA3NativeClient, ClientClose)
-{
-    return Terminate(0);
-}
-
 kern_return_t RDNA3NativeClient::ExternalMethod(uint64_t selector,
                                                 IOUserClientMethodArguments* a,
                                                 const IOUserClientMethodDispatch*,

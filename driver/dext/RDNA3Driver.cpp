@@ -53,9 +53,9 @@ struct RDNA3Driver_IVars {
 #define RDNA3_IH_IRQ_SOURCE      0u     // logical HAL source handle: the shared IH vector
 
 // ---------- HAL ----------
-static int hCfgRead16(void* c, uint16_t o, uint16_t* v)  { return ((IOPCIDevice*)c)->ConfigurationRead16(o, v) == kIOReturnSuccess ? 0 : -1; }
+static int hCfgRead16(void* c, uint16_t o, uint16_t* v)  { ((IOPCIDevice*)c)->ConfigurationRead16(o, v); return 0; }
 static int hCfgWrite16(void* c, uint16_t o, uint16_t v)  { ((IOPCIDevice*)c)->ConfigurationWrite16(o, v); return 0; }
-static int hCfgRead32(void* c, uint16_t o, uint32_t* v)  { return ((IOPCIDevice*)c)->ConfigurationRead32(o, v) == kIOReturnSuccess ? 0 : -1; }
+static int hCfgRead32(void* c, uint16_t o, uint32_t* v)  { ((IOPCIDevice*)c)->ConfigurationRead32(o, v); return 0; }
 static int hCfgWrite32(void* c, uint16_t o, uint32_t v)  { ((IOPCIDevice*)c)->ConfigurationWrite32(o, v); return 0; }
 static int hBarInfo(void* c, uint8_t i, uint8_t* idx, uint64_t* sz, uint8_t* t)
 {
@@ -693,7 +693,11 @@ kern_return_t IMPL(RDNA3Driver, NewUserClient)
                                                           : "UserClientProperties", &client);
     if (ret != kIOReturnSuccess) return ret;
     *userClient = OSDynamicCast(IOUserClient, client);
-    return *userClient ? kIOReturnSuccess : kIOReturnError;
+    if (!*userClient) {
+        OSSafeReleaseNULL(client);
+        return kIOReturnError;
+    }
+    return kIOReturnSuccess;
 }
 
 // ---------- LOCALONLY API for RDNA3UserClient ----------
