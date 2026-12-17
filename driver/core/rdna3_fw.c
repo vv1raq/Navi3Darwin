@@ -167,6 +167,38 @@ int rdna3_fw_parse_ucode(const uint8_t* data, uint32_t len,
     return RDNA3_OK;
 }
 
+#define RS64_HEADER_SIZE 60u
+
+static int segment_ok(uint32_t off, uint32_t size, uint32_t len)
+{
+    return size && !(size & 3u) && off >= RS64_HEADER_SIZE && off <= len && size <= len - off;
+}
+
+/* Deliberately not built on rdna3_fw_parse(): that treats a v2.0 header as a PSP container
+ * and would read the RS64 fields as PSP descriptors. */
+int rdna3_fw_parse_rs64(const uint8_t* data, uint32_t len, rdna3_fw_rs64_t* out)
+{
+    if (!data || !out) return RDNA3_E_INVAL;
+    memset(out, 0, sizeof(*out));
+    if (len < COMMON_HEADER_SIZE) return RDNA3_E_DATA;
+    if (le16(data + 8) != 2 || le16(data + 10) != 0) return RDNA3_E_UNSUPP;
+    if (len < RS64_HEADER_SIZE || le32(data + 0) != len || le32(data + 4) < RS64_HEADER_SIZE)
+        return RDNA3_E_DATA;
+
+    out->ucode_version   = le32(data + 16);
+    out->feature_version = le32(data + 32);
+    out->ucode_size      = le32(data + 36);
+    out->ucode_offset    = le32(data + 40);
+    out->data_size       = le32(data + 44);
+    out->data_offset     = le32(data + 48);
+    out->start_addr      = (uint64_t)le32(data + 52) | ((uint64_t)le32(data + 56) << 32);
+
+    if (!segment_ok(out->ucode_offset, out->ucode_size, len) ||
+        !segment_ok(out->data_offset, out->data_size, len) || (out->start_addr & 3u))
+        return RDNA3_E_DATA;
+    return RDNA3_OK;
+}
+
 /* ---------- catalog ---------- */
 
 /* The default versions below are only a fallback: the dext builds the names from

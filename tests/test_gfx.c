@@ -15,6 +15,11 @@ static int g_gone;
 static uint32_t g_grbm[16];
 static int g_grbm_n;
 
+/* RS64 hardware model: cache operations complete at once unless g_stuck. */
+static int g_stuck;
+static uint32_t g_mdbase_sel[8];
+static int g_mdbase_n;
+
 static uint32_t B0 = 0x0000; /* GC base 0 */
 static uint32_t B1 = 0x1000; /* GC base 1 */
 
@@ -22,6 +27,15 @@ static uint32_t mmio_get(uint32_t off_dw) { return g_gone ? 0xFFFFFFFFu : g_mmio
 static void mmio_set(uint32_t off_dw, uint32_t v)
 {
     if (off_dw == B0 + 0x0da8) { assert(g_grbm_n < 16); g_grbm[g_grbm_n++] = v; }
+    if (!g_stuck) {
+        /* writing the PFP/ME IC base registers invalidates the cache */
+        if (off_dw == 0x1000 + 0x5842) g_mmio[0x1000 + 0x5843] |= 0x2u;
+        if (off_dw == 0x1000 + 0x5846) g_mmio[0x1000 + 0x5847] |= 0x2u;
+        if ((off_dw == 0x1000 + 0x5843 || off_dw == 0x1000 + 0x5847) && (v & 0x10u)) v |= 0x20u;
+        if ((off_dw == 0x1000 + 0x2a09 || off_dw == 0x1000 + 0x290c || off_dw == 0x1000 + 0x297a) &&
+            (v & 0x1u)) v |= 0x2u;
+    }
+    if (off_dw == 0x1000 + 0x5870) { assert(g_mdbase_n < 8); g_mdbase_sel[g_mdbase_n++] = g_mmio[0x1000 + 0x0900]; }
     g_mmio[off_dw] = v;
 }
 
@@ -117,6 +131,166 @@ static void build_rlc_v2(uint8_t* image, uint32_t image_size, uint32_t payload_d
     for (uint32_t i = 0; i < payload_dwords; i++)
         put32(image + ucode_offset + i * 4, 0x2000u + i);
 }
+/* ---------- RS64 ---------- */
+
+#define GPU_BASE 0x00007FFF00003000ull      /* page aligned, deliberately not 64 KB aligned */
+static int g_maps, g_unmaps, g_map_fail;
+static uint64_t g_map_next = GPU_BASE;
+
+static int gpu_map(void* c, uint64_t iova, uint32_t npages, uint64_t* gpu)
+{
+    (void)c;
+    assert(iova && npages);
+    if (g_map_fail) return RDNA3_E_NOSPC;
+    *gpu = g_map_next;
+    g_map_next += (uint64_t)npages << 12;
+    g_maps++;
+    return RDNA3_OK;
+}
+static void gpu_unmap(void* c, uint64_t gpu, uint32_t npages)
+{
+    (void)c; assert(gpu >= GPU_BASE && npages); g_unmaps++;
+}
+
+#define RS64_CODE 0x10010u                  /* more than 64 KB, so data moves to the next one */
+#define RS64_DATA 0x200u
+#define RS64_LEN  (256u + RS64_CODE + RS64_DATA)
+
+static void build_rs64(uint8_t* img)
+{
+    memset(img, 0, RS64_LEN);
+    put32(img + 0, RS64_LEN);
+    put32(img + 4, 60);
+    put16(img + 8, 2);
+    put32(img + 16, 0xA96);
+    put32(img + 32, 0x1d);
+    put32(img + 36, RS64_CODE);
+    put32(img + 40, 256);
+    put32(img + 44, RS64_DATA);
+    put32(img + 48, 256 + RS64_CODE);
+    put32(img + 52, 0x3000);
+    put32(img + 56, 0x70000);
+    for (uint32_t i = 0; i < RS64_CODE; i++) img[256 + i] = (uint8_t)(i * 7 + 1);
+    for (uint32_t i = 0; i < RS64_DATA; i++) img[256 + RS64_CODE + i] = (uint8_t)(i * 3 + 5);
+}
+
+static uint64_t reg64(uint32_t lo, uint32_t hi)
+{
+    return (uint64_t)g_mmio[lo] | ((uint64_t)g_mmio[hi] << 32);
+}
+
+/* The staged buffer holds code and data at the addresses that were programmed. */
+static void check_staged(rdna3_core_t* c, const rdna3_gfx_t* gfx, int i, const uint8_t* img,
+                         uint64_t code, uint64_t data)
+{
+    const rdna3_gfx_fwbuf_t* b = &gfx->rs64[i];
+    assert((code & 0xFFFFu) == 0 && (data & 0xFFFFu) == 0);
+    assert(code >= b->gpu_addr && data >= code + RS64_CODE);
+    assert(data + RS64_DATA <= b->gpu_addr + ((uint64_t)b->npages << 12));
+    void* op = NULL;
+    assert(rdna3_dma_get(c, b->slot, &op) == RDNA3_OK);
+    const uint8_t* cpu = op;
+    assert(!memcmp(cpu + (code - b->gpu_addr), img + 256, RS64_CODE));
+    assert(!memcmp(cpu + (data - b->gpu_addr), img + 256 + RS64_CODE, RS64_DATA));
+}
+
+static int used_slots(const rdna3_core_t* c)
+{
+    int n = 0;
+    for (int i = 0; i < RDNA3_MAX_DMA; i++) n += c->dma[i].used;
+    return n;
+}
+
+static void test_rs64(rdna3_core_t* c)
+{
+    static uint8_t img[RS64_LEN];
+    build_rs64(img);
+
+    rdna3_fw_rs64_t fw;
+    assert(rdna3_fw_parse_rs64(img, RS64_LEN, &fw) == RDNA3_OK);
+    assert(fw.ucode_size == RS64_CODE && fw.data_size == RS64_DATA);
+    assert(fw.start_addr == 0x0007000000003000ull && fw.ucode_version == 0xA96);
+    assert(rdna3_fw_parse_rs64(img, 59, &fw) == RDNA3_E_DATA);
+    assert(rdna3_fw_parse_rs64(img, RS64_LEN - 1, &fw) == RDNA3_E_DATA);
+    put32(img + 44, RS64_DATA + 4);                 /* data runs past the end */
+    assert(rdna3_fw_parse_rs64(img, RS64_LEN, &fw) == RDNA3_E_DATA);
+    put32(img + 44, 0xFFFFFFFCu);                   /* offset + size would wrap */
+    assert(rdna3_fw_parse_rs64(img, RS64_LEN, &fw) == RDNA3_E_DATA);
+    build_rs64(img);
+    put16(img + 8, 1);
+    assert(rdna3_fw_parse_rs64(img, RS64_LEN, &fw) == RDNA3_E_UNSUPP);
+    build_rs64(img);
+
+    rdna3_gfx_t gfx;
+    assert(rdna3_gfx_probe(c, &gfx) == RDNA3_OK);
+    uint32_t slot;
+    uint64_t iova;
+    void* op = NULL;
+    assert(rdna3_dma_alloc(c, RS64_LEN, &slot, &iova) == RDNA3_OK);
+    assert(rdna3_dma_get(c, slot, &op) == RDNA3_OK);
+    memcpy(op, img, RS64_LEN);
+    const int base_slots = used_slots(c);
+
+    /* no mapper: refused before the engine is touched */
+    g_mmio[B1 + 0x0803] = 0;
+    assert(rdna3_gfx_load_ucode(c, &gfx, RDNA3_FW_PFP, slot, RS64_LEN) == RDNA3_E_NOTREADY);
+    assert(g_mmio[B1 + 0x0803] == 0 && used_slots(c) == base_slots);
+    gfx.mapper.map = gpu_map;
+    gfx.mapper.unmap = gpu_unmap;
+
+    g_map_fail = 1;
+    assert(rdna3_gfx_load_ucode(c, &gfx, RDNA3_FW_PFP, slot, RS64_LEN) == RDNA3_E_NOSPC);
+    assert(!gfx.pfp_loaded && used_slots(c) == base_slots);
+    g_map_fail = 0;
+
+    /* PFP */
+    assert(rdna3_gfx_load_ucode(c, &gfx, RDNA3_FW_PFP, slot, RS64_LEN) == RDNA3_OK);
+    assert(gfx.pfp_loaded && !gfx.me_loaded);
+    uint64_t pfp_code = reg64(B1 + 0x5840, B1 + 0x5841);
+    check_staged(c, &gfx, 0, img, pfp_code, reg64(B1 + 0x5863, B1 + 0x5865));
+    assert(reg64(B0 + 0x1e44, B0 + 0x1e59) == 0x0007000000003000ull >> 2);
+    assert((g_mmio[B1 + 0x0803] & 0x14000000u) == 0x14000000u);   /* still halted */
+    assert((g_mmio[B1 + 0x0803] & 0x003C0000u) == 0);             /* reset released */
+    assert(g_mmio[B1 + 0x0900] == 0);
+
+    /* ME */
+    assert(rdna3_gfx_load_ucode(c, &gfx, RDNA3_FW_ME, slot, RS64_LEN) == RDNA3_OK);
+    check_staged(c, &gfx, 1, img, reg64(B1 + 0x5844, B1 + 0x5845), reg64(B1 + 0x5864, B1 + 0x5866));
+    assert(reg64(B0 + 0x1e45, B0 + 0x1e79) == 0x0007000000003000ull >> 2);
+    assert(reg64(B1 + 0x5840, B1 + 0x5841) == pfp_code);          /* PFP untouched */
+
+    /* MEC: four pipes of ME 1, left halted and in reset */
+    g_mdbase_n = 0;
+    g_mmio[B1 + 0x2904] = 0x3C000000u;
+    assert(rdna3_gfx_load_ucode(c, &gfx, RDNA3_FW_MEC, slot, RS64_LEN) == RDNA3_OK);
+    assert(g_mdbase_n == 4);
+    for (int i = 0; i < 4; i++) assert(g_mdbase_sel[i] == (4u | (uint32_t)i));
+    check_staged(c, &gfx, 2, img, reg64(B1 + 0x584c, B1 + 0x584d), reg64(B1 + 0x5870, B1 + 0x5871));
+    assert(reg64(B1 + 0x2900, B1 + 0x2938) == 0x0007000000003000ull >> 2);
+    assert(g_mmio[B1 + 0x2904] == 0x400F0010u);
+    assert(g_mmio[B1 + 0x0900] == 0);
+    assert(gfx.mec_loaded && used_slots(c) == base_slots + 3);
+
+    /* reload replaces the buffer instead of leaking it */
+    int unmaps = g_unmaps;
+    assert(rdna3_gfx_load_ucode(c, &gfx, RDNA3_FW_PFP, slot, RS64_LEN) == RDNA3_OK);
+    assert(g_unmaps == unmaps + 1 && used_slots(c) == base_slots + 3);
+
+    /* a cache that never completes is a timeout; the image is not reported as loaded */
+    g_stuck = 1;
+    g_mmio[B1 + 0x5843] = g_mmio[B1 + 0x290c] = 0;
+    assert(rdna3_gfx_load_ucode(c, &gfx, RDNA3_FW_PFP, slot, RS64_LEN) == RDNA3_E_TIMEDOUT);
+    assert(!gfx.pfp_loaded && g_mmio[B1 + 0x0900] == 0);
+    assert(rdna3_gfx_load_ucode(c, &gfx, RDNA3_FW_MEC, slot, RS64_LEN) == RDNA3_E_TIMEDOUT);
+    assert(!gfx.mec_loaded && g_mmio[B1 + 0x0900] == 0);
+    g_stuck = 0;
+
+    rdna3_gfx_stop(c, &gfx);
+    assert(g_maps == g_unmaps && used_slots(c) == base_slots);
+    assert(!gfx.pfp_loaded && !gfx.me_loaded && !gfx.mec_loaded);
+    rdna3_dma_free(c, slot);
+}
+
 int main(void)
 {
     rdna3_hal_t h = {
@@ -337,6 +511,8 @@ int main(void)
     rdna3_gfx_stop(&c, &gfx);
     assert(g_mmio[B0 + 0x1de1] == 0 && g_mmio[B0 + 0x1f40] == 0);
     assert(!gfx.gfx_enabled && gfx.ring_slot == 0xFFFFFFFFu);
+
+    test_rs64(&c);
 
     rdna3_dma_free(&c, slot_rlc);
     rdna3_dma_free(&c, slot_pfp);

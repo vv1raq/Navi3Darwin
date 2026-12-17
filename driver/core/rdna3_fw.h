@@ -127,6 +127,19 @@ uint32_t rdna3_fw_required_mask(void);   /* bit per rdna3_fw_kind_t */
 int rdna3_fw_file_name(const rdna3_fw_catalog_t* cat, rdna3_fw_kind_t kind,
                        char* buf, uint32_t len);
 
+/* RS64 CP firmware (gfx_firmware_header_v2_0): PFP, ME and MEC of GC 11. Separate
+ * instruction and data segments; offsets are from the start of the file. */
+typedef struct {
+    uint32_t ucode_version;
+    uint32_t feature_version;
+    uint32_t ucode_offset, ucode_size;
+    uint32_t data_offset,  data_size;
+    uint64_t start_addr;         /* RS64 program counter at reset (bytes) */
+} rdna3_fw_rs64_t;
+
+/* Returns RDNA3_OK, RDNA3_E_INVAL, RDNA3_E_UNSUPP (not a v2.0 header) or RDNA3_E_DATA. */
+int rdna3_fw_parse_rs64(const uint8_t* data, uint32_t len, rdna3_fw_rs64_t* out);
+
 /* Validate a GC/SDMA/MES firmware blob and locate its primary ucode payload.
  * The payload is `data + ucode_offset`, with size `ucode_size`; it uses the
  * common firmware header and is independent of the PSP SOS container format. */

@@ -43,6 +43,52 @@
 #define GC_RLC_GPM_UCODE_ADDR      0x5b60u
 #define GC_RLC_GPM_UCODE_DATA      0x5b61u
 
+/* RS64 direct load (BASE_IDX 0) */
+#define GC_CP_PFP_PRGRM_CNTR_START      0x1e44u
+#define GC_CP_ME_PRGRM_CNTR_START       0x1e45u
+#define GC_CP_PFP_PRGRM_CNTR_START_HI   0x1e59u
+#define GC_CP_ME_PRGRM_CNTR_START_HI    0x1e79u
+/* RS64 direct load (BASE_IDX 1) */
+#define GC_CP_MEC_RS64_PRGRM_CNTR_START    0x2900u
+#define GC_CP_MEC_RS64_CNTL                0x2904u
+#define GC_CP_MEC_DC_BASE_CNTL             0x290bu
+#define GC_CP_MEC_DC_OP_CNTL               0x290cu
+#define GC_CP_MEC_RS64_PRGRM_CNTR_START_HI 0x2938u
+#define GC_CP_CPC_IC_OP_CNTL               0x297au
+#define GC_CP_GFX_RS64_DC_BASE_CNTL        0x2a08u
+#define GC_CP_GFX_RS64_DC_OP_CNTL          0x2a09u
+#define GC_CP_PFP_IC_BASE_LO               0x5840u
+#define GC_CP_ME_IC_BASE_LO                0x5844u
+#define GC_CP_CPC_IC_BASE_LO               0x584cu
+/* each *_IC_BASE_LO is followed by HI, CNTL (and, for PFP/ME, OP_CNTL) */
+#define IC_HI                              1u
+#define IC_CNTL                            2u
+#define IC_OP                              3u
+#define GC_CP_GFX_RS64_DC_BASE0_LO         0x5863u
+#define GC_CP_GFX_RS64_DC_BASE1_LO         0x5864u
+#define GC_CP_GFX_RS64_DC_BASE0_HI         0x5865u
+#define GC_CP_GFX_RS64_DC_BASE1_HI         0x5866u
+#define GC_CP_MEC_MDBASE_LO                0x5870u
+#define GC_CP_MEC_MDBASE_HI                0x5871u
+
+#define IC_BASE_CNTL_CLEAR          0x0380000Fu /* VMID, EXE_DISABLE, CACHE_POLICY */
+#define DC_BASE_CNTL_CLEAR          0x0300000Fu /* VMID, CACHE_POLICY */
+#define IC_OP_INVALIDATE            0x00000001u
+#define IC_OP_INVALIDATE_COMPLETE   0x00000002u
+#define IC_OP_PRIME                 0x00000010u
+#define IC_OP_PRIMED                0x00000020u
+#define DC_OP_INVALIDATE            0x00000001u
+#define DC_OP_INVALIDATE_COMPLETE   0x00000002u
+#define CP_ME_CNTL__PFP_PIPE0_RESET_MASK 0x00040000u
+#define CP_ME_CNTL__ME_PIPE0_RESET_MASK  0x00100000u
+#define MEC_RS64_INVALIDATE_ICACHE  0x00000010u
+#define MEC_RS64_PIPE_RESET_ALL     0x000F0000u
+#define MEC_RS64_PIPE_ACTIVE_ALL    0x3C000000u
+#define MEC_RS64_HALT               0x40000000u
+#define GFX11_MEC_PIPES             4u
+#define RS64_ALIGN                  0x10000u    /* amdgpu allocates CP firmware 64 KB aligned */
+#define RS64_POLL_MS                50u
+
 /* CP_RB0_CNTL */
 #define CP_RB0_CNTL_RB_BUFSZ_MASK  0x0000003Fu
 #define CP_RB0_CNTL_RB_BLKSZ_SHIFT 8u
@@ -210,6 +256,205 @@ static int halt_mec(rdna3_core_t* c, rdna3_gfx_t* gfx)
     return gfx_write_reg(c, gc_reg1(gfx, GC_CP_MEC_CNTL), v);
 }
 
+/* ---------- RS64 (gfx_firmware_header_v2_0) direct load ---------- */
+
+static int rmw(rdna3_core_t* c, uint32_t reg, uint32_t clear, uint32_t set)
+{
+    uint32_t v = 0;
+    int rc = gfx_read_reg(c, reg, &v);
+    if (rc) return rc;
+    if (v == 0xFFFFFFFFu) return RDNA3_E_NODEV;
+    return gfx_write_reg(c, reg, (v & ~clear) | set);
+}
+
+static int poll_bits(rdna3_core_t* c, uint32_t reg, uint32_t mask)
+{
+    for (uint32_t i = 0; i <= RS64_POLL_MS; i++) {
+        uint32_t v = 0;
+        int rc = gfx_read_reg(c, reg, &v);
+        if (rc) return rc;
+        if (v == 0xFFFFFFFFu) return RDNA3_E_NODEV;
+        if (v & mask) return RDNA3_OK;
+        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+    }
+    return RDNA3_E_TIMEDOUT;
+}
+
+/* soc21_grbm_select() with queue 0, VMID 0: PIPEID [1:0], MEID [3:2] */
+static int grbm_select(rdna3_core_t* c, const rdna3_gfx_t* gfx, uint32_t me, uint32_t pipe)
+{
+    return gfx_write_reg(c, gc_reg1(gfx, GC_GRBM_GFX_CNTL), (pipe & 3u) | ((me & 3u) << 2));
+}
+
+static int write_addr(rdna3_core_t* c, uint32_t lo, uint32_t hi, uint64_t addr)
+{
+    int rc = gfx_write_reg(c, lo, (uint32_t)addr);
+    return rc ? rc : gfx_write_reg(c, hi, (uint32_t)(addr >> 32));
+}
+
+/* The RS64 program counter registers hold the address >> 2. */
+static int write_start(rdna3_core_t* c, uint32_t lo, uint32_t hi, uint64_t start)
+{
+    return write_addr(c, lo, hi, start >> 2);
+}
+
+static void rs64_release(rdna3_core_t* c, rdna3_gfx_t* gfx, uint32_t i)
+{
+    rdna3_gfx_fwbuf_t* b = &gfx->rs64[i];
+    if (!b->gpu_addr) return;
+    if (gfx->mapper.unmap) gfx->mapper.unmap(gfx->mapper.ctx, b->gpu_addr, b->npages);
+    rdna3_dma_free(c, b->slot);
+    memset(b, 0, sizeof(*b));
+}
+
+/* One DMA buffer holds both segments, each on a 64 KB GPU address boundary. The GPU address
+ * returned by the mapper is only page aligned, hence the slack. The engine must be halted. */
+static int rs64_stage(rdna3_core_t* c, rdna3_gfx_t* gfx, uint32_t i, const uint8_t* file,
+                      const rdna3_fw_rs64_t* fw, uint64_t* code, uint64_t* data)
+{
+    uint64_t code_span = ((uint64_t)fw->ucode_size + RS64_ALIGN - 1u) & ~(uint64_t)(RS64_ALIGN - 1u);
+    uint64_t total = (RS64_ALIGN + code_span + fw->data_size + 0xFFFu) & ~0xFFFull;
+
+    rs64_release(c, gfx, i);
+
+    uint32_t slot = 0;
+    uint64_t iova = 0, gpu = 0;
+    int rc = rdna3_dma_alloc(c, total, &slot, &iova);
+    if (rc) return rc;
+    void* opaque = NULL;
+    uint8_t* cpu = NULL;
+    if (rdna3_dma_get(c, slot, &opaque) == RDNA3_OK)
+        cpu = (uint8_t*)c->hal.dma_cpu(c->hal.ctx, opaque);
+    if (!cpu) {
+        rdna3_dma_free(c, slot);
+        return RDNA3_E_UNSUPP;
+    }
+    uint32_t npages = (uint32_t)(total >> 12);
+    rc = gfx->mapper.map(gfx->mapper.ctx, iova, npages, &gpu);
+    if (rc || !gpu || (gpu & 0xFFFu)) {
+        rdna3_dma_free(c, slot);
+        return rc ? rc : RDNA3_E_IO;
+    }
+    gfx->rs64[i].slot = slot;
+    gfx->rs64[i].npages = npages;
+    gfx->rs64[i].gpu_addr = gpu;
+
+    uint64_t skew = (RS64_ALIGN - (gpu & (RS64_ALIGN - 1u))) & (RS64_ALIGN - 1u);
+    memset(cpu, 0, (size_t)total);
+    memcpy(cpu + skew, file + fw->ucode_offset, fw->ucode_size);
+    memcpy(cpu + skew + code_span, file + fw->data_offset, fw->data_size);
+    __sync_synchronize();               /* the image must land before the CP is pointed at it */
+
+    *code = gpu + skew;
+    *data = gpu + skew + code_span;
+    return RDNA3_OK;
+}
+
+/* gfx_v11_0_cp_gfx_load_{pfp,me}_microcode_rs64(). With RS64 firmware amdgpu uses one
+ * graphics pipe, so only pipe 0 is programmed. */
+static int load_gfx_rs64(rdna3_core_t* c, rdna3_gfx_t* gfx, int is_me,
+                         const rdna3_fw_rs64_t* fw, uint64_t code, uint64_t data)
+{
+    uint32_t ic    = is_me ? GC_CP_ME_IC_BASE_LO : GC_CP_PFP_IC_BASE_LO;
+    uint32_t op    = gc_reg1(gfx, ic + IC_OP);
+    uint32_t start = is_me ? GC_CP_ME_PRGRM_CNTR_START : GC_CP_PFP_PRGRM_CNTR_START;
+    uint32_t start_hi = is_me ? GC_CP_ME_PRGRM_CNTR_START_HI : GC_CP_PFP_PRGRM_CNTR_START_HI;
+    uint32_t reset = is_me ? CP_ME_CNTL__ME_PIPE0_RESET_MASK : CP_ME_CNTL__PFP_PIPE0_RESET_MASK;
+    uint32_t dc_lo = is_me ? GC_CP_GFX_RS64_DC_BASE1_LO : GC_CP_GFX_RS64_DC_BASE0_LO;
+    uint32_t dc_hi = is_me ? GC_CP_GFX_RS64_DC_BASE1_HI : GC_CP_GFX_RS64_DC_BASE0_HI;
+    int rc;
+#define TRY(x) do { rc = (x); if (rc) goto out; } while (0)
+    TRY(write_addr(c, gc_reg1(gfx, ic), gc_reg1(gfx, ic + IC_HI), code));
+    TRY(rmw(c, gc_reg1(gfx, ic + IC_CNTL), IC_BASE_CNTL_CLEAR, 0));
+    /* writing IC_BASE starts an invalidation */
+    TRY(poll_bits(c, op, IC_OP_INVALIDATE_COMPLETE));
+    TRY(rmw(c, op, 0, IC_OP_PRIME));
+    TRY(poll_bits(c, op, IC_OP_PRIMED));
+
+    TRY(grbm_select(c, gfx, 0, 0));
+    TRY(write_start(c, gc_reg0(gfx, start), gc_reg0(gfx, start_hi), fw->start_addr));
+    TRY(rmw(c, gc_reg1(gfx, GC_CP_ME_CNTL), 0, reset));   /* reset latches the start address */
+    TRY(rmw(c, gc_reg1(gfx, GC_CP_ME_CNTL), reset, 0));
+    TRY(write_addr(c, gc_reg1(gfx, dc_lo), gc_reg1(gfx, dc_hi), data));
+    TRY(rmw(c, gc_reg1(gfx, GC_CP_GFX_RS64_DC_BASE_CNTL), DC_BASE_CNTL_CLEAR, 0));
+    TRY(rmw(c, gc_reg1(gfx, GC_CP_GFX_RS64_DC_OP_CNTL), 0, DC_OP_INVALIDATE));
+    TRY(poll_bits(c, gc_reg1(gfx, GC_CP_GFX_RS64_DC_OP_CNTL), DC_OP_INVALIDATE_COMPLETE));
+out:
+    (void)grbm_select(c, gfx, 0, 0);
+    return rc;
+}
+
+/* gfx_v11_0_cp_compute_load_microcode_rs64(). The MEC stays halted: there are no compute
+ * queues yet, and enabling it is the job of compute bring-up. */
+static int load_mec_rs64(rdna3_core_t* c, rdna3_gfx_t* gfx,
+                         const rdna3_fw_rs64_t* fw, uint64_t code, uint64_t data)
+{
+    uint32_t ic = GC_CP_CPC_IC_BASE_LO;
+    int rc;
+    TRY(rmw(c, gc_reg1(gfx, ic + IC_CNTL), IC_BASE_CNTL_CLEAR, 0));
+    TRY(rmw(c, gc_reg1(gfx, GC_CP_MEC_DC_BASE_CNTL), DC_BASE_CNTL_CLEAR, 0));
+    for (uint32_t pipe = 0; pipe < GFX11_MEC_PIPES; pipe++) {
+        TRY(grbm_select(c, gfx, 1, pipe));
+        TRY(write_addr(c, gc_reg1(gfx, GC_CP_MEC_MDBASE_LO),
+                       gc_reg1(gfx, GC_CP_MEC_MDBASE_HI), data));
+        TRY(write_start(c, gc_reg1(gfx, GC_CP_MEC_RS64_PRGRM_CNTR_START),
+                        gc_reg1(gfx, GC_CP_MEC_RS64_PRGRM_CNTR_START_HI), fw->start_addr));
+        TRY(write_addr(c, gc_reg1(gfx, ic), gc_reg1(gfx, ic + IC_HI), code));
+    }
+    TRY(grbm_select(c, gfx, 0, 0));
+    TRY(rmw(c, gc_reg1(gfx, GC_CP_MEC_DC_OP_CNTL), 0, DC_OP_INVALIDATE));
+    TRY(poll_bits(c, gc_reg1(gfx, GC_CP_MEC_DC_OP_CNTL), DC_OP_INVALIDATE_COMPLETE));
+    TRY(rmw(c, gc_reg1(gfx, GC_CP_CPC_IC_OP_CNTL), 0, IC_OP_INVALIDATE));
+    TRY(poll_bits(c, gc_reg1(gfx, GC_CP_CPC_IC_OP_CNTL), IC_OP_INVALIDATE_COMPLETE));
+out:
+    (void)grbm_select(c, gfx, 0, 0);
+    return rc;
+#undef TRY
+}
+
+static int halt_mec_rs64(rdna3_core_t* c, rdna3_gfx_t* gfx)
+{
+    return rmw(c, gc_reg1(gfx, GC_CP_MEC_RS64_CNTL), MEC_RS64_PIPE_ACTIVE_ALL,
+               MEC_RS64_INVALIDATE_ICACHE | MEC_RS64_PIPE_RESET_ALL | MEC_RS64_HALT);
+}
+
+static int load_rs64(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_fw_kind_t kind,
+                     const uint8_t* file, uint32_t len)
+{
+    rdna3_fw_rs64_t fw;
+    int rc = rdna3_fw_parse_rs64(file, len, &fw);
+    if (rc) return rc;
+    if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
+    if (!gfx->mapper.map || !gfx->mapper.unmap) return RDNA3_E_NOTREADY;
+
+    uint32_t i;
+    uint32_t* loaded;
+    rdna3_gfx_stage_t next;
+    switch (kind) {
+        case RDNA3_FW_PFP: i = 0; loaded = &gfx->pfp_loaded; next = RDNA3_GFX_STAGE_ME;   break;
+        case RDNA3_FW_ME:  i = 1; loaded = &gfx->me_loaded;  next = RDNA3_GFX_STAGE_MEC;  break;
+        case RDNA3_FW_MEC: i = 2; loaded = &gfx->mec_loaded; next = RDNA3_GFX_STAGE_RING; break;
+        default: return RDNA3_E_UNSUPP;
+    }
+
+    /* halt first: a reload frees the buffer the engine may still be fetching from */
+    rc = (kind == RDNA3_FW_MEC) ? halt_mec_rs64(c, gfx) : halt_cp_gfx(c, gfx);
+    if (rc) return rc;
+    if (kind != RDNA3_FW_MEC) gfx->gfx_enabled = 0;
+    *loaded = 0;
+
+    uint64_t code = 0, data = 0;
+    rc = rs64_stage(c, gfx, i, file, &fw, &code, &data);
+    if (rc) return rc;
+    /* on failure the buffer stays owned by gfx: the registers may already point at it */
+    rc = (kind == RDNA3_FW_MEC) ? load_mec_rs64(c, gfx, &fw, code, data)
+                                : load_gfx_rs64(c, gfx, kind == RDNA3_FW_ME, &fw, code, data);
+    if (rc) return rc;
+    *loaded = 1;
+    gfx->stage = next;
+    return RDNA3_OK;
+}
+
 int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,
                          rdna3_fw_kind_t kind, uint32_t dma_slot,
                          uint32_t blob_size)
@@ -222,6 +467,11 @@ int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,
     if (rc) return rc;
     uint8_t* data = c->hal.dma_cpu(c->hal.ctx, opaque);
     if (!data || blob_size > c->dma[dma_slot].size) return RDNA3_E_INVAL;
+
+    /* PFP/ME/MEC pick the loader by header version, as amdgpu does. RLC v2.x is unrelated. */
+    if ((kind == RDNA3_FW_PFP || kind == RDNA3_FW_ME || kind == RDNA3_FW_MEC) &&
+        blob_size >= 10u && data[8] == 2 && data[9] == 0)
+        return load_rs64(c, gfx, kind, data, blob_size);
 
     rdna3_fw_info_t fw;
     rc = rdna3_fw_parse_ucode(data, blob_size, &fw);
@@ -474,6 +724,14 @@ void rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx)
             }
         }
     }
+    /* RS64 firmware lives in our buffers: halt the engines before freeing them */
+    if (gfx->rs64[0].gpu_addr || gfx->rs64[1].gpu_addr)
+        (void)halt_cp_gfx(c, gfx);
+    if (gfx->rs64[2].gpu_addr)
+        (void)halt_mec_rs64(c, gfx);
+    for (uint32_t i = 0; i < RDNA3_GFX_RS64_BUFS; i++)
+        rs64_release(c, gfx, i);
+    gfx->pfp_loaded = gfx->me_loaded = gfx->mec_loaded = 0;
     if (gfx->ring_slot < RDNA3_MAX_DMA)
         rdna3_dma_free(c, gfx->ring_slot);
     gfx->ring_slot = 0xFFFFFFFFu;

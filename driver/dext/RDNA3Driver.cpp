@@ -269,10 +269,40 @@ static void MapGfxRing(RDNA3Driver_IVars* ivars)
     gfx->wb_gpu = gpu + gfx->ring_size;
 }
 
+// GART window for the RS64 CP firmware buffers (rdna3_gfx_mapper_t).
+static int MapGfxFw(void* ctx, uint64_t iova, uint32_t npages, uint64_t* gpu)
+{
+    RDNA3Driver_IVars* iv = (RDNA3Driver_IVars*)ctx;
+    if (!iv->gmc.ready) return RDNA3_E_NOTREADY;
+    uint64_t* pages = IONew(uint64_t, npages);
+    if (!pages) return RDNA3_E_NOMEM;
+    for (uint32_t i = 0; i < npages; i++)
+        pages[i] = iova + (uint64_t)i * RDNA3_GPU_PAGE_SIZE;
+    int rc = rdna3_gart_map(&iv->core, &iv->gmc, pages, npages, gpu);
+    IODelete(pages, uint64_t, npages);
+    return rc;
+}
+
+static void UnmapGfxFw(void* ctx, uint64_t gpu, uint32_t npages)
+{
+    RDNA3Driver_IVars* iv = (RDNA3Driver_IVars*)ctx;
+    if (iv->gmc.ready && rdna3_gart_unmap(&iv->core, &iv->gmc, gpu, npages))
+        LOG("GFX firmware GART unmap failed");
+}
+
+// rdna3_gfx_probe() clears the structure, so this follows every probe.
+static void SetGfxMapper(RDNA3Driver_IVars* ivars)
+{
+    ivars->gfx.mapper.ctx = ivars;
+    ivars->gfx.mapper.map = MapGfxFw;
+    ivars->gfx.mapper.unmap = UnmapGfxFw;
+}
+
 // Allocate GFX ring storage and bring up the interrupt handler.
 void RDNA3Driver::InitRings()
 {
     if (rdna3_gfx_probe(&ivars->core, &ivars->gfx) == RDNA3_OK) {
+        SetGfxMapper(ivars);
         if (rdna3_gfx_init_ring(&ivars->core, &ivars->gfx, RDNA3_GFX_RING_SIZE) == RDNA3_OK) {
             ivars->gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
             MapGfxRing(ivars);
@@ -848,6 +878,7 @@ kern_return_t RDNA3Driver::GPUReset()
     if (!ivars->gfx.gc_base) {
         int prc = rdna3_gfx_probe(&ivars->core, &ivars->gfx);
         if (prc) return K(prc);
+        SetGfxMapper(ivars);
     }
     int rc = rdna3_gfx_soft_reset(&ivars->core, &ivars->gfx);
     return rc ? K(rc) : kIOReturnSuccess;
@@ -865,6 +896,7 @@ kern_return_t RDNA3Driver::GPURecovery()
         if (rc) return K(rc);
     }
     if (rdna3_gfx_probe(&ivars->core, &ivars->gfx) == RDNA3_OK) {
+        SetGfxMapper(ivars);
         if (rdna3_gfx_init_ring(&ivars->core, &ivars->gfx, RDNA3_GFX_RING_SIZE) == RDNA3_OK) {
             ivars->gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
             MapGfxRing(ivars);

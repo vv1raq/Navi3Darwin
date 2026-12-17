@@ -37,6 +37,23 @@ typedef enum {
     RDNA3_GFX_STAGE_READY
 } rdna3_gfx_stage_t;
 
+/* Makes `npages` 4 KB pages of bus-contiguous system memory at `iova` visible to the GPU
+ * (VMID 0) and returns the GPU address. The dext backs this with the GART. */
+typedef struct {
+    void* ctx;
+    int  (*map)(void* ctx, uint64_t iova, uint32_t npages, uint64_t* gpu_addr);
+    void (*unmap)(void* ctx, uint64_t gpu_addr, uint32_t npages);
+} rdna3_gfx_mapper_t;
+
+/* One staged RS64 image (instructions + data). gpu_addr == 0: nothing staged. */
+typedef struct {
+    uint32_t slot;
+    uint32_t npages;
+    uint64_t gpu_addr;
+} rdna3_gfx_fwbuf_t;
+
+#define RDNA3_GFX_RS64_BUFS 3u   /* PFP, ME, MEC */
+
 typedef struct {
     rdna3_gfx_stage_t stage;
     uint32_t gc_base;           /* BASE_IDX 0 (CP ring / GRBM_SOFT_RESET / CP_STAT) */
@@ -59,6 +76,8 @@ typedef struct {
     uint64_t ring_gpu;         /* address the CP uses for the ring (GART); 0 = ring_iova */
     uint64_t wb_gpu;           /* address the CP uses for the writeback page; 0 = wb_iova */
     uint32_t doorbell_index;   /* dword index in BAR2; 0 = no doorbell */
+    rdna3_gfx_mapper_t mapper; /* set after rdna3_gfx_probe(); required for RS64 firmware */
+    rdna3_gfx_fwbuf_t  rs64[RDNA3_GFX_RS64_BUFS];
 } rdna3_gfx_t;
 
 /* Emit backend for rdna3_n48n_ring_t. The dext owns this and passes its address
@@ -73,6 +92,9 @@ typedef struct {
 } rdna3_gfx_ring_t;
 
 int rdna3_gfx_probe(rdna3_core_t* c, rdna3_gfx_t* gfx);
+/* PFP/ME/MEC accept v1 (legacy) and v2.0 (RS64) images. An RS64 image is copied into its own
+ * DMA buffer, mapped through gfx->mapper and stays allocated until reload or rdna3_gfx_stop().
+ * RDNA3_E_NOTREADY without a mapper. */
 int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,
                          rdna3_fw_kind_t kind, uint32_t dma_slot,
                          uint32_t blob_size);
