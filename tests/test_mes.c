@@ -13,6 +13,19 @@ static uint64_t g_fence_value;
 static int g_mes_started;
 static uint8_t g_db_bar = 0xFF;
 static uint32_t g_db_off;
+static uint32_t g_db_writes;
+static uint64_t g_last_db_value;
+static uint32_t g_last_ring_opcode;
+static uint32_t g_last_api_status_dword;
+static uint64_t g_last_wb_wptr_at_doorbell;
+static uint32_t g_first_ring_opcode;
+static uint32_t g_first_api_status_dword;
+static uint64_t g_first_db_value;
+static uint64_t g_first_wb_wptr_at_doorbell;
+static uint8_t g_first_db_bar;
+static uint32_t g_first_db_off;
+static uint32_t g_capture_ring[RDNA3_MES_API_FRAME_DWORDS];
+
 static int cfg_r(void* c, uint16_t o, uint16_t* v) { (void)c; if (o == 0) *v = 0x1002; else if (o == 2) *v = 0x747E; else *v = 0; return 0; }
 static int cfg_w(void* c, uint16_t o, uint16_t v) { (void)c; (void)o; (void)v; return 0; }
 static int bar(void* c, uint8_t i, uint8_t* idx, uint64_t* sz, uint8_t* t) { (void)c; if (i == 5) { *idx = 5; *sz = 512u << 10; *t = 0; return 0; } if (i == 2) { *idx = 2; *sz = 2u << 20; *t = 0; return 0; } if (i == 0) { *idx = 0; *sz = 16ull << 30; *t = 0; return 0; } return -1; }
@@ -31,13 +44,32 @@ static int mw64(void* c, uint8_t b, uint32_t o, uint64_t v) {
     (void)c;
     g_db_bar = b;
     g_db_off = o;
+    g_last_db_value = v;
+    g_db_writes++;
     if (g_last_dma && g_last_dma_size >= 8192) {
+        /* Ring layout is [ring (4096)][WB (4096)][optional sch_ctx]. */
+        const uint32_t ring_bytes = 4096;
         uint32_t* ring = (uint32_t*)g_last_dma;
-        uint8_t* wb = g_last_dma + g_last_dma_size - 4096;
-        uint32_t ring_dwords = (uint32_t)((g_last_dma_size - 4096) / 4);
+        uint8_t* wb = g_last_dma + ring_bytes;
+        uint32_t ring_dwords = ring_bytes / 4;
         uint32_t first = (uint32_t)((v - 128u) % ring_dwords);
         uint32_t second = (first + 64u) % ring_dwords;
-        uint32_t status = (((ring[first] >> 4) & 0xFFu) == 3u) ? 5u : 37u;
+        uint32_t op = (ring[first] >> 4) & 0xFFu;
+        uint32_t status = 37u;
+        if (op == RDNA3_MES_SCH_API_REMOVE_QUEUE) status = 5u;
+        else if (op == RDNA3_MES_SCH_API_SET_HW_RESOURCES) status = 50u;
+        g_last_ring_opcode = op;
+        g_last_api_status_dword = status;
+        g_last_wb_wptr_at_doorbell = *(uint64_t*)(void*)(wb + RDNA3_MES_WB_WPTR_OFF);
+        if (g_db_writes == 1) {
+            g_first_ring_opcode = op;
+            g_first_api_status_dword = status;
+            g_first_db_value = v;
+            g_first_wb_wptr_at_doorbell = g_last_wb_wptr_at_doorbell;
+            g_first_db_bar = b;
+            g_first_db_off = o;
+            memcpy(g_capture_ring, ring + first, sizeof(g_capture_ring));
+        }
         uint64_t api_value = (uint64_t)ring[first + status + 2] |
                              ((uint64_t)ring[first + status + 3] << 32);
         uint64_t ring_value = (uint64_t)ring[second + 3] | ((uint64_t)ring[second + 4] << 32);
@@ -63,12 +95,20 @@ int main(void)
     assert(rdna3_core_init(&c, &h) == RDNA3_OK);
     assert(rdna3_core_probe(&c) == RDNA3_OK);
     c.ip_valid = 1;
-    c.ip_info.numIPs = 1;
+    c.ip_info.numIPs = 3;
     c.ip[0].hwID = RDNA3_HWID_GC;
     c.ip[0].major = 11;
     c.ip[0].numBase = 2;
     c.ip[0].base[0] = 0x2000;
     c.ip[0].base[1] = 0x3000;
+    c.ip[1].hwID = RDNA3_HWID_MMHUB;
+    c.ip[1].numBase = 2;
+    c.ip[1].base[0] = 0x100;
+    c.ip[1].base[1] = 0x200;
+    c.ip[2].hwID = RDNA3_HWID_OSSSYS;
+    c.ip[2].numBase = 2;
+    c.ip[2].base[0] = 0x500;
+    c.ip[2].base[1] = 0x600;
 
     rdna3_mes_t mes;
     assert(rdna3_mes_probe(&c, &mes) == RDNA3_OK);
@@ -107,17 +147,86 @@ int main(void)
     assert(packet[48] == 2 && packet[49] == 3); /* pipe / queue IDs */
     assert(rdna3_mes_build_add_queue(&mes, &(rdna3_mes_queue_t){.queue_type = 99}, packet) == RDNA3_E_INVAL);
 
+    /* SET_HW_RESOURCES must fail on incomplete initialization. */
+    {
+        rdna3_mes_t bad;
+        memset(&bad, 0, sizeof(bad));
+        bad.mes_fw_slot = bad.mes_data_slot = bad.mes_ring_slot = 0xFFFFFFFFu;
+        assert(rdna3_mes_set_hw_resources(&c, &bad) == RDNA3_E_NOTREADY);
+        assert(rdna3_mes_build_set_hw_resources(&c, &bad, packet) == RDNA3_E_NOTREADY);
+    }
+
     assert(rdna3_mes_init_ring(&c, &mes, 4096) == RDNA3_OK);
+    /* Ring layout includes a driver-owned scheduler context page. */
+    assert(mes.mes_sch_ctx_iova == mes.mes_ring_iova + mes.mes_ring_size + RDNA3_MES_WB_SIZE);
+
+    /* SET_HW_RESOURCES packet layout (verified driver data only). */
+    memset(packet, 0xAA, sizeof(packet));
+    assert(rdna3_mes_build_set_hw_resources(&c, &mes, packet) == RDNA3_E_NOTREADY); /* no doorbell yet */
+    assert(rdna3_mes_set_doorbell(&mes, 2, RDNA3_MES_DOORBELL_OFFSET) == RDNA3_OK);
+    assert(rdna3_mes_build_set_hw_resources(&c, &mes, packet) == RDNA3_OK);
+    assert(packet[0] == (1u | (RDNA3_MES_SCH_API_SET_HW_RESOURCES << 4) | (64u << 12)));
+    assert(packet[1] == 0 && packet[2] == 0 && packet[3] == 0 && packet[4] == 0); /* vmid/gds/paging */
+    assert(packet[22] == (uint32_t)mes.mes_sch_ctx_iova);
+    assert(packet[23] == (uint32_t)(mes.mes_sch_ctx_iova >> 32));
+    {
+        uint64_t qf = mes.mes_ring_iova + mes.mes_ring_size + RDNA3_MES_WB_RING_FENCE_OFF;
+        assert(packet[24] == (uint32_t)qf && packet[25] == (uint32_t)(qf >> 32));
+    }
+    /* GC/MMHUB/OSSSYS bases copied from IP discovery. */
+    assert(packet[26] == 0x2000 && packet[27] == 0x3000);
+    assert(packet[34] == 0x100 && packet[35] == 0x200);
+    assert(packet[42] == 0x500 && packet[43] == 0x600);
+    /* api_status left zero for mes_submit_wait() to fill. */
+    assert(packet[50] == 0 && packet[51] == 0 && packet[52] == 0 && packet[53] == 0);
+    assert(packet[54] == ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 6) | (1u << 10)));
+    assert(packet[55] == 50u);
+
     /* A failed re-init must not leave a stale slot handle behind. */
+    assert(rdna3_mes_set_doorbell(&mes, 0, 0) == RDNA3_E_INVAL);
+    mes.doorbell_configured = 0; /* keep state explicit for the next init */
     assert(rdna3_mes_init_ring(&c, &mes, RDNA3_DMA_MAX_SIZE) == RDNA3_E_INVAL);
     assert(mes.mes_ring_slot == 0xFFFFFFFFu && mes.mes_ring_iova == 0 && mes.mes_ring_size == 0);
+    assert(mes.mes_sch_ctx_iova == 0 && mes.hw_resources_set == 0);
     assert(rdna3_mes_init_ring(&c, &mes, 4096) == RDNA3_OK);
     assert(rdna3_mes_add_queue(&c, &mes, &q) == RDNA3_E_NOTREADY);
     assert(rdna3_mes_start(&c, &mes) == RDNA3_E_NOTREADY);
     assert(rdna3_mes_set_doorbell(&mes, 2, RDNA3_MES_DOORBELL_OFFSET + 4u) == RDNA3_E_INVAL);
     assert(rdna3_mes_set_doorbell(&mes, 2, RDNA3_MES_DOORBELL_OFFSET) == RDNA3_OK);
+
+    /* start() boots pipe 0 then sends SET_HW_RESOURCES. */
+    g_db_writes = 0;
+    g_first_ring_opcode = 0xFFFFFFFFu;
+    g_first_db_value = 0;
+    g_first_wb_wptr_at_doorbell = 0;
     assert(rdna3_mes_start(&c, &mes) == RDNA3_OK);
-    assert(mes.booted && mes.running);
+    assert(mes.booted && mes.running && mes.hw_resources_set == 1);
+    /* Doorbell/ring order: WB wptr was visible before doorbell write, doorbell rang value == wptr. */
+    assert(g_db_writes >= 1);
+    assert(g_first_ring_opcode == RDNA3_MES_SCH_API_SET_HW_RESOURCES);
+    assert(g_first_api_status_dword == 50u);
+    assert(g_first_db_bar == 2 && g_first_db_off == RDNA3_MES_DOORBELL_OFFSET);
+    assert(g_first_wb_wptr_at_doorbell == g_first_db_value);
+    assert(g_first_wb_wptr_at_doorbell == 128u); /* 2 frames * 64 dwords */
+    /* Captured ring packet matches SET_HW_RESOURCES layout. */
+    assert(g_capture_ring[0] == (1u | (RDNA3_MES_SCH_API_SET_HW_RESOURCES << 4) | (64u << 12)));
+    assert(g_capture_ring[26] == 0x2000 && g_capture_ring[34] == 0x100 && g_capture_ring[42] == 0x500);
+    {
+        uint64_t qf = mes.mes_ring_iova + mes.mes_ring_size + RDNA3_MES_WB_RING_FENCE_OFF;
+        uint64_t pkt_qf = (uint64_t)g_capture_ring[24] | ((uint64_t)g_capture_ring[25] << 32);
+        assert(pkt_qf == qf);
+    }
+
+    /* SET_HW_RESOURCES cannot be submitted when not booted/running. */
+    {
+        rdna3_mes_t nr = mes;
+        nr.running = 0;
+        assert(rdna3_mes_set_hw_resources(&c, &nr) == RDNA3_E_NOTREADY);
+        nr = mes;
+        nr.booted = 0;
+        nr.running = 0;
+        assert(rdna3_mes_set_hw_resources(&c, &nr) == RDNA3_E_NOTREADY);
+    }
 
     /* Queue parameters come from user space: MQD / wptr / page table must be real DMA slots. */
     uint32_t mqd_slot, wptr_slot, pt_slot;

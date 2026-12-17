@@ -20,6 +20,12 @@ extern "C" {
 #define RDNA3_MES_WB_FENCE_OFF RDNA3_MES_WB_API_FENCE_OFF
 #define RDNA3_MES_DEFAULT_TIMEOUT_MS 2100u
 
+/* MES v11 scheduler opcodes (mes_v11_api_def.h). */
+#define RDNA3_MES_SCH_API_SET_HW_RESOURCES 0u
+#define RDNA3_MES_SCH_API_ADD_QUEUE        2u
+#define RDNA3_MES_SCH_API_REMOVE_QUEUE     3u
+#define RDNA3_MES_SCH_API_QUERY_SCHEDULER_STATUS 11u
+
 /* Bounds for queue parameters that come from user space (see rdna3_mes_add_queue()). */
 #define RDNA3_MES_MAX_PIPES      4u
 #define RDNA3_MES_MAX_HW_QUEUES  8u
@@ -60,6 +66,8 @@ typedef struct {
     uint32_t mes_ring_size;
     uint64_t mes_wptr;   /* free-running dword pointer; MES ring uses 64-bit pointers */
     uint64_t next_fence;
+    uint64_t mes_sch_ctx_iova; /* driver-owned scheduler context (inside ring DMA) */
+    uint8_t hw_resources_set;  /* SET_HW_RESOURCES accepted by MES */
     uint8_t doorbell_bar;
     uint32_t doorbell_offset; /* byte offset in doorbell BAR, not an index */
     uint8_t doorbell_configured;
@@ -99,6 +107,15 @@ int rdna3_mes_start(rdna3_core_t* c, rdna3_mes_t* mes);
 int rdna3_mes_hw_stop(rdna3_core_t* c, rdna3_mes_t* mes);
 /* Compatibility guard: callers cannot mark MES running without a verified boot. */
 int rdna3_mes_set_running(rdna3_mes_t* mes, int running);
+/* Build MES v11 SET_HW_RESOURCES (opcode 0) from verified driver state only.
+ * GC/MMHUB/OSSSYS bases are read from IP discovery; missing blocks are zeroed.
+ * No userspace-supplied addresses or IDs are accepted. */
+int rdna3_mes_build_set_hw_resources(rdna3_core_t* c,
+                                     const rdna3_mes_t* mes,
+                                     uint32_t packet[RDNA3_MES_API_FRAME_DWORDS]);
+/* Submit SET_HW_RESOURCES on the booted MES pipe-0 ring and wait for completion.
+ * Requires a booted/running MES with ring+doorbell configured. */
+int rdna3_mes_set_hw_resources(rdna3_core_t* c, rdna3_mes_t* mes);
 int rdna3_mes_build_add_queue(rdna3_mes_t* mes,
                               const rdna3_mes_queue_t* queue,
                               uint32_t packet[RDNA3_MES_API_FRAME_DWORDS]);
