@@ -64,8 +64,9 @@ not implemented.
   ownership within this device client, not process-isolated DMA ownership.
 - `kRDNA3Submit` and the N48N client let user space run PM4 on the GPU; the
   packets are not inspected.
-- The DriverKit C++ shim and the Rust macOS client are not compiled here (no
-  macOS SDK). Their input handling should be audited when Xcode is available.
+- The DriverKit C++ shim compiles with the included Xcode project on macOS but
+  has not been run on hardware; the Rust macOS client is not compiled here. Their
+  input handling should still be audited.
 - The Metal plugin bundle has not been compiled or run. It is a command-recording
   skeleton, not a Metal driver.
 - The AIR -> SPIR-V translator only handles a strict textual LLVM IR subset with

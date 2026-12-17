@@ -16,19 +16,30 @@ AMD RDNA 3 (RX 7000, Navi 31/32/33) on macOS: a DriverKit extension plus a user-
 | `runtime/metal_plugin/` | Objective-C | Non-functional Metal `MTLDevice`/`MTLCommandQueue` skeleton: records commands, does not submit or present. |
 | `tests/` | **C** | Host tests of the C code against mock hardware (`make test-c`). |
 | `tools/` | Python | `gen_gmc_regs.py` regenerates `rdna3_gmc_regs.h` from the Linux headers. |
+| `RDNA3Driver.xcodeproj/` | Xcode | DriverKit dext target, build settings and shared `RDNA3Driver` scheme. |
 
 The C code has no DriverKit dependencies and reaches the hardware only through HAL callbacks, so it builds both into the dext and into the host tests.
 
 ## Build
-1. Xcode: New > Target > DriverKit Driver `RDNA3Driver`.
-2. Add the `.c` and `.h` files from `driver/core/`, `driver/smu/`, `driver/gmc/`, `driver/dcn/`, `driver/native/`, `common/RDNA3Shared.h`, and everything in `driver/dext/`. Header Search Paths: `common`, `driver/core`, `driver/smu`, `driver/gmc`, `driver/dcn`, `driver/native`.
-3. Use the provided `Info.plist` and `.entitlements`. You need a provisioning profile with `com.apple.developer.driverkit.transport.pci` (granted by Apple).
-4. A host app using `SystemExtensions` activates the dext. For development: `systemextensionsctl developer on` and relaxed SIP/AMFI.
-5. Runtime: `cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `dcn`, `ih`, `scanout <pipe> <mc>`, `fw <file.bin> [vram-offset]` (PSP SOS only), `submit <ring> [count]`, `reg <hex>`). `rdna3ctl` has no command for GC firmware yet: use `kRDNA3LoadGCFirmware` (selector 16). The `runtime/metal_plugin` bundle is a skeleton with no build target yet; see the Metal plugin section below.
+
+### DriverKit extension
+Open `RDNA3Driver.xcodeproj` in Xcode (DriverKit SDK 24.4) and build the `RDNA3Driver` scheme, or run:
+
+```bash
+xcodebuild -project RDNA3Driver.xcodeproj -scheme RDNA3Driver -configuration Release build
+```
+
+The project already contains the `.c`/`.h` sources from `driver/core/`, `driver/smu/`, `driver/gmc/`, `driver/dcn/`, `driver/native/`, `common/RDNA3Shared.h`, everything in `driver/dext/`, the header search paths, `Info.plist` and `.entitlements`.
+
+`CODE_SIGNING_ALLOWED = NO` is set so the project compiles without an Apple account; that produces an unsigned `.dext`, which cannot be loaded. For installation enable signing with your development team and a provisioning profile containing `com.apple.developer.driverkit.transport.pci` (granted by Apple). A host app using `SystemExtensions` activates the dext. For development: `systemextensionsctl developer on` and relaxed SIP/AMFI.
+
+### Runtime
+`cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `dcn`, `ih`, `scanout <pipe> <mc>`, `fw <file.bin> [vram-offset]` (PSP SOS only), `submit <ring> [count]`, `reg <hex>`). `rdna3ctl` has no command for GC firmware yet: use `kRDNA3LoadGCFirmware` (selector 16). The `runtime/metal_plugin` bundle is a skeleton with no build target yet; see the Metal plugin section below.
 
 ## Verified / not verified
 - Verified on Linux: the C core (mock HAL), IP discovery (see below), and the Rust PM4/cmdbuf/proto modules.
-- **Not compiled**: the C++ dext and `device.rs`/`sys.rs` (they need Xcode and the macOS SDK). Check the PCIDriverKit signatures against the SDK.
+- Verified build on macOS: the C++ dext compiles with the included Xcode project against DriverKit SDK 24.4; it has not been loaded on a system or run on hardware.
+- **Not verified**: Rust `device.rs`/`sys.rs` and the `accel` feature have not been compiled/run in this environment (no Cargo); verify on a macOS host with Xcode and Cargo.
 - PM4 opcodes and the ACQUIRE_MEM/WRITE_DATA layouts follow amdgpu/Mesa. Verify the bits against RADV before submitting to real hardware.
 
 ## Notes on the original design description
@@ -176,7 +187,7 @@ The IH is only set up in bring-up mode (`RDNA3Bringup`), because enabling it wri
 
 **Not implemented.** IH ring 1 and the retry CAM (retry page faults are enabled in the GMC but are not routed or acknowledged), the IH doorbell (the read pointer is written through the register; `rdna3_ih_init()` rejects a non-zero doorbell index), storm/flood throttling, reading and clearing the L2 protection-fault status register on a page fault, SDMA and MES interrupts, and waking user space on EOP (the ring flag is the only notification). Statistics are exposed through `kRDNA3GetIHStats` (`RDNA3IHStats` / `IhStats` in Rust; `rdna3ctl ih`); it returns `kIOReturnNotReady` until the IH is initialized.
 
-**Not verified.** The register programming has only been run against a mock register file in `tests/test_ih.c`. The DriverKit side (`InitIH`, `InterruptOccurred`) has not been built against the SDK or run on hardware; in particular the MSI vector discovery and `IOInterruptDispatchSource` behaviour on a PCIe GPU are untested.
+**Not verified.** The register programming has only been run against a mock register file in `tests/test_ih.c`. The DriverKit side (`InitIH`, `InterruptOccurred`) compiles as part of the dext in Xcode but has not been run on hardware; in particular the MSI vector discovery and `IOInterruptDispatchSource` behaviour on a PCIe GPU are untested.
 
 ## DCN 3.2 boot display
 
@@ -202,7 +213,7 @@ Implemented selectors (v1.0 ABI; Hello and QueryInfo report minor 0): Hello (0),
 
 **Firmware.** Current linux-firmware `gc_11_0_0_pfp/me/mec.bin` are RS64 (v2.0) images and are loaded by the RS64 direct loader (see Queue bring-up status). Whether the CP actually runs after it has not been tested on hardware.
 
-**Not verified.** The server is host-tested against a mock GPU (`tests/test_n48n.c`, and `tests/mesa_loopback.c` through Mesa's own `ac_darwin_kext.c` with `make test-mesa MESA_DIR=/path/to/patched/mesa`). Nothing has been compiled on macOS (neither the dext nor RADV/Mesa) or run on hardware, and the register/firmware sequences, canned device info and IOKit glue are unvalidated on a real card.
+**Not verified.** The server is host-tested against a mock GPU (`tests/test_n48n.c`, and `tests/mesa_loopback.c` through Mesa's own `ac_darwin_kext.c` with `make test-mesa MESA_DIR=/path/to/patched/mesa`). The dext compiles with the included Xcode project on macOS, but neither RADV/Mesa nor the dext has been run on hardware, and the register/firmware sequences, canned device info and IOKit glue are unvalidated on a real card.
 
 ## AIR to SPIR-V shader translator
 

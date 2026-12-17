@@ -1,6 +1,6 @@
 [package]
 name = "rdna3-runtime"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2021"
 description = "User-mode runtime for the RDNA 3 DriverKit driver: IOKit client, PM4 builder"
 

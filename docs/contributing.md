@@ -6,7 +6,7 @@ Experimental macOS driver for AMD RDNA 3 (Navi 31/32/33) GPUs.
 
 - **C tests**: any system with a C compiler (the tests are plain C11, no macOS needed).
 - **Rust runtime**: Rust with the stable toolchain (`RUSTUP_TOOLCHAIN=stable cargo test`).
-- **DriverKit extension**: Xcode and the macOS SDK (not available in this environment).
+- **DriverKit extension**: Xcode with DriverKit SDK 24.4 (the included `RDNA3Driver.xcodeproj` builds unsigned with `CODE_SIGNING_ALLOWED = NO`; loading it requires a signed provisioning profile).
 
 The C core has no DriverKit dependencies: it reaches the hardware only through HAL
 callbacks, so `make test-c` runs on Linux/WSL.
@@ -24,6 +24,7 @@ Individual targets:
 ```bash
 make test-c      # host tests of the C code (the TESTS list in the Makefile)
 cd runtime && RUSTUP_TOOLCHAIN=stable cargo test
+xcodebuild -project RDNA3Driver.xcodeproj -scheme RDNA3Driver -configuration Debug build
 ```
 
 ## Layout
@@ -40,6 +41,7 @@ cd runtime && RUSTUP_TOOLCHAIN=stable cargo test
 | `runtime/` | Rust | IOKit client, PM4 encoder, command-buffer builder, `rdna3ctl` |
 | `tests/` | C | Host tests of the C code against mock hardware |
 | `tools/` | Python | `gen_gmc_regs.py` regenerates `rdna3_gmc_regs.h` from the Linux headers |
+| `RDNA3Driver.xcodeproj/` | Xcode | DriverKit dext target and shared `RDNA3Driver` scheme |
 
 C headers and the shared ABI must stay in sync: the Rust `proto.rs` layout tests
 (`gmc_layout_matches_c`, `ip_layouts_match_c`, `psp_layout_matches_c`,

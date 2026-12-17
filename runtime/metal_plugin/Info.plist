@@ -9,8 +9,10 @@
     <string>Navi3MetalPlugin</string>
     <key>CFBundlePackageType</key>
     <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.0.1</string>
     <key>CFBundleVersion</key>
-    <string>0.1.0</string>
+    <string>1</string>
     <key>NSPrincipalClass</key>
     <string>Navi3MetalDevice</string>
 </dict>
