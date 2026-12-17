@@ -62,8 +62,12 @@ int rdna3_core_probe(rdna3_core_t* c)
 
 void rdna3_core_shutdown(rdna3_core_t* c)
 {
-    for (uint32_t i = 0; i < RDNA3_MAX_DMA; i++) rdna3_dma_free(c, i);
+    if (!c) return;
     rdna3_ring_destroy_all(c);
+    for (uint32_t i = 0; i < RDNA3_MAX_DMA; i++) {
+        if (c->dma[i].used) c->dma[i].pins = 0; /* final device teardown boundary */
+        (void)rdna3_dma_free(c, i);
+    }
 }
 
 int rdna3_bar_write64(rdna3_core_t* c, uint8_t bar, uint32_t off, uint64_t v)
@@ -91,7 +95,17 @@ int rdna3_reg_write(rdna3_core_t* c, uint32_t off, uint32_t v)
 int rdna3_dma_alloc(rdna3_core_t* c, uint64_t size, uint32_t* slot, uint64_t* iova)
 {
     if (!slot || !iova || size == 0 || size > RDNA3_DMA_MAX_SIZE) return RDNA3_E_INVAL;
-    size = (size + 0xFFF) & ~0xFFFull;
+    if (size > UINT64_MAX - 0xFFFu) return RDNA3_E_INVAL;
+    size = (size + 0xFFFu) & ~0xFFFull;
+
+    uint64_t device_total = 0;
+    for (uint32_t i = 0; i < RDNA3_MAX_DMA; i++) {
+        if (c->dma[i].used) {
+            if (c->dma[i].size > RDNA3_DMA_DEVICE_LIMIT - device_total) return RDNA3_E_NOSPC;
+            device_total += c->dma[i].size;
+        }
+    }
+    if (size > RDNA3_DMA_DEVICE_LIMIT - device_total) return RDNA3_E_NOSPC;
 
     uint32_t s = 0;
     while (s < RDNA3_MAX_DMA && c->dma[s].used) s++;
@@ -110,8 +124,27 @@ int rdna3_dma_free(rdna3_core_t* c, uint32_t slot)
 {
     if (slot >= RDNA3_MAX_DMA) return RDNA3_E_INVAL;
     if (!c->dma[slot].used) return RDNA3_E_NOENT;
+    if (c->dma[slot].pins) return RDNA3_E_REJECT;
     c->hal.dma_free(c->hal.ctx, c->dma[slot].opaque);
     memset(&c->dma[slot], 0, sizeof(c->dma[slot]));
+    return RDNA3_OK;
+}
+
+int rdna3_dma_pin(rdna3_core_t* c, uint32_t slot)
+{
+    if (!c || slot >= RDNA3_MAX_DMA) return RDNA3_E_INVAL;
+    if (!c->dma[slot].used) return RDNA3_E_NOENT;
+    if (c->dma[slot].pins == UINT16_MAX) return RDNA3_E_NOSPC;
+    c->dma[slot].pins++;
+    return RDNA3_OK;
+}
+
+int rdna3_dma_unpin(rdna3_core_t* c, uint32_t slot)
+{
+    if (!c || slot >= RDNA3_MAX_DMA) return RDNA3_E_INVAL;
+    if (!c->dma[slot].used) return RDNA3_E_NOENT;
+    if (!c->dma[slot].pins) return RDNA3_E_INVAL;
+    c->dma[slot].pins--;
     return RDNA3_OK;
 }
 

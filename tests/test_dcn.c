@@ -176,6 +176,8 @@ static void test_set_scanout(void)
     assert(rdna3_dcn_set_scanout(&g_core, 0, nb + 4, NULL) == RDNA3_E_INVAL);         /* misaligned */
     assert(rdna3_dcn_set_scanout(&g_core, 0, 0, NULL) == RDNA3_E_INVAL);
     assert(rdna3_dcn_set_scanout(&g_core, 0, 1ull << 48, NULL) == RDNA3_E_INVAL);     /* > 48 bit */
+    assert(rdna3_dcn_set_scanout(&g_core, 0, FB_START - 0x10000ull, NULL) == RDNA3_E_INVAL); /* before VRAM */
+    assert(rdna3_dcn_set_scanout(&g_core, 0, FB_START + g_core.vram_visible - 256, NULL) == RDNA3_E_INVAL); /* footprint past aperture */
     assert(rdna3_dcn_set_scanout(&g_core, 1, nb, NULL) == RDNA3_E_NOTREADY);          /* pipe 1 is off */
     assert(g_writes == 0);
 

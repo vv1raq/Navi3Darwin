@@ -148,6 +148,10 @@ int main(void)
     bad = uq; bad.vmid = 0;                                  assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
     bad = uq; bad.vmid = 16;                                 assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
     bad = uq; bad.pipe_id = RDNA3_MES_MAX_PIPES;             assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.queue_type = RDNA3_MES_QUEUE_GFX; bad.pipe_id = 2;
+                                                            assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.queue_type = RDNA3_MES_QUEUE_GFX; bad.queue_id = 2;
+                                                            assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
     bad = uq; bad.queue_id = RDNA3_MES_MAX_HW_QUEUES;        assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
     bad = uq; bad.queue_type = (rdna3_mes_queue_type_t)99;   assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
     /* doorbell: aligned, inside the BAR, not the MES ring's */
@@ -158,6 +162,9 @@ int main(void)
     assert(mes.compute_mapped == 0);                          /* nothing leaked through */
 
     assert(rdna3_mes_add_queue(&c, &mes, &uq) == RDNA3_OK);
+    assert(rdna3_dma_free(&c, mqd_slot) == RDNA3_E_REJECT);
+    assert(rdna3_dma_free(&c, wptr_slot) == RDNA3_E_REJECT);
+    assert(rdna3_dma_free(&c, pt_slot) == RDNA3_E_REJECT);
     assert(g_db_bar == 2 && g_db_off == RDNA3_MES_DOORBELL_OFFSET);
     assert(mes.compute_mapped == 1);
     assert(rdna3_mes_add_queue(&c, &mes, &uq) == RDNA3_E_REJECT);
@@ -165,8 +172,11 @@ int main(void)
     assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_REJECT);
     assert(rdna3_mes_remove_queue(&c, &mes, RDNA3_MES_QUEUE_COMPUTE, 2, 3) == RDNA3_OK);
     assert(mes.compute_mapped == 0);
+    assert(rdna3_dma_free(&c, mqd_slot) == RDNA3_OK);
+    assert(rdna3_dma_free(&c, wptr_slot) == RDNA3_OK);
+    assert(rdna3_dma_free(&c, pt_slot) == RDNA3_OK);
 
-    rdna3_mes_stop(&c, &mes);
+    assert(rdna3_mes_stop(&c, &mes) == RDNA3_OK);
     rdna3_core_shutdown(&c);
     puts("mes: OK");
     return 0;

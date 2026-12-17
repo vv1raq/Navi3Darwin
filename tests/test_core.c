@@ -78,9 +78,18 @@ int main(void)
     assert(rdna3_dma_alloc(&core, 100, &slot, &iova) == RDNA3_OK);
     assert(iova == 0x100000 + 4096);                                    /* rounded up to a page */
     assert(rdna3_dma_get(&core, slot, &op) == RDNA3_OK);
+    assert(rdna3_dma_pin(&core, slot) == RDNA3_OK);
+    assert(rdna3_dma_free(&core, slot) == RDNA3_E_REJECT); /* active GPU reference */
+    assert(rdna3_dma_unpin(&core, slot) == RDNA3_OK);
     assert(rdna3_dma_alloc(&core, 0, &slot, &iova) == RDNA3_E_INVAL);
     assert(rdna3_dma_free(&core, slot) == RDNA3_OK);
     assert(rdna3_dma_free(&core, slot) == RDNA3_E_NOENT);
+
+    uint32_t large[4];
+    for (unsigned i = 0; i < 4; i++)
+        assert(rdna3_dma_alloc(&core, RDNA3_DMA_MAX_SIZE, &large[i], &iova) == RDNA3_OK);
+    assert(rdna3_dma_alloc(&core, 4096, &slot, &iova) == RDNA3_E_NOSPC); /* 1 GiB device-wide */
+    for (unsigned i = 0; i < 4; i++) assert(rdna3_dma_free(&core, large[i]) == RDNA3_OK);
 
     for (int i = 0; i < RDNA3_MAX_DMA; i++) assert(rdna3_dma_alloc(&core, 4096, &slot, &iova) == RDNA3_OK);
     assert(rdna3_dma_alloc(&core, 4096, &slot, &iova) == RDNA3_E_NOSPC);

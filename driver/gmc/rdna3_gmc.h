@@ -81,6 +81,8 @@ int rdna3_gmc_flush_tlb(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid);
 int rdna3_gart_map(rdna3_core_t* c, rdna3_gmc_t* g, const uint64_t* pages, uint32_t npages,
                    uint64_t* gpu_addr);
 int rdna3_gart_unmap(rdna3_core_t* c, rdna3_gmc_t* g, uint64_t gpu_addr, uint32_t npages);
+/* Verify that every GART page touched by [gpu_addr, gpu_addr + size) is mapped. */
+int rdna3_gart_validate_range(const rdna3_gmc_t* g, uint64_t gpu_addr, uint64_t size);
 
 /* VMIDs and their address spaces. */
 int rdna3_vm_create(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t* vmid);

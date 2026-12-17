@@ -167,8 +167,12 @@ int rdna3_mes_load_fw(rdna3_core_t* c, rdna3_mes_t* mes,
     memcpy(data_cpu, data + data_offset, data_size);
 
     /* Replace any previously staged image only after the new image is complete. */
-    if (mes->mes_fw_slot < RDNA3_MAX_DMA) rdna3_dma_free(c, mes->mes_fw_slot);
-    if (mes->mes_data_slot < RDNA3_MAX_DMA) rdna3_dma_free(c, mes->mes_data_slot);
+    if (mes->mes_fw_slot < RDNA3_MAX_DMA) { (void)rdna3_dma_unpin(c, mes->mes_fw_slot); rdna3_dma_free(c, mes->mes_fw_slot); }
+    if (mes->mes_data_slot < RDNA3_MAX_DMA) { (void)rdna3_dma_unpin(c, mes->mes_data_slot); rdna3_dma_free(c, mes->mes_data_slot); }
+    if (rdna3_dma_pin(c, code_slot) || rdna3_dma_pin(c, data_slot)) {
+        if (c->dma[code_slot].pins) (void)rdna3_dma_unpin(c, code_slot);
+        rdna3_dma_free(c, data_slot); rdna3_dma_free(c, code_slot); return RDNA3_E_NOSPC;
+    }
     mes->mes_fw_slot = code_slot;
     mes->mes_fw_iova = code_iova;
     mes->mes_fw_size = ucode_size;
@@ -191,7 +195,7 @@ int rdna3_mes_init_ring(rdna3_core_t* c, rdna3_mes_t* mes,
         (ring_size % (RDNA3_MES_API_FRAME_DWORDS * sizeof(uint32_t))))
         return RDNA3_E_INVAL;
     if (!mes->ready) return RDNA3_E_NOTREADY;
-    if (mes->mes_ring_slot < RDNA3_MAX_DMA) rdna3_dma_free(c, mes->mes_ring_slot);
+    if (mes->mes_ring_slot < RDNA3_MAX_DMA) { (void)rdna3_dma_unpin(c, mes->mes_ring_slot); rdna3_dma_free(c, mes->mes_ring_slot); }
 
     uint32_t slot = 0;
     uint64_t iova = 0;
@@ -204,6 +208,7 @@ int rdna3_mes_init_ring(rdna3_core_t* c, rdna3_mes_t* mes,
     if (!cpu) { rdna3_dma_free(c, slot); return RDNA3_E_UNSUPP; }
     memset(cpu, 0, (size_t)ring_size + RDNA3_MES_WB_SIZE);
 
+    if (rdna3_dma_pin(c, slot)) { rdna3_dma_free(c, slot); return RDNA3_E_NOSPC; }
     mes->mes_ring_slot = slot;
     mes->mes_ring_iova = iova;
     mes->mes_ring_size = ring_size;
@@ -516,20 +521,20 @@ static int mes_slot_is_internal(const rdna3_core_t* c, const rdna3_mes_t* mes, u
 }
 
 /* [addr, addr+len) must lie wholly inside one user-visible DMA slot. */
-static int mes_range_in_user_dma(const rdna3_core_t* c, const rdna3_mes_t* mes,
-                                 uint64_t addr, uint64_t len)
+static int mes_user_dma_slot(const rdna3_core_t* c, const rdna3_mes_t* mes,
+                             uint64_t addr, uint64_t len)
 {
     uint64_t end = addr + len;
-    if (len == 0 || end < addr) return 0;          /* empty or wrapped */
+    if (len == 0 || end < addr) return -1;          /* empty or wrapped */
     for (uint32_t i = 0; i < RDNA3_MAX_DMA; i++) {
         const rdna3_dma_slot_t* d = &c->dma[i];
         if (!d->used || !d->size) continue;
         uint64_t dend = d->iova + d->size;
         if (dend < d->iova) continue;
         if (addr >= d->iova && end <= dend)
-            return !mes_slot_is_internal(c, mes, i);
+            return !mes_slot_is_internal(c, mes, i) ? (int)i : -1;
     }
-    return 0;
+    return -1;
 }
 
 static int mes_ranges_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen)
@@ -546,6 +551,11 @@ static int mes_validate_queue(rdna3_core_t* c, const rdna3_mes_t* mes,
     if ((unsigned)q->queue_type > RDNA3_MES_QUEUE_SDMA) return RDNA3_E_INVAL;
     if (q->pipe_id >= RDNA3_MES_MAX_PIPES || q->queue_id >= RDNA3_MES_MAX_HW_QUEUES)
         return RDNA3_E_INVAL;
+    /* amdgpu's GFX11 topology has two graphics pipes with two queues each.
+     * Compute MEC topology is four pipes/eight queues per pipe. */
+    if (q->queue_type == RDNA3_MES_QUEUE_GFX &&
+        (q->pipe_id >= 2u || q->queue_id >= 2u))
+        return RDNA3_E_INVAL;
     /* VMID 0 is the kernel's address space; user queues must not run in it. */
     if (q->vmid == 0 || q->vmid > 15u) return RDNA3_E_INVAL;
 
@@ -561,9 +571,9 @@ static int mes_validate_queue(rdna3_core_t* c, const rdna3_mes_t* mes,
         if (mes->queues[i].used && mes->queues[i].doorbell_offset == q->doorbell_index)
             return RDNA3_E_REJECT;
 
-    if (!mes_range_in_user_dma(c, mes, q->mqd_iova, RDNA3_MES_MQD_SIZE) ||
-        !mes_range_in_user_dma(c, mes, q->wptr_iova, 8u) ||
-        !mes_range_in_user_dma(c, mes, q->page_table_iova, RDNA3_MES_PT_SIZE))
+    if (mes_user_dma_slot(c, mes, q->mqd_iova, RDNA3_MES_MQD_SIZE) < 0 ||
+        mes_user_dma_slot(c, mes, q->wptr_iova, 8u) < 0 ||
+        mes_user_dma_slot(c, mes, q->page_table_iova, RDNA3_MES_PT_SIZE) < 0)
         return RDNA3_E_INVAL;
     if (mes_ranges_overlap(q->mqd_iova, RDNA3_MES_MQD_SIZE, q->wptr_iova, 8u) ||
         mes_ranges_overlap(q->mqd_iova, RDNA3_MES_MQD_SIZE, q->page_table_iova, RDNA3_MES_PT_SIZE) ||
@@ -587,12 +597,31 @@ int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
     int rc = mes_validate_queue(c, mes, q);
     if (rc) return rc;
 
+    int mqd_slot = mes_user_dma_slot(c, mes, q->mqd_iova, RDNA3_MES_MQD_SIZE);
+    int wptr_slot = mes_user_dma_slot(c, mes, q->wptr_iova, 8u);
+    int pt_slot = mes_user_dma_slot(c, mes, q->page_table_iova, RDNA3_MES_PT_SIZE);
+    /* Pin before MES sees the addresses, so FreeDMA cannot race the hardware map. */
+    if ((rc = rdna3_dma_pin(c, (uint32_t)mqd_slot))) return rc;
+    if ((rc = rdna3_dma_pin(c, (uint32_t)wptr_slot))) {
+        (void)rdna3_dma_unpin(c, (uint32_t)mqd_slot); return rc;
+    }
+    if ((rc = rdna3_dma_pin(c, (uint32_t)pt_slot))) {
+        (void)rdna3_dma_unpin(c, (uint32_t)wptr_slot);
+        (void)rdna3_dma_unpin(c, (uint32_t)mqd_slot); return rc;
+    }
     uint32_t packet[RDNA3_MES_API_FRAME_DWORDS];
     rc = rdna3_mes_build_add_queue(mes, q, packet);
-    if (rc) return rc;
-    rc = mes_submit_wait(c, mes, packet, 37u); /* api_status starts at dword 37 */
-    if (rc) return rc;
+    if (!rc) rc = mes_submit_wait(c, mes, packet, 37u); /* api_status starts at dword 37 */
+    if (rc) {
+        (void)rdna3_dma_unpin(c, (uint32_t)pt_slot);
+        (void)rdna3_dma_unpin(c, (uint32_t)wptr_slot);
+        (void)rdna3_dma_unpin(c, (uint32_t)mqd_slot);
+        return rc;
+    }
     mes->queues[free_slot].used = 1;
+    mes->queues[free_slot].mqd_slot = (uint32_t)mqd_slot;
+    mes->queues[free_slot].wptr_slot = (uint32_t)wptr_slot;
+    mes->queues[free_slot].page_table_slot = (uint32_t)pt_slot;
     mes->queues[free_slot].type = q->queue_type;
     mes->queues[free_slot].pipe = q->pipe_id;
     mes->queues[free_slot].queue = q->queue_id;
@@ -622,6 +651,9 @@ int rdna3_mes_remove_queue(rdna3_core_t* c, rdna3_mes_t* mes,
     packet[14] = (uint32_t)type;
     int rc = mes_submit_wait(c, mes, packet, 5u); /* api_status starts at dword 5 */
     if (rc) return rc;
+    (void)rdna3_dma_unpin(c, mes->queues[idx].mqd_slot);
+    (void)rdna3_dma_unpin(c, mes->queues[idx].wptr_slot);
+    (void)rdna3_dma_unpin(c, mes->queues[idx].page_table_slot);
     memset(&mes->queues[idx], 0, sizeof(mes->queues[idx]));
     if (type == RDNA3_MES_QUEUE_GFX) mes->gfx_mapped--;
     else if (type == RDNA3_MES_QUEUE_COMPUTE) mes->compute_mapped--;
@@ -629,15 +661,21 @@ int rdna3_mes_remove_queue(rdna3_core_t* c, rdna3_mes_t* mes,
     return RDNA3_OK;
 }
 
-void rdna3_mes_stop(rdna3_core_t* c, rdna3_mes_t* mes)
+int rdna3_mes_stop(rdna3_core_t* c, rdna3_mes_t* mes)
 {
-    if (!c || !mes) return;
-    (void)rdna3_mes_hw_stop(c, mes);
+    if (!c || !mes) return RDNA3_E_INVAL;
+    int stop_rc = rdna3_mes_hw_stop(c, mes);
+    if (stop_rc) return stop_rc; /* keep every DMA pin if firmware may still be fetching */
+    for (uint32_t i = 0; i < RDNA3_MES_MAX_QUEUES; i++) if (mes->queues[i].used) {
+        (void)rdna3_dma_unpin(c, mes->queues[i].mqd_slot);
+        (void)rdna3_dma_unpin(c, mes->queues[i].wptr_slot);
+        (void)rdna3_dma_unpin(c, mes->queues[i].page_table_slot);
+    }
     mes->running = 0;
     mes->booted = 0;
-    if (mes->mes_ring_slot < RDNA3_MAX_DMA) rdna3_dma_free(c, mes->mes_ring_slot);
-    if (mes->mes_fw_slot < RDNA3_MAX_DMA) rdna3_dma_free(c, mes->mes_fw_slot);
-    if (mes->mes_data_slot < RDNA3_MAX_DMA) rdna3_dma_free(c, mes->mes_data_slot);
+    if (mes->mes_ring_slot < RDNA3_MAX_DMA) { (void)rdna3_dma_unpin(c, mes->mes_ring_slot); rdna3_dma_free(c, mes->mes_ring_slot); }
+    if (mes->mes_fw_slot < RDNA3_MAX_DMA) { (void)rdna3_dma_unpin(c, mes->mes_fw_slot); rdna3_dma_free(c, mes->mes_fw_slot); }
+    if (mes->mes_data_slot < RDNA3_MAX_DMA) { (void)rdna3_dma_unpin(c, mes->mes_data_slot); rdna3_dma_free(c, mes->mes_data_slot); }
     mes->mes_fw_slot = 0xFFFFFFFFu;
     mes->mes_data_slot = 0xFFFFFFFFu;
     mes->mes_fw_iova = mes->mes_data_iova = 0;
@@ -652,4 +690,5 @@ void rdna3_mes_stop(rdna3_core_t* c, rdna3_mes_t* mes)
     mes->mes_ucode_version = mes->mes_data_version = 0;
     mes->gfx_mapped = mes->compute_mapped = mes->sdma_mapped = 0;
     memset(mes->queues, 0, sizeof(mes->queues));
+    return RDNA3_OK;
 }

@@ -91,8 +91,12 @@ static void run(uint8_t gc_rev, uint8_t mm_rev)
     uint64_t pages[2] = { 0x1000000, 0x5000000 }, a, b;
     assert(rdna3_gart_map(&core, &gmc, pages, 2, &a) == RDNA3_OK && a == i->gartStart);
     assert((gmc.gart.cpu[1] & RDNA3_PTE_ADDR_MASK) == 0x5000000);
+    assert(rdna3_gart_validate_range(&gmc, a, 8192) == RDNA3_OK);
+    assert(rdna3_gart_validate_range(&gmc, a + 4090, 20) == RDNA3_OK);
+    assert(rdna3_gart_validate_range(&gmc, a + 0x4000, 4096) == RDNA3_E_NOENT);
     assert(rdna3_gart_map(&core, &gmc, pages, 2, &b) == RDNA3_OK && b == a + 0x2000);
     assert(rdna3_gart_unmap(&core, &gmc, a, 2) == RDNA3_OK && gmc.gart.cpu[0] == 0);
+    assert(rdna3_gart_validate_range(&gmc, a, 4096) == RDNA3_E_NOENT);
     assert(rdna3_gart_unmap(&core, &gmc, a, 2) == RDNA3_E_NOENT);
     assert(rdna3_gart_map(&core, &gmc, pages, 2, &a) == RDNA3_OK && a == i->gartStart);
 

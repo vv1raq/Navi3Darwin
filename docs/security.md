@@ -39,10 +39,14 @@ not implemented.
 - All-ones register reads are treated as device-gone (`RDNA3_E_NODEV`).
 - Polling loops have timeouts; a missing sign of life is an error, not a hang.
 - VRAM staging bounds: the payload (rounded up to a dword) must fit in the
-  BAR0-visible window, and the resulting MC address must be 1 MB aligned
-  (required by the PSP protocol).
-- The safe VRAM offset is a user-provided parameter; choosing one that overlaps
-  the VBIOS framebuffer/display region is the caller's responsibility.
+  BAR0-visible window, the resulting MC address must be 1 MB aligned, offsets
+  below 1 MiB are rejected, and the complete payload is checked against every
+  active VBIOS/GOP scanout surface discovered by DCN readback immediately before
+  the copy. If DCN readback fails, VRAM firmware staging fails closed.
+- DCN scanout accepts a complete surface footprint inside either the discovered
+  VRAM aperture or the GMC GART aperture. For GART targets, the dext additionally
+  verifies every page in the surface footprint is currently mapped before writing
+  the HUBP address registers.
 - The shader translator rejects unsupported AIR/LLVM metadata, instructions,
   types, globals, initializers and CFG shapes instead of skipping them, and
   `shader::compile` validates the emitted SPIR-V with `spirv-val`. `llvm-dis`
@@ -53,8 +57,11 @@ not implemented.
 
 ## Known gaps (unverified on hardware)
 
-- `kRDNA3MesMapQueue` accepts MQD, write-pointer and page-table addresses from
-  user space without checking that they belong to the caller.
+- `FreeDMA` refuses pinned slots. Internal MES/GFX/RS64/IH/ring allocations are pinned while owned; submitted command-buffer slots remain pinned until their ring is destroyed because this transport has no verified per-submit completion retirement. `AllocDMA` is capped at 1 GiB aggregate per device (the DMA table is shared by all user clients).
+- `kRDNA3MesMapQueue` validates MQD, write-pointer and page-table ranges against
+  allocated, non-internal DMA slots, rejects overlap, and pins the backing slots
+  until the MES queue is successfully removed or MES is stopped. This is slot
+  ownership within this device client, not process-isolated DMA ownership.
 - `kRDNA3Submit` and the N48N client let user space run PM4 on the GPU; the
   packets are not inspected.
 - The DriverKit C++ shim and the Rust macOS client are not compiled here (no
@@ -65,7 +72,8 @@ not implemented.
   one AIR stage metadata line. Real Metal AIR metadata, stage I/O and MSL
   builtins are unsupported; emitted SPIR-V has not been loaded by a Vulkan
   driver or run on hardware.
-- The safe VRAM offset depends on the card; see [docs/DRIVER.md](DRIVER.md#where-the-sos-has-to-live).
+- The fixed 1 MiB VRAM prefix guard and DCN scanout readback policy still need validation on physical cards; see [docs/DRIVER.md](DRIVER.md#where-the-sos-has-to-live).
+- Mesa patch 0010 still has no verified canned Navi32 (gfx1101) device record. A Navi31 clone is deliberately not substituted: GB_ADDR_CONFIG and the canned MMR/tiling table need a real Navi32 capture.
 - Firmware blobs must not be committed; only names/versions are listed in the
   catalog.
 

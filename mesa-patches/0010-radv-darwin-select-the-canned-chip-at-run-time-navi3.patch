@@ -8,7 +8,7 @@ Subject: [PATCH] radv/darwin: select the canned chip at run time (navi31
 The Darwin backend only knew the Navi 48 (gfx1201) canned device. RADV_DARWIN_CHIP picks
 navi31 (gfx1100, default), navi33 (gfx1102) or gfx1201. For RDNA 3 the expected
 GB_ADDR_CONFIG is unknown without hardware: it is logged, and enforced only when
-RADV_DARWIN_GB_ADDR_CONFIG is set. Navi32 (gfx1101) has no canned entry in Mesa yet.
+RADV_DARWIN_GB_ADDR_CONFIG is set. Navi32 (gfx1101) has no verified canned device record for this pinned Mesa base yet; a synthetic navi31 clone would misstate its MMR/tiling data.
 ---
  src/amd/common/darwin/ac_darwin_drm.c | 27 ++++++++++++++++++++++-----
  1 file changed, 22 insertions(+), 5 deletions(-)
@@ -58,11 +58,11 @@ index 9e35f84..276c890 100644
  
 -   dev->canned = find_canned("gfx1201");
 +   /* Chip selection: RDNA 3 by default (navi31 = gfx1100, navi33 = gfx1102); RADV_DARWIN_CHIP overrides, e.g. gfx1201
-+    * for the Navi 48 kext this backend was written for. There is no canned navi32 (gfx1101) in Mesa yet. */
++    * for the Navi 48 kext this backend was written for. There is no verified canned navi32 (gfx1101) record in this pinned Mesa base; do not alias it to navi31 because its tiling/MMR values are card-specific. */
 +   const char *chip = getenv("RADV_DARWIN_CHIP");
 +   dev->canned = find_canned(chip && chip[0] ? chip : "navi31");
     if (!dev->canned) {
-+      fprintf(stderr, "radv-darwin: no canned device info for chip '%s' (navi31, navi33, gfx1201)\n",
++      fprintf(stderr, "radv-darwin: no canned device info for chip '%s' (navi31, navi32, navi33, gfx1201)\n",
 +              chip && chip[0] ? chip : "navi31");
        free(dev);
        return -ENODEV;

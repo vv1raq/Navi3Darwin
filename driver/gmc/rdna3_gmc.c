@@ -505,6 +505,19 @@ int rdna3_gart_unmap(rdna3_core_t* c, rdna3_gmc_t* g, uint64_t gpu_addr, uint32_
     return rdna3_gmc_flush_tlb(c, g, 0);
 }
 
+int rdna3_gart_validate_range(const rdna3_gmc_t* g, uint64_t gpu_addr, uint64_t size)
+{
+    if (!g || !g->ready || !size || gpu_addr > UINT64_MAX - size) return RDNA3_E_INVAL;
+    uint64_t end = gpu_addr + size;
+    if (gpu_addr < g->info.gartStart || end - 1u > g->info.gartEnd) return RDNA3_E_INVAL;
+    uint64_t first = (gpu_addr - g->info.gartStart) / RDNA3_GPU_PAGE_SIZE;
+    uint64_t last = (end - 1u - g->info.gartStart) / RDNA3_GPU_PAGE_SIZE;
+    if (last >= g->gart_pages) return RDNA3_E_INVAL;
+    for (uint64_t p = first; p <= last; p++)
+        if (!gart_busy(g, (uint32_t)p)) return RDNA3_E_NOENT;
+    return RDNA3_OK;
+}
+
 /* ---------- VMIDs ---------- */
 
 static rdna3_vm_t* vm_of(rdna3_gmc_t* g, uint32_t vmid)

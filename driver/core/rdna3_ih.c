@@ -146,6 +146,10 @@ int rdna3_ih_init(rdna3_core_t* c, rdna3_ih_ring_t* ih,
 
     ih->osssys_base = oss->base[0];
     ih->nbif_base = nbif->base[NBIF_BASE_IDX];
+    if (rdna3_dma_pin(c, ring_slot) || rdna3_dma_pin(c, dummy_slot)) {
+        if (c->dma[ring_slot].pins) (void)rdna3_dma_unpin(c, ring_slot);
+        rdna3_dma_free(c, dummy_slot); rdna3_dma_free(c, ring_slot); return RDNA3_E_NOSPC;
+    }
     ih->ring_slot = ring_slot;
     ih->ring_size = ring_size;
     ih->ring_iova = ring_iova;
@@ -284,8 +288,8 @@ int rdna3_ih_stop(rdna3_core_t* c, rdna3_ih_ring_t* ih)
         if (rc) return RDNA3_E_IO;
         ih->programmed = 0;
     }
-    if (ih->ring_slot < RDNA3_MAX_DMA) rdna3_dma_free(c, ih->ring_slot);
-    if (ih->dummy_slot < RDNA3_MAX_DMA) rdna3_dma_free(c, ih->dummy_slot);
+    if (ih->ring_slot < RDNA3_MAX_DMA) { (void)rdna3_dma_unpin(c, ih->ring_slot); rdna3_dma_free(c, ih->ring_slot); }
+    if (ih->dummy_slot < RDNA3_MAX_DMA) { (void)rdna3_dma_unpin(c, ih->dummy_slot); rdna3_dma_free(c, ih->dummy_slot); }
     memset(ih, 0, sizeof(*ih));
     ih->ring_slot = 0xFFFFFFFFu;
     ih->dummy_slot = 0xFFFFFFFFu;

@@ -4,6 +4,7 @@
 #include <string.h>
 
 #define MP0_MAJOR 13u
+#define RDNA3_VRAM_RESERVED_PREFIX (1ull << 20) /* VBIOS/FB handoff guard region */
 
 static uint32_t psp_reg(uint32_t base, uint32_t off)
 {
@@ -243,6 +244,14 @@ int rdna3_psp_load_vram(rdna3_core_t* c, uint32_t slot, uint32_t blob_size,
      * aligned MC address (C2PMSG_36 stores addr >> 20). Round the transfer up
      * to a dword because the copy writes whole dwords, zero padded at the end. */
     uint64_t span = ((uint64_t)fw.sos_size + 3u) & ~3ull;
+    if (vram_offset < RDNA3_VRAM_RESERVED_PREFIX) return RDNA3_E_INVAL;
+    for (uint32_t i = 0; i < c->vram_reserved_count && i < 4u; i++) {
+        uint64_t rstart = c->vram_reserved[i].offset;
+        uint64_t rsize = c->vram_reserved[i].size;
+        if (!rsize || rstart > UINT64_MAX - rsize) continue;
+        if (vram_offset < rstart + rsize && rstart < vram_offset + span)
+            return RDNA3_E_INVAL;
+    }
     if (vram_offset >= c->vram_visible) return RDNA3_E_NOSPC;
     if (span > c->vram_visible - vram_offset) return RDNA3_E_NOSPC;
     if (vram_offset + span > 0x100000000ull) return RDNA3_E_NOSPC;

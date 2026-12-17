@@ -164,7 +164,7 @@ int main(void)
         assert(rdna3_ring_get(&core, idx, &self) == RDNA3_OK);
         assert(rdna3_ring_submit(&core, idx, self.slot, 4) == RDNA3_E_INVAL);
     }
-    assert(rdna3_dma_free(&core, dslot) == RDNA3_OK);
+    assert(rdna3_dma_free(&core, dslot) == RDNA3_E_REJECT); /* CP may still fetch submitted IB */
 
     /* ring buffer address */
     assert(rdna3_ring_slot_addr(&r4, 0) == r4.iova);
@@ -202,6 +202,7 @@ int main(void)
     /* destroy */
     rdna3_ring_destroy(&core, idx2);
     rdna3_ring_destroy(&core, idx);
+    assert(rdna3_dma_free(&core, dslot) == RDNA3_OK); /* ring teardown retires its outstanding refs */
     RDNA3Ring r7 = {};
     assert(rdna3_ring_get(&core, idx, &r7) == RDNA3_E_NOENT);
     assert(core.nrings == 0);

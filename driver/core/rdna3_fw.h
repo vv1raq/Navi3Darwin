@@ -14,14 +14,14 @@
  *     u32 ucode_array_offset_bytes
  *     u32 crc32                  checksum of the payload
  *
- * PSP secure-OS images (psp_13_0_0_sos.bin) use a v1 or v2 PSP header:
+ * PSP secure-OS images (card-specific PSP SOS blob) use a v1 or v2 PSP header:
  *   v1: struct psp_fw_legacy_bin_desc sos at offset 32
  *   v2: u32 count at 32, struct psp_fw_bin_desc[] at 36 (v2.0) or 40 (v2.1),
  *       and the SOS is the descriptor with fw_type == 1.
  * Descriptor offsets are relative to ucode_array_offset_bytes.
  *
  * The CRC is checked with the standard IEEE CRC-32 over [32, size_bytes).
- * That matches the current psp_13_0_0_sos.bin. Some other blobs in
+ * That matches the current card-specific PSP SOS blob. Some other blobs in
  * linux-firmware carry a CRC generated over a different range, so the CRC is
  * only enforced for the SOS image; for the rest it is reported in the info
  * structure but not treated as an error.
@@ -122,7 +122,7 @@ const rdna3_fw_catalog_t* rdna3_fw_catalog_for(uint16_t vendor, uint16_t device)
 const char* rdna3_fw_kind_name(rdna3_fw_kind_t kind);
 uint32_t rdna3_fw_required_mask(void);   /* bit per rdna3_fw_kind_t */
 
-/* Build the linux-firmware file name for `kind`, e.g. "psp_13_0_0_sos.bin".
+/* Build the linux-firmware file name for `kind`, e.g. "psp_13_0_10_sos.bin".
  * Returns RDNA3_E_INVAL, RDNA3_E_NOENT (unknown kind/device) or RDNA3_E_NOSPC. */
 int rdna3_fw_file_name(const rdna3_fw_catalog_t* cat, rdna3_fw_kind_t kind,
                        char* buf, uint32_t len);

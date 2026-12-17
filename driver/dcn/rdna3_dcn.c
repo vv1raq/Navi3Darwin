@@ -134,6 +134,27 @@ int rdna3_dcn_set_scanout(rdna3_core_t* c, uint32_t pipe, uint64_t mc_addr, rdna
     if (gone) return RDNA3_E_NODEV;
     if (!cur.hubp_active) return RDNA3_E_NOTREADY;
 
+    /* The MC address is consumed directly by HUBP. Accept only the BAR0-visible
+     * VRAM aperture whose base/extent were discovered by the GMC probe. This
+     * implementation has no authoritative GART MC-range registry, so unknown
+     * addresses (including arbitrary system-memory/GART addresses) are rejected.
+     * Validate the complete current scanout footprint, not just its first byte. */
+    uint64_t rows = cur.v_active ? cur.v_active : cur.viewport_h;
+    uint64_t cols = cur.pitch_pixels;
+    uint64_t bytes_per_pixel = cur.bpp / 8u;
+    if (!bytes_per_pixel || !rows || !cols || cols > UINT64_MAX / bytes_per_pixel)
+        return RDNA3_E_INVAL;
+    uint64_t row_bytes = cols * bytes_per_pixel;
+    if (rows > UINT64_MAX / row_bytes) return RDNA3_E_INVAL;
+    uint64_t span = rows * row_bytes;
+    int in_vram = c->vram_aperture_valid && c->vram_visible &&
+                  mc_addr >= c->vram_fb_start &&
+                  mc_addr - c->vram_fb_start < c->vram_visible &&
+                  span <= c->vram_visible - (mc_addr - c->vram_fb_start);
+    int in_gart = c->gart_aperture_valid && mc_addr >= c->gart_start &&
+                  mc_addr <= c->gart_end && span - 1u <= c->gart_end - mc_addr;
+    if (!in_vram && !in_gart) return RDNA3_E_INVAL;
+
     uint32_t reg_fc = RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe);
     if ((rc = rd(c, l.base, reg_fc, &fc))) return rc;
     if (fc & RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK) return RDNA3_E_NOTREADY; /* someone else holds it */

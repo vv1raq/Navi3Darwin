@@ -207,13 +207,13 @@ kern_return_t IMPL(RDNA3Driver, Start)
     // Bring-up order: IP discovery -> PSP SOS -> GMC/SMU. The GMC and the SMU mailbox are not
     // touched until the secure OS is running, because the firmware owns the GFXHUB/SMU state.
     // If the VBIOS did not leave the SOS running, the rest is deferred until user space uploads
-    // psp_13_0_0_sos.bin through kRDNA3LoadFirmwareVram / kRDNA3LoadFirmware.
+    // card-specific PSP SOS blob through kRDNA3LoadFirmwareVram / kRDNA3LoadFirmware.
     if (BringupRequested()) {
         if (InitPSP()) {
             InitGMC();
             ProbeSMU();
         } else {
-            LOG("PSP SOS is not running; upload psp_13_0_0_sos.bin with kRDNA3LoadFirmwareVram / "
+            LOG("PSP SOS is not running; upload card-specific PSP SOS blob with kRDNA3LoadFirmwareVram / "
                 "kRDNA3LoadFirmware; GMC/SMU bring-up deferred");
         }
     } else {
@@ -481,7 +481,7 @@ bool RDNA3Driver::InitPSP()
 }
 
 // Boot the PSP secure OS from a DMA slot filled by user space. The slot must hold the complete
-// .bin file (psp_13_0_0_sos.bin) and be at least 2 MB so a 1 MB aligned window can be found.
+// .bin file (card-specific PSP SOS blob) and be at least 2 MB so a 1 MB aligned window can be found.
 // After a successful boot the GMC and SMU stages that Start() deferred are run once.
 kern_return_t RDNA3Driver::LoadFirmware(uint32_t slot, uint32_t size)
 {
@@ -509,6 +509,27 @@ kern_return_t RDNA3Driver::LoadFirmwareVram(uint32_t slot, uint32_t size, uint64
 {
     if (!BringupRequested()) return kIOReturnUnsupported;
 
+    /* Refresh the firmware-lit display surfaces before writing BAR0. These ranges
+     * belong to VBIOS/GOP scanout and must not be overwritten by the PSP image.
+     * Fail closed if DCN readback is unavailable: the caller cannot override it. */
+    ivars->core.vram_reserved_count = 0;
+    rdna3_dcn_info_t dcn = {};
+    int dcnRc = rdna3_dcn_probe(&ivars->core, &dcn);
+    if (dcnRc) return K(dcnRc);
+    for (uint32_t i = 0; i < dcn.npipes && i < 4u; i++) {
+        const rdna3_dcn_pipe_t& p = dcn.pipe[i];
+        if (!p.hubp_active || !p.in_vram || !p.bpp || !p.pitch_pixels) continue;
+        uint64_t rows = p.v_active ? p.v_active : p.viewport_h;
+        uint64_t row = (uint64_t)p.pitch_pixels * (p.bpp / 8u);
+        if (!rows || !row || rows > UINT64_MAX / row) continue;
+        uint64_t bytes = rows * row;
+        if (p.vram_offset >= ivars->core.vram_visible ||
+            bytes > ivars->core.vram_visible - p.vram_offset) continue;
+        uint32_t n = ivars->core.vram_reserved_count++;
+        ivars->core.vram_reserved[n].offset = p.vram_offset;
+        ivars->core.vram_reserved[n].size = bytes;
+    }
+
     int rc = rdna3_psp_load_vram(&ivars->core, slot, size, vramOffset);
     if (rc) {
         LOG("PSP VRAM firmware load failed: %d (slot %u, %u bytes, VRAM offset 0x%llx)",
@@ -534,7 +555,8 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
     int rc;
     if (fwKind == RDNA3_FW_MES) {
         /* Reloading replaces the staged firmware/ring buffers, so stop the running scheduler first. */
-        rdna3_mes_stop(&ivars->core, &ivars->mes);
+        rc = rdna3_mes_stop(&ivars->core, &ivars->mes);
+        if (rc) return K(rc);
         rc = rdna3_mes_load_fw(&ivars->core, &ivars->mes, slot, size);
         if (!rc)
             rc = rdna3_mes_init_ring(&ivars->core, &ivars->mes,
@@ -631,6 +653,9 @@ void RDNA3Driver::InitGMC()
     if (rc) { LOG("GMC init failed: %d", rc); return; }
 
     const RDNA3GMCInfo& i = ivars->gmc.info;
+    ivars->core.gart_aperture_valid = 1;
+    ivars->core.gart_start = i.gartStart;
+    ivars->core.gart_end = i.gartEnd;
     LOG("GMC: VRAM 0x%llx-0x%llx (%llu MB CPU visible%s), GART 0x%llx-0x%llx",
         i.fbStart, i.fbEnd, i.visibleVramSize >> 20,
         (i.flags & kRDNA3GMCFlagLargeBAR) ? ", large BAR" : "", i.gartStart, i.gartEnd);
@@ -638,10 +663,12 @@ void RDNA3Driver::InitGMC()
 
 kern_return_t IMPL(RDNA3Driver, Stop)
 {
+    int mesRc = rdna3_mes_stop(&ivars->core, &ivars->mes);
+    if (mesRc) return K(mesRc);
+    int gfxRc = rdna3_gfx_stop(&ivars->core, &ivars->gfx);
+    if (gfxRc) return K(gfxRc);
     StopIH();                       // before the GMC: the ring may be mapped in the GART
-    UnmapGfxRing(ivars);            // before gfx_stop frees the DMA slot
-    rdna3_gfx_stop(&ivars->core, &ivars->gfx);
-    rdna3_mes_stop(&ivars->core, &ivars->mes);
+    UnmapGfxRing(ivars);            // CP is halted before its GART mapping is removed
     int rc = rdna3_gmc_fini(&ivars->core, &ivars->gmc);
     if (rc) LOG("GMC teardown failed: %d", rc);
     rdna3_core_shutdown(&ivars->core);
@@ -845,6 +872,24 @@ kern_return_t RDNA3Driver::GetDCNInfo(void* out)
 kern_return_t RDNA3Driver::DCNSetScanout(uint32_t pipe, uint64_t mcAddr)
 {
     if (!BringupRequested()) return kIOReturnUnsupported;
+    if (pipe >= RDNA3_DCN_MAX_PIPES) return kIOReturnBadArgument;
+    /* If the target lies in GART, require every page of the full current
+     * scanout footprint to be mapped; mere aperture membership is insufficient. */
+    if (ivars->core.gart_aperture_valid && mcAddr >= ivars->core.gart_start &&
+        mcAddr <= ivars->core.gart_end) {
+        rdna3_dcn_info_t info = {};
+        int prc = rdna3_dcn_probe(&ivars->core, &info);
+        if (prc) return K(prc);
+        const rdna3_dcn_pipe_t& p = info.pipe[pipe];
+        uint64_t rows = p.v_active ? p.v_active : p.viewport_h;
+        uint64_t bpp = p.bpp / 8u;
+        if (!p.hubp_active || !rows || !p.pitch_pixels || !bpp ||
+            (uint64_t)p.pitch_pixels > UINT64_MAX / bpp) return kIOReturnBadArgument;
+        uint64_t row = (uint64_t)p.pitch_pixels * bpp;
+        if (rows > UINT64_MAX / row) return kIOReturnBadArgument;
+        int grc = rdna3_gart_validate_range(&ivars->gmc, mcAddr, row * rows);
+        if (grc) return K(grc);
+    }
     int rc = rdna3_dcn_set_scanout(&ivars->core, pipe, mcAddr, nullptr);
     return rc ? K(rc) : kIOReturnSuccess;
 }
@@ -887,10 +932,12 @@ kern_return_t RDNA3Driver::GPUReset()
 // GPU recovery: after a reset the GMC and the rings must be rebuilt.
 kern_return_t RDNA3Driver::GPURecovery()
 {
+    int mesRc = rdna3_mes_stop(&ivars->core, &ivars->mes);
+    if (mesRc) return K(mesRc);
+    int gfxRc = rdna3_gfx_stop(&ivars->core, &ivars->gfx);
+    if (gfxRc) return K(gfxRc);
     StopIH();
     UnmapGfxRing(ivars);
-    rdna3_gfx_stop(&ivars->core, &ivars->gfx);
-    rdna3_mes_stop(&ivars->core, &ivars->mes);
     if (!ivars->gmc.ready) {
         int rc = rdna3_gmc_init(&ivars->core, &ivars->gmc, nullptr);
         if (rc) return K(rc);

@@ -276,6 +276,7 @@ static void rs64_release(rdna3_core_t* c, rdna3_gfx_t* gfx, uint32_t i)
     rdna3_gfx_fwbuf_t* b = &gfx->rs64[i];
     if (!b->gpu_addr) return;
     if (gfx->mapper.unmap) gfx->mapper.unmap(gfx->mapper.ctx, b->gpu_addr, b->npages);
+    (void)rdna3_dma_unpin(c, b->slot);
     rdna3_dma_free(c, b->slot);
     memset(b, 0, sizeof(*b));
 }
@@ -308,6 +309,7 @@ static int rs64_stage(rdna3_core_t* c, rdna3_gfx_t* gfx, uint32_t i, const uint8
         rdna3_dma_free(c, slot);
         return rc ? rc : RDNA3_E_IO;
     }
+    if (rdna3_dma_pin(c, slot)) { gfx->mapper.unmap(gfx->mapper.ctx, gpu, npages); rdna3_dma_free(c, slot); return RDNA3_E_NOSPC; }
     gfx->rs64[i].slot = slot;
     gfx->rs64[i].npages = npages;
     gfx->rs64[i].gpu_addr = gpu;
@@ -558,6 +560,7 @@ int rdna3_gfx_init_ring(rdna3_core_t* c, rdna3_gfx_t* gfx,
     }
     memset(cpu, 0, (size_t)ring_size + RDNA3_GFX_WB_SIZE);   /* never run stale data */
 
+    if (rdna3_dma_pin(c, slot)) { rdna3_dma_free(c, slot); return RDNA3_E_NOSPC; }
     gfx->ring_slot = slot;
     gfx->ring_iova = iova;
     gfx->ring_size = ring_size;
@@ -727,43 +730,49 @@ int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
     gfx->stage = RDNA3_GFX_STAGE_READY;
     return RDNA3_OK;
 }
-void rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx)
+int rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx)
 {
-    if (!c || !gfx) return;
-    if (gfx->gfx_enabled && c->hal.mmio_write32) {
-        rdna3_reg_write(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), 0);
-        rdna3_reg_write(c, gc_reg0(gfx, GC_CP_RB0_CNTL), 0);
-        if (gfx->doorbell_index)
-            rdna3_reg_write(c, gc_reg0(gfx, GC_CP_RB_DOORBELL_CONTROL), 0);
-        /* Halt CP so it does not fetch stale ring contents after restart. */
-        if (gc_has_base1(gfx)) {
-            uint32_t v = 0;
-            if (rdna3_reg_read(c, gc_reg1(gfx, GC_CP_ME_CNTL), &v) == RDNA3_OK) {
-                v |= CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK;
-                (void)rdna3_reg_write(c, gc_reg1(gfx, GC_CP_ME_CNTL), v);
-            }
-        }
+    if (!c || !gfx) return RDNA3_E_INVAL;
+
+    /* Stop every engine before releasing any RS64 or ring allocation. On a
+     * failed halt, retain pins and mappings so FreeDMA cannot create a UAF. */
+    if (gfx->gfx_enabled || gfx->pfp_loaded || gfx->me_loaded ||
+        gfx->rs64[0].gpu_addr || gfx->rs64[1].gpu_addr) {
+        int rc = halt_cp_gfx(c, gfx);
+        if (rc) return rc;
+        gfx->gfx_enabled = 0;
     }
-    /* RS64 firmware lives in our buffers: halt the engines before freeing them */
-    if (gfx->rs64[0].gpu_addr || gfx->rs64[1].gpu_addr)
-        (void)halt_cp_gfx(c, gfx);
-    if (gfx->rs64[2].gpu_addr)
-        (void)halt_mec_rs64(c, gfx);
+    if (gfx->rs64[2].gpu_addr) {
+        int rc = halt_mec_rs64(c, gfx);
+        if (rc) return rc;
+    }
+    if (gfx->rlc_running) {
+        int rc = rlc_stop(c, gfx);
+        if (rc) return rc;
+    }
+
+    if (c->hal.mmio_write32 && gfx->gc_num_base) {
+        (void)rdna3_reg_write(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), 0);
+        (void)rdna3_reg_write(c, gc_reg0(gfx, GC_CP_RB0_CNTL), 0);
+        if (gfx->doorbell_index)
+            (void)rdna3_reg_write(c, gc_reg0(gfx, GC_CP_RB_DOORBELL_CONTROL), 0);
+    }
     for (uint32_t i = 0; i < RDNA3_GFX_RS64_BUFS; i++)
         rs64_release(c, gfx, i);
     gfx->pfp_loaded = gfx->me_loaded = gfx->mec_loaded = 0;
-    if (gfx->rlc_running)                     /* after the CP engines are halted */
-        (void)rlc_stop(c, gfx);
     gfx->rlc_loaded = 0;
-    if (gfx->ring_slot < RDNA3_MAX_DMA)
-        rdna3_dma_free(c, gfx->ring_slot);
+    if (gfx->ring_slot < RDNA3_MAX_DMA) {
+        (void)rdna3_dma_unpin(c, gfx->ring_slot);
+        (void)rdna3_dma_free(c, gfx->ring_slot);
+    }
     gfx->ring_slot = 0xFFFFFFFFu;
     gfx->ring_iova = 0;
     gfx->wb_iova = 0;
     gfx->ring_gpu = 0;
-    gfx->wb_gpu = 0;
-    gfx->gfx_enabled = 0;
+    gfx->ring_size = 0;
+    gfx->doorbell_index = 0;
     gfx->stage = RDNA3_GFX_STAGE_NONE;
+    return RDNA3_OK;
 }
 
 /* Engine reset of GFX/CP: the trigger/exit part of gfx_v11_0_soft_reset(). The amdgpu

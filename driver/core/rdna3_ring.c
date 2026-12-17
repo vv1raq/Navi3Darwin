@@ -94,6 +94,8 @@ int rdna3_ring_create(rdna3_core_t* c, int32_t ip_index, uint32_t nslots, uint32
     r->doorbell = doorbell_bar;
     r->flags = kRDNA3RingFlagDoorbell;
     r->iova = iova;
+    memset(c->ring_dma_refs[index], 0, sizeof(c->ring_dma_refs[index]));
+    if (rdna3_dma_pin(c, slot) != RDNA3_OK) { memset(r, 0, sizeof(*r)); c->nrings--; rdna3_dma_free(c, slot); return RDNA3_E_NOSPC; }
 
     if (index_out) *index_out = index;
     return RDNA3_OK;
@@ -168,7 +170,13 @@ int rdna3_ring_submit(rdna3_core_t* c, uint32_t index, uint32_t dma_slot, uint32
     /* the slot is user-supplied: it must not be a ring's own buffer */
     for (uint32_t i = 0; i < RDNA3_MAX_RINGS; i++)
         if (c->rings[i].used && c->rings[i].slot == dma_slot) return RDNA3_E_INVAL;
-    return ring_push(c, r, dma_slot, dword_count);
+    if (c->ring_dma_refs[index][dma_slot] == UINT16_MAX) return RDNA3_E_NOSPC;
+    int rc = rdna3_dma_pin(c, dma_slot);
+    if (rc) return rc;
+    rc = ring_push(c, r, dma_slot, dword_count);
+    if (rc) { (void)rdna3_dma_unpin(c, dma_slot); return rc; }
+    c->ring_dma_refs[index][dma_slot]++;
+    return RDNA3_OK;
 }
 
 int rdna3_ring_head(rdna3_core_t* c, uint32_t index, uint32_t* wptr)
@@ -301,9 +309,17 @@ void rdna3_ring_destroy(rdna3_core_t* c, uint32_t index)
     if (r->used) {
         if (r->irq_source != 0xFFFFFFFFu && c->hal.irq_destroy)
             c->hal.irq_destroy(c->hal.ctx, r->irq_source);
+        for (uint32_t i = 0; i < RDNA3_MAX_DMA; i++) {
+            uint16_t refs = c->ring_dma_refs[index][i];
+            while (refs--) (void)rdna3_dma_unpin(c, i);
+        }
+        (void)rdna3_dma_unpin(c, r->slot);
         rdna3_dma_free(c, r->slot);
     }
-    c->rings[index] = c->rings[c->nrings - 1];
+    uint32_t last = c->nrings - 1;
+    c->rings[index] = c->rings[last];
+    if (index != last) memcpy(c->ring_dma_refs[index], c->ring_dma_refs[last], sizeof(c->ring_dma_refs[index]));
+    memset(c->ring_dma_refs[last], 0, sizeof(c->ring_dma_refs[last]));
     c->nrings--;
     if (index < c->nrings) {
         c->rings[index].index = index;

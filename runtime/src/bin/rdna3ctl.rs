@@ -65,7 +65,7 @@ fn main() {
 
     if args.get(1).map(String::as_str) == Some("fw") {
         let Some(path) = args.get(2) else {
-            eprintln!("usage: rdna3ctl fw <psp_13_0_0_sos.bin> [vram-offset]");
+            eprintln!("usage: rdna3ctl fw <card-specific psp_*_sos.bin> [vram-offset]");
             eprintln!("  with vram-offset (hex like 0x400000 or decimal) the payload is staged in");
             eprintln!("  VRAM through BAR0; without it the dext uses a system DMA slot.");
             std::process::exit(1);

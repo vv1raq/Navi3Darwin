@@ -17,7 +17,7 @@ reachable from https://github.com/notaz/mesa ; gitlab.freedesktop.org/mesa/mesa 
 Status
 ------
 - 0010 (ours): RADV_DARWIN_CHIP selects navi31 (gfx1100, default), navi33 (gfx1102) or gfx1201.
-  Navi32 (gfx1101) has no canned device entry in Mesa yet. The live GB_ADDR_CONFIG is logged
+  Navi32 (gfx1101) has no verified canned device record in the pinned Mesa base. Do not synthesize one by copying Navi31: the canned MMR/tiling values need a real Navi32 capture. The live GB_ADDR_CONFIG is logged
   (from QueryInfo via 0007, with ReadRegs fallback). For RDNA 3 the expected value is not
   known, so it is enforced only when RADV_DARWIN_GB_ADDR_CONFIG=0x... is set; gfx1201 keeps
   the known constant. RADV_DARWIN_ALLOW_ADDRCFG=1 overrides a mismatch.

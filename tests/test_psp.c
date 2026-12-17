@@ -453,6 +453,12 @@ static void test_vram_errors(void)
 
     /* The MC address must be 1 MB aligned: 0x80000 is not. */
     assert(rdna3_psp_load_vram(&c, slot, len, 0x80000) == RDNA3_E_INVAL);
+    /* An active VBIOS/GOP scanout interval is excluded even when it is in the aperture. */
+    c.vram_reserved_count = 1;
+    c.vram_reserved[0].offset = 0x200000;
+    c.vram_reserved[0].size = 0x100000;
+    assert(rdna3_psp_load_vram(&c, slot, len, 0x200000) == RDNA3_E_INVAL);
+    c.vram_reserved_count = 0;
     /* Must fit in the BAR0-visible window. */
     assert(rdna3_psp_load_vram(&c, slot, len, VRAM_SIZE) == RDNA3_E_NOSPC);
     assert(rdna3_psp_load_vram(&c, slot, len, VRAM_SIZE - 64) == RDNA3_E_NOSPC);

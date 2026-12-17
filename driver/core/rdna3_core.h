@@ -31,6 +31,7 @@ extern "C" {
 #define RDNA3_MMIO_MIN_SIZE (128ull * 1024)
 #define RDNA3_MMIO_MAX_SIZE (1024ull * 1024)
 #define RDNA3_DMA_MAX_SIZE  (256ull * 1024 * 1024)
+#define RDNA3_DMA_DEVICE_LIMIT (1024ull * 1024 * 1024)
 
 typedef struct rdna3_hal {
     void* ctx;
@@ -68,6 +69,7 @@ typedef struct {
     uint64_t iova;
     uint64_t size;
     uint8_t  used;
+    uint16_t pins; /* non-zero while hardware/firmware may reference this allocation */
 } rdna3_dma_slot_t;
 
 typedef struct {
@@ -86,8 +88,13 @@ typedef struct {
     uint8_t          vram_aperture_valid;  /* rdna3_gmc_probe_aperture() succeeded */
     uint64_t         vram_fb_start;        /* MC address of VRAM offset 0 (fb_start) */
     uint64_t         vram_visible;         /* bytes of VRAM reachable through BAR0 */
+    uint8_t          gart_aperture_valid;
+    uint64_t         gart_start, gart_end; /* inclusive MC/GPU virtual aperture bounds */
+    uint8_t          vram_reserved_count;
+    struct { uint64_t offset, size; } vram_reserved[4]; /* active firmware/display scanout surfaces */
     RDNA3Ring       rings[RDNA3_MAX_RINGS];   /* rings created through rdna3_ring_* */
     uint32_t        nrings;
+    uint16_t        ring_dma_refs[RDNA3_MAX_RINGS][RDNA3_MAX_DMA]; /* submitted buffers held until ring teardown */
 } rdna3_core_t;
 
 int  rdna3_is_supported(uint16_t vendor, uint16_t device);
@@ -106,6 +113,8 @@ int  rdna3_reg_write(rdna3_core_t* c, uint32_t off, uint32_t v);
 
 int  rdna3_dma_alloc(rdna3_core_t* c, uint64_t size, uint32_t* slot, uint64_t* iova);
 int  rdna3_dma_free(rdna3_core_t* c, uint32_t slot);
+int  rdna3_dma_pin(rdna3_core_t* c, uint32_t slot);
+int  rdna3_dma_unpin(rdna3_core_t* c, uint32_t slot);
 int  rdna3_dma_get(rdna3_core_t* c, uint32_t slot, void** opaque);
 
 #ifdef __cplusplus

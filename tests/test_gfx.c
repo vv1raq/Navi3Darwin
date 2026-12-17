@@ -301,7 +301,7 @@ static void test_rs64(rdna3_core_t* c)
     assert(!gfx.mec_loaded && g_mmio[B1 + 0x0900] == 0);
     g_stuck = 0;
 
-    rdna3_gfx_stop(c, &gfx);
+    assert(rdna3_gfx_stop(c, &gfx) == RDNA3_OK);
     assert(g_maps == g_unmaps && used_slots(c) == base_slots);
     assert(!gfx.pfp_loaded && !gfx.me_loaded && !gfx.mec_loaded);
     rdna3_dma_free(c, slot);
@@ -368,7 +368,7 @@ static void test_rlc(rdna3_core_t* c)
     assert(g_mmio[B1 + 0x5b46] & 1u);
     assert(g_mmio[B1 + 0x4c49] == 0 && g_mmio[B1 + 0x4c43] == 0x00800000u);
 
-    rdna3_gfx_stop(c, &gfx);
+    assert(rdna3_gfx_stop(c, &gfx) == RDNA3_OK);
     assert(!(g_mmio[B1 + 0x4c00] & 1u) && !gfx.rlc_running && !gfx.rlc_loaded);
     rdna3_dma_free(c, slot);
 }
@@ -566,7 +566,7 @@ int main(void)
         assert(rs.wptr == 1026); /* unchanged */
 
         rdna3_gfx_ring_fini(&rs);
-        rdna3_gfx_stop(&c, &small);
+        assert(rdna3_gfx_stop(&c, &small) == RDNA3_OK);
     }
     /* --- soft reset --- */
     gfx.ring_gpu = 0;
@@ -590,7 +590,7 @@ int main(void)
     gfx.rlc_loaded = gfx.pfp_loaded = gfx.me_loaded = gfx.mec_loaded = 1;
     assert(rdna3_gfx_start(&c, &gfx) == RDNA3_OK);
 
-    rdna3_gfx_stop(&c, &gfx);
+    assert(rdna3_gfx_stop(&c, &gfx) == RDNA3_OK);
     assert(g_mmio[B0 + 0x1de1] == 0 && g_mmio[B0 + 0x1f40] == 0);
     assert(!gfx.gfx_enabled && gfx.ring_slot == 0xFFFFFFFFu);
 

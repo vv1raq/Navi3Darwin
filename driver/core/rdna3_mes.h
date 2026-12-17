@@ -23,7 +23,7 @@ extern "C" {
 /* Bounds for queue parameters that come from user space (see rdna3_mes_add_queue()). */
 #define RDNA3_MES_MAX_PIPES      4u
 #define RDNA3_MES_MAX_HW_QUEUES  8u
-#define RDNA3_MES_MQD_SIZE       4096u  /* upper bound on sizeof(v11 gfx/compute MQD) */
+#define RDNA3_MES_MQD_SIZE       4096u  /* conservative cap; v11_gfx_mqd is 512 dwords (2 KiB) */
 #define RDNA3_MES_PT_SIZE        4096u  /* page-table root */
 
 /* Doorbell: AMDGPU_NAVI10_DOORBELL_MES_RING0 is 0x00B (64-bit slots); amdgpu
@@ -69,6 +69,7 @@ typedef struct {
         uint32_t pipe;
         uint32_t queue;
         uint32_t doorbell_offset;
+        uint32_t mqd_slot, wptr_slot, page_table_slot;
     } queues[RDNA3_MES_MAX_QUEUES];
 } rdna3_mes_t;
 
@@ -110,7 +111,7 @@ int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
 int rdna3_mes_remove_queue(rdna3_core_t* c, rdna3_mes_t* mes,
                            rdna3_mes_queue_type_t queue_type,
                            uint32_t pipe_id, uint32_t queue_id);
-void rdna3_mes_stop(rdna3_core_t* c, rdna3_mes_t* mes);
+int rdna3_mes_stop(rdna3_core_t* c, rdna3_mes_t* mes);
 
 #ifdef __cplusplus
 }
