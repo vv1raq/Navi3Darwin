@@ -474,17 +474,10 @@ pub(super) fn lower_gep(e: &mut Emitter, lhs: Option<&str>, rest: &str) -> Resul
     }
     let ptr = e.parse_ptr_arg(parts[1])?;
     let mut indices = Vec::new();
-    // The first GEP index is a pointer offset into the base type. Only a
-    // constant zero offset maps directly onto a SPIR-V access chain.
-    {
-        let (ann, rest) = ir::parse_type(parts[2].trim(), &e.named)?;
-        if !matches!(ann, Ty::Int(..)) {
-            return Err(format!("GEP index must be integer, got {ann:?}"));
-        }
-        let txt = rest.trim();
-        if txt.starts_with('%') || parse_int(txt).map(|v| v != 0).unwrap_or(true) {
-            return Err("GEP pointer-offset index must be constant zero".into());
-        }
+    // Parse the pointer-offset index (first GEP index).
+    let (first_v, first_c) = e.parse_typed_ext(parts[2].trim())?;
+    if !matches!(first_v.ty, Ty::Int(..)) {
+        return Err(format!("GEP index must be integer, got {:?}", first_v.ty));
     }
     for chunk in &parts[3..] {
         let (v, c) = e.parse_typed_ext(chunk)?;
@@ -493,13 +486,23 @@ pub(super) fn lower_gep(e: &mut Emitter, lhs: Option<&str>, rest: &str) -> Resul
         }
         indices.push((v, c));
     }
+
+    // AIR buffer-arg case: pointer is a StorageBuffer runtime-array wrapper.
+    let is_runtime_array_buf = matches!(&ptr, PtrArg::Val { pointee: Ty::RuntimeArray(inner), sc: 12, .. } if **inner == base_ty);
     let is_descriptor = matches!(&ptr, PtrArg::Global(g) if g.descriptor);
     let (base_id, sc) = match ptr {
         PtrArg::Val { val, pointee, sc } => {
-            if pointee != base_ty {
-                return Err(format!("GEP base pointee {:?} does not match annotated {base_ty:?}", pointee));
+            if let Ty::RuntimeArray(inner) = &pointee {
+                if **inner != base_ty {
+                    return Err(format!("GEP base pointee {:?} does not match annotated {base_ty:?}", pointee));
+                }
+                (val.id, sc)
+            } else {
+                if pointee != base_ty {
+                    return Err(format!("GEP base pointee {:?} does not match annotated {base_ty:?}", pointee));
+                }
+                (val.id, sc)
             }
-            (val.id, sc)
         }
         PtrArg::Global(g) => {
             if g.ty != base_ty {
@@ -508,10 +511,32 @@ pub(super) fn lower_gep(e: &mut Emitter, lhs: Option<&str>, rest: &str) -> Resul
             (g.var_id, g.sc)
         }
     };
+
     let mut cur = base_ty.clone();
     let mut idx_ids = Vec::new();
-    if is_descriptor {
+    if is_runtime_array_buf {
+        // OpAccessChain into {RuntimeArray<elem>}: [0 (struct member), element_index]
         idx_ids.push(e.const_i32(0)?);
+        if let Some(ci) = first_c {
+            if ci < 0 || ci > i32::MAX as i128 {
+                return Err(format!("GEP constant index {ci} is out of supported range"));
+            }
+            idx_ids.push(e.const_i32(ci as i32)?);
+        } else {
+            idx_ids.push(first_v.id);
+        }
+        // cur stays base_ty (element type); any further indices index into the element.
+    } else {
+        // Normal case: first index is pointer offset and must be constant zero.
+        let is_zero = !first_v.id.to_string().is_empty() && first_c.map(|v| v == 0).unwrap_or(false);
+        let _ = is_zero;
+        if first_c != Some(0) {
+            // also allow a constant 0 that wasn't folded? first_c has it
+            return Err("GEP pointer-offset index must be constant zero".into());
+        }
+        if is_descriptor {
+            idx_ids.push(e.const_i32(0)?);
+        }
     }
     for (v, c) in &indices {
         let next = descend_index(&cur, *c, "getelementptr")?;

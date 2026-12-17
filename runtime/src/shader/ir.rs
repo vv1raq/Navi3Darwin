@@ -1,4 +1,4 @@
-//! Strict reader for the textual LLVM IR subset supported by the SPIR-V
+﻿//! Strict reader for the textual LLVM IR subset supported by the SPIR-V
 //! emitter.
 //!
 //! Everything outside this subset is reported as an error rather than skipped:
@@ -23,6 +23,9 @@ pub enum Ty {
     /// Concrete logical pointer produced by alloca/gep/global/param.
     Ptr(Box<Ty>, u32),
     Array(Box<Ty>, u32),
+    /// Synthetic runtime-sized array used only for AIR buffer-arg lowering.
+    /// Not parseable from LLVM IR text.
+    RuntimeArray(Box<Ty>),
     Vector(Box<Ty>, u32),
     Struct(Vec<Ty>),
 }
@@ -145,7 +148,16 @@ pub fn parse_module(ir: &str) -> Result<Module, String> {
                 return Err(format!("malformed declaration with body: {line}"));
             }
             let rest = line.strip_prefix("declare").unwrap();
-            let _ = parse_signature(rest, line, &m.named_types)?;
+            let _ = parse_signature(rest, line, &m.named_types, false)?;
+            continue;
+        }
+        if line.starts_with("attributes #") {
+            // Attribute groups are accepted only as inert metadata. They are
+            // not interpreted; parameter/function attributes remain validated
+            // at use sites.
+            if !line.contains('{') || !line.ends_with('}') {
+                return Err(format!("malformed attribute group: {line}"));
+            }
             continue;
         }
         return Err(format!("unsupported top-level LLVM IR construct: {line}"));
@@ -242,9 +254,11 @@ fn parse_signature(
     h: &str,
     header: &str,
     named: &HashMap<String, Ty>,
+    allow_suffix: bool,
 ) -> Result<(String, Ty, Vec<Param>), String> {
     let at = h.find('@').ok_or_else(|| format!("function header missing @: {header}"))?;
     let before = h[..at].trim();
+    let before = strip_optional_linkage(before);
     let (ret, tail) = parse_type(before, named)
         .map_err(|e| format!("cannot parse return type in '{header}': {e}"))?;
     if !tail.trim().is_empty() {
@@ -261,7 +275,10 @@ fn parse_signature(
     let params_raw = &after_paren[..close];
     let suffix = after_paren[close + 1..].trim();
     if !suffix.is_empty() {
-        return Err(format!("unsupported function attributes/suffix in header: {header}"));
+        if !allow_suffix {
+            return Err(format!("unsupported function attributes/suffix in header: {header}"));
+        }
+        validate_fn_suffix(suffix, header)?;
     }
     let mut params = Vec::new();
     let mut saw_void = false;
@@ -284,7 +301,7 @@ fn parse_signature(
         if matches!(ty, Ty::Void) {
             return Err(format!("void parameter in: {header}"));
         }
-        let rest = rest.trim();
+        let rest = strip_param_attrs(rest.trim(), header)?;
         let pname = if rest.is_empty() {
             None
         } else if rest.starts_with('%') {
@@ -302,6 +319,125 @@ fn parse_signature(
     Ok((name, ret, params))
 }
 
+fn strip_optional_linkage(s: &str) -> &str {
+    let mut rest = s.trim_start();
+    // Minimal allowlist seen in real Metal AIR IR.
+    for tok in ["dso_local", "internal", "private", "hidden"] {
+        if let Some(r) = keyword(rest, tok) {
+            rest = r.trim_start();
+            break;
+        }
+    }
+    // Optional calling convention before return type.
+    for tok in ["fastcc", "ccc", "coldcc"] {
+        if let Some(r) = keyword(rest, tok) {
+            rest = r.trim_start();
+            break;
+        }
+    }
+    rest
+}
+
+fn strip_param_attrs<'a>(mut s: &'a str, header: &str) -> Result<&'a str, String> {
+    loop {
+        s = s.trim_start();
+        if s.is_empty() || s.starts_with('%') {
+            return Ok(s);
+        }
+        // Quoted string attribute, e.g. "air-buffer-no-alias"
+        if s.starts_with('"') {
+            let rest = &s[1..];
+            let Some(end) = rest.find('"') else {
+                return Err(format!("unterminated parameter attribute in header: {header}"));
+            };
+            let attr = &rest[..end];
+            if !matches!(
+                attr,
+                "air-buffer-no-alias"
+                    | "air-buffer-no-copy"
+                    | "air-buffer-no-read"
+                    | "air-buffer-no-write"
+            ) {
+                return Err(format!("unsupported parameter attribute in header: {header}"));
+            }
+            s = &rest[end + 1..];
+            continue;
+        }
+        // align N
+        if let Some(rest) = s.strip_prefix("align ") {
+            let rest = rest.trim_start();
+            let n = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if n == 0 {
+                return Err(format!("unsupported parameter attribute in header: {header}"));
+            }
+            let v: u32 = rest[..n]
+                .parse()
+                .map_err(|_| format!("unsupported parameter attribute in header: {header}"))?;
+            if v == 0 || !v.is_power_of_two() {
+                return Err(format!("unsupported parameter attribute in header: {header}"));
+            }
+            s = &rest[n..];
+            continue;
+        }
+        // Bare attributes we ignore.
+        let mut matched = false;
+        for attr in [
+            "nocapture",
+            "noundef",
+            "readonly",
+            "readnone",
+            "writeonly",
+            "nonnull",
+            "noalias",
+            "signext",
+            "zeroext",
+            "immarg",
+            "nofree",
+            "willreturn",
+            "noundef",
+        ] {
+            if let Some(rest) = keyword(s, attr) {
+                s = rest;
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        return Err(format!("unsupported parameter attribute in header: {header}"));
+    }
+}
+
+fn validate_fn_suffix(suffix: &str, header: &str) -> Result<(), String> {
+    let mut s = suffix.trim();
+    while !s.is_empty() {
+        s = s.trim_start();
+        if s.is_empty() {
+            break;
+        }
+        if let Some(rest) = keyword(s, "local_unnamed_addr") {
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = keyword(s, "unnamed_addr") {
+            s = rest;
+            continue;
+        }
+        // Attribute group reference: #0
+        if let Some(rest) = s.strip_prefix('#') {
+            let n = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if n == 0 {
+                return Err(format!("unsupported function attributes/suffix in header: {header}"));
+            }
+            s = &rest[n..];
+            continue;
+        }
+        return Err(format!("unsupported function attributes/suffix in header: {header}"));
+    }
+    Ok(())
+}
+
 fn parse_function(
     header: &str,
     body: Vec<String>,
@@ -311,7 +447,7 @@ fn parse_function(
         .strip_prefix("define")
         .ok_or("not a function header")?
         .trim_start();
-    let (name, ret, params) = parse_signature(h, header, named)?;
+    let (name, ret, params) = parse_signature(h, header, named, true)?;
 
     let mut blocks: Vec<Block> = Vec::new();
     let mut current: Option<Block> = None;
@@ -573,3 +709,4 @@ fn parse_optional_addrspace(s: &str) -> Result<(u32, &str), String> {
     }
     Ok((0, s))
 }
+

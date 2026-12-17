@@ -193,6 +193,32 @@ impl Emitter {
                     self.body.push(hdr(59, 4));
                     self.body.extend([pty, vid, 7]); // Function
                 }
+                // Lower AIR kernel-arg bindings (thread id builtins).
+                let tid_setups = std::mem::take(&mut self.kernel_thread_id_setups);
+                for (var_id, res_id, scalar_ty) in tid_setups {
+                    let vec_ty = Ty::Vector(Box::new(Ty::Int(32, false)), 3);
+                    let vec_tid = self.ty_id(&vec_ty)?;
+                    let loaded = self.id();
+                    self.body.push(hdr(61, 4)); // OpLoad
+                    self.body.extend([vec_tid, loaded, var_id]);
+                    let u32_tid = self.ty_id(&Ty::Int(32, false))?;
+                    let comp = self.id();
+                    self.body.push(hdr(81, 5)); // OpCompositeExtract
+                    self.body.extend([u32_tid, comp, loaded, 0]);
+                    match scalar_ty {
+                        Ty::Int(32, _) => {
+                            let dst_tid = self.ty_id(&Ty::Int(32, true))?;
+                            self.body.push(hdr(124, 4)); // OpBitcast
+                            self.body.extend([dst_tid, res_id, comp]);
+                        }
+                        Ty::Int(64, _) => {
+                            let dst_tid = self.ty_id(&Ty::Int(64, true))?;
+                            self.body.push(hdr(113, 4)); // OpUConvert
+                            self.body.extend([dst_tid, res_id, comp]);
+                        }
+                        _ => return Err("unsupported thread id scalar type".into()),
+                    }
+                }
             }
             let mut seen_non_phi = false;
             for line in &b.insts {

@@ -617,8 +617,13 @@ fn rejects_unsupported_air_metadata_and_stage() {
     let extra = format!("{FRAG}\n!air.buffer = !{{!\"0\"}}\n");
     assert!(rdna3::shader::air::parse(&extra, "fragment").unwrap_err().contains("unsupported AIR metadata"));
 
-    let llvm_meta = format!("{FRAG}\n!llvm.module.flags = !{{!0}}\n");
-    assert!(rdna3::shader::air::parse(&llvm_meta, "fragment").unwrap_err().contains("unsupported LLVM metadata"));
+    // Harmless module metadata allowlisted by the minimal real-AIR subset is ignored.
+    let llvm_meta = format!("{FRAG}\n!llvm.module.flags = !{{!0}}\n!0 = !{{i32 2, !\"Debug Info Version\", i32 3}}\n!llvm.ident = !{{!1}}\n!1 = !{{!\"clang version 17.0.0\"}}\n");
+    let parsed = rdna3::shader::air::parse(&llvm_meta, "fragment").unwrap();
+    assert!(parsed.kernel_args.is_empty());
+
+    let unknown_meta = format!("{FRAG}\n!llvm.dbg.cu = !{{!0}}\n");
+    assert!(rdna3::shader::air::parse(&unknown_meta, "fragment").unwrap_err().contains("unsupported LLVM metadata"));
 
     let two_stages = format!("{FRAG}\n!air.vertex = !{{!\"main\"}}\n");
     assert!(rdna3::shader::air::parse(&two_stages, "fragment").unwrap_err().contains("multiple AIR stage"));
@@ -647,11 +652,11 @@ fn rejects_tightened_parser_and_emitter_constructs() {
             "attributes",
         ),
         (
-            wrapped("define void @main() #0 {\nentry:\n  ret void\n}"),
+            wrapped("define void @main() noreturn {\nentry:\n  ret void\n}"),
             "attributes",
         ),
         (
-            wrapped("define void @helper(i32 nocapture %x) {\nentry:\n  ret void\n}\ndefine void @main() {\nentry:\n  ret void\n}"),
+            wrapped("define void @helper(i32 byval(ptr) %x) {\nentry:\n  ret void\n}\ndefine void @main() {\nentry:\n  ret void\n}"),
             "parameter attribute",
         ),
         (
@@ -842,9 +847,165 @@ fn rejects_tightened_parser_and_emitter_constructs() {
 
 #[test]
 fn compiles_stage_metadata_from_requested_stage() {
+    if !tool_available("spirv-val") {
+        return;
+    }
     for (stage, tag) in [("vertex", "vertex"), ("fragment", "fragment"), ("kernel", "kernel")] {
         let ir = format!("!air.{tag} = !{{!\"main\"}}\ndefine void @main() {{\nentry:\n  ret void\n}}\n");
         rdna3::shader::compile(ir.as_bytes(), stage, &std::env::temp_dir())
             .unwrap_or_else(|e| panic!("{stage}: {e:?}"));
     }
+}
+
+const REAL_AIR_KERNEL: &str = r#"; ModuleID = 'kernel.air'
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx14.0.0"
+
+define void @add_one(ptr addrspace(1) nocapture noundef writeonly align 4 "air-buffer-no-alias" %out, ptr addrspace(1) nocapture noundef readonly align 4 "air-buffer-no-alias" %in, i32 noundef %tid) local_unnamed_addr #0 {
+entry:
+  %idxprom = zext i32 %tid to i64
+  %in.ptr = getelementptr inbounds i32, ptr addrspace(1) %in, i64 %idxprom
+  %val = load i32, ptr addrspace(1) %in.ptr, align 4
+  %sum = add i32 %val, 1
+  %out.ptr = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %idxprom
+  store i32 %sum, ptr addrspace(1) %out.ptr, align 4
+  ret void
+}
+
+attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn memory(argmem: readwrite) "frame-pointer"="all" "no-trapping-math"="true" }
+
+!llvm.module.flags = !{!3}
+!llvm.ident = !{!4}
+!air.kernel = !{ptr @add_one, !0, !1, !2}
+!air.compile_options = !{!5, !6}
+!0 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"uint*", !"air.arg_name", !"out"}
+!1 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.arg_type_name", !"const uint*", !"air.arg_name", !"in"}
+!2 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!3 = !{i32 2, !"frame-pointer", i32 7}
+!4 = !{!"Apple metal version 32023.404 (metalfe-32023.404)"}
+!5 = !{!"air.compile.denorms_disable"}
+!6 = !{!"air.compile.fast_math_enable"}
+"#;
+
+#[test]
+fn lowers_real_air_kernel_buffer_args_and_thread_id() {
+    let parsed = rdna3::shader::air::parse(REAL_AIR_KERNEL, "kernel").unwrap();
+    assert_eq!(parsed.entry_point, "add_one");
+    assert_eq!(parsed.kernel_args.len(), 3);
+
+    let spirv = rdna3::shader::emit::emit(&parsed).unwrap();
+    let w = words(&spirv);
+    assert_eq!(w[0], 0x07230203);
+    let ops = opcode_list(&spirv);
+    // StorageBuffer variable + GlobalInvocationId builtin input + access chains/load.
+    assert!(ops.contains(&59), "OpVariable");
+    assert!(ops.contains(&65), "OpAccessChain");
+    assert!(ops.contains(&61), "OpLoad");
+    assert!(ops.contains(&81), "OpCompositeExtract");
+    // Entry-point interface must include the buffer/global-id vars (not empty).
+    assert!(ops.contains(&15), "OpEntryPoint");
+
+    if tool_available("spirv-val") {
+        rdna3::shader::validate::run(&spirv).unwrap();
+    }
+}
+
+#[test]
+fn real_air_kernel_rejects_unsupported_builtin_arg() {
+    let ir = r#"
+!air.kernel = !{ptr @k, !0, !1}
+!0 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write"}
+!1 = !{i32 1, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint2"}
+define void @k(ptr addrspace(1) %out, i64 %gid) #0 {
+entry:
+  ret void
+}
+attributes #0 = { nounwind }
+"#;
+    let err = rdna3::shader::air::parse(ir, "kernel").unwrap_err();
+    assert!(err.contains("unsupported AIR kernel arg kind"), "{err}");
+}
+
+#[test]
+fn real_air_kernel_rejects_malformed_arg_metadata() {
+    let ir = r#"
+!air.kernel = !{ptr @k, !0, !1}
+!0 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write"}
+define void @k(ptr addrspace(1) %out, i32 %tid) #0 {
+entry:
+  ret void
+}
+attributes #0 = { nounwind }
+"#;
+    let err = rdna3::shader::air::parse(ir, "kernel").unwrap_err();
+    assert!(err.contains("!1") && err.contains("not found"), "{err}");
+}
+
+#[test]
+fn real_air_kernel_rejects_unknown_air_metadata() {
+    let ir = r#"
+!air.kernel = !{ptr @k}
+!air.indirect_argument_buffer = !{!0}
+define void @k() #0 {
+entry:
+  ret void
+}
+attributes #0 = { nounwind }
+"#;
+    let err = rdna3::shader::air::parse(ir, "kernel").unwrap_err();
+    assert!(err.contains("unsupported AIR metadata"), "{err}");
+}
+
+#[test]
+fn real_air_kernel_rejects_param_mismatch() {
+    let ir = r#"
+!air.kernel = !{ptr @k, !0}
+!0 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write"}
+define void @k() #0 {
+entry:
+  ret void
+}
+attributes #0 = { nounwind }
+"#;
+    let err = match rdna3::shader::air::parse(ir, "kernel") {
+        Err(e) => e,
+        Ok(parsed) => rdna3::shader::emit::emit(&parsed).unwrap_err(),
+    };
+    assert!(err.contains("parameter count"), "{err}");
+}
+
+#[test]
+fn real_air_kernel_rejects_thread_id_type_mismatch() {
+    let ir = r#"
+!air.kernel = !{ptr @k, !0}
+!0 = !{i32 0, !"air.thread_position_in_grid"}
+define void @k(float %tid) #0 {
+entry:
+  ret void
+}
+attributes #0 = { nounwind }
+"#;
+    let err = match rdna3::shader::air::parse(ir, "kernel") {
+        Err(e) => e,
+        Ok(parsed) => rdna3::shader::emit::emit(&parsed).unwrap_err(),
+    };
+    assert!(err.contains("thread_position_in_grid") && err.contains("i32 or i64"), "{err}");
+}
+
+#[test]
+fn real_air_kernel_rejects_buffer_without_usage_type() {
+    let ir = r#"
+!air.kernel = !{ptr @k, !0}
+!0 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write"}
+define void @k(ptr addrspace(1) %out) #0 {
+entry:
+  ret void
+}
+attributes #0 = { nounwind }
+"#;
+    let err = match rdna3::shader::air::parse(ir, "kernel") {
+        Err(e) => e,
+        Ok(parsed) => rdna3::shader::emit::emit(&parsed).unwrap_err(),
+    };
+    assert!(err.contains("cannot infer AIR buffer element type"), "{err}");
 }

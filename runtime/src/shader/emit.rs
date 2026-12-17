@@ -1,4 +1,4 @@
-//! Lower the supported subset of textual LLVM IR from Metal AIR to SPIR-V
+﻿//! Lower the supported subset of textual LLVM IR from Metal AIR to SPIR-V
 //! 1.3. Unsupported instructions, types, CFG shapes and globals are reported
 //! as errors instead of being skipped or replaced with zero.
 //!
@@ -34,6 +34,14 @@ pub(super) struct LoopInfo {
     pub cont: usize,
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum KernelParamBinding {
+    /// Storage buffer global variable (runtime-array wrapper) for a buffer arg.
+    Buffer { var_id: u32, elem_ty: Ty, sc: u32 },
+    /// Built-in GlobalInvocationId input variable for thread_position_in_grid.
+    ThreadPositionInGrid { var_id: u32, scalar_ty: Ty },
+}
+
 pub fn emit(parsed: &ParsedAir) -> Result<Vec<u8>, String> {
     let module = ir::parse_module(&parsed.llvm_ir)?;
     let mut e = Emitter::new();
@@ -55,7 +63,7 @@ pub fn emit(parsed: &ParsedAir) -> Result<Vec<u8>, String> {
         .position(|f| f.name == parsed.entry_point)
         .ok_or_else(|| format!("entry point @{} not defined", parsed.entry_point))?;
     let entry_fn = &module.functions[entry_idx];
-    if entry_fn.ret != Ty::Void || !entry_fn.params.is_empty() {
+    if entry_fn.ret != Ty::Void {
         return Err(format!(
             "entry point @{} must have signature void () for SPIR-V",
             parsed.entry_point
@@ -66,27 +74,164 @@ pub fn emit(parsed: &ParsedAir) -> Result<Vec<u8>, String> {
         e.add_global(g)?;
     }
 
+    // Lower supported AIR kernel arguments into SPIR-V interface variables.
+    let mut kernel_bindings: HashMap<String, KernelParamBinding> = HashMap::new();
+    let mut interface: Vec<u32> = Vec::new();
+    if !parsed.kernel_args.is_empty() {
+        if parsed.stage != Stage::Kernel {
+            return Err("AIR kernel argument metadata is only supported for compute kernels".into());
+        }
+        if entry_fn.params.len() != parsed.kernel_args.len() {
+            return Err(format!(
+                "entry point @{} parameter count ({}) does not match AIR kernel arg metadata ({})",
+                parsed.entry_point,
+                entry_fn.params.len(),
+                parsed.kernel_args.len()
+            ));
+        }
+        for (p, arg) in entry_fn.params.iter().zip(parsed.kernel_args.iter()) {
+            let pname = p.name.clone().ok_or_else(|| {
+                format!(
+                    "entry point @{} parameter {} must be named for AIR kernel arg lowering",
+                    parsed.entry_point, arg.index
+                )
+            })?;
+            match &arg.kind {
+                crate::shader::air::KernelArgKind::Buffer { location_index, .. } => {
+                    let sc = match &p.ty {
+                        Ty::OpaquePtr(1) | Ty::OpaquePtr(2) => 12u32, // StorageBuffer
+                        Ty::OpaquePtr(as_) => {
+                            return Err(format!(
+                                "AIR buffer arg %{pname} must be ptr addrspace(1) (or 2), got addrspace({as_})"
+                            ))
+                        }
+                        other => {
+                            return Err(format!(
+                                "AIR buffer arg %{pname} must be a pointer parameter, got {other:?}"
+                            ))
+                        }
+                    };
+                    let elem_ty = infer_buffer_elem_type(entry_fn, &pname)?;
+                    let var_id = e.add_runtime_array_buffer_global(&pname, &elem_ty, sc, *location_index)?;
+                    interface.push(var_id);
+                    kernel_bindings.insert(
+                        pname,
+                        KernelParamBinding::Buffer { var_id, elem_ty, sc },
+                    );
+                }
+                crate::shader::air::KernelArgKind::ThreadPositionInGrid => {
+                    let scalar_ty = match &p.ty {
+                        Ty::Int(32, _) | Ty::Int(64, _) => p.ty.clone(),
+                        other => {
+                            return Err(format!(
+                                "AIR thread_position_in_grid arg %{pname} must be i32 or i64, got {other:?}"
+                            ))
+                        }
+                    };
+                    let var_id = e.add_builtin_u32_vec3_input(28)?; // GlobalInvocationId
+                    interface.push(var_id);
+                    kernel_bindings.insert(
+                        pname,
+                        KernelParamBinding::ThreadPositionInGrid { var_id, scalar_ty },
+                    );
+                }
+            }
+        }
+    } else if !entry_fn.params.is_empty() {
+        return Err(format!(
+            "entry point @{} must have signature void () for SPIR-V",
+            parsed.entry_point
+        ));
+    }
+
     let entry_id = e.func_ids[&parsed.entry_point];
     let exec = match parsed.stage {
         Stage::Vertex => 0,
         Stage::Fragment => 4,
         Stage::Kernel => 5,
     };
-    // SPIR-V 1.3 only permits Input/Output variables in the entry point
-    // interface. This translator does not yet lower stage input/output
-    // variables, so the interface list is empty.
-    e.entry_point(exec, &parsed.entry_point, entry_id);
+    e.entry_point(exec, &parsed.entry_point, entry_id, &interface);
     match parsed.stage {
         Stage::Fragment => e.execution_mode(entry_id, 7, &[]), // OriginUpperLeft
         Stage::Kernel => e.execution_mode(entry_id, 17, &[1, 1, 1]), // LocalSize
         Stage::Vertex => {}
     }
 
+    e.kernel_bindings = kernel_bindings;
     let order = cfg::call_order(&module.functions)?;
     for idx in order {
-        e.emit_function(&module.functions[idx])?;
+        e.emit_function(&module.functions[idx], &parsed.entry_point)?;
     }
     Ok(e.into_bytes())
+}
+
+fn infer_buffer_elem_type(f: &Function, param: &str) -> Result<Ty, String> {
+    // Minimal inference for AIR buffer args: look for the first GEP/load/store
+    // that uses the param directly and take its element/base type.
+    let mut found: Option<Ty> = None;
+    for b in &f.blocks {
+        for inst in &b.insts {
+            let line = inst.trim();
+            if let Some(rest) = line.strip_prefix("store ") {
+                // store <ty> ..., ptr addrspace(1) %param
+                let parts = ir::split_top_level(rest, ',');
+                if parts.len() >= 2 {
+                    let ptr_part = parts[1].trim();
+                    if operand_mentions_param(ptr_part, param) {
+                        let (ty, _) = ir::parse_type(parts[0].trim(), &HashMap::new())
+                            .map_err(|e| format!("cannot infer buffer element type for %{param}: {e}"))?;
+                        if !matches!(ty, Ty::Void | Ty::OpaquePtr(_) | Ty::Ptr(..)) {
+                            found.get_or_insert(ty);
+                        }
+                    }
+                }
+            }
+            let rhs = line.split_once('=').map(|(_, r)| r.trim()).unwrap_or(line);
+            if let Some(rest) = rhs.strip_prefix("load ") {
+                let s = rest.trim().strip_prefix("volatile ").unwrap_or(rest.trim());
+                let parts = ir::split_top_level(s, ',');
+                if parts.len() >= 2 && operand_mentions_param(parts[1], param) {
+                    let (ty, _) = ir::parse_type(parts[0].trim(), &HashMap::new())
+                        .map_err(|e| format!("cannot infer buffer element type for %{param}: {e}"))?;
+                    if !matches!(ty, Ty::Void | Ty::OpaquePtr(_) | Ty::Ptr(..)) {
+                        found.get_or_insert(ty);
+                    }
+                }
+            }
+            if let Some(rest) = rhs.strip_prefix("getelementptr ") {
+                let mut s = rest.trim();
+                loop {
+                    let first = s.split_whitespace().next().unwrap_or("");
+                    if matches!(first, "inbounds" | "inrange" | "nuw" | "nusw") {
+                        s = s[first.len()..].trim_start();
+                    } else {
+                        break;
+                    }
+                }
+                let parts = ir::split_top_level(s, ',');
+                if parts.len() >= 2 && operand_mentions_param(parts[1], param) {
+                    let (ty, _) = ir::parse_type(parts[0].trim(), &HashMap::new())
+                        .map_err(|e| format!("cannot infer buffer element type for %{param}: {e}"))?;
+                    if !matches!(ty, Ty::Void | Ty::OpaquePtr(_) | Ty::Ptr(..)) {
+                        found.get_or_insert(ty);
+                    }
+                }
+            }
+        }
+    }
+    found.ok_or_else(|| {
+        format!(
+            "cannot infer AIR buffer element type for %{param}; use the buffer in a typed GEP/load/store"
+        )
+    })
+}
+
+fn operand_mentions_param(operand: &str, param: &str) -> bool {
+    // conservative token check
+    let needle = format!("%{param}");
+    operand
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '%'))
+        .any(|t| t == needle)
 }
 
 pub(super) struct Emitter {
@@ -110,6 +255,8 @@ pub(super) struct Emitter {
     pub undef_cache: HashMap<u32, u32>,
     pub decorated_arrays: HashSet<u32>,
     pub decorated_structs: HashSet<u32>,
+    pub kernel_bindings: HashMap<String, KernelParamBinding>,
+    pub kernel_thread_id_setups: Vec<(u32, u32, Ty)>, // (var_id,res_id,scalar_ty)
     // Current function state.
     pub vals: HashMap<String, Val>,
     pub prevals: HashMap<String, Val>,
@@ -142,6 +289,8 @@ impl Emitter {
             undef_cache: HashMap::new(),
             decorated_arrays: HashSet::new(),
             decorated_structs: HashSet::new(),
+            kernel_bindings: HashMap::new(),
+            kernel_thread_id_setups: Vec::new(),
             vals: HashMap::new(),
             prevals: HashMap::new(),
             ids: HashMap::new(),
@@ -169,12 +318,13 @@ impl Emitter {
         self.mem_model.extend([addr, model]);
     }
 
-    fn entry_point(&mut self, model: u32, name: &str, entry_id: u32) {
+    fn entry_point(&mut self, model: u32, name: &str, entry_id: u32, interface: &[u32]) {
         let enc = encode_str(name);
-        self.entry.push(hdr(15, 3 + enc.len() as u32));
+        self.entry.push(hdr(15, 3 + enc.len() as u32 + interface.len() as u32));
         self.entry.push(model);
         self.entry.push(entry_id);
         self.entry.extend(enc);
+        self.entry.extend_from_slice(interface);
     }
 
     fn execution_mode(&mut self, entry_id: u32, mode: u32, ops: &[u32]) {
@@ -227,6 +377,10 @@ impl Emitter {
                 let e = self.ty_id(elem)?;
                 let len = self.const_i32(*n as i32)?;
                 ins.extend([hdr(28, 4), id, e, len]);
+            }
+            Ty::RuntimeArray(elem) => {
+                let e = self.ty_id(elem)?;
+                ins.extend([hdr(29, 3), id, e]); // OpTypeRuntimeArray
             }
             Ty::Vector(elem, n) => {
                 if !(2..=4).contains(n) {
@@ -403,13 +557,58 @@ impl Emitter {
                     self.decls.extend(elems);
                     id
                 }
-                Ty::Ptr(..) | Ty::OpaquePtr(_) | Ty::Void => {
+                Ty::Ptr(..) | Ty::OpaquePtr(_) | Ty::Void | Ty::RuntimeArray(_) => {
                     return Err(format!("constant of type {ty:?} is not supported: {text}"));
                 }
             }
         };
         self.const_cache.insert(key, id);
         Ok(id)
+    }
+
+    pub(super) fn add_runtime_array_buffer_global(
+        &mut self,
+        name: &str,
+        elem_ty: &Ty,
+        sc: u32,
+        binding: u32,
+    ) -> Result<u32, String> {
+        if !matches!(sc, 12) {
+            return Err(format!("buffer arg @{name} must use StorageBuffer storage class"));
+        }
+        if matches!(elem_ty, Ty::Void | Ty::OpaquePtr(_) | Ty::Ptr(..) | Ty::RuntimeArray(_)) {
+            return Err(format!("unsupported AIR buffer element type for @{name}: {elem_ty:?}"));
+        }
+        let runtime = Ty::RuntimeArray(Box::new(elem_ty.clone()));
+        self.decorate_layout(&runtime)?; // ArrayStride
+        let block = Ty::Struct(vec![runtime]);
+        let block_id = self.ty_id(&block)?;
+        if self.decorated_structs.insert(block_id) {
+            self.annot.push(hdr(71, 3));
+            self.annot.extend([block_id, 2]); // Block
+            self.annot.push(hdr(72, 5));
+            self.annot.extend([block_id, 0, 35, 0]); // member 0 Offset 0
+        }
+        let var_ty = Ty::Ptr(Box::new(block), sc);
+        let ptr_ty = self.ty_id(&var_ty)?;
+        let var_id = self.id();
+        self.decls.push(hdr(59, 4));
+        self.decls.extend([ptr_ty, var_id, sc]); // OpVariable
+        self.annot.extend([hdr(71, 4), var_id, 34, 0]); // DescriptorSet 0
+        self.annot.extend([hdr(71, 4), var_id, 33, binding]); // Binding
+        Ok(var_id)
+    }
+
+    pub(super) fn add_builtin_u32_vec3_input(&mut self, builtin: u32) -> Result<u32, String> {
+        // vec3<u32>
+        let vec_ty = Ty::Vector(Box::new(Ty::Int(32, false)), 3);
+        let ptr_ty = Ty::Ptr(Box::new(vec_ty), 1); // Input
+        let ptr_ty_id = self.ty_id(&ptr_ty)?;
+        let var_id = self.id();
+        self.decls.push(hdr(59, 4));
+        self.decls.extend([ptr_ty_id, var_id, 1]); // OpVariable Input
+        self.annot.extend([hdr(71, 4), var_id, 11, builtin]); // BuiltIn
+        Ok(var_id)
     }
 
     pub(super) fn add_global(&mut self, g: &Global) -> Result<(), String> {
@@ -469,6 +668,13 @@ impl Emitter {
         Ok(())
     }
 
+    fn runtime_array_align(&self, ty: &Ty) -> Result<u32, String> {
+        match ty {
+            Ty::RuntimeArray(elem) => Ok(self.size_align(elem)?.1),
+            _ => Err("not a runtime array".into()),
+        }
+    }
+
     pub(super) fn size_align(&self, ty: &Ty) -> Result<(u32, u32), String> {
         match ty {
             Ty::Bool | Ty::Int(32, _) | Ty::Float(32) => Ok((4, 4)),
@@ -488,6 +694,7 @@ impl Emitter {
                 let size = stride.checked_mul(*n).ok_or("array size overflow")?;
                 Ok((size, a))
             }
+            Ty::RuntimeArray(_) => Err("runtime array has no fixed size".into()),
             Ty::Struct(fields) => {
                 let mut off = 0u32;
                 let mut maxa = 1u32;
@@ -515,6 +722,17 @@ impl Emitter {
                 }
                 Ok(())
             }
+            Ty::RuntimeArray(elem) => {
+                self.decorate_layout(elem)?;
+                let (s, a) = self.size_align(elem)?;
+                let stride = round_up(s, a)?;
+                let id = self.ty_id(ty)?;
+                if self.decorated_arrays.insert(id) {
+                    self.annot.push(hdr(71, 4));
+                    self.annot.extend([id, 6, stride]); // ArrayStride
+                }
+                Ok(())
+            }
             Ty::Struct(fields) => {
                 let id = self.ty_id(ty)?;
                 if self.decorated_structs.contains(&id) {
@@ -526,6 +744,17 @@ impl Emitter {
                 let mut off = 0u32;
                 for (i, f) in fields.iter().enumerate() {
                     self.decorate_layout(f)?;
+                    if let Ty::RuntimeArray(_) = f {
+                        if i + 1 != fields.len() {
+                            return Err("runtime array must be the last struct member".into());
+                        }
+                        let a = self.runtime_array_align(f)?;
+                        off = round_up(off, a)?;
+                        self.annot.push(hdr(72, 5));
+                        self.annot.extend([id, i as u32, 35, off]); // Member Offset
+                        // no fixed size to add
+                        break;
+                    }
                     let (s, a) = self.size_align(f)?;
                     off = round_up(off, a)?;
                     self.annot.push(hdr(72, 5));
@@ -543,9 +772,16 @@ impl Emitter {
         }
     }
 
-    pub(super) fn emit_function(&mut self, f: &Function) -> Result<(), String> {
+    pub(super) fn emit_function(&mut self, f: &Function, entry_name: &str) -> Result<(), String> {
+        let is_entry = f.name == entry_name;
+        let has_kernel_bindings = is_entry && !self.kernel_bindings.is_empty();
         for p in &f.params {
-            if matches!(p.ty, Ty::OpaquePtr(_) | Ty::Ptr(..)) {
+            let is_kernel_param = has_kernel_bindings
+                && p.name
+                    .as_ref()
+                    .map(|n| self.kernel_bindings.contains_key(n))
+                    .unwrap_or(false);
+            if !is_kernel_param && matches!(p.ty, Ty::OpaquePtr(_) | Ty::Ptr(..)) {
                 return Err(format!("pointer parameter in function @{} is unsupported", f.name));
             }
             if matches!(p.ty, Ty::Void) {
@@ -567,6 +803,33 @@ impl Emitter {
         let mut param_types = Vec::new();
         let mut param_ids = Vec::new();
         for p in &f.params {
+            let is_kernel_param = has_kernel_bindings
+                && p.name
+                    .as_ref()
+                    .map(|n| self.kernel_bindings.contains_key(n))
+                    .unwrap_or(false);
+            if is_kernel_param {
+                let pname = p.name.clone().unwrap();
+                let val = match self.kernel_bindings.get(&pname).cloned() {
+                    Some(KernelParamBinding::Buffer { var_id, elem_ty, sc }) => {
+                        // Represent as pointer to the runtime-array wrapper so GEP can
+                        // emit OpAccessChain %var %0 %index.
+                        Val { id: var_id, ty: Ty::Ptr(Box::new(Ty::RuntimeArray(Box::new(elem_ty))), sc) }
+                    }
+                    Some(KernelParamBinding::ThreadPositionInGrid { var_id, scalar_ty }) => {
+                        // Reserve ids; actual load/extract emitted in prelude.
+                        let id = self.id();
+                        self.kernel_thread_id_setups.push((var_id, id, scalar_ty.clone()));
+                        Val { id, ty: scalar_ty }
+                    }
+                    None => return Err(format!("missing kernel binding for %{pname}")),
+                };
+                if self.vals.contains_key(&pname) {
+                    return Err(format!("duplicate parameter %{pname} in @{}", f.name));
+                }
+                self.vals.insert(pname, val);
+                continue;
+            }
             param_types.push(self.ty_id(&p.ty)?);
             let id = self.id();
             param_ids.push(id);
@@ -910,3 +1173,6 @@ fn infer_result_ty(rhs: &str, named: &HashMap<String, Ty>) -> Option<Ty> {
         _ => None,
     }
 }
+
+
+
