@@ -95,7 +95,8 @@ typedef struct {
 int rdna3_gfx_probe(rdna3_core_t* c, rdna3_gfx_t* gfx);
 /* RLC (v2.x) stops the RLC, loads every sub-image of the blob and starts it, as
  * gfx_v11_0_rlc_resume() does for direct load (without the clear-state buffer).
- * PFP/ME/MEC accept v1 (legacy) and v2.0 (RS64) images. An RS64 image is copied into its own
+ * PFP/ME/MEC accept only v2.0 (RS64) images; legacy v1 images are refused with RDNA3_E_UNSUPP
+ * before any register is written. An RS64 image is copied into its own
  * DMA buffer, mapped through gfx->mapper and stays allocated until reload or rdna3_gfx_stop().
  * RDNA3_E_NOTREADY without a mapper. */
 int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,

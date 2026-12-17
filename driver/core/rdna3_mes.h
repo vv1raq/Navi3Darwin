@@ -20,6 +20,12 @@ extern "C" {
 #define RDNA3_MES_WB_FENCE_OFF RDNA3_MES_WB_API_FENCE_OFF
 #define RDNA3_MES_DEFAULT_TIMEOUT_MS 2100u
 
+/* Bounds for queue parameters that come from user space (see rdna3_mes_add_queue()). */
+#define RDNA3_MES_MAX_PIPES      4u
+#define RDNA3_MES_MAX_HW_QUEUES  8u
+#define RDNA3_MES_MQD_SIZE       4096u  /* upper bound on sizeof(v11 gfx/compute MQD) */
+#define RDNA3_MES_PT_SIZE        4096u  /* page-table root */
+
 /* Doorbell: AMDGPU_NAVI10_DOORBELL_MES_RING0 is 0x00B (64-bit slots); amdgpu
  * uses the dword index (<< 1). Byte offset inside BAR2 = index * 4. */
 #define RDNA3_MES_DOORBELL_INDEX (0x00Bu << 1)
@@ -95,6 +101,10 @@ int rdna3_mes_set_running(rdna3_mes_t* mes, int running);
 int rdna3_mes_build_add_queue(rdna3_mes_t* mes,
                               const rdna3_mes_queue_t* queue,
                               uint32_t packet[RDNA3_MES_API_FRAME_DWORDS]);
+/* The queue fields are untrusted. Rejected with RDNA3_E_INVAL unless: type/pipe/queue are in
+ * range, vmid is 1..15, doorbell_index is an 8-byte aligned slot inside the doorbell BAR, and
+ * mqd/wptr/page_table each lie wholly inside a user DMA slot (not the MES/ring buffers) without
+ * overlapping each other. A doorbell already in use (or the MES ring's) is RDNA3_E_REJECT. */
 int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
                         const rdna3_mes_queue_t* queue);
 int rdna3_mes_remove_queue(rdna3_core_t* c, rdna3_mes_t* mes,

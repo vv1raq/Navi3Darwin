@@ -239,12 +239,15 @@ int rdna3_fw_parse_rlc(const uint8_t* data, uint32_t len, rdna3_fw_rlc_t* out)
 /* ---------- catalog ---------- */
 
 /* The default versions below are only a fallback: the dext builds the names from
- * the IP discovery table when it is available. */
+ * the IP discovery table when it is available. Per amdgpu / linux-firmware:
+ *   Navi31: GC 11.0.0, PSP/SMU 13.0.0,  SDMA 6.0.0, VCN 4.0.0
+ *   Navi32: GC 11.0.3, PSP/SMU 13.0.10, SDMA 6.0.3, VCN 4.0.0
+ *   Navi33: GC 11.0.2, PSP/SMU 13.0.7,  SDMA 6.0.2, VCN 4.0.4 */
 static const rdna3_fw_catalog_t kCatalog[] = {
     { AMD_VENDOR_ID, 0x744C, "navi31", { 13, 0, 0 }, { 13, 0, 0 }, { 11, 0, 0 }, { 6, 0, 0 }, { 4, 0, 0 } },
-    { AMD_VENDOR_ID, 0x747E, "navi32", { 13, 0, 0 }, { 13, 0, 0 }, { 11, 0, 1 }, { 6, 0, 1 }, { 4, 0, 2 } },
-    { AMD_VENDOR_ID, 0x7480, "navi33", { 13, 0, 0 }, { 13, 0, 0 }, { 11, 0, 2 }, { 6, 0, 2 }, { 4, 0, 3 } },
-    { AMD_VENDOR_ID, 0x7483, "navi33", { 13, 0, 0 }, { 13, 0, 0 }, { 11, 0, 2 }, { 6, 0, 2 }, { 4, 0, 3 } },
+    { AMD_VENDOR_ID, 0x747E, "navi32", { 13, 0, 10 }, { 13, 0, 10 }, { 11, 0, 3 }, { 6, 0, 3 }, { 4, 0, 0 } },
+    { AMD_VENDOR_ID, 0x7480, "navi33", { 13, 0, 7 }, { 13, 0, 7 }, { 11, 0, 2 }, { 6, 0, 2 }, { 4, 0, 4 } },
+    { AMD_VENDOR_ID, 0x7483, "navi33", { 13, 0, 7 }, { 13, 0, 7 }, { 11, 0, 2 }, { 6, 0, 2 }, { 4, 0, 4 } },
 };
 
 const rdna3_fw_catalog_t* rdna3_fw_catalog_for(uint16_t vendor, uint16_t device)

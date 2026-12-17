@@ -260,7 +260,30 @@ static void test_catalog(void)
     const rdna3_fw_catalog_t* n32 = rdna3_fw_catalog_for(0x1002, 0x747E);
     assert(n32 && strcmp(n32->family, "navi32") == 0);
     assert(rdna3_fw_file_name(n32, RDNA3_FW_VCN, name, sizeof(name)) == RDNA3_OK);
-    assert(strcmp(name, "vcn_4_0_2.bin") == 0);
+    assert(strcmp(name, "vcn_4_0_0.bin") == 0);
+    assert(rdna3_fw_file_name(n32, RDNA3_FW_RLC, name, sizeof(name)) == RDNA3_OK);
+    assert(strcmp(name, "gc_11_0_3_rlc.bin") == 0);
+    assert(rdna3_fw_file_name(n32, RDNA3_FW_SOS, name, sizeof(name)) == RDNA3_OK);
+    assert(strcmp(name, "psp_13_0_10_sos.bin") == 0);
+    assert(rdna3_fw_file_name(n32, RDNA3_FW_SMU, name, sizeof(name)) == RDNA3_OK);
+    assert(strcmp(name, "smu_13_0_10.bin") == 0);
+    assert(rdna3_fw_file_name(n32, RDNA3_FW_SDMA, name, sizeof(name)) == RDNA3_OK);
+    assert(strcmp(name, "sdma_6_0_3.bin") == 0);
+
+    for (unsigned i = 0; i < 2; i++) {
+        const rdna3_fw_catalog_t* n33 = rdna3_fw_catalog_for(0x1002, i ? 0x7483 : 0x7480);
+        assert(n33 && strcmp(n33->family, "navi33") == 0);
+        assert(rdna3_fw_file_name(n33, RDNA3_FW_RLC, name, sizeof(name)) == RDNA3_OK);
+        assert(strcmp(name, "gc_11_0_2_rlc.bin") == 0);
+        assert(rdna3_fw_file_name(n33, RDNA3_FW_SOS, name, sizeof(name)) == RDNA3_OK);
+        assert(strcmp(name, "psp_13_0_7_sos.bin") == 0);
+        assert(rdna3_fw_file_name(n33, RDNA3_FW_SMU, name, sizeof(name)) == RDNA3_OK);
+        assert(strcmp(name, "smu_13_0_7.bin") == 0);
+        assert(rdna3_fw_file_name(n33, RDNA3_FW_SDMA, name, sizeof(name)) == RDNA3_OK);
+        assert(strcmp(name, "sdma_6_0_2.bin") == 0);
+        assert(rdna3_fw_file_name(n33, RDNA3_FW_VCN, name, sizeof(name)) == RDNA3_OK);
+        assert(strcmp(name, "vcn_4_0_4.bin") == 0);
+    }
 
     assert(rdna3_fw_required_mask() == (1u << RDNA3_FW_KIND_COUNT) - 1u);
     assert(strcmp(rdna3_fw_kind_name(RDNA3_FW_MEC), "mec") == 0);

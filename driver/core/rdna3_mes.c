@@ -500,6 +500,78 @@ static int mes_submit_wait(rdna3_core_t* c, rdna3_mes_t* mes,
     return RDNA3_E_TIMEDOUT;
 }
 
+/* ---- untrusted queue parameters (they come from user space through MesMapQueue) ----
+ * The MQD, the wptr writeback, and the page-table root are GPU addresses the MES firmware
+ * will read and write. They must therefore point into DMA slots this driver allocated,
+ * never into the driver's own MES/ring buffers, and must not overlap each other. */
+
+static int mes_slot_is_internal(const rdna3_core_t* c, const rdna3_mes_t* mes, uint32_t idx)
+{
+    if (idx == mes->mes_fw_slot || idx == mes->mes_data_slot || idx == mes->mes_ring_slot)
+        return 1;
+    for (uint32_t i = 0; i < RDNA3_MAX_RINGS; i++)
+        if (c->rings[i].used && c->rings[i].slot == idx)
+            return 1;
+    return 0;
+}
+
+/* [addr, addr+len) must lie wholly inside one user-visible DMA slot. */
+static int mes_range_in_user_dma(const rdna3_core_t* c, const rdna3_mes_t* mes,
+                                 uint64_t addr, uint64_t len)
+{
+    uint64_t end = addr + len;
+    if (len == 0 || end < addr) return 0;          /* empty or wrapped */
+    for (uint32_t i = 0; i < RDNA3_MAX_DMA; i++) {
+        const rdna3_dma_slot_t* d = &c->dma[i];
+        if (!d->used || !d->size) continue;
+        uint64_t dend = d->iova + d->size;
+        if (dend < d->iova) continue;
+        if (addr >= d->iova && end <= dend)
+            return !mes_slot_is_internal(c, mes, i);
+    }
+    return 0;
+}
+
+static int mes_ranges_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen)
+{
+    return a < b + blen && b < a + alen;
+}
+
+static int mes_validate_queue(rdna3_core_t* c, const rdna3_mes_t* mes,
+                              const rdna3_mes_queue_t* q)
+{
+    uint8_t bar_idx, bar_type;
+    uint64_t bar_size = 0;
+
+    if ((unsigned)q->queue_type > RDNA3_MES_QUEUE_SDMA) return RDNA3_E_INVAL;
+    if (q->pipe_id >= RDNA3_MES_MAX_PIPES || q->queue_id >= RDNA3_MES_MAX_HW_QUEUES)
+        return RDNA3_E_INVAL;
+    /* VMID 0 is the kernel's address space; user queues must not run in it. */
+    if (q->vmid == 0 || q->vmid > 15u) return RDNA3_E_INVAL;
+
+    /* 64-bit doorbell slot inside the doorbell BAR; never the MES ring's own doorbell,
+     * never one that a mapped queue already uses. */
+    if (!mes->doorbell_configured || !c->hal.bar_info) return RDNA3_E_NOTREADY;
+    if (q->doorbell_index & 7u) return RDNA3_E_INVAL;
+    if (c->hal.bar_info(c->hal.ctx, mes->doorbell_bar, &bar_idx, &bar_size, &bar_type))
+        return RDNA3_E_IO;
+    if ((uint64_t)q->doorbell_index + 8u > bar_size) return RDNA3_E_INVAL;
+    if (q->doorbell_index == mes->doorbell_offset) return RDNA3_E_REJECT;
+    for (uint32_t i = 0; i < RDNA3_MES_MAX_QUEUES; i++)
+        if (mes->queues[i].used && mes->queues[i].doorbell_offset == q->doorbell_index)
+            return RDNA3_E_REJECT;
+
+    if (!mes_range_in_user_dma(c, mes, q->mqd_iova, RDNA3_MES_MQD_SIZE) ||
+        !mes_range_in_user_dma(c, mes, q->wptr_iova, 8u) ||
+        !mes_range_in_user_dma(c, mes, q->page_table_iova, RDNA3_MES_PT_SIZE))
+        return RDNA3_E_INVAL;
+    if (mes_ranges_overlap(q->mqd_iova, RDNA3_MES_MQD_SIZE, q->wptr_iova, 8u) ||
+        mes_ranges_overlap(q->mqd_iova, RDNA3_MES_MQD_SIZE, q->page_table_iova, RDNA3_MES_PT_SIZE) ||
+        mes_ranges_overlap(q->wptr_iova, 8u, q->page_table_iova, RDNA3_MES_PT_SIZE))
+        return RDNA3_E_INVAL;
+    return RDNA3_OK;
+}
+
 int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
                         const rdna3_mes_queue_t* q)
 {
@@ -512,8 +584,11 @@ int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
         if (!mes->queues[i].used) { free_slot = (int)i; break; }
     if (free_slot < 0) return RDNA3_E_NOSPC;
 
+    int rc = mes_validate_queue(c, mes, q);
+    if (rc) return rc;
+
     uint32_t packet[RDNA3_MES_API_FRAME_DWORDS];
-    int rc = rdna3_mes_build_add_queue(mes, q, packet);
+    rc = rdna3_mes_build_add_queue(mes, q, packet);
     if (rc) return rc;
     rc = mes_submit_wait(c, mes, packet, 37u); /* api_status starts at dword 37 */
     if (rc) return rc;

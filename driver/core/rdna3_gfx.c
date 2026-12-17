@@ -34,12 +34,6 @@
 #define GC_CP_MEC_CNTL             0x0802u
 #define GC_CP_ME_CNTL              0x0803u
 #define GC_GRBM_GFX_CNTL           0x0900u
-#define GC_CP_PFP_UCODE_ADDR       0x5814u
-#define GC_CP_PFP_UCODE_DATA       0x5815u
-#define GC_CP_ME_UCODE_ADDR        0x5816u /* HYP alias exists; use ME */
-#define GC_CP_ME_UCODE_DATA        0x5817u
-#define GC_CP_MEC_ME1_UCODE_ADDR   0x581au
-#define GC_CP_MEC_ME1_UCODE_DATA   0x581bu
 #define GC_RLC_GPM_UCODE_ADDR      0x5b60u
 #define GC_RLC_GPM_UCODE_DATA      0x5b61u
 
@@ -223,26 +217,6 @@ static int write_ucode_words(rdna3_core_t* c,
     return RDNA3_OK;
 }
 
-static int load_gfx_v1_jt(rdna3_core_t* c, rdna3_gfx_t* gfx,
-                          uint32_t addr_off, uint32_t data_off,
-                          const uint8_t* ucode, const rdna3_fw_info_t* fw)
-{
-    if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
-    if (fw->header_major != 1) return RDNA3_E_UNSUPP;
-    if (fw->jt_size == 0) return RDNA3_E_DATA;
-    if ((fw->ucode_size & 3u) != 0) return RDNA3_E_DATA;
-    uint64_t start = (uint64_t)fw->jt_offset * 4u;
-    uint64_t bytes = (uint64_t)fw->jt_size * 4u;
-    if (start > fw->ucode_size || bytes > fw->ucode_size - start) return RDNA3_E_DATA;
-
-    const uint8_t* jt = ucode + (uint32_t)start;
-    int rc = write_ucode_words(c, gc_reg1(gfx, addr_off), gc_reg1(gfx, data_off),
-                               jt, fw->jt_size, 0);
-    if (rc) return rc;
-    /* amdgpu writes the firmware version back to the address register. */
-    return gfx_write_reg(c, gc_reg1(gfx, addr_off), fw->ucode_version);
-}
-
 static int halt_cp_gfx(rdna3_core_t* c, rdna3_gfx_t* gfx)
 {
     if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
@@ -253,16 +227,6 @@ static int halt_cp_gfx(rdna3_core_t* c, rdna3_gfx_t* gfx)
     rc = gfx_write_reg(c, gc_reg1(gfx, GC_CP_ME_CNTL), v);
     if (rc) return rc;
     return poll_cp_stat_zero(c, gfx);
-}
-
-static int halt_mec(rdna3_core_t* c, rdna3_gfx_t* gfx)
-{
-    if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
-    uint32_t v = 0;
-    int rc = gfx_read_reg(c, gc_reg1(gfx, GC_CP_MEC_CNTL), &v);
-    if (rc) return rc;
-    v |= CP_MEC_CNTL__MEC_ME1_HALT_MASK | CP_MEC_CNTL__MEC_ME2_HALT_MASK;
-    return gfx_write_reg(c, gc_reg1(gfx, GC_CP_MEC_CNTL), v);
 }
 
 /* ---------- RS64 (gfx_firmware_header_v2_0) direct load ---------- */
@@ -562,39 +526,12 @@ int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,
     if (kind == RDNA3_FW_RLC)
         return load_rlc(c, gfx, data, blob_size);
 
-    rdna3_fw_info_t fw;
-    rc = rdna3_fw_parse_ucode(data, blob_size, &fw);
-    if (rc) return rc;
-    const uint8_t* payload = data + fw.ucode_offset;
-
-    switch (kind) {
-        case RDNA3_FW_PFP:
-            rc = halt_cp_gfx(c, gfx);
-            if (rc) return rc;
-            rc = load_gfx_v1_jt(c, gfx, GC_CP_PFP_UCODE_ADDR, GC_CP_PFP_UCODE_DATA, payload, &fw);
-            if (rc) return rc;
-            gfx->pfp_loaded = 1;
-            gfx->stage = RDNA3_GFX_STAGE_ME;
-            return RDNA3_OK;
-        case RDNA3_FW_ME:
-            rc = halt_cp_gfx(c, gfx);
-            if (rc) return rc;
-            rc = load_gfx_v1_jt(c, gfx, GC_CP_ME_UCODE_ADDR, GC_CP_ME_UCODE_DATA, payload, &fw);
-            if (rc) return rc;
-            gfx->me_loaded = 1;
-            gfx->stage = RDNA3_GFX_STAGE_MEC;
-            return RDNA3_OK;
-        case RDNA3_FW_MEC:
-            rc = halt_mec(c, gfx);
-            if (rc) return rc;
-            rc = load_gfx_v1_jt(c, gfx, GC_CP_MEC_ME1_UCODE_ADDR, GC_CP_MEC_ME1_UCODE_DATA, payload, &fw);
-            if (rc) return rc;
-            gfx->mec_loaded = 1;
-            gfx->stage = RDNA3_GFX_STAGE_RING;
-            return RDNA3_OK;
-        default:
-            return RDNA3_E_UNSUPP;
-    }
+    /* What is left is a legacy v1 PFP/ME/MEC image (or a kind this loader does not handle).
+     * GC 11 only ships RS64 CP firmware, and the old jump-table-only path never copied the
+     * image or programmed the instruction cache base, so it could not start the engine while
+     * still reporting success. Refuse it before any register is touched: the CP is not halted
+     * and the load stage does not advance. */
+    return RDNA3_E_UNSUPP;
 }
 int rdna3_gfx_init_ring(rdna3_core_t* c, rdna3_gfx_t* gfx,
                         uint32_t ring_size)

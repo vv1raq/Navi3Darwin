@@ -421,30 +421,30 @@ int main(void)
     assert(g_mmio[B1 + 0x5b60] == 0x5678); /* version written back to ADDR */
     assert(g_mmio[B1 + 0x5b61] == 0x2003); /* last dword streamed */
 
-    /* --- PFP load (v1 JT) --- */
-    g_mmio[B1 + 0x0803] = 0; /* CP_ME_CNTL starts clear */
-    assert(rdna3_gfx_load_ucode(&c, &gfx, RDNA3_FW_PFP, slot_pfp, 4096) == RDNA3_OK);
-    assert(gfx.pfp_loaded && gfx.stage == RDNA3_GFX_STAGE_ME);
-    assert((g_mmio[B1 + 0x0803] & 0x14000000u) == 0x14000000u); /* ME_HALT|PFP_HALT set during load */
-    assert(g_mmio[B1 + 0x5814] == 0x1234); /* PFP ucode version */
-    assert(g_mmio[B1 + 0x5815] == 0x1003); /* last JT dword */
+    /* --- legacy v1 PFP/ME/MEC images are refused before any register is written --- */
+    {
+        static const struct { rdna3_fw_kind_t kind; uint32_t slot_idx; uint32_t halt_reg, halt_bits; } legacy[] = {
+            { RDNA3_FW_PFP, 0, 0x0803, 0x14000000u },
+            { RDNA3_FW_ME,  1, 0x0803, 0x14000000u },
+            { RDNA3_FW_MEC, 2, 0x0802, 0x50000000u },
+        };
+        uint32_t slots[3] = { slot_pfp, slot_me, slot_mec };
+        for (unsigned i = 0; i < 3; i++) {
+            g_mmio[B1 + legacy[i].halt_reg] = 0;
+            assert(rdna3_gfx_load_ucode(&c, &gfx, legacy[i].kind, slots[legacy[i].slot_idx], 4096) == RDNA3_E_UNSUPP);
+            assert(g_mmio[B1 + legacy[i].halt_reg] == 0);          /* CP/MEC not halted */
+            assert(g_mmio[B1 + 0x5814] == 0 && g_mmio[B1 + 0x5815] == 0); /* no JT written */
+            assert(g_mmio[B1 + 0x5816] == 0 && g_mmio[B1 + 0x5817] == 0);
+            assert(g_mmio[B1 + 0x581a] == 0 && g_mmio[B1 + 0x581b] == 0);
+            (void)legacy[i].halt_bits;
+        }
+        assert(!gfx.pfp_loaded && !gfx.me_loaded && !gfx.mec_loaded);
+        assert(gfx.stage == RDNA3_GFX_STAGE_PFP);
+    }
 
-    /* --- ME load --- */
-    assert(rdna3_gfx_load_ucode(&c, &gfx, RDNA3_FW_ME, slot_me, 4096) == RDNA3_OK);
-    assert(gfx.me_loaded && gfx.stage == RDNA3_GFX_STAGE_MEC);
-    assert(g_mmio[B1 + 0x5816] == 0x1234);
-    assert(g_mmio[B1 + 0x5817] == 0x1003);
-
-    /* --- MEC load (MEC1 only) --- */
-    g_mmio[B1 + 0x0802] = 0;
-    assert(rdna3_gfx_load_ucode(&c, &gfx, RDNA3_FW_MEC, slot_mec, 4096) == RDNA3_OK);
-    assert(gfx.mec_loaded && gfx.stage == RDNA3_GFX_STAGE_RING);
-    assert((g_mmio[B1 + 0x0802] & 0x50000000u) == 0x50000000u); /* MEC_ME1/ME2 halt set */
-    assert(g_mmio[B1 + 0x581a] == 0x1234);
-    assert(g_mmio[B1 + 0x581b] == 0x1003);
-    /* no MEC2 write */
-    assert(g_mmio[B1 + 0x581c] == 0);
-    assert(g_mmio[B1 + 0x581d] == 0);
+    /* RS64 loading is covered by test_rs64(); mark the engines loaded to exercise ring start. */
+    gfx.pfp_loaded = gfx.me_loaded = gfx.mec_loaded = 1;
+    gfx.stage = RDNA3_GFX_STAGE_RING;
 
     /* --- ring init/start --- */
     assert(rdna3_gfx_init_ring(&c, &gfx, 3000) == RDNA3_E_INVAL);
