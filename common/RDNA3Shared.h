@@ -32,7 +32,7 @@ enum RDNA3Selector {
     kRDNA3FreeRing,      // in: scalar[0]=ring index
     kRDNA3BindRingVmid,  // in: scalar[0]=ring index, scalar[1]=vmid
     kRDNA3LoadGCFirmware, // in: scalar[0]=DMA slot, [1]=size, [2]=kind
-    kRDNA3MesMapQueue,   // in: queue type, pipe, queue, doorbell, MQD IOVA, WPTR IOVA, PT IOVA, VMID
+    kRDNA3MesMapQueue,   // in: queue type, pipe, queue, doorbell, MQD IOVA, WPTR IOVA, PT IOVA, VMID (VMID must be a registered GMC GPUVM context; PT IOVA must match that VMID's root page table)
     kRDNA3MesRemoveQueue,// in: queue type, pipe, queue
     kRDNA3Submit,        // in: scalar[0]=ring index, [1]=DMA slot, [2]=dword count
     kRDNA3GetRingHead,   // in: scalar[0]=ring index; out: scalar[0]=wptr

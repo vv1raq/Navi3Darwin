@@ -229,12 +229,19 @@ int main(void)
     }
 
     /* Queue parameters come from user space: MQD / wptr / page table must be real DMA slots. */
-    uint32_t mqd_slot, wptr_slot, pt_slot;
-    uint64_t mqd_iova, wptr_iova, pt_iova;
+    uint32_t mqd_slot, wptr_slot;
+    uint64_t mqd_iova, wptr_iova;
     assert(rdna3_dma_alloc(&c, 4096, &mqd_slot, &mqd_iova) == RDNA3_OK);
     assert(rdna3_dma_alloc(&c, 4096, &wptr_slot, &wptr_iova) == RDNA3_OK);
-    assert(rdna3_dma_alloc(&c, 4096, &pt_slot, &pt_iova) == RDNA3_OK);
-    (void)mqd_slot; (void)pt_slot;
+
+    /* Registered GMC GPUVM context (VMID 4): page_table_iova must be this VM's root. */
+    rdna3_gmc_t gmc;
+    memset(&gmc, 0, sizeof(gmc));
+    gmc.ready = 1;
+    assert(rdna3_vm_pt_init(&c, &gmc.vm[3]) == RDNA3_OK); /* VMID 4 */
+    uint64_t pt_iova = gmc.vm[3].tables[0].iova;
+    assert(pt_iova != 0);
+
     rdna3_mes_queue_t uq = {
         .queue_type = RDNA3_MES_QUEUE_COMPUTE,
         .pipe_id = 2, .queue_id = 3, .doorbell_index = 0x1238,
@@ -243,52 +250,131 @@ int main(void)
     };
     rdna3_mes_queue_t bad;
 
+    /* GMC context must be ready and the VMID must be a registered GPUVM context. */
+    {
+        rdna3_gmc_t not_ready;
+        memset(&not_ready, 0, sizeof(not_ready));
+        assert(rdna3_mes_add_queue(&c, &mes, &not_ready, &uq) == RDNA3_E_NOTREADY);
+    }
+    bad = uq; bad.vmid = 0;                                  assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.vmid = 16;                                 assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.vmid = 2;                                  /* valid range but not registered */
+    assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
+
+    /* page_table_iova must match the registered VM root (foreign slot is rejected). */
+    {
+        uint32_t foreign_slot; uint64_t foreign_iova;
+        assert(rdna3_dma_alloc(&c, 4096, &foreign_slot, &foreign_iova) == RDNA3_OK);
+        bad = uq; bad.page_table_iova = foreign_iova;       /* valid DMA slot, wrong VM root */
+        assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
+        assert(rdna3_dma_free(&c, foreign_slot) == RDNA3_OK);
+    }
+    {
+        /* Another VM's registered root is also foreign for this VMID. */
+        assert(rdna3_vm_pt_init(&c, &gmc.vm[0]) == RDNA3_OK); /* VMID 1 */
+        bad = uq; bad.page_table_iova = gmc.vm[0].tables[0].iova;
+        assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
+    }
+
     /* arbitrary addresses that are not inside any allocation */
-    bad = uq; bad.mqd_iova = 0x400000000ULL;                 assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
-    bad = uq; bad.wptr_iova = 0x500000008ULL;                assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
-    bad = uq; bad.page_table_iova = 0x600001000ULL;          assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.mqd_iova = 0x400000000ULL;                 assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.wptr_iova = 0x500000008ULL;                assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.page_table_iova = 0x600001000ULL;          assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
     /* wrap-around */
-    bad = uq; bad.mqd_iova = 0xFFFFFFFFFFFFFFFCULL;          assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.mqd_iova = 0xFFFFFFFFFFFFFFFCULL;          assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
     /* range runs past the end of its slot */
-    bad = uq; bad.mqd_iova = mqd_iova + 8;                   assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.mqd_iova = mqd_iova + 8;                   assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
     /* the driver's own MES ring is off limits */
-    bad = uq; bad.wptr_iova = mes.mes_ring_iova + 16;        assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
-    bad = uq; bad.mqd_iova = mes.mes_fw_iova;                assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.wptr_iova = mes.mes_ring_iova + 16;        assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.mqd_iova = mes.mes_fw_iova;                assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
     /* the three objects must not overlap */
-    bad = uq; bad.wptr_iova = mqd_iova + 8;                  assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
-    bad = uq; bad.page_table_iova = mqd_iova;                assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
-    /* VMID 0 is the kernel's, pipe/queue out of range, bad type */
-    bad = uq; bad.vmid = 0;                                  assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
-    bad = uq; bad.vmid = 16;                                 assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
-    bad = uq; bad.pipe_id = RDNA3_MES_MAX_PIPES;             assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.wptr_iova = mqd_iova + 8;                  assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
+    {
+        /* page table overlap check uses a valid owned slot so the root-identity check passes. */
+        uint32_t pt2_slot; uint64_t pt2_iova;
+        assert(rdna3_dma_alloc(&c, 4096, &pt2_slot, &pt2_iova) == RDNA3_OK);
+        gmc.vm[3].tables[0].iova = mqd_iova;                 /* force overlap case */
+        bad = uq; bad.page_table_iova = mqd_iova;
+        assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
+        gmc.vm[3].tables[0].iova = pt_iova;
+        assert(rdna3_dma_free(&c, pt2_slot) == RDNA3_OK);
+    }
+    /* pipe/queue out of range, bad type */
+    bad = uq; bad.pipe_id = RDNA3_MES_MAX_PIPES;             assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
     bad = uq; bad.queue_type = RDNA3_MES_QUEUE_GFX; bad.pipe_id = 2;
-                                                            assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
+                                                            assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
     bad = uq; bad.queue_type = RDNA3_MES_QUEUE_GFX; bad.queue_id = 2;
-                                                            assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
-    bad = uq; bad.queue_id = RDNA3_MES_MAX_HW_QUEUES;        assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
-    bad = uq; bad.queue_type = (rdna3_mes_queue_type_t)99;   assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
+                                                            assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.queue_id = RDNA3_MES_MAX_HW_QUEUES;        assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.queue_type = (rdna3_mes_queue_type_t)99;   assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
     /* doorbell: aligned, inside the BAR, not the MES ring's */
-    bad = uq; bad.doorbell_index = 0x1234;                   assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
-    bad = uq; bad.doorbell_index = 2u << 20;                 assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
-    bad = uq; bad.doorbell_index = 0xFFFFFFF8u;              assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_INVAL);
-    bad = uq; bad.doorbell_index = RDNA3_MES_DOORBELL_OFFSET; assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_REJECT);
+    bad = uq; bad.doorbell_index = 0x1234;                   assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.doorbell_index = 2u << 20;                 assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.doorbell_index = 0xFFFFFFF8u;              assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
+    bad = uq; bad.doorbell_index = RDNA3_MES_DOORBELL_OFFSET; assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_REJECT);
     assert(mes.compute_mapped == 0);                          /* nothing leaked through */
 
-    assert(rdna3_mes_add_queue(&c, &mes, &uq) == RDNA3_OK);
+    assert(rdna3_mes_add_queue(&c, &mes, &gmc, &uq) == RDNA3_OK);
     assert(rdna3_dma_free(&c, mqd_slot) == RDNA3_E_REJECT);
     assert(rdna3_dma_free(&c, wptr_slot) == RDNA3_E_REJECT);
-    assert(rdna3_dma_free(&c, pt_slot) == RDNA3_E_REJECT);
+    /* The root table slot is pinned by the mapped queue (its DMA slot backs pt_iova). */
+    {
+        int pt_slot_idx = -1;
+        for (uint32_t i = 0; i < RDNA3_MAX_DMA; i++)
+            if (c.dma[i].used && c.dma[i].iova == pt_iova) { pt_slot_idx = (int)i; break; }
+        assert(pt_slot_idx >= 0);
+        assert(rdna3_dma_free(&c, (uint32_t)pt_slot_idx) == RDNA3_E_REJECT);
+    }
     assert(g_db_bar == 2 && g_db_off == RDNA3_MES_DOORBELL_OFFSET);
     assert(mes.compute_mapped == 1);
-    assert(rdna3_mes_add_queue(&c, &mes, &uq) == RDNA3_E_REJECT);
+    assert(mes.queues[0].vmid == 4);
+    assert(mes.queues[0].page_table_iova == pt_iova);
+    assert(rdna3_mes_add_queue(&c, &mes, &gmc, &uq) == RDNA3_E_REJECT); /* duplicate queue */
     bad = uq; bad.pipe_id = 1;                               /* second queue, same doorbell */
-    assert(rdna3_mes_add_queue(&c, &mes, &bad) == RDNA3_E_REJECT);
+    assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_REJECT); /* double-map doorbell */
+    assert(rdna3_mes_remove_queue(&c, &mes, RDNA3_MES_QUEUE_COMPUTE, 9, 9) == RDNA3_E_NOENT); /* remove non-existent */
     assert(rdna3_mes_remove_queue(&c, &mes, RDNA3_MES_QUEUE_COMPUTE, 2, 3) == RDNA3_OK);
     assert(mes.compute_mapped == 0);
     assert(rdna3_dma_free(&c, mqd_slot) == RDNA3_OK);
     assert(rdna3_dma_free(&c, wptr_slot) == RDNA3_OK);
-    assert(rdna3_dma_free(&c, pt_slot) == RDNA3_OK);
+    {
+        int pt_slot_idx = -1;
+        for (uint32_t i = 0; i < RDNA3_MAX_DMA; i++)
+            if (c.dma[i].used && c.dma[i].iova == pt_iova) { pt_slot_idx = (int)i; break; }
+        assert(pt_slot_idx >= 0);
+        assert(rdna3_dma_free(&c, (uint32_t)pt_slot_idx) == RDNA3_OK);
+    }
 
+    /* GFX queue uses the same registered VM context (type-specific packet field). */
+    {
+        rdna3_mes_queue_t gq = {
+            .queue_type = RDNA3_MES_QUEUE_GFX,
+            .pipe_id = 0, .queue_id = 1, .doorbell_index = 0x1240,
+            .mqd_iova = mqd_iova, .wptr_iova = wptr_iova + 8,
+            .page_table_iova = pt_iova, .vmid = 4
+        };
+        /* Re-alloc slots consumed by the previous case. */
+        assert(rdna3_dma_alloc(&c, 4096, &mqd_slot, &mqd_iova) == RDNA3_OK);
+        assert(rdna3_dma_alloc(&c, 4096, &wptr_slot, &wptr_iova) == RDNA3_OK);
+        gq.mqd_iova = mqd_iova; gq.wptr_iova = wptr_iova + 8;
+        /* rebuild VM root to a fresh DMA slot */
+        rdna3_vm_pt_fini(&c, &gmc.vm[3]);
+        assert(rdna3_vm_pt_init(&c, &gmc.vm[3]) == RDNA3_OK);
+        gq.page_table_iova = gmc.vm[3].tables[0].iova;
+        assert(rdna3_mes_add_queue(&c, &mes, &gmc, &gq) == RDNA3_OK);
+        assert(mes.gfx_mapped == 1);
+        assert(mes.queues[0].vmid == 4);
+        assert(mes.queues[0].type == RDNA3_MES_QUEUE_GFX);
+        assert(rdna3_mes_remove_queue(&c, &mes, RDNA3_MES_QUEUE_GFX, 0, 1) == RDNA3_OK);
+        assert(mes.gfx_mapped == 0);
+        /* remove non-existent after removal */
+        assert(rdna3_mes_remove_queue(&c, &mes, RDNA3_MES_QUEUE_GFX, 0, 1) == RDNA3_E_NOENT);
+        assert(rdna3_dma_free(&c, mqd_slot) == RDNA3_OK);
+        assert(rdna3_dma_free(&c, wptr_slot) == RDNA3_OK);
+    }
+
+    rdna3_vm_pt_fini(&c, &gmc.vm[0]);
+    rdna3_vm_pt_fini(&c, &gmc.vm[3]);
     assert(rdna3_mes_stop(&c, &mes) == RDNA3_OK);
     rdna3_core_shutdown(&c);
     puts("mes: OK");

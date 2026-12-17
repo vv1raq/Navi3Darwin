@@ -525,7 +525,9 @@ int rdna3_mes_build_add_queue(rdna3_mes_t* mes,
     put64(packet, 19, q->mqd_iova);
     put64(packet, 21, q->wptr_iova);
     packet[27] = (uint32_t)q->queue_type;
-    packet[36] = q->vmid << 1;             /* debug_vmid; paging remains disabled */
+    /* VMID is a validated GMC GPUVM context (not a debug-only tag): it selects the
+     * queue's address space; page_table_base_addr points at that VMID's root. */
+    packet[36] = q->vmid << 1;
     packet[48] = q->pipe_id;
     packet[49] = q->queue_id;
     return RDNA3_OK;
@@ -645,6 +647,7 @@ static int mes_ranges_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t bl
 }
 
 static int mes_validate_queue(rdna3_core_t* c, const rdna3_mes_t* mes,
+                              const rdna3_gmc_t* gmc,
                               const rdna3_mes_queue_t* q)
 {
     uint8_t bar_idx, bar_type;
@@ -658,8 +661,19 @@ static int mes_validate_queue(rdna3_core_t* c, const rdna3_mes_t* mes,
     if (q->queue_type == RDNA3_MES_QUEUE_GFX &&
         (q->pipe_id >= 2u || q->queue_id >= 2u))
         return RDNA3_E_INVAL;
-    /* VMID 0 is the kernel's address space; user queues must not run in it. */
-    if (q->vmid == 0 || q->vmid > 15u) return RDNA3_E_INVAL;
+
+    /* The queue runs in a registered GMC GPUVM context: VMID 0 is the kernel/GART
+     * context, and only driver-allocated VMIDs (1..7) have a page-table root. */
+    if (!gmc || !gmc->ready) return RDNA3_E_NOTREADY;
+    if (q->vmid < RDNA3_VMID_FIRST || q->vmid >= RDNA3_VMID_FIRST + RDNA3_VMID_COUNT)
+        return RDNA3_E_INVAL;
+    {
+        const rdna3_vm_t* vm = &gmc->vm[q->vmid - RDNA3_VMID_FIRST];
+        if (!vm->used || !vm->tables[0].cpu) return RDNA3_E_INVAL;
+        /* The page-table root must be the one registered for this VMID (not a
+         * foreign/forged slot). */
+        if (q->page_table_iova != vm->tables[0].iova) return RDNA3_E_INVAL;
+    }
 
     /* 64-bit doorbell slot inside the doorbell BAR; never the MES ring's own doorbell,
      * never one that a mapped queue already uses. */
@@ -685,6 +699,7 @@ static int mes_validate_queue(rdna3_core_t* c, const rdna3_mes_t* mes,
 }
 
 int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
+                        const rdna3_gmc_t* gmc,
                         const rdna3_mes_queue_t* q)
 {
     if (!c || !mes || !q) return RDNA3_E_INVAL;
@@ -696,7 +711,7 @@ int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
         if (!mes->queues[i].used) { free_slot = (int)i; break; }
     if (free_slot < 0) return RDNA3_E_NOSPC;
 
-    int rc = mes_validate_queue(c, mes, q);
+    int rc = mes_validate_queue(c, mes, gmc, q);
     if (rc) return rc;
 
     int mqd_slot = mes_user_dma_slot(c, mes, q->mqd_iova, RDNA3_MES_MQD_SIZE);
@@ -727,7 +742,9 @@ int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
     mes->queues[free_slot].type = q->queue_type;
     mes->queues[free_slot].pipe = q->pipe_id;
     mes->queues[free_slot].queue = q->queue_id;
+    mes->queues[free_slot].vmid = q->vmid;
     mes->queues[free_slot].doorbell_offset = q->doorbell_index;
+    mes->queues[free_slot].page_table_iova = q->page_table_iova;
     if (q->queue_type == RDNA3_MES_QUEUE_GFX) mes->gfx_mapped++;
     else if (q->queue_type == RDNA3_MES_QUEUE_COMPUTE) mes->compute_mapped++;
     else mes->sdma_mapped++;

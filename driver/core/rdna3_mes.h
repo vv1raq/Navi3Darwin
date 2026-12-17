@@ -4,6 +4,7 @@
 
 #include <stdint.h>
 #include "rdna3_core.h"
+#include "rdna3_gmc.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -76,8 +77,10 @@ typedef struct {
         rdna3_mes_queue_type_t type;
         uint32_t pipe;
         uint32_t queue;
+        uint32_t vmid;              /* registered GPUVM context (GMC VMID) */
         uint32_t doorbell_offset;
         uint32_t mqd_slot, wptr_slot, page_table_slot;
+        uint64_t page_table_iova;   /* must match the registered VM root */
     } queues[RDNA3_MES_MAX_QUEUES];
 } rdna3_mes_t;
 
@@ -120,10 +123,13 @@ int rdna3_mes_build_add_queue(rdna3_mes_t* mes,
                               const rdna3_mes_queue_t* queue,
                               uint32_t packet[RDNA3_MES_API_FRAME_DWORDS]);
 /* The queue fields are untrusted. Rejected with RDNA3_E_INVAL unless: type/pipe/queue are in
- * range, vmid is 1..15, doorbell_index is an 8-byte aligned slot inside the doorbell BAR, and
+ * range, doorbell_index is an 8-byte aligned slot inside the doorbell BAR, and
  * mqd/wptr/page_table each lie wholly inside a user DMA slot (not the MES/ring buffers) without
- * overlapping each other. A doorbell already in use (or the MES ring's) is RDNA3_E_REJECT. */
+ * overlapping each other. The VMID must be a registered GMC GPUVM context (VMID 1..7, in-use),
+ * and page_table_iova must equal that VMID's registered root page-table IOVA. A doorbell already
+ * in use (or the MES ring's) or a duplicate (type,pipe,queue) is RDNA3_E_REJECT. */
 int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
+                        const rdna3_gmc_t* gmc,
                         const rdna3_mes_queue_t* queue);
 int rdna3_mes_remove_queue(rdna3_core_t* c, rdna3_mes_t* mes,
                            rdna3_mes_queue_type_t queue_type,

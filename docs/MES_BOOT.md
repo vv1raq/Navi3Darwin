@@ -42,7 +42,9 @@ waits for API + ring fences.
   engine is disabled and MES state is rolled back.
 - ADD_QUEUE/REMOVE_QUEUE packet build/submit paths remain implemented with MES
   v11 64-dword ABI; queue parameters are validated against driver-owned DMA
-  slots and doorbell BAR bounds before submission.
+  slots and doorbell BAR bounds before submission. ADD_QUEUE also requires a
+  registered GMC GPUVM context (VMID 1..7, in-use) and binds the queue to that
+  VMID's root page table (`page_table_iova` must match the registered root).
 - Stop (`rdna3_mes_stop`/`rdna3_mes_hw_stop`): disables MES engine before
   freeing/unpinning DMA buffers.
 
@@ -53,8 +55,10 @@ waits for API + ring fences.
   mock register/DMA HAL).
 - No `SET_HW_RESOURCES_1`, no scheduler MQD initialization, no
   `SET_SCHEDULING_CONFIG`, no logging buffer setup.
-- No per-process VMID/GART queue mapping. ADD_QUEUE `vmid` is encoded as MES
-  debug VMID only; VMID masks in SET_HW_RESOURCES are zero.
+- No per-process VMID/GART queue mapping beyond GMC VMID/root binding. ADD_QUEUE
+  requires a registered GMC VMID (1..7) and its registered root page table; the
+  VMID is encoded in the ADD_QUEUE packet as the queue GPUVM context (not a
+  debug-only tag). SET_HW_RESOURCES VMID masks remain zero in bring-up.
 - No userspace-supplied addresses/IDs are trusted for SET_HW_RESOURCES; packet
   pointers/bases come from driver DMA/IP discovery state.
 - DMA IOVAs must be GPU-visible on the target platform; GC/MMHUB/OSSSYS base

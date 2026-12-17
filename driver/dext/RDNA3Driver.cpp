@@ -835,7 +835,7 @@ kern_return_t RDNA3Driver::MesMapQueue(uint32_t type, uint32_t pipe, uint32_t qu
     q.wptr_iova = wptr;
     q.page_table_iova = pt;
     q.vmid = vmid;
-    int rc = rdna3_mes_add_queue(&ivars->core, &ivars->mes, &q);
+    int rc = rdna3_mes_add_queue(&ivars->core, &ivars->mes, &ivars->gmc, &q);
     return rc ? K(rc) : kIOReturnSuccess;
 }
 
