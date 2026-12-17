@@ -93,6 +93,7 @@ typedef struct {
     uint64_t         gart_start, gart_end; /* inclusive MC/GPU virtual aperture bounds */
     uint8_t          vram_reserved_count;
     struct { uint64_t offset, size; } vram_reserved[4]; /* active firmware/display scanout surfaces */
+    struct rdna3_vram_layout* vram_layout; /* single source of truth, owned by GMC */
     RDNA3Ring       rings[RDNA3_MAX_RINGS];   /* rings created through rdna3_ring_* */
     uint32_t        nrings;
     uint16_t        ring_dma_refs[RDNA3_MAX_RINGS][RDNA3_MAX_DMA]; /* outstanding submit refs per DMA slot */
@@ -125,3 +126,5 @@ int  rdna3_dma_get(rdna3_core_t* c, uint32_t slot, void** opaque);
 }
 #endif
 #endif
+
+

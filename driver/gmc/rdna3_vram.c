@@ -188,3 +188,117 @@ int rdna3_vram_free(rdna3_vram_t* v, uint64_t offset, uint64_t size)
     }
     return RDNA3_E_NOENT;
 }
+
+/* ---- layout / reservation accounting ---- */
+
+
+const char* rdna3_vram_region_kind_name(rdna3_vram_region_kind_t kind)
+{
+    switch (kind) {
+    case RDNA3_VRAM_REGION_FIRMWARE:     return "firmware";
+    case RDNA3_VRAM_REGION_SCRATCH:      return "scratch";
+    case RDNA3_VRAM_REGION_SCANOUT:      return "scanout";
+    case RDNA3_VRAM_REGION_PSP_STAGING:  return "psp_staging";
+    case RDNA3_VRAM_REGION_GART:         return "gart";
+    case RDNA3_VRAM_REGION_USER_RESERVED:return "reserved";
+    default:                             return "unknown";
+    }
+}
+
+void rdna3_vram_layout_init(rdna3_vram_layout_t* l, uint64_t vram_size, uint64_t visible_size,
+                            uint64_t fb_offset, uint64_t gart_start, uint64_t gart_end)
+{
+    if (!l) return;
+    memset(l, 0, sizeof(*l));
+    l->vram_size = vram_size;
+    l->visible_size = visible_size;
+    l->fb_offset = fb_offset;
+    l->gart_start = gart_start;
+    l->gart_end = gart_end;
+}
+
+void rdna3_vram_layout_remove_kind(rdna3_vram_layout_t* l, rdna3_vram_region_kind_t kind,
+                                   uint8_t id, int match_id)
+{
+    if (!l) return;
+    for (uint32_t i = 0; i < l->count; ) {
+        if (l->region[i].kind == (uint8_t)kind && (!match_id || l->region[i].id == id)) {
+            if (i + 1 < l->count)
+                memmove(&l->region[i], &l->region[i + 1], (l->count - i - 1) * sizeof(l->region[0]));
+            l->count--;
+            continue;
+        }
+        i++;
+    }
+}
+
+int rdna3_vram_layout_add(rdna3_vram_layout_t* l, uint64_t offset, uint64_t size,
+                          rdna3_vram_region_kind_t kind, uint8_t id)
+{
+    if (!l || !size) return RDNA3_E_INVAL;
+    if (kind != RDNA3_VRAM_REGION_GART) {
+        if (offset > UINT64_MAX - size) return RDNA3_E_INVAL;
+        /* VRAM-backed regions must be within VRAM. */
+        if (l->vram_size && (offset >= l->vram_size || size > l->vram_size - offset))
+            return RDNA3_E_INVAL;
+    } else {
+        if (offset > UINT64_MAX - size) return RDNA3_E_INVAL;
+    }
+
+    /* Merge/accept idempotent exact or fully-covered existing region of same kind. */
+    for (uint32_t i = 0; i < l->count; i++) {
+        rdna3_vram_region_t* r = &l->region[i];
+        if (r->kind != (uint8_t)kind) continue;
+        uint64_t r_end = r->offset + r->size;
+        uint64_t end = offset + size;
+        if (offset >= r->offset && end <= r_end) return RDNA3_OK; /* already covered */
+    }
+
+    if (l->count >= RDNA3_VRAM_MAX_REGIONS) return RDNA3_E_NOSPC;
+    rdna3_vram_region_t* r = &l->region[l->count++];
+    r->offset = offset;
+    r->size = size;
+    r->kind = (uint8_t)kind;
+    r->id = id;
+    return RDNA3_OK;
+}
+
+static int ranges_overlap(uint64_t a_off, uint64_t a_size, uint64_t b_off, uint64_t b_size)
+{
+    uint64_t a_end = a_off + a_size;
+    uint64_t b_end = b_off + b_size;
+    return a_off < b_end && b_off < a_end;
+}
+
+int rdna3_vram_layout_check(const rdna3_vram_layout_t* l, uint64_t offset, uint64_t size,
+                            rdna3_vram_region_t* conflict)
+{
+    if (conflict) memset(conflict, 0, sizeof(*conflict));
+    if (!l || !size) return RDNA3_E_INVAL;
+    if (offset > UINT64_MAX - size) return RDNA3_E_INVAL;
+    if (l->vram_size && (offset >= l->vram_size || size > l->vram_size - offset))
+        return RDNA3_E_INVAL;
+
+    for (uint32_t i = 0; i < l->count; i++) {
+        const rdna3_vram_region_t* r = &l->region[i];
+        if (r->kind == (uint8_t)RDNA3_VRAM_REGION_GART) continue; /* GPU VA space, not VRAM */
+        if (!r->size) continue;
+        if (ranges_overlap(offset, size, r->offset, r->size)) {
+            if (conflict) *conflict = *r;
+            return RDNA3_E_NOSPC;
+        }
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_vram_layout_check_visible(const rdna3_vram_layout_t* l, uint64_t offset, uint64_t size,
+                                    rdna3_vram_region_t* conflict)
+{
+    if (conflict) memset(conflict, 0, sizeof(*conflict));
+    if (!l || !size) return RDNA3_E_INVAL;
+    if (offset > UINT64_MAX - size) return RDNA3_E_INVAL;
+    if (!l->visible_size || offset >= l->visible_size || size > l->visible_size - offset)
+        return RDNA3_E_INVAL;
+    return rdna3_vram_layout_check(l, offset, size, conflict);
+}
+

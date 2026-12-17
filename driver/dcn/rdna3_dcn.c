@@ -1,4 +1,5 @@
 #include "rdna3_dcn.h"
+#include "rdna3_vram.h"
 #include <string.h>
 
 #define FLD(v, name) (((v) & RDNA3_DCN_M_##name) >> RDNA3_DCN_S_##name)
@@ -155,6 +156,35 @@ int rdna3_dcn_set_scanout(rdna3_core_t* c, uint32_t pipe, uint64_t mc_addr, rdna
                   mc_addr <= c->gart_end && span - 1u <= c->gart_end - mc_addr;
     if (!in_vram && !in_gart) return RDNA3_E_INVAL;
 
+    /* Single source of truth: reject moves into reserved VRAM regions. */
+    if (in_vram) {
+        uint64_t off = mc_addr - c->vram_fb_start;
+        if (c->vram_layout) {
+            const rdna3_vram_layout_t* l = c->vram_layout;
+            for (uint32_t i = 0; i < l->count; i++) {
+                const rdna3_vram_region_t* r = &l->region[i];
+                uint64_t r_end;
+                if (r->kind == (uint8_t)RDNA3_VRAM_REGION_GART || !r->size) continue;
+                /* Allow overlap with this pipe's own current scanout reservation. */
+                if (r->kind == (uint8_t)RDNA3_VRAM_REGION_SCANOUT && r->id == (uint8_t)pipe)
+                    continue;
+                r_end = r->offset + r->size;
+                if (off < r_end && r->offset < off + span)
+                    return RDNA3_E_NOSPC;
+            }
+        } else {
+            /* Legacy fallback: scanout reservations from core. */
+            for (uint32_t i = 0; i < c->vram_reserved_count && i < 4u; i++) {
+                uint64_t rstart = c->vram_reserved[i].offset;
+                uint64_t rsize = c->vram_reserved[i].size;
+                if (!rsize || rstart > UINT64_MAX - rsize) continue;
+                if (i == pipe) continue;
+                if (off < rstart + rsize && rstart < off + span)
+                    return RDNA3_E_NOSPC;
+            }
+        }
+    }
+
     uint32_t reg_fc = RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe);
     if ((rc = rd(c, l.base, reg_fc, &fc))) return rc;
     if (fc & RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK) return RDNA3_E_NOTREADY; /* someone else holds it */
@@ -170,3 +200,5 @@ int rdna3_dcn_set_scanout(rdna3_core_t* c, uint32_t pipe, uint64_t mc_addr, rdna
     if (out_pipe && (rc = read_pipe(c, l.base, pipe, out_pipe, &gone))) return rc;
     return RDNA3_OK;
 }
+
+

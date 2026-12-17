@@ -15,13 +15,13 @@ SRCS_rebar     := driver/core/rdna3_rebar.c
 SRCS_vm        := driver/gmc/rdna3_vm.c
 SRCS_vram      := driver/gmc/rdna3_vram.c
 SRCS_gmc       := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c
-SRCS_psp := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c
+SRCS_psp := $(CORE) $(DISC) driver/gmc/rdna3_vram.c driver/core/rdna3_psp.c driver/core/rdna3_fw.c
 SRCS_fw  := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c
 SRCS_ring := $(CORE)
 SRCS_ih := $(CORE) $(DISC) driver/core/rdna3_ih.c
 SRCS_gfx := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c
 SRCS_mes := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_mes.c
-SRCS_dcn := $(CORE) $(DISC) driver/dcn/rdna3_dcn.c
+SRCS_dcn := $(CORE) $(DISC) driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c
 SRCS_n48n := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/native/rdna3_n48n.c
 
 .PHONY: test test-c test-rust zip clean
@@ -54,4 +54,5 @@ test-mesa: | $(BUILD)
 	  $(SRCS_n48n) $(MESA_DIR)/src/amd/common/darwin/ac_darwin_kext.c tests/mesa_loopback.c \
 	  -o $(BUILD)/mesa_loopback
 	$(BUILD)/mesa_loopback
+
 

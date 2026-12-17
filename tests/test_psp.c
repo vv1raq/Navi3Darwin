@@ -6,6 +6,7 @@
 #include "rdna3_discovery.h"
 #include "rdna3_psp.h"
 #include "rdna3_fw.h"
+#include "rdna3_vram.h"
 
 /* Synthetic MP0 base: any value from discovery must work, nothing is hard-coded. */
 #define MP0_BASE   0x100u
@@ -457,7 +458,7 @@ static void test_vram_errors(void)
     c.vram_reserved_count = 1;
     c.vram_reserved[0].offset = 0x200000;
     c.vram_reserved[0].size = 0x100000;
-    assert(rdna3_psp_load_vram(&c, slot, len, 0x200000) == RDNA3_E_INVAL);
+    assert(rdna3_psp_load_vram(&c, slot, len, 0x200000) == RDNA3_E_NOSPC); /* conflict: scanout reserved */
     c.vram_reserved_count = 0;
     /* Must fit in the BAR0-visible window. */
     assert(rdna3_psp_load_vram(&c, slot, len, VRAM_SIZE) == RDNA3_E_NOSPC);
@@ -486,6 +487,62 @@ static void test_vram_needs_cpu_mapping(void)
     uint64_t iova = 0;
     assert(rdna3_dma_alloc(&c, DMA_SIZE, &slot, &iova) == RDNA3_OK);
     assert(rdna3_psp_load_vram(&c, slot, 4096, 0x200000) == RDNA3_E_UNSUPP);
+}
+
+static void test_vram_load_layout_source_of_truth(void)
+{
+    rdna3_core_t c; mock_t m;
+    rdna3_vram_layout_t layout;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    memset(g_vram, 0, sizeof(g_vram));
+
+    /* Single source of truth layout: scanout + scratch + firmware. */
+    rdna3_vram_layout_init(&layout, VRAM_SIZE, VRAM_SIZE, c.vram_fb_start, 0, 0);
+    assert(rdna3_vram_layout_add(&layout, 0, 1ull << 20, RDNA3_VRAM_REGION_FIRMWARE, 0) == RDNA3_OK);
+    assert(rdna3_vram_layout_add(&layout, 0x300000ull, 0x1000, RDNA3_VRAM_REGION_SCRATCH, 0) == RDNA3_OK);
+    assert(rdna3_vram_layout_add(&layout, 0x200000ull, 0x100000ull, RDNA3_VRAM_REGION_SCANOUT, 0) == RDNA3_OK);
+    c.vram_layout = &layout;
+
+    uint32_t slot = 0;
+    uint64_t iova = 0;
+    assert(rdna3_dma_alloc(&c, DMA_SIZE, &slot, &iova) == RDNA3_OK);
+    const uint32_t len = 4096, sos_size = 128;
+    build_sos(g_dma, len, 256, sos_size);
+
+    /* Conflict with active scanout. */
+    assert(rdna3_psp_load_vram(&c, slot, len, 0x200000) == RDNA3_E_NOSPC);
+    /* Conflict with scratch. */
+    assert(rdna3_psp_load_vram(&c, slot, len, 0x300000) == RDNA3_E_NOSPC);
+    /* Misaligned offset is rejected before/independently (clear error). */
+    assert(rdna3_psp_load_vram(&c, slot, len, 0x180000) == RDNA3_E_INVAL);
+    assert(m.writes == 0);
+
+    /* Safe slot succeeds and is recorded as PSP staging in layout. */
+    m.bootloader = 0x80000000u;
+    m.status_after = 1;
+    assert(rdna3_psp_load_vram(&c, slot, len, 0x100000) == RDNA3_OK);
+    {
+        rdna3_vram_region_t conflict;
+        /* The staging range is now reserved in the layout. */
+        assert(rdna3_vram_layout_check(&layout, 0x100000, 0x1000, &conflict) == RDNA3_E_NOSPC);
+        assert(conflict.kind == RDNA3_VRAM_REGION_PSP_STAGING);
+        /* A second load into the same staging range is blocked by layout. */
+    }
+    /* Second attempt into same staging area is blocked (conflict, no write). */
+    {
+        rdna3_core_t c2; mock_t m2;
+        memset(&m2, 0, sizeof(m2));
+        init_core(&c2, &m2);
+        m2.bootloader = 0x80000000u;
+        m2.status_after = 1;
+        c2.vram_layout = &layout; /* same layout now contains PSP staging */
+        uint32_t slot2 = 0; uint64_t iova2 = 0;
+        assert(rdna3_dma_alloc(&c2, DMA_SIZE, &slot2, &iova2) == RDNA3_OK);
+        build_sos(g_dma, len, 256, sos_size);
+        assert(rdna3_psp_load_vram(&c2, slot2, len, 0x100000) == RDNA3_E_NOSPC);
+        assert(m2.writes == 0);
+    }
 }
 
 static void test_dump_status(void)
@@ -522,8 +579,12 @@ int main(void)
     test_vram_load();
     test_vram_errors();
     test_vram_needs_cpu_mapping();
+    test_vram_load_layout_source_of_truth();
     test_dump_status();
 
     printf("psp: OK\n");
     return 0;
 }
+
+
+

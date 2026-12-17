@@ -1,7 +1,11 @@
 /* Minimal physical VRAM allocator for RDNA3.
  * Manages VRAM offsets (0..size) with page granularity. Reserved ranges
  * (firmware/VBIOS, framebuffer/scanout, scratch, ring buffers) are carved
- * out at init and cannot be allocated. */
+ * out at init and cannot be allocated.
+ *
+ * Also provides the single source of truth for VRAM reserved-region
+ * accounting (rdna3_vram_layout_t): aperture/size, PSP staging, GART/system
+ * reserved ranges, active DCN scanout surfaces, and scratch page. */
 #ifndef RDNA3_VRAM_H
 #define RDNA3_VRAM_H
 
@@ -13,6 +17,7 @@ extern "C" {
 
 #define RDNA3_VRAM_PAGE        4096ull
 #define RDNA3_VRAM_MAX_BLOCKS  128u
+#define RDNA3_VRAM_MAX_REGIONS 32u
 
 typedef struct {
     uint64_t offset;
@@ -30,6 +35,34 @@ typedef struct {
     rdna3_vram_block_t block[RDNA3_VRAM_MAX_BLOCKS];
 } rdna3_vram_t;
 
+/* Named VRAM/system region kinds for the reservation layout. */
+typedef enum {
+    RDNA3_VRAM_REGION_FIRMWARE = 1, /* VBIOS / firmware handoff prefix */
+    RDNA3_VRAM_REGION_SCRATCH,      /* GMC system-aperture scratch/default page */
+    RDNA3_VRAM_REGION_SCANOUT,      /* active DCN scanout surface (id = pipe) */
+    RDNA3_VRAM_REGION_PSP_STAGING,  /* PSP SOS firmware staging window */
+    RDNA3_VRAM_REGION_GART,         /* GART / system-reserved GPU VA aperture */
+    RDNA3_VRAM_REGION_USER_RESERVED /* caller-supplied reserved VRAM range */
+} rdna3_vram_region_kind_t;
+
+typedef struct {
+    uint64_t offset; /* VRAM offset, or GPU VA for GART */
+    uint64_t size;
+    uint8_t  kind;   /* rdna3_vram_region_kind_t */
+    uint8_t  id;     /* pipe/slot/index, 0 if N/A */
+} rdna3_vram_region_t;
+
+/* Single source of truth for VRAM aperture and reserved regions. */
+typedef struct rdna3_vram_layout {
+    uint64_t vram_size;      /* total VRAM bytes */
+    uint64_t visible_size;   /* BAR0-visible bytes */
+    uint64_t fb_offset;      /* MC address of VRAM offset 0 */
+    uint64_t gart_start;     /* GPU VA, inclusive */
+    uint64_t gart_end;       /* GPU VA, inclusive; 0/0 when not configured */
+    uint32_t count;
+    rdna3_vram_region_t region[RDNA3_VRAM_MAX_REGIONS];
+} rdna3_vram_layout_t;
+
 int  rdna3_vram_init(rdna3_vram_t* v, uint64_t total, uint64_t visible);
 /* Reserve [offset, offset+size). Must be called before allocations. */
 int  rdna3_vram_reserve(rdna3_vram_t* v, uint64_t offset, uint64_t size);
@@ -43,6 +76,33 @@ static inline uint64_t rdna3_vram_free_bytes(const rdna3_vram_t* v)
 {
     return v && v->ready && v->used_bytes <= v->total ? v->total - v->used_bytes : 0;
 }
+
+/* ---- layout / reservation accounting ---- */
+
+void rdna3_vram_layout_init(rdna3_vram_layout_t* l, uint64_t vram_size, uint64_t visible_size,
+                            uint64_t fb_offset, uint64_t gart_start, uint64_t gart_end);
+/* Record a reserved VRAM region. Offsets/sizes are page-rounded up as needed for
+ * VRAM-backed kinds except PSP staging which keeps the exact byte range (the
+ * caller may require sub-page alignment constraints). Returns RDNA3_E_NOSPC when
+ * the table is full, RDNA3_E_INVAL on bad range. */
+int  rdna3_vram_layout_add(rdna3_vram_layout_t* l, uint64_t offset, uint64_t size,
+                           rdna3_vram_region_kind_t kind, uint8_t id);
+/* Remove all regions of `kind` (and optionally matching id when match_id!=0). */
+void rdna3_vram_layout_remove_kind(rdna3_vram_layout_t* l, rdna3_vram_region_kind_t kind,
+                                   uint8_t id, int match_id);
+
+/* Check that [offset, offset+size) is inside VRAM and does not overlap any
+ * recorded reserved VRAM region. GART regions are not treated as VRAM overlaps.
+ * On conflict returns RDNA3_E_NOSPC and fills *conflict if non-NULL.
+ * Returns RDNA3_E_INVAL for bad args/overflow/out-of-bounds. */
+int  rdna3_vram_layout_check(const rdna3_vram_layout_t* l, uint64_t offset, uint64_t size,
+                             rdna3_vram_region_t* conflict);
+/* Like layout_check but also requires the range to fit inside the visible BAR0 window. */
+int  rdna3_vram_layout_check_visible(const rdna3_vram_layout_t* l, uint64_t offset, uint64_t size,
+                                     rdna3_vram_region_t* conflict);
+
+/* Human-readable name for a region kind (never NULL). */
+const char* rdna3_vram_region_kind_name(rdna3_vram_region_kind_t kind);
 
 #ifdef __cplusplus
 }

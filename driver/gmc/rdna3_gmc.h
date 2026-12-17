@@ -71,6 +71,7 @@ typedef struct {
     uint32_t      gart_used[RDNA3_GART_MAX_PAGES / 32];
     rdna3_vm_t    vm[RDNA3_VMID_COUNT];   /* index = VMID - RDNA3_VMID_FIRST */
     rdna3_vram_t  vram;                /* physical VRAM allocator (offsets within VRAM) */
+    rdna3_vram_layout_t layout;        /* single source of truth for reserved VRAM regions */
     void*         bar0_cpu;            /* optional CPU view of BAR0 */
     uint64_t      bar0_cpu_size;
 } rdna3_gmc_t;
@@ -116,8 +117,24 @@ int rdna3_gmc_vram_free(rdna3_gmc_t* g, uint64_t offset, uint64_t size);
 /* CPU pointer for a visible VRAM range, or NULL when not safely mappable. */
 void* rdna3_gmc_vram_cpu_ptr(const rdna3_gmc_t* g, uint64_t offset, uint64_t size);
 
+/* Single source of truth reservation checks.
+ * Checks [offset, offset+size) against VRAM bounds and all named reserved regions
+ * recorded in the layout, and also against allocated/used VRAM blocks.
+ * On conflict returns RDNA3_E_NOSPC and fills *conflict (if non-NULL) with the
+ * conflicting region/kind. Returns RDNA3_E_INVAL for bad args or out-of-bounds. */
+int rdna3_gmc_vram_check_range(const rdna3_gmc_t* g, uint64_t offset, uint64_t size,
+                               rdna3_vram_region_t* conflict);
+/* Like check_range but also requires the range to fit inside BAR0-visible VRAM. */
+int rdna3_gmc_vram_check_visible(const rdna3_gmc_t* g, uint64_t offset, uint64_t size,
+                                 rdna3_vram_region_t* conflict);
+/* Reserve a named VRAM range in both the allocator and the layout. */
+int rdna3_gmc_vram_reserve(rdna3_gmc_t* g, uint64_t offset, uint64_t size,
+                           rdna3_vram_region_kind_t kind, uint8_t id);
+
 #ifdef __cplusplus
 }
 #endif
 #endif
+
+
 

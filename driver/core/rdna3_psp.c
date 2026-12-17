@@ -1,6 +1,7 @@
 #include "rdna3_psp.h"
 #include "rdna3_discovery.h"
 #include "rdna3_fw.h"
+#include "rdna3_vram.h"
 #include <string.h>
 
 #define MP0_MAJOR 13u
@@ -245,20 +246,36 @@ int rdna3_psp_load_vram(rdna3_core_t* c, uint32_t slot, uint32_t blob_size,
      * to a dword because the copy writes whole dwords, zero padded at the end. */
     uint64_t span = ((uint64_t)fw.sos_size + 3u) & ~3ull;
     if (vram_offset < RDNA3_VRAM_RESERVED_PREFIX) return RDNA3_E_INVAL;
-    for (uint32_t i = 0; i < c->vram_reserved_count && i < 4u; i++) {
-        uint64_t rstart = c->vram_reserved[i].offset;
-        uint64_t rsize = c->vram_reserved[i].size;
-        if (!rsize || rstart > UINT64_MAX - rsize) continue;
-        if (vram_offset < rstart + rsize && rstart < vram_offset + span)
-            return RDNA3_E_INVAL;
+
+    /* Single source of truth: consult the VRAM reservation layout when present. */
+    if (c->vram_layout) {
+        rdna3_vram_region_t conflict;
+        rc = rdna3_vram_layout_check_visible(c->vram_layout, vram_offset, span, &conflict);
+        if (rc) return rc; /* clear conflict/bounds error; do not write VRAM */
+    } else {
+        /* Fallback for callers without GMC layout (legacy/manual mode). */
+        for (uint32_t i = 0; i < c->vram_reserved_count && i < 4u; i++) {
+            uint64_t rstart = c->vram_reserved[i].offset;
+            uint64_t rsize = c->vram_reserved[i].size;
+            if (!rsize || rstart > UINT64_MAX - rsize) continue;
+            if (vram_offset < rstart + rsize && rstart < vram_offset + span)
+                return RDNA3_E_NOSPC;
+        }
+        if (vram_offset >= c->vram_visible) return RDNA3_E_NOSPC;
+        if (span > c->vram_visible - vram_offset) return RDNA3_E_NOSPC;
     }
-    if (vram_offset >= c->vram_visible) return RDNA3_E_NOSPC;
-    if (span > c->vram_visible - vram_offset) return RDNA3_E_NOSPC;
     if (vram_offset + span > 0x100000000ull) return RDNA3_E_NOSPC;
 
     uint64_t mc = c->vram_fb_start + vram_offset;
     if (mc < c->vram_fb_start) return RDNA3_E_INVAL;      /* overflow */
     if (mc & (RDNA3_PSP_FW_ALIGN - 1u)) return RDNA3_E_INVAL;
+
+    /* Record PSP staging in the layout so subsequent checks see it as reserved. */
+    if (c->vram_layout) {
+        rc = rdna3_vram_layout_add(c->vram_layout, vram_offset, span,
+                                   RDNA3_VRAM_REGION_PSP_STAGING, 0);
+        if (rc) return rc;
+    }
 
     const uint8_t* src = base + fw.sos_offset;
     if ((rc = vram_write(c, vram_offset, src, fw.sos_size))) return rc;
@@ -275,3 +292,5 @@ void rdna3_psp_dump_status(rdna3_core_t* c)
     if (psp_resolve(c, &base)) { c->psp_valid = 0; return; }
     psp_capture(c, base, c->psp_info.fwMcAddr, c->psp_info.fwSize);
 }
+
+

@@ -432,8 +432,20 @@ int rdna3_gmc_init(rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_gmc_config_t* cf
         free_memory(c, g);
         return rc;
     }
+    /* Single source of truth for VRAM reserved regions. */
+    rdna3_vram_layout_init(&g->layout, g->info.vramSize, g->info.visibleVramSize,
+                           g->info.fbOffset, g->info.gartStart, g->info.gartEnd);
+    /* Record GART/system-reserved aperture (GPU VA space). */
+    if (g->info.gartEnd >= g->info.gartStart) {
+        rc = rdna3_vram_layout_add(&g->layout, g->info.gartStart,
+                                   g->info.gartEnd - g->info.gartStart + 1,
+                                   RDNA3_VRAM_REGION_GART, 0);
+        if (rc) { free_memory(c, g); return rc; }
+    }
     /* Reserve the first 1 MiB (VBIOS/firmware handoff guard, matches PSP staging). */
     if (g->info.vramSize >= (1ull << 20)) {
+        rc = rdna3_vram_layout_add(&g->layout, 0, 1ull << 20, RDNA3_VRAM_REGION_FIRMWARE, 0);
+        if (rc) { free_memory(c, g); return rc; }
         rc = rdna3_vram_reserve(&g->vram, 0, 1ull << 20);
         if (rc) { free_memory(c, g); return rc; }
     }
@@ -441,6 +453,9 @@ int rdna3_gmc_init(rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_gmc_config_t* cf
     if (g->scratch_pa >= g->info.fbOffset) {
         uint64_t scratch_off = g->scratch_pa - g->info.fbOffset;
         if (scratch_off + RDNA3_GPU_PAGE_SIZE <= g->info.vramSize) {
+            rc = rdna3_vram_layout_add(&g->layout, scratch_off, RDNA3_GPU_PAGE_SIZE,
+                                       RDNA3_VRAM_REGION_SCRATCH, 0);
+            if (rc) { free_memory(c, g); return rc; }
             rc = rdna3_vram_reserve(&g->vram, scratch_off, RDNA3_GPU_PAGE_SIZE);
             if (rc) { free_memory(c, g); return rc; }
         }
@@ -449,11 +464,14 @@ int rdna3_gmc_init(rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_gmc_config_t* cf
     for (uint8_t i = 0; i < c->vram_reserved_count && i < 4; i++) {
         uint64_t ro = c->vram_reserved[i].offset;
         uint64_t rs = c->vram_reserved[i].size;
+        uint64_t rstart, rend;
         if (!rs) continue;
         /* Round to page bounds to keep allocator invariant. */
-        uint64_t rstart = ro & ~(RDNA3_VRAM_PAGE - 1);
-        uint64_t rend = (ro + rs + RDNA3_VRAM_PAGE - 1) & ~(RDNA3_VRAM_PAGE - 1);
+        rstart = ro & ~(RDNA3_VRAM_PAGE - 1);
+        rend = (ro + rs + RDNA3_VRAM_PAGE - 1) & ~(RDNA3_VRAM_PAGE - 1);
         if (rend <= rstart || rend > g->info.vramSize) continue;
+        rc = rdna3_vram_layout_add(&g->layout, rstart, rend - rstart, RDNA3_VRAM_REGION_SCANOUT, i);
+        if (rc && rc != RDNA3_E_NOSPC) { free_memory(c, g); return rc; }
         rc = rdna3_vram_reserve(&g->vram, rstart, rend - rstart);
         if (rc && rc != RDNA3_E_NOSPC) { free_memory(c, g); return rc; }
         if (rc == RDNA3_E_NOSPC) {
@@ -469,6 +487,8 @@ int rdna3_gmc_init(rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_gmc_config_t* cf
             uint64_t rs = cfg->reserved[i].size;
             if (!rs || (ro | rs) & (RDNA3_VRAM_PAGE - 1)) continue;
             if (ro >= g->info.vramSize || rs > g->info.vramSize - ro) continue;
+            rc = rdna3_vram_layout_add(&g->layout, ro, rs, RDNA3_VRAM_REGION_USER_RESERVED, (uint8_t)i);
+            if (rc && rc != RDNA3_E_NOSPC) { free_memory(c, g); return rc; }
             rc = rdna3_vram_reserve(&g->vram, ro, rs);
             if (rc && rc != RDNA3_E_NOSPC) { free_memory(c, g); return rc; }
             rc = RDNA3_OK;
@@ -484,6 +504,7 @@ int rdna3_gmc_init(rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_gmc_config_t* cf
     }
     if (!rc) {
         g->ready = 1;
+        c->vram_layout = &g->layout;
         rc = rdna3_gmc_flush_tlb(c, g, 0);
     }
     if (rc) {
@@ -500,6 +521,7 @@ int rdna3_gmc_fini(rdna3_core_t* c, rdna3_gmc_t* g)
     int a = disable_hub(c, &g->hub[RDNA3_HUB_GFX]);
     int b = disable_hub(c, &g->hub[RDNA3_HUB_MM]);
     g->ready = 0;
+    if (c->vram_layout == &g->layout) c->vram_layout = NULL;
     if (a || b) return a ? a : b;       /* keep the memory, see the header */
     free_memory(c, g);
     return RDNA3_OK;
@@ -647,10 +669,93 @@ int rdna3_gmc_vram_cpu_visible(const rdna3_gmc_t* g, uint64_t offset, uint64_t s
 }
 
 
+static int vram_blocks_conflict(const rdna3_vram_t* v, uint64_t offset, uint64_t size)
+{
+    uint64_t end;
+    if (!v || !v->ready || !size || offset > UINT64_MAX - size) return 1;
+    end = offset + size;
+    for (uint32_t i = 0; i < v->nblocks; i++) {
+        const rdna3_vram_block_t* b = &v->block[i];
+        uint64_t b_end;
+        if (!b->used || !b->size) continue;
+        b_end = b->offset + b->size;
+        if (offset < b_end && b->offset < end) return 1;
+    }
+    return 0;
+}
+
+int rdna3_gmc_vram_check_range(const rdna3_gmc_t* g, uint64_t offset, uint64_t size,
+                               rdna3_vram_region_t* conflict)
+{
+    int rc;
+    if (conflict) memset(conflict, 0, sizeof(*conflict));
+    if (!g || !g->ready) return RDNA3_E_INVAL;
+    rc = rdna3_vram_layout_check(&g->layout, offset, size, conflict);
+    if (rc) return rc;
+    if (vram_blocks_conflict(&g->vram, offset, size)) {
+        if (conflict) {
+            conflict->offset = offset;
+            conflict->size = size;
+            conflict->kind = (uint8_t)RDNA3_VRAM_REGION_USER_RESERVED;
+            conflict->id = 0;
+        }
+        return RDNA3_E_NOSPC;
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_gmc_vram_check_visible(const rdna3_gmc_t* g, uint64_t offset, uint64_t size,
+                                 rdna3_vram_region_t* conflict)
+{
+    int rc;
+    if (conflict) memset(conflict, 0, sizeof(*conflict));
+    if (!g || !g->ready) return RDNA3_E_INVAL;
+    rc = rdna3_vram_layout_check_visible(&g->layout, offset, size, conflict);
+    if (rc) return rc;
+    if (vram_blocks_conflict(&g->vram, offset, size)) {
+        if (conflict) {
+            conflict->offset = offset;
+            conflict->size = size;
+            conflict->kind = (uint8_t)RDNA3_VRAM_REGION_USER_RESERVED;
+            conflict->id = 0;
+        }
+        return RDNA3_E_NOSPC;
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_gmc_vram_reserve(rdna3_gmc_t* g, uint64_t offset, uint64_t size,
+                           rdna3_vram_region_kind_t kind, uint8_t id)
+{
+    int rc;
+    if (!g || !g->ready) return RDNA3_E_INVAL;
+    /* Record in layout first (source of truth). */
+    rc = rdna3_vram_layout_add(&g->layout, offset, size, kind, id);
+    if (rc) return rc;
+    rc = rdna3_vram_reserve(&g->vram, offset, size);
+    if (rc == RDNA3_E_NOSPC) {
+        /* If allocator already has it reserved (idempotent), keep layout. */
+        /* Layout already accepted covered ranges; treat as ok. */
+        return RDNA3_OK;
+    }
+    return rc;
+}
+
 int rdna3_gmc_vram_alloc(rdna3_gmc_t* g, uint64_t size, uint64_t align, uint64_t* offset)
 {
-    if (!g || !g->ready) return RDNA3_E_INVAL;
-    return rdna3_vram_alloc(&g->vram, size, align, offset);
+    uint64_t off = 0;
+    int rc;
+    if (!g || !g->ready || !offset) return RDNA3_E_INVAL;
+    rc = rdna3_vram_alloc(&g->vram, size, align, &off);
+    if (rc) return rc;
+    /* Safety: allocated range must not conflict with named reserved layout regions. */
+    rc = rdna3_vram_layout_check(&g->layout, off, (size + RDNA3_VRAM_PAGE - 1) & ~(RDNA3_VRAM_PAGE - 1), NULL);
+    if (rc) {
+        (void)rdna3_vram_free(&g->vram, off, size);
+        return rc;
+    }
+    *offset = off;
+    return RDNA3_OK;
 }
 
 int rdna3_gmc_vram_free(rdna3_gmc_t* g, uint64_t offset, uint64_t size)
@@ -666,3 +771,7 @@ void* rdna3_gmc_vram_cpu_ptr(const rdna3_gmc_t* g, uint64_t offset, uint64_t siz
     if (offset > g->bar0_cpu_size || size > g->bar0_cpu_size - offset) return 0;
     return (uint8_t*)g->bar0_cpu + offset;
 }
+
+
+
+

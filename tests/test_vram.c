@@ -101,6 +101,78 @@ int main(void)
     test_fragmentation();
     test_oom_and_size_checks();
     test_reserved_ranges();
+    test_layout_boundaries_nested_and_alignment();
+    test_layout_active_scanout_and_psp();
     puts("vram: OK");
     return 0;
 }
+
+static void test_layout_boundaries_nested_and_alignment(void)
+{
+    rdna3_vram_layout_t l;
+    rdna3_vram_region_t c;
+
+    rdna3_vram_layout_init(&l, 16ull << 20, 8ull << 20, 0x800000000ull, 0x100000000ull, 0x1001fffffull);
+    assert(rdna3_vram_layout_add(&l, 0, 1ull << 20, RDNA3_VRAM_REGION_FIRMWARE, 0) == RDNA3_OK);
+    assert(rdna3_vram_layout_add(&l, 4ull << 20, 1ull << 20, RDNA3_VRAM_REGION_SCANOUT, 0) == RDNA3_OK);
+    assert(rdna3_vram_layout_add(&l, 8ull << 20, 0x1000, RDNA3_VRAM_REGION_SCRATCH, 0) == RDNA3_OK);
+
+    /* Boundary: touching is allowed (half-open ranges). */
+    assert(rdna3_vram_layout_check(&l, 1ull << 20, (3ull << 20), &c) == RDNA3_OK); /* ends at scanout start */
+    assert(rdna3_vram_layout_check(&l, 5ull << 20, (3ull << 20), &c) == RDNA3_OK); /* starts at scanout end */
+
+    /* Boundary intersection: one byte/page into reserved region. */
+    assert(rdna3_vram_layout_check(&l, (1ull << 20) - 0x1000, 0x2000, &c) == RDNA3_E_NOSPC);
+    assert(c.kind == RDNA3_VRAM_REGION_FIRMWARE);
+    assert(rdna3_vram_layout_check(&l, (5ull << 20) - 0x1000, 0x2000, &c) == RDNA3_E_NOSPC);
+    assert(c.kind == RDNA3_VRAM_REGION_SCANOUT);
+
+    /* Fully nested inside reserved range. */
+    assert(rdna3_vram_layout_check(&l, 4ull << 20, 0x1000, &c) == RDNA3_E_NOSPC);
+    assert(c.kind == RDNA3_VRAM_REGION_SCANOUT);
+    assert(rdna3_vram_layout_check(&l, (4ull << 20) + 0x10000, 0x1000, &c) == RDNA3_E_NOSPC);
+
+    /* Reserved range fully nested inside queried range. */
+    assert(rdna3_vram_layout_check(&l, (4ull << 20) - 0x1000, (1ull << 20) + 0x2000, &c) == RDNA3_E_NOSPC);
+    assert(c.kind == RDNA3_VRAM_REGION_SCANOUT);
+
+    /* Alignment / bounds: visible window is enforced by check_visible. */
+    assert(rdna3_vram_layout_check_visible(&l, 1ull << 20, 0x1000, &c) == RDNA3_OK);
+    assert(rdna3_vram_layout_check_visible(&l, 8ull << 20, 0x1000, &c) == RDNA3_E_NOSPC); /* scratch, also visible but reserved */
+    assert(rdna3_vram_layout_check_visible(&l, 15ull << 20, 0x200000, &c) == RDNA3_E_INVAL); /* outside visible BAR0 */
+
+    /* GART region is recorded but must not conflict with VRAM offset checks. */
+    assert(rdna3_vram_layout_check(&l, 0x200000, 0x1000, &c) == RDNA3_OK);
+
+    /* Out-of-bounds / overflow are invalid. */
+    assert(rdna3_vram_layout_check(&l, 16ull << 20, 0x1000, &c) == RDNA3_E_INVAL);
+    assert(rdna3_vram_layout_check(&l, UINT64_MAX - 0x10, 0x100, &c) == RDNA3_E_INVAL);
+}
+
+static void test_layout_active_scanout_and_psp(void)
+{
+    rdna3_vram_layout_t l;
+    rdna3_vram_region_t c;
+    uint64_t scanout_off = 2ull << 20;
+    uint64_t scanout_size = 1920ull * 1080ull * 4ull;
+    uint64_t scanout_size_aligned = (scanout_size + 0xFFF) & ~0xFFFull;
+
+    rdna3_vram_layout_init(&l, 256ull << 20, 256ull << 20, 0, 0, 0);
+    assert(rdna3_vram_layout_add(&l, 0, 1ull << 20, RDNA3_VRAM_REGION_FIRMWARE, 0) == RDNA3_OK);
+    assert(rdna3_vram_layout_add(&l, scanout_off, scanout_size_aligned, RDNA3_VRAM_REGION_SCANOUT, 2) == RDNA3_OK);
+
+    /* Active scanout surface is protected. */
+    assert(rdna3_vram_layout_check(&l, scanout_off, 0x1000, &c) == RDNA3_E_NOSPC && c.kind == RDNA3_VRAM_REGION_SCANOUT && c.id == 2);
+    assert(rdna3_vram_layout_check(&l, scanout_off + scanout_size_aligned - 0x1000, 0x1000, &c) == RDNA3_E_NOSPC);
+    /* Just after scanout is free. */
+    assert(rdna3_vram_layout_check(&l, scanout_off + scanout_size_aligned, 0x1000, &c) == RDNA3_OK);
+
+    /* PSP staging reservation blocks placement and is reported clearly. */
+    assert(rdna3_vram_layout_add(&l, 16ull << 20, 1ull << 20, RDNA3_VRAM_REGION_PSP_STAGING, 0) == RDNA3_OK);
+    assert(rdna3_vram_layout_check_visible(&l, 16ull << 20, 0x4000, &c) == RDNA3_E_NOSPC);
+    assert(c.kind == RDNA3_VRAM_REGION_PSP_STAGING);
+
+    /* Idempotent same-kind covered range is accepted. */
+    assert(rdna3_vram_layout_add(&l, 16ull << 20, 0x1000, RDNA3_VRAM_REGION_PSP_STAGING, 0) == RDNA3_OK);
+}
+

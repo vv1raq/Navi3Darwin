@@ -7,6 +7,7 @@
 #include <string.h>
 #include "rdna3_dcn.h"
 #include "rdna3_ih.h"
+#include "rdna3_vram.h"
 
 #define DCN_BASE 0x0034C0u            /* base[2] of the DMU block, dwords */
 #define BYTE(reg) ((DCN_BASE + (reg)) * 4u)
@@ -150,6 +151,45 @@ static void test_errors(void)
     assert(g_writes == 0);
 }
 
+static void test_set_scanout_conflicts(void)
+{
+    rdna3_vram_layout_t layout;
+    uint64_t nb = FB_START + 0x04000000ull; /* 64 MB into VRAM, free */
+    uint64_t scanout1_off = 0x02000000ull;  /* pipe 1 active scanout */
+
+    setup(1, 3, 2, 3);
+    rdna3_vram_layout_init(&layout, 16ull << 30, g_core.vram_visible, g_core.vram_fb_start, 0, 0);
+    assert(rdna3_vram_layout_add(&layout, 0, 1ull << 20, RDNA3_VRAM_REGION_FIRMWARE, 0) == RDNA3_OK);
+    assert(rdna3_vram_layout_add(&layout, 0x00400000ull, 0x1000, RDNA3_VRAM_REGION_SCRATCH, 0) == RDNA3_OK);
+    /* Pipe 0 current scanout (from setup) and pipe 1 active scanout. */
+    assert(rdna3_vram_layout_add(&layout, FB_VRAM_OFF, 0x01000000ull, RDNA3_VRAM_REGION_SCANOUT, 0) == RDNA3_OK);
+    assert(rdna3_vram_layout_add(&layout, scanout1_off, 0x01000000ull, RDNA3_VRAM_REGION_SCANOUT, 1) == RDNA3_OK);
+    assert(rdna3_vram_layout_add(&layout, 0x06000000ull, 0x00100000ull, RDNA3_VRAM_REGION_PSP_STAGING, 0) == RDNA3_OK);
+    g_core.vram_layout = &layout;
+
+    /* Moving into another active scanout is rejected (clear conflict). */
+    assert(rdna3_dcn_set_scanout(&g_core, 0, FB_START + scanout1_off, NULL) == RDNA3_E_NOSPC);
+    assert(g_writes == 0);
+
+    /* Moving into PSP staging is rejected. */
+    assert(rdna3_dcn_set_scanout(&g_core, 0, FB_START + 0x06000000ull, NULL) == RDNA3_E_NOSPC);
+    assert(g_writes == 0);
+
+    /* Moving into firmware/scratch reserved range is rejected. */
+    assert(rdna3_dcn_set_scanout(&g_core, 0, FB_START + 0x1000, NULL) == RDNA3_E_NOSPC);
+    assert(rdna3_dcn_set_scanout(&g_core, 0, FB_START + 0x00400000ull, NULL) == RDNA3_E_NOSPC);
+    assert(g_writes == 0);
+
+    /* Moving to own current scanout range is allowed (same pipe). */
+    assert(rdna3_dcn_set_scanout(&g_core, 0, FB_START + FB_VRAM_OFF, NULL) == RDNA3_OK);
+
+    /* Moving to a free range is allowed. */
+    setup(1, 3, 2, 3);
+    g_core.vram_layout = &layout;
+    assert(rdna3_dcn_set_scanout(&g_core, 0, nb, NULL) == RDNA3_OK);
+    g_core.vram_layout = NULL;
+}
+
 static void test_set_scanout(void)
 {
     rdna3_dcn_pipe_t after;
@@ -211,6 +251,9 @@ int main(void)
     test_variants();
     test_errors();
     test_set_scanout();
+    test_set_scanout_conflicts();
     puts("dcn: OK");
     return 0;
 }
+
+
