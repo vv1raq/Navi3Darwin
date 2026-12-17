@@ -72,6 +72,7 @@ typedef struct {
     uint32_t mec_loaded;
     uint32_t mes_loaded;
     uint32_t gfx_enabled;
+    uint32_t rlc_running;       /* RLC_CNTL.RLC_ENABLE_F32 set by us */
     uint64_t wb_iova;          /* writeback page, bus address */
     uint64_t ring_gpu;         /* address the CP uses for the ring (GART); 0 = ring_iova */
     uint64_t wb_gpu;           /* address the CP uses for the writeback page; 0 = wb_iova */
@@ -92,7 +93,9 @@ typedef struct {
 } rdna3_gfx_ring_t;
 
 int rdna3_gfx_probe(rdna3_core_t* c, rdna3_gfx_t* gfx);
-/* PFP/ME/MEC accept v1 (legacy) and v2.0 (RS64) images. An RS64 image is copied into its own
+/* RLC (v2.x) stops the RLC, loads every sub-image of the blob and starts it, as
+ * gfx_v11_0_rlc_resume() does for direct load (without the clear-state buffer).
+ * PFP/ME/MEC accept v1 (legacy) and v2.0 (RS64) images. An RS64 image is copied into its own
  * DMA buffer, mapped through gfx->mapper and stays allocated until reload or rdna3_gfx_stop().
  * RDNA3_E_NOTREADY without a mapper. */
 int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,

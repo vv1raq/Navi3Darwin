@@ -24,6 +24,21 @@ static uint32_t B0 = 0x0000; /* GC base 0 */
 static uint32_t B1 = 0x1000; /* GC base 1 */
 
 static uint32_t mmio_get(uint32_t off_dw) { return g_gone ? 0xFFFFFFFFu : g_mmio[off_dw]; }
+/* Order of RLC writes: E=enable, D=disable, G/I/R/P/V=first word of a sub-image. */
+static char g_rlc[32];
+static void rlc_trace(uint32_t off, uint32_t v)
+{
+    char t = 0;
+    if (off == 0x1000 + 0x4c00) t = (v & 1u) ? 'E' : 'D';
+    if (off == 0x1000 + 0x5b61) t = 'G';
+    if (off == 0x1000 + 0x5b6b) t = 'I';
+    if (off == 0x1000 + 0x5b69) t = 'R';
+    if (off == 0x1000 + 0x5b6d) t = 'P';
+    if (off == 0x1000 + 0x5b49) t = 'V';
+    size_t n = strlen(g_rlc);
+    if (t && (!n || g_rlc[n - 1] != t) && n + 1 < sizeof(g_rlc)) g_rlc[n] = t;
+}
+
 static void mmio_set(uint32_t off_dw, uint32_t v)
 {
     if (off_dw == B0 + 0x0da8) { assert(g_grbm_n < 16); g_grbm[g_grbm_n++] = v; }
@@ -36,6 +51,7 @@ static void mmio_set(uint32_t off_dw, uint32_t v)
             (v & 0x1u)) v |= 0x2u;
     }
     if (off_dw == 0x1000 + 0x5870) { assert(g_mdbase_n < 8); g_mdbase_sel[g_mdbase_n++] = g_mmio[0x1000 + 0x0900]; }
+    rlc_trace(off_dw, v);
     g_mmio[off_dw] = v;
 }
 
@@ -291,6 +307,72 @@ static void test_rs64(rdna3_core_t* c)
     rdna3_dma_free(c, slot);
 }
 
+/* ---------- RLC v2.3 ---------- */
+
+#define RLC23_LEN (204u + 5u * 8u)
+
+static void build_rlc23(uint8_t* img)
+{
+    static const uint32_t size_at[5] = { 20, 156, 164, 180, 196 };
+    static const uint32_t off_at[5]  = { 24, 160, 168, 184, 200 };
+    memset(img, 0, RLC23_LEN);
+    put32(img + 0, RLC23_LEN);
+    put32(img + 4, 204);
+    put16(img + 8, 2);
+    put16(img + 10, 3);
+    put32(img + 16, 0x77);
+    for (uint32_t i = 0; i < 5; i++) {
+        put32(img + size_at[i], 8);
+        put32(img + off_at[i], 204 + i * 8);
+        put32(img + 204 + i * 8, 0x100 * (i + 1));
+        put32(img + 208 + i * 8, 0x100 * (i + 1) + 1);
+    }
+}
+
+static void test_rlc(rdna3_core_t* c)
+{
+    uint8_t img[RLC23_LEN];
+    build_rlc23(img);
+    rdna3_fw_rlc_t fw;
+    assert(rdna3_fw_parse_rlc(img, RLC23_LEN, &fw) == RDNA3_OK);
+    assert(fw.g.size == 8 && fw.rlcv.offset == 236);
+    put32(img + 196, 12);                            /* RLCV past the end */
+    assert(rdna3_fw_parse_rlc(img, RLC23_LEN, &fw) == RDNA3_E_DATA);
+    build_rlc23(img);
+    put32(img + 156, 0);                             /* v2.3 without IRAM */
+    assert(rdna3_fw_parse_rlc(img, RLC23_LEN, &fw) == RDNA3_E_DATA);
+    build_rlc23(img);
+    assert(rdna3_fw_parse_rlc(img, 203, &fw) == RDNA3_E_DATA);
+
+    rdna3_gfx_t gfx;
+    assert(rdna3_gfx_probe(c, &gfx) == RDNA3_OK);
+    uint32_t slot;
+    uint64_t iova;
+    void* op = NULL;
+    assert(rdna3_dma_alloc(c, 4096, &slot, &iova) == RDNA3_OK);
+    assert(rdna3_dma_get(c, slot, &op) == RDNA3_OK);
+    memcpy(op, img, RLC23_LEN);
+
+    g_mmio[B1 + 0x4c00] = 1;                         /* RLC left running */
+    g_mmio[B1 + 0x4d80] = 1;                         /* LX6 in reset */
+    g_mmio[B1 + 0x4c49] = g_mmio[B1 + 0x4c43] = 0xFF;
+    memset(g_rlc, 0, sizeof(g_rlc));
+    assert(rdna3_gfx_load_ucode(c, &gfx, RDNA3_FW_RLC, slot, RLC23_LEN) == RDNA3_OK);
+    assert(!strcmp(g_rlc, "DGIRPVE"));               /* stop, load everything, start */
+    assert(gfx.rlc_loaded && gfx.rlc_running);
+    assert(g_mmio[B1 + 0x5b61] == 0x101 && g_mmio[B1 + 0x5b6b] == 0x201);
+    assert(g_mmio[B1 + 0x5b69] == 0x301 && g_mmio[B1 + 0x5b6d] == 0x401);
+    assert(g_mmio[B1 + 0x5b49] == 0x501);
+    assert(g_mmio[B1 + 0x4d80] == 4);                /* BRESET off, PDEBUG on */
+    assert(g_mmio[B1 + 0x4c45] & 2u);
+    assert(g_mmio[B1 + 0x5b46] & 1u);
+    assert(g_mmio[B1 + 0x4c49] == 0 && g_mmio[B1 + 0x4c43] == 0x00800000u);
+
+    rdna3_gfx_stop(c, &gfx);
+    assert(!(g_mmio[B1 + 0x4c00] & 1u) && !gfx.rlc_running && !gfx.rlc_loaded);
+    rdna3_dma_free(c, slot);
+}
+
 int main(void)
 {
     rdna3_hal_t h = {
@@ -512,6 +594,7 @@ int main(void)
     assert(g_mmio[B0 + 0x1de1] == 0 && g_mmio[B0 + 0x1f40] == 0);
     assert(!gfx.gfx_enabled && gfx.ring_slot == 0xFFFFFFFFu);
 
+    test_rlc(&c);
     test_rs64(&c);
 
     rdna3_dma_free(&c, slot_rlc);

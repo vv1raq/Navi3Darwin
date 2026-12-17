@@ -140,6 +140,18 @@ typedef struct {
 /* Returns RDNA3_OK, RDNA3_E_INVAL, RDNA3_E_UNSUPP (not a v2.0 header) or RDNA3_E_DATA. */
 int rdna3_fw_parse_rs64(const uint8_t* data, uint32_t len, rdna3_fw_rs64_t* out);
 
+/* RLC firmware (rlc_firmware_header_v2_x). Offsets are from the start of the file.
+ * g: RLCG (all versions); iram/dram: v2.2+; rlcp/rlcv: v2.3 only. Absent = size 0. */
+typedef struct { uint32_t offset, size; } rdna3_fw_segment_t;
+typedef struct {
+    uint16_t header_minor;
+    uint32_t ucode_version;
+    rdna3_fw_segment_t g, iram, dram, rlcp, rlcv;
+} rdna3_fw_rlc_t;
+
+/* Returns RDNA3_OK, RDNA3_E_INVAL, RDNA3_E_UNSUPP (not a v2.x header) or RDNA3_E_DATA. */
+int rdna3_fw_parse_rlc(const uint8_t* data, uint32_t len, rdna3_fw_rlc_t* out);
+
 /* Validate a GC/SDMA/MES firmware blob and locate its primary ucode payload.
  * The payload is `data + ucode_offset`, with size `ucode_size`; it uses the
  * common firmware header and is independent of the PSP SOS container format. */

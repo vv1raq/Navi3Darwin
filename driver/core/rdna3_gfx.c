@@ -89,6 +89,29 @@
 #define RS64_ALIGN                  0x10000u    /* amdgpu allocates CP firmware 64 KB aligned */
 #define RS64_POLL_MS                50u
 
+/* RLC (BASE_IDX 1) */
+#define GC_RLC_GPU_IOV_F32_CNTL    0x5b46u
+#define GC_RLC_GPU_IOV_UCODE_ADDR  0x5b48u
+#define GC_RLC_GPU_IOV_UCODE_DATA  0x5b49u
+#define GC_RLC_LX6_DRAM_ADDR       0x5b68u
+#define GC_RLC_LX6_DRAM_DATA       0x5b69u
+#define GC_RLC_LX6_IRAM_ADDR       0x5b6au
+#define GC_RLC_LX6_IRAM_DATA       0x5b6bu
+#define GC_RLC_PACE_UCODE_ADDR     0x5b6cu
+#define GC_RLC_PACE_UCODE_DATA     0x5b6du
+#define GC_RLC_CNTL                0x4c00u
+#define GC_RLC_PG_CNTL             0x4c43u
+#define GC_RLC_GPM_THREAD_ENABLE   0x4c45u
+#define GC_RLC_CGCG_CGLS_CTRL      0x4c49u
+#define GC_RLC_LX6_CNTL            0x4d80u
+
+#define RLC_CNTL_ENABLE_F32            0x00000001u
+#define RLC_PG_CNTL_SMU_HANDSHAKE_OFF  0x00800000u
+#define RLC_GPM_THREAD1_ENABLE         0x00000002u
+#define RLC_LX6_BRESET                 0x00000001u
+#define RLC_LX6_PDEBUG_ENABLE          0x00000004u
+#define RLC_IOV_F32_ENABLE             0x00000001u
+
 /* CP_RB0_CNTL */
 #define CP_RB0_CNTL_RB_BUFSZ_MASK  0x0000003Fu
 #define CP_RB0_CNTL_RB_BLKSZ_SHIFT 8u
@@ -218,20 +241,6 @@ static int load_gfx_v1_jt(rdna3_core_t* c, rdna3_gfx_t* gfx,
     if (rc) return rc;
     /* amdgpu writes the firmware version back to the address register. */
     return gfx_write_reg(c, gc_reg1(gfx, addr_off), fw->ucode_version);
-}
-
-static int load_rlc_v2(rdna3_core_t* c, rdna3_gfx_t* gfx,
-                       const uint8_t* ucode, const rdna3_fw_info_t* fw)
-{
-    if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
-    if (fw->header_major != 2) return RDNA3_E_UNSUPP;
-    if ((fw->ucode_size & 3u) != 0) return RDNA3_E_DATA;
-    uint32_t n_dwords = fw->ucode_size / 4u;
-    int rc = write_ucode_words(c, gc_reg1(gfx, GC_RLC_GPM_UCODE_ADDR),
-                               gc_reg1(gfx, GC_RLC_GPM_UCODE_DATA),
-                               ucode, n_dwords, RLCG_UCODE_LOADING_START_ADDRESS);
-    if (rc) return rc;
-    return gfx_write_reg(c, gc_reg1(gfx, GC_RLC_GPM_UCODE_ADDR), fw->ucode_version);
 }
 
 static int halt_cp_gfx(rdna3_core_t* c, rdna3_gfx_t* gfx)
@@ -455,6 +464,83 @@ static int load_rs64(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_fw_kind_t kind,
     return RDNA3_OK;
 }
 
+/* ---------- RLC ---------- */
+
+static int rlc_stop(rdna3_core_t* c, rdna3_gfx_t* gfx)
+{
+    int rc = rmw(c, gc_reg1(gfx, GC_RLC_CNTL), RLC_CNTL_ENABLE_F32, 0);
+    if (!rc) gfx->rlc_running = 0;
+    return rc;
+}
+
+/* gfx_v11_0_rlc_load_microcode(): RLCG, then LX6 IRAM/DRAM (v2.2+), RLCP/RLCV (v2.3). */
+static int rlc_load_images(rdna3_core_t* c, rdna3_gfx_t* gfx, const uint8_t* file,
+                           const rdna3_fw_rlc_t* fw)
+{
+    const uint32_t ver = fw->ucode_version;
+    int rc;
+#define TRY(x) do { rc = (x); if (rc) return rc; } while (0)
+#define UCODE(addr, data, seg, start) \
+    TRY(write_ucode_words(c, gc_reg1(gfx, addr), gc_reg1(gfx, data), \
+                          file + (seg).offset, (seg).size / 4u, (start)))
+
+    UCODE(GC_RLC_GPM_UCODE_ADDR, GC_RLC_GPM_UCODE_DATA, fw->g, RLCG_UCODE_LOADING_START_ADDRESS);
+    TRY(gfx_write_reg(c, gc_reg1(gfx, GC_RLC_GPM_UCODE_ADDR), ver));
+
+    if (fw->iram.size) {
+        UCODE(GC_RLC_LX6_IRAM_ADDR, GC_RLC_LX6_IRAM_DATA, fw->iram, 0);
+        TRY(gfx_write_reg(c, gc_reg1(gfx, GC_RLC_LX6_IRAM_ADDR), ver));
+        UCODE(GC_RLC_LX6_DRAM_ADDR, GC_RLC_LX6_DRAM_DATA, fw->dram, 0);
+        /* amdgpu writes IRAM_ADDR here too, not DRAM_ADDR */
+        TRY(gfx_write_reg(c, gc_reg1(gfx, GC_RLC_LX6_IRAM_ADDR), ver));
+        TRY(rmw(c, gc_reg1(gfx, GC_RLC_LX6_CNTL), RLC_LX6_BRESET, RLC_LX6_PDEBUG_ENABLE));
+    }
+    if (fw->rlcp.size) {
+        UCODE(GC_RLC_PACE_UCODE_ADDR, GC_RLC_PACE_UCODE_DATA, fw->rlcp, 0);
+        TRY(gfx_write_reg(c, gc_reg1(gfx, GC_RLC_PACE_UCODE_ADDR), ver));
+        TRY(rmw(c, gc_reg1(gfx, GC_RLC_GPM_THREAD_ENABLE), 0, RLC_GPM_THREAD1_ENABLE));
+        UCODE(GC_RLC_GPU_IOV_UCODE_ADDR, GC_RLC_GPU_IOV_UCODE_DATA, fw->rlcv, 0);
+        TRY(gfx_write_reg(c, gc_reg1(gfx, GC_RLC_GPU_IOV_UCODE_ADDR), ver));
+        TRY(rmw(c, gc_reg1(gfx, GC_RLC_GPU_IOV_F32_CNTL), 0, RLC_IOV_F32_ENABLE));
+    }
+    return RDNA3_OK;
+#undef UCODE
+}
+
+static int load_rlc(rdna3_core_t* c, rdna3_gfx_t* gfx, const uint8_t* file, uint32_t len)
+{
+    rdna3_fw_rlc_t fw;
+    int rc = rdna3_fw_parse_rlc(file, len, &fw);
+    if (rc) return rc;
+    if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
+
+    if (gfx->gfx_enabled) {          /* no CP may run while its RLC is replaced */
+        TRY(halt_cp_gfx(c, gfx));
+        gfx->gfx_enabled = 0;
+    }
+    gfx->rlc_loaded = 0;
+    TRY(rlc_stop(c, gfx));
+    TRY(gfx_write_reg(c, gc_reg1(gfx, GC_RLC_CGCG_CGLS_CTRL), 0));   /* no clock gating */
+    TRY(gfx_write_reg(c, gc_reg1(gfx, GC_RLC_PG_CNTL), 0));          /* no power gating */
+    TRY(rlc_load_images(c, gfx, file, &fw));
+
+    /* gfx_v11_0_rlc_start(). No GFXOFF support, so the RLC must not wait for the SMU. */
+    TRY(rmw(c, gc_reg1(gfx, GC_RLC_PG_CNTL), 0, RLC_PG_CNTL_SMU_HANDSHAKE_OFF));
+    TRY(rmw(c, gc_reg1(gfx, GC_RLC_CNTL), 0, RLC_CNTL_ENABLE_F32));
+    gfx->rlc_running = 1;
+    if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+
+    /* Only proves that the register took the write, not that the microcode booted. */
+    uint32_t v = 0;
+    TRY(gfx_read_reg(c, gc_reg1(gfx, GC_RLC_CNTL), &v));
+    if (v == 0xFFFFFFFFu) return RDNA3_E_NODEV;
+    if (!(v & RLC_CNTL_ENABLE_F32)) return RDNA3_E_IO;
+    gfx->rlc_loaded = 1;
+    gfx->stage = RDNA3_GFX_STAGE_PFP;
+    return RDNA3_OK;
+#undef TRY
+}
+
 int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,
                          rdna3_fw_kind_t kind, uint32_t dma_slot,
                          uint32_t blob_size)
@@ -473,18 +559,15 @@ int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,
         blob_size >= 10u && data[8] == 2 && data[9] == 0)
         return load_rs64(c, gfx, kind, data, blob_size);
 
+    if (kind == RDNA3_FW_RLC)
+        return load_rlc(c, gfx, data, blob_size);
+
     rdna3_fw_info_t fw;
     rc = rdna3_fw_parse_ucode(data, blob_size, &fw);
     if (rc) return rc;
     const uint8_t* payload = data + fw.ucode_offset;
 
     switch (kind) {
-        case RDNA3_FW_RLC:
-            rc = load_rlc_v2(c, gfx, payload, &fw);
-            if (rc) return rc;
-            gfx->rlc_loaded = 1;
-            gfx->stage = RDNA3_GFX_STAGE_PFP;
-            return RDNA3_OK;
         case RDNA3_FW_PFP:
             rc = halt_cp_gfx(c, gfx);
             if (rc) return rc;
@@ -732,6 +815,9 @@ void rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx)
     for (uint32_t i = 0; i < RDNA3_GFX_RS64_BUFS; i++)
         rs64_release(c, gfx, i);
     gfx->pfp_loaded = gfx->me_loaded = gfx->mec_loaded = 0;
+    if (gfx->rlc_running)                     /* after the CP engines are halted */
+        (void)rlc_stop(c, gfx);
+    gfx->rlc_loaded = 0;
     if (gfx->ring_slot < RDNA3_MAX_DMA)
         rdna3_dma_free(c, gfx->ring_slot);
     gfx->ring_slot = 0xFFFFFFFFu;

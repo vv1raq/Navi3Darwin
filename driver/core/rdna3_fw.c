@@ -199,6 +199,43 @@ int rdna3_fw_parse_rs64(const uint8_t* data, uint32_t len, rdna3_fw_rs64_t* out)
     return RDNA3_OK;
 }
 
+static int rlc_segment(uint32_t len, uint32_t header,
+                       uint32_t off, uint32_t size, rdna3_fw_segment_t* out)
+{
+    if (!size || (size & 3u) || off < header || off > len || size > len - off)
+        return RDNA3_E_DATA;
+    out->offset = off;
+    out->size = size;
+    return RDNA3_OK;
+}
+
+/* Like rdna3_fw_parse_rs64(): not built on rdna3_fw_parse(), which would read v2.0/v2.1
+ * RLC headers as PSP containers. */
+int rdna3_fw_parse_rlc(const uint8_t* data, uint32_t len, rdna3_fw_rlc_t* out)
+{
+    if (!data || !out) return RDNA3_E_INVAL;
+    memset(out, 0, sizeof(*out));
+    if (len < COMMON_HEADER_SIZE) return RDNA3_E_DATA;
+    if (le16(data + 8) != 2) return RDNA3_E_UNSUPP;
+    out->header_minor = le16(data + 10);
+    out->ucode_version = le32(data + 16);
+
+    /* bytes of header needed for the fields read below */
+    uint32_t header = out->header_minor >= 3 ? 204u : out->header_minor == 2 ? 172u : 44u;
+    if (len < header || le32(data + 0) != len) return RDNA3_E_DATA;
+
+    int rc = rlc_segment(len, header, le32(data + 24), le32(data + 20), &out->g);
+    if (!rc && out->header_minor >= 2) {
+        rc = rlc_segment(len, header, le32(data + 160), le32(data + 156), &out->iram);
+        if (!rc) rc = rlc_segment(len, header, le32(data + 168), le32(data + 164), &out->dram);
+    }
+    if (!rc && out->header_minor == 3) {
+        rc = rlc_segment(len, header, le32(data + 184), le32(data + 180), &out->rlcp);
+        if (!rc) rc = rlc_segment(len, header, le32(data + 200), le32(data + 196), &out->rlcv);
+    }
+    return rc;
+}
+
 /* ---------- catalog ---------- */
 
 /* The default versions below are only a fallback: the dext builds the names from
