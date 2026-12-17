@@ -153,9 +153,17 @@ int main(void)
     assert(slot == dslot && param == 1024);                                     /* {dma slot, dwords} */
     assert(rdna3_ring_head(&core, 99, &head1) == RDNA3_E_NOENT);               /* unknown ring */
     assert(rdna3_ring_head(&core, idx, NULL) == RDNA3_E_INVAL);
+    assert(rdna3_ring_bind_vmid(&core, idx, 16) == RDNA3_E_INVAL);             /* out of range */
+    assert(rdna3_ring_bind_vmid(&core, idx, 0xFFFFFFFFu) == RDNA3_E_INVAL);
+    assert(rdna3_ring_bind_vmid(&core, idx, 15) == RDNA3_OK);
     assert(rdna3_ring_bind_vmid(&core, idx, 0) == RDNA3_OK);                   /* unbind */
     assert(rdna3_ring_submit(&core, idx, dslot, 4) == RDNA3_E_NOTREADY);
     assert(rdna3_ring_bind_vmid(&core, idx, 3) == RDNA3_OK);
+    {   /* a ring's own buffer is not a valid submit slot */
+        RDNA3Ring self = {};
+        assert(rdna3_ring_get(&core, idx, &self) == RDNA3_OK);
+        assert(rdna3_ring_submit(&core, idx, self.slot, 4) == RDNA3_E_INVAL);
+    }
     assert(rdna3_dma_free(&core, dslot) == RDNA3_OK);
 
     /* ring buffer address */

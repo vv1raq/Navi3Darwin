@@ -165,6 +165,9 @@ int rdna3_ring_submit(rdna3_core_t* c, uint32_t index, uint32_t dma_slot, uint32
     if (r->vmid == 0) return RDNA3_E_NOTREADY;
     if (dma_slot >= RDNA3_MAX_DMA || !c->dma[dma_slot].used) return RDNA3_E_INVAL;
     if ((uint64_t)dword_count * 4u > c->dma[dma_slot].size) return RDNA3_E_INVAL;
+    /* the slot is user-supplied: it must not be a ring's own buffer */
+    for (uint32_t i = 0; i < RDNA3_MAX_RINGS; i++)
+        if (c->rings[i].used && c->rings[i].slot == dma_slot) return RDNA3_E_INVAL;
     return ring_push(c, r, dma_slot, dword_count);
 }
 
@@ -231,6 +234,8 @@ int rdna3_ring_fence(rdna3_core_t* c, uint32_t index)
 int rdna3_ring_bind_vmid(rdna3_core_t* c, uint32_t index, uint32_t vmid)
 {
     RDNA3Ring* r = NULL;
+    /* vmid comes from user space: 0 unbinds, 1..15 are the user VMIDs (GPUVM has 16). */
+    if (vmid > 15u) return RDNA3_E_INVAL;
     if (ring_lookup(c, index, &r) != RDNA3_OK) return RDNA3_E_NOENT;
     r->vmid = vmid;
     return RDNA3_OK;
