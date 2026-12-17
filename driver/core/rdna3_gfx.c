@@ -3,7 +3,13 @@
 #include "rdna3_discovery.h"
 #include "rdna3_ring.h"
 
+#if __has_include(<stdio.h>)
 #include <stdio.h>
+#define RDNA3_GFX_LOG(...) fprintf(stderr, __VA_ARGS__)
+#else
+#include <libkern/libkern.h>
+#define RDNA3_GFX_LOG(...) ((void)0)
+#endif
 #include <string.h>
 
 /* GC 11 register offsets (dword indices within a GC base). Values/BASE_IDX from
@@ -406,7 +412,7 @@ static int rs64_stage(rdna3_core_t* c, rdna3_gfx_t* gfx, uint32_t i, const uint8
 
     *code = gpu + skew;
     *data = gpu + skew + code_span;
-    fprintf(stderr,
+    RDNA3_GFX_LOG(
             "[rdna3_gfx] RS64 stage[%u]: gpu_base=0x%llx code_base=0x%llx data_base=0x%llx "
             "code_size=%u data_size=%u span=0x%llx total=0x%llx\n",
             i,
@@ -509,7 +515,7 @@ static int load_rs64(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_fw_kind_t kind,
 
     {
         const char* kname = (kind == RDNA3_FW_PFP) ? "PFP" : (kind == RDNA3_FW_ME) ? "ME" : "MEC";
-        fprintf(stderr,
+        RDNA3_GFX_LOG(
                 "[rdna3_gfx] RS64 %s: start_pc=0x%llx ucode_ver=0x%x feat_ver=0x%x (code_off=%u code_sz=%u data_off=%u data_sz=%u)\n",
                 kname,
                 (unsigned long long)fw.start_addr,

@@ -28,12 +28,6 @@ void RDNA3UserClient::stop(IOService* provider)
     IOUserClient::stop(provider);
 }
 
-static inline RDNA3Driver* D(IOExternalMethodArguments* a)
-{
-    auto* uc = OSDynamicCast(RDNA3UserClient, (OSObject*)a->target);
-    return uc ? uc->driver() : nullptr;
-}
-
 static IOReturn sGetInfo(OSObject* target, void*, IOExternalMethodArguments* a)
 {
     auto* uc = OSDynamicCast(RDNA3UserClient, target);

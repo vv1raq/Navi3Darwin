@@ -1,4 +1,4 @@
-﻿// !$*UTF8*$!
+// !$*UTF8*$!
 {
 	archiveVersion = 1;
 	classes = {
@@ -7,34 +7,22 @@
 	objects = {
 
 /* Begin PBXFileReference section */
+		434CB43230D46EA000B4B485 /* RDNA3Driver.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = RDNA3Driver.xcodeproj; sourceTree = "<group>"; };
+		434CB54930D46F4600B4B485 /* RDNA3Driver.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = RDNA3Driver.xcodeproj; sourceTree = "<group>"; };
+		434CBDC830D472D800B4B485 /* RDNA3Driver.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = RDNA3Driver.xcodeproj; sourceTree = "<group>"; };
 		43FDC63830D3FBBB005AAAD6 /* RDNA3Driver.kext */ = {isa = PBXFileReference; explicitFileType = "wrapper.kernel-extension"; includeInIndex = 0; path = RDNA3Driver.kext; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
-		43FDC74F30D3FE98005AAAD6 /* Exceptions for "RDNA3Driver" folder in "RDNA3Driver" target */ = {
+		43FDC74F30D3FE98005AAAD6 /* Exceptions for "." folder in "RDNA3Driver" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
-				build/test_core,
-				build/test_dcn,
-				build/test_discovery,
-				build/test_fw,
-				build/test_gfx,
-				build/test_gmc,
-				build/test_ih,
-				build/test_mes,
-				build/test_n48n,
-				build/test_psp,
-				build/test_rebar,
-				build/test_ring,
-				build/test_smu,
-				build/test_vm,
 				docs/contributing.md,
 				docs/DRIVER.md,
 				docs/MES_BOOT.md,
 				docs/security.md,
 				driver/dext/Info.plist,
 				driver/dext/RDNA3Driver.cpp,
-				driver/dext/RDNA3Driver.entitlements,
 				driver/dext/RDNA3Driver.iig,
 				driver/dext/RDNA3NativeClient.cpp,
 				driver/dext/RDNA3NativeClient.iig,
@@ -97,6 +85,7 @@
 				tests/test_ring.c,
 				tests/test_smu.c,
 				tests/test_vm.c,
+				tests/test_vram.c,
 				tools/gen_dcn_regs.py,
 				tools/gen_gmc_regs.py,
 			);
@@ -105,12 +94,12 @@
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
-		43FDC63A30D3FBBB005AAAD6 /* RDNA3Driver */ = {
+		43FDC63A30D3FBBB005AAAD6 /* . */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			exceptions = (
-				43FDC74F30D3FE98005AAAD6 /* Exceptions for "RDNA3Driver" folder in "RDNA3Driver" target */,
+				43FDC74F30D3FE98005AAAD6 /* Exceptions for "." folder in "RDNA3Driver" target */,
 			);
-			path = ".";
+			path = .;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -126,10 +115,25 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		434CB43430D46EA000B4B485 /* Products */ = {
+			isa = PBXGroup;
+			name = Products;
+			sourceTree = "<group>";
+		};
+		434CB54B30D46F4600B4B485 /* Products */ = {
+			isa = PBXGroup;
+			name = Products;
+			sourceTree = "<group>";
+		};
+		434CBDCA30D472D800B4B485 /* Products */ = {
+			isa = PBXGroup;
+			name = Products;
+			sourceTree = "<group>";
+		};
 		43FDC62E30D3FBBB005AAAD6 = {
 			isa = PBXGroup;
 			children = (
-				43FDC63A30D3FBBB005AAAD6 /* RDNA3Driver */,
+				43FDC63A30D3FBBB005AAAD6 /* . */,
 				43FDC63930D3FBBB005AAAD6 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -169,7 +173,7 @@
 			dependencies = (
 			);
 			fileSystemSynchronizedGroups = (
-				43FDC63A30D3FBBB005AAAD6 /* RDNA3Driver */,
+				43FDC63A30D3FBBB005AAAD6 /* . */,
 			);
 			name = RDNA3Driver;
 			packageProductDependencies = (
@@ -204,6 +208,20 @@
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 43FDC63930D3FBBB005AAAD6 /* Products */;
 			projectDirPath = "";
+			projectReferences = (
+				{
+					ProductGroup = 434CBDCA30D472D800B4B485 /* Products */;
+					ProjectRef = 434CBDC830D472D800B4B485 /* RDNA3Driver.xcodeproj */;
+				},
+				{
+					ProductGroup = 434CB54B30D46F4600B4B485 /* Products */;
+					ProjectRef = 434CB54930D46F4600B4B485 /* RDNA3Driver.xcodeproj */;
+				},
+				{
+					ProductGroup = 434CB43430D46EA000B4B485 /* Products */;
+					ProjectRef = 434CB43230D46EA000B4B485 /* RDNA3Driver.xcodeproj */;
+				},
+			);
 			projectRoot = "";
 			targets = (
 				43FDC63730D3FBBB005AAAD6 /* RDNA3Driver */,
@@ -241,8 +259,7 @@
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = 8GRQFBM3F7;
-				DRIVERKIT_DEPLOYMENT_TARGET = 24.4;
-				GENERATE_INFOPLIST_FILE = YES;
+				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
 					"$(SRCROOT)/common",
 					"$(SRCROOT)/driver/core",
@@ -254,15 +271,10 @@
 				INFOPLIST_FILE = driver/kext/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = RDNA3Driver;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				MARKETING_VERSION = 0.0.1;
 				MODULE_NAME = vv1ra.RDNA3Driver;
 				MODULE_VERSION = 0.0.1;
-				OTHER_LDFLAGS = (
-					"-framework",
-					DriverKit,
-					"-framework",
-					PCIDriverKit,
-				);
 				PRODUCT_BUNDLE_IDENTIFIER = vv1ra.RDNA3Driver;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				RUN_CLANG_STATIC_ANALYZER = YES;
@@ -280,8 +292,7 @@
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = 8GRQFBM3F7;
-				DRIVERKIT_DEPLOYMENT_TARGET = 24.4;
-				GENERATE_INFOPLIST_FILE = YES;
+				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
 					"$(SRCROOT)/common",
 					"$(SRCROOT)/driver/core",
@@ -293,15 +304,10 @@
 				INFOPLIST_FILE = driver/kext/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = RDNA3Driver;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				MARKETING_VERSION = 0.0.1;
 				MODULE_NAME = vv1ra.RDNA3Driver;
 				MODULE_VERSION = 0.0.1;
-				OTHER_LDFLAGS = (
-					"-framework",
-					DriverKit,
-					"-framework",
-					PCIDriverKit,
-				);
 				PRODUCT_BUNDLE_IDENTIFIER = vv1ra.RDNA3Driver;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				RUN_CLANG_STATIC_ANALYZER = YES;
@@ -346,7 +352,6 @@
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = 8GRQFBM3F7;
-				DRIVERKIT_DEPLOYMENT_TARGET = 24.4;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
@@ -365,11 +370,12 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
-				SDKROOT = driverkit;
-				SUPPORTED_PLATFORMS = driverkit;
+				SDKROOT = macosx;
+				SUPPORTED_PLATFORMS = macosx;
 			};
 			name = Debug;
 		};
@@ -409,7 +415,6 @@
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = 8GRQFBM3F7;
-				DRIVERKIT_DEPLOYMENT_TARGET = 24.4;
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
@@ -422,10 +427,11 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
-				SDKROOT = driverkit;
-				SUPPORTED_PLATFORMS = driverkit;
+				SDKROOT = macosx;
+				SUPPORTED_PLATFORMS = macosx;
 			};
 			name = Release;
 		};
@@ -454,5 +460,3 @@
 	};
 	rootObject = 43FDC62F30D3FBBB005AAAD6 /* Project object */;
 }
-
-

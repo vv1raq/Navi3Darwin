@@ -95,17 +95,6 @@ static void test_reserved_ranges(void)
     rdna3_vram_fini(&v);
 }
 
-int main(void)
-{
-    test_basic_align_and_free();
-    test_fragmentation();
-    test_oom_and_size_checks();
-    test_reserved_ranges();
-    test_layout_boundaries_nested_and_alignment();
-    test_layout_active_scanout_and_psp();
-    puts("vram: OK");
-    return 0;
-}
 
 static void test_layout_boundaries_nested_and_alignment(void)
 {
@@ -176,3 +165,14 @@ static void test_layout_active_scanout_and_psp(void)
     assert(rdna3_vram_layout_add(&l, 16ull << 20, 0x1000, RDNA3_VRAM_REGION_PSP_STAGING, 0) == RDNA3_OK);
 }
 
+int main(void)
+{
+    test_basic_align_and_free();
+    test_fragmentation();
+    test_oom_and_size_checks();
+    test_reserved_ranges();
+    test_layout_boundaries_nested_and_alignment();
+    test_layout_active_scanout_and_psp();
+    puts("vram: OK");
+    return 0;
+}

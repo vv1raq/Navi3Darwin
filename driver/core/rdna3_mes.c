@@ -433,6 +433,10 @@ int rdna3_mes_set_running(rdna3_mes_t* mes, int running)
     return RDNA3_OK;
 }
 
+static int mes_submit_wait(rdna3_core_t* c, rdna3_mes_t* mes,
+                           uint32_t packet[RDNA3_MES_API_FRAME_DWORDS],
+                           uint32_t status_dword);
+
 static void mes_copy_ip_bases(rdna3_core_t* c, uint32_t hwid,
                               uint32_t out[8])
 {

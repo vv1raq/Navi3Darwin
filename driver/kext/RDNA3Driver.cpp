@@ -172,7 +172,7 @@ static int hDmaAlloc(void* c, uint64_t size, void** opaque, uint64_t* iova)
         return RDNA3_E_NOSPC;
     }
 
-    DmaObj* o = (DmaObj*)IOMallocType(DmaObj);
+    DmaObj* o = (DmaObj*)IOMallocZero(sizeof(DmaObj));
     if (!o) {
         cmd->complete();
         cmd->clearMemoryDescriptor();
@@ -201,7 +201,7 @@ static void hDmaFree(void*, void* opaque)
         o->cmd = nullptr;
     }
     if (o->mem) { o->mem->release(); o->mem = nullptr; }
-    IOFreeType(o, DmaObj);
+    IOFree(o, sizeof(DmaObj));
 }
 
 static void hDelayMs(void*, uint32_t ms) { IOSleep(ms); }
@@ -239,7 +239,7 @@ OSDefineMetaClassAndStructors(RDNA3Driver, IOService)
 bool RDNA3Driver::init(OSDictionary* dict)
 {
     if (!IOService::init(dict)) return false;
-    ivars = (IVars*)IOMallocType(IVars);
+    ivars = (IVars*)IOMallocZero(sizeof(IVars));
     if (!ivars) return false;
     memset(ivars, 0, sizeof(*ivars));
     ivars->gfx.ring_slot = 0xFFFFFFFFu;
@@ -253,7 +253,7 @@ bool RDNA3Driver::init(OSDictionary* dict)
 void RDNA3Driver::free()
 {
     if (ivars) {
-        IOFreeType(ivars, IVars);
+        IOFree(ivars, sizeof(IVars));
         ivars = nullptr;
     }
     IOService::free();
@@ -405,12 +405,12 @@ static int MapGfxFw(void* ctx, uint64_t iova, uint32_t npages, uint64_t* gpu)
 {
     RDNA3Driver::IVars* iv = (RDNA3Driver::IVars*)ctx;
     if (!iv->gmc.ready) return RDNA3_E_NOTREADY;
-    uint64_t* pages = (uint64_t*)IOMallocType(uint64_t, npages);
+    uint64_t* pages = (uint64_t*)IOMallocZero(sizeof(uint64_t) * (npages));
     if (!pages) return RDNA3_E_NOMEM;
     for (uint32_t i = 0; i < npages; i++)
         pages[i] = iova + (uint64_t)i * RDNA3_GPU_PAGE_SIZE;
     int rc = rdna3_gart_map(&iv->core, &iv->gmc, pages, npages, gpu);
-    IOFreeType(pages, uint64_t, npages);
+    IOFree(pages, sizeof(uint64_t) * (npages));
     return rc;
 }
 
@@ -1095,7 +1095,7 @@ kern_return_t RDNA3Driver::GfxSmoke(uint32_t timeoutMs, uint64_t* fenceOut)
     if (!fenceOut) return kIOReturnBadArgument;
     *fenceOut = 0;
     if (!BringupRequested()) return kIOReturnUnsupported;
-    if (!ivars || !ivars->mmioMapped) return kIOReturnNotReady;
+    if (!ivars || !ivars->opened) return kIOReturnNotReady;
 
     /* Ensure ring backend is bound to current gfx state. */
     (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);

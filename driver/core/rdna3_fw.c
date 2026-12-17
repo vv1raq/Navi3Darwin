@@ -1,5 +1,9 @@
 #include "rdna3_fw.h"
+#if __has_include(<stdio.h>)
 #include <stdio.h>
+#else
+#include <libkern/libkern.h>
+#endif
 #include <string.h>
 
 #define COMMON_HEADER_SIZE 32u

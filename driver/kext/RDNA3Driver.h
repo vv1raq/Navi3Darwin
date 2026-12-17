@@ -1,4 +1,4 @@
-﻿#ifndef RDNA3Driver_h
+#ifndef RDNA3Driver_h
 #define RDNA3Driver_h
 
 #include <IOKit/IOService.h>
@@ -27,7 +27,7 @@ public:
     void DiscoverIPs();
     void InitRings();
     bool InitIH();
-    void StopIH();
+    void StopIH();	
     bool BringupRequested();
     bool InitPSP();
     void ProbeSMU();
@@ -64,8 +64,9 @@ public:
     kern_return_t GPUReset();
     kern_return_t GPURecovery();
 
-private:
+public:
     struct IVars;
+private:
     IVars* ivars = nullptr;
 };
 
