@@ -1,0 +1,448 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXFileReference section */
+		43FDC63830D3FBBB005AAAD6 /* RDNA3Driver.dext */ = {isa = PBXFileReference; explicitFileType = "wrapper.driver-extension"; includeInIndex = 0; path = RDNA3Driver.dext; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		43FDC74F30D3FE98005AAAD6 /* Exceptions for "RDNA3Driver" folder in "RDNA3Driver" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				build/test_core,
+				build/test_dcn,
+				build/test_discovery,
+				build/test_fw,
+				build/test_gfx,
+				build/test_gmc,
+				build/test_ih,
+				build/test_mes,
+				build/test_n48n,
+				build/test_psp,
+				build/test_rebar,
+				build/test_ring,
+				build/test_smu,
+				build/test_vm,
+				docs/contributing.md,
+				docs/DRIVER.md,
+				docs/MES_BOOT.md,
+				docs/security.md,
+				driver/dext/Info.plist,
+				LICENSE,
+				Makefile,
+				"mesa-patches/0001-radv-Darwin-macOS-backend-with-canned-gfx1201-device.patch",
+				"mesa-patches/0002-radv-Darwin-native-backend-Mesa-half-of-the-Navi48-k.patch",
+				"mesa-patches/0003-radv-Darwin-scanout-API-on-the-N48N-connection-ABI-1.patch",
+				"mesa-patches/0004-darwin-host-pointer-import-userptr-via-N48N-BoImport.patch",
+				"mesa-patches/0005-radv-amdgpu-cs_grow-failure-paths-return-instead-of-.patch",
+				"mesa-patches/0006-radv-darwin-report-the-kext-s-per-session-VRAM-budge.patch",
+				"mesa-patches/0007-radv-darwin-take-GB_ADDR_CONFIG-from-QueryInfo-ReadR.patch",
+				"mesa-patches/0008-radv-darwin-radv_darwin_set_service_class-Navi48Brin.patch",
+				"mesa-patches/0009-radv-darwin-radv_darwin_n48n_call-selectors-22.26-on.patch",
+				"mesa-patches/0010-radv-darwin-select-the-canned-chip-at-run-time-navi3.patch",
+				"mesa-patches/0011-radv-darwin-also-connect-to-the-Navi3Darwin-DriverKi.patch",
+				"mesa-patches/README.txt",
+				README.md,
+				runtime/Cargo.toml,
+				runtime/metal_plugin/Info.plist,
+				runtime/metal_plugin/Navi3MetalBuffer.m,
+				runtime/metal_plugin/Navi3MetalCommandBuffer.m,
+				runtime/metal_plugin/Navi3MetalCommandQueue.m,
+				runtime/metal_plugin/Navi3MetalDevice.m,
+				runtime/metal_plugin/Navi3MetalRenderEncoder.m,
+				runtime/metal_plugin/README.md,
+				runtime/src/bin/rdna3ctl.rs,
+				runtime/src/cmdbuf.rs,
+				runtime/src/device.rs,
+				runtime/src/lib.rs,
+				runtime/src/metal/mod.rs,
+				runtime/src/pm4.rs,
+				runtime/src/proto.rs,
+				runtime/src/shader/air.rs,
+				runtime/src/shader/emit.rs,
+				runtime/src/shader/emit/cfg.rs,
+				runtime/src/shader/emit/inst.rs,
+				runtime/src/shader/emit/inst/ops.rs,
+				runtime/src/shader/ir.rs,
+				runtime/src/shader/llvm.rs,
+				runtime/src/shader/mod.rs,
+				runtime/src/shader/validate.rs,
+				runtime/src/sys.rs,
+				runtime/tests/shader.rs,
+				tests/mesa_loopback.c,
+				tests/test_core.c,
+				tests/test_dcn.c,
+				tests/test_discovery.c,
+				tests/test_fw.c,
+				tests/test_gfx.c,
+				tests/test_gmc.c,
+				tests/test_ih.c,
+				tests/test_mes.c,
+				tests/test_n48n.c,
+				tests/test_psp.c,
+				tests/test_rebar.c,
+				tests/test_ring.c,
+				tests/test_smu.c,
+				tests/test_vm.c,
+				tools/gen_dcn_regs.py,
+				tools/gen_gmc_regs.py,
+			);
+			target = 43FDC63730D3FBBB005AAAD6 /* RDNA3Driver */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		43FDC63A30D3FBBB005AAAD6 /* RDNA3Driver */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				43FDC74F30D3FE98005AAAD6 /* Exceptions for "RDNA3Driver" folder in "RDNA3Driver" target */,
+			);
+			path = ".";
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		43FDC63530D3FBBB005AAAD6 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		43FDC62E30D3FBBB005AAAD6 = {
+			isa = PBXGroup;
+			children = (
+				43FDC63A30D3FBBB005AAAD6 /* RDNA3Driver */,
+				43FDC63930D3FBBB005AAAD6 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		43FDC63930D3FBBB005AAAD6 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				43FDC63830D3FBBB005AAAD6 /* RDNA3Driver.dext */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXHeadersBuildPhase section */
+		43FDC63330D3FBBB005AAAD6 /* Headers */ = {
+			isa = PBXHeadersBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXHeadersBuildPhase section */
+
+/* Begin PBXNativeTarget section */
+		43FDC63730D3FBBB005AAAD6 /* RDNA3Driver */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 43FDC64130D3FBBB005AAAD6 /* Build configuration list for PBXNativeTarget "RDNA3Driver" */;
+			buildPhases = (
+				43FDC63330D3FBBB005AAAD6 /* Headers */,
+				43FDC63430D3FBBB005AAAD6 /* Sources */,
+				43FDC63530D3FBBB005AAAD6 /* Frameworks */,
+				43FDC63630D3FBBB005AAAD6 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				43FDC63A30D3FBBB005AAAD6 /* RDNA3Driver */,
+			);
+			name = RDNA3Driver;
+			packageProductDependencies = (
+			);
+			productName = RDNA3Driver;
+			productReference = 43FDC63830D3FBBB005AAAD6 /* RDNA3Driver.dext */;
+			productType = "com.apple.product-type.driver-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		43FDC62F30D3FBBB005AAAD6 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 1630;
+				TargetAttributes = {
+					43FDC63730D3FBBB005AAAD6 = {
+						CreatedOnToolsVersion = 16.3;
+					};
+				};
+			};
+			buildConfigurationList = 43FDC63230D3FBBB005AAAD6 /* Build configuration list for PBXProject "RDNA3Driver" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 43FDC62E30D3FBBB005AAAD6;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 43FDC63930D3FBBB005AAAD6 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				43FDC63730D3FBBB005AAAD6 /* RDNA3Driver */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		43FDC63630D3FBBB005AAAD6 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		43FDC63430D3FBBB005AAAD6 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		43FDC64230D3FBBB005AAAD6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = NO;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1.0.0d1;
+				DEVELOPMENT_TEAM = P4KMWDUQ8J;
+				DRIVERKIT_DEPLOYMENT_TARGET = 24.4;
+				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/common",
+					"$(SRCROOT)/driver/core",
+					"$(SRCROOT)/driver/smu",
+					"$(SRCROOT)/driver/gmc",
+					"$(SRCROOT)/driver/dcn",
+					"$(SRCROOT)/driver/native",
+				);
+				INFOPLIST_FILE = driver/dext/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = RDNA3Driver;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				MARKETING_VERSION = 1.0;
+				MODULE_NAME = vv1ra.RDNA3Driver;
+				MODULE_VERSION = 1.0.0d1;
+				OTHER_LDFLAGS = (
+					"-framework",
+					DriverKit,
+					"-framework",
+					PCIDriverKit,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = vv1ra.RDNA3Driver;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				RUN_CLANG_STATIC_ANALYZER = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				WRAPPER_EXTENSION = dext;
+			};
+			name = Debug;
+		};
+		43FDC64330D3FBBB005AAAD6 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = NO;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1.0.0d1;
+				DEVELOPMENT_TEAM = P4KMWDUQ8J;
+				DRIVERKIT_DEPLOYMENT_TARGET = 24.4;
+				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/common",
+					"$(SRCROOT)/driver/core",
+					"$(SRCROOT)/driver/smu",
+					"$(SRCROOT)/driver/gmc",
+					"$(SRCROOT)/driver/dcn",
+					"$(SRCROOT)/driver/native",
+				);
+				INFOPLIST_FILE = driver/dext/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = RDNA3Driver;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				MARKETING_VERSION = 1.0;
+				MODULE_NAME = vv1ra.RDNA3Driver;
+				MODULE_VERSION = 1.0.0d1;
+				OTHER_LDFLAGS = (
+					"-framework",
+					DriverKit,
+					"-framework",
+					PCIDriverKit,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = vv1ra.RDNA3Driver;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				RUN_CLANG_STATIC_ANALYZER = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				WRAPPER_EXTENSION = dext;
+			};
+			name = Release;
+		};
+		43FDC64430D3FBBB005AAAD6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = P4KMWDUQ8J;
+				DRIVERKIT_DEPLOYMENT_TARGET = 24.4;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = driverkit;
+				SUPPORTED_PLATFORMS = driverkit;
+			};
+			name = Debug;
+		};
+		43FDC64530D3FBBB005AAAD6 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = P4KMWDUQ8J;
+				DRIVERKIT_DEPLOYMENT_TARGET = 24.4;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = driverkit;
+				SUPPORTED_PLATFORMS = driverkit;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		43FDC63230D3FBBB005AAAD6 /* Build configuration list for PBXProject "RDNA3Driver" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				43FDC64430D3FBBB005AAAD6 /* Debug */,
+				43FDC64530D3FBBB005AAAD6 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		43FDC64130D3FBBB005AAAD6 /* Build configuration list for PBXNativeTarget "RDNA3Driver" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				43FDC64230D3FBBB005AAAD6 /* Debug */,
+				43FDC64330D3FBBB005AAAD6 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 43FDC62F30D3FBBB005AAAD6 /* Project object */;
+}
