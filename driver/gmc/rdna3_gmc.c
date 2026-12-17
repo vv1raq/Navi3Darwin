@@ -370,6 +370,7 @@ static void free_memory(rdna3_core_t* c, rdna3_gmc_t* g)
     for (unsigned n = 0; n < RDNA3_VMID_COUNT; n++) rdna3_vm_pt_fini(c, &g->vm[n]);
     rdna3_table_free(c, &g->gart);
     rdna3_table_free(c, &g->dummy);
+    rdna3_vram_fini(&g->vram);
 }
 
 int rdna3_gmc_probe_aperture(rdna3_core_t* c)
@@ -424,6 +425,54 @@ int rdna3_gmc_init(rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_gmc_config_t* cf
         (rc = rdna3_table_alloc(c, ((uint64_t)g->gart_pages * 8 + 4095) & ~4095ull, &g->gart))) {
         free_memory(c, g);
         return rc;
+    }
+
+    /* Physical VRAM allocator: offsets within VRAM (MC = fbOffset + offset). */
+    if ((rc = rdna3_vram_init(&g->vram, g->info.vramSize, g->info.visibleVramSize))) {
+        free_memory(c, g);
+        return rc;
+    }
+    /* Reserve the first 1 MiB (VBIOS/firmware handoff guard, matches PSP staging). */
+    if (g->info.vramSize >= (1ull << 20)) {
+        rc = rdna3_vram_reserve(&g->vram, 0, 1ull << 20);
+        if (rc) { free_memory(c, g); return rc; }
+    }
+    /* Reserve the scratch/default page used by the system aperture. */
+    if (g->scratch_pa >= g->info.fbOffset) {
+        uint64_t scratch_off = g->scratch_pa - g->info.fbOffset;
+        if (scratch_off + RDNA3_GPU_PAGE_SIZE <= g->info.vramSize) {
+            rc = rdna3_vram_reserve(&g->vram, scratch_off, RDNA3_GPU_PAGE_SIZE);
+            if (rc) { free_memory(c, g); return rc; }
+        }
+    }
+    /* Reserve active scanout/framebuffer surfaces reported by DCN probe. */
+    for (uint8_t i = 0; i < c->vram_reserved_count && i < 4; i++) {
+        uint64_t ro = c->vram_reserved[i].offset;
+        uint64_t rs = c->vram_reserved[i].size;
+        if (!rs) continue;
+        /* Round to page bounds to keep allocator invariant. */
+        uint64_t rstart = ro & ~(RDNA3_VRAM_PAGE - 1);
+        uint64_t rend = (ro + rs + RDNA3_VRAM_PAGE - 1) & ~(RDNA3_VRAM_PAGE - 1);
+        if (rend <= rstart || rend > g->info.vramSize) continue;
+        rc = rdna3_vram_reserve(&g->vram, rstart, rend - rstart);
+        if (rc && rc != RDNA3_E_NOSPC) { free_memory(c, g); return rc; }
+        if (rc == RDNA3_E_NOSPC) {
+            /* Overlap with an existing reserved range is tolerated. */
+            rc = RDNA3_OK;
+        }
+    }
+    if (cfg) {
+        g->bar0_cpu = cfg->bar0_cpu;
+        g->bar0_cpu_size = cfg->bar0_cpu_size;
+        for (uint32_t i = 0; i < cfg->reserved_count && cfg->reserved; i++) {
+            uint64_t ro = cfg->reserved[i].offset;
+            uint64_t rs = cfg->reserved[i].size;
+            if (!rs || (ro | rs) & (RDNA3_VRAM_PAGE - 1)) continue;
+            if (ro >= g->info.vramSize || rs > g->info.vramSize - ro) continue;
+            rc = rdna3_vram_reserve(&g->vram, ro, rs);
+            if (rc && rc != RDNA3_E_NOSPC) { free_memory(c, g); return rc; }
+            rc = RDNA3_OK;
+        }
     }
 
     for (unsigned h = 0; h < RDNA3_NUM_HUBS && !rc; h++) {
@@ -595,4 +644,25 @@ int rdna3_vm_unmap(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid, uint64_t va, 
 int rdna3_gmc_vram_cpu_visible(const rdna3_gmc_t* g, uint64_t offset, uint64_t size)
 {
     return g && size && offset < g->info.visibleVramSize && size <= g->info.visibleVramSize - offset;
+}
+
+
+int rdna3_gmc_vram_alloc(rdna3_gmc_t* g, uint64_t size, uint64_t align, uint64_t* offset)
+{
+    if (!g || !g->ready) return RDNA3_E_INVAL;
+    return rdna3_vram_alloc(&g->vram, size, align, offset);
+}
+
+int rdna3_gmc_vram_free(rdna3_gmc_t* g, uint64_t offset, uint64_t size)
+{
+    if (!g || !g->ready) return RDNA3_E_INVAL;
+    return rdna3_vram_free(&g->vram, offset, size);
+}
+
+void* rdna3_gmc_vram_cpu_ptr(const rdna3_gmc_t* g, uint64_t offset, uint64_t size)
+{
+    if (!g || !g->ready || !g->bar0_cpu || !size) return 0;
+    if (!rdna3_gmc_vram_cpu_visible(g, offset, size)) return 0;
+    if (offset > g->bar0_cpu_size || size > g->bar0_cpu_size - offset) return 0;
+    return (uint8_t*)g->bar0_cpu + offset;
 }

@@ -47,6 +47,13 @@ not implemented.
   VRAM aperture or the GMC GART aperture. For GART targets, the dext additionally
   verifies every page in the surface footprint is currently mapped before writing
   the HUBP address registers.
+- The N48N VRAM allocator (driver/gmc/rdna3_vram.c) enforces page-aligned
+  size/alignment checks, rejects out-of-range/OOM allocations, and reserves known
+  VRAM regions (low 1 MiB VBIOS/firmware guard, GMC scratch page, active DCN
+  scanout reserved ranges, and configured reservations) to prevent overlap with
+  those areas. VRAM BO CPU pointers are exposed only for ranges fully inside the
+  visible BAR0 aperture when a BAR0 CPU mapping is present; GTT BOs keep the
+  existing DMA mapping path.
 - The shader translator rejects unsupported AIR/LLVM metadata, instructions,
   types, globals, initializers and CFG shapes instead of skipping them, and
   `shader::compile` validates the emitted SPIR-V with `spirv-val`. `llvm-dis`
@@ -82,3 +89,4 @@ not implemented.
 
 Open a GitHub issue with the card model/PCI ID, macOS version, and
 `rdna3ctl` output. Do not post firmware blobs or credentials.
+

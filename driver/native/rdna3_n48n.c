@@ -100,12 +100,17 @@ int rdna3_n48n_close(rdna3_n48n_t* s)
     if (rc) return rc;
     for (uint32_t h = 1; h < N48N_MAX_BOS; h++) {
         rdna3_n48n_bo_t* b = &s->bo[h];
-        if (!b->opaque) continue;
+        if (!b->opaque && !b->is_vram) continue;
         if (b->gart) {
             int r = rdna3_gart_unmap(s->core, s->gmc, b->gart, (uint32_t)(b->size / PAGE));
             if (r) { rc = r; continue; }
         }
-        s->core->hal.dma_free(s->core->hal.ctx, b->opaque);
+        if (b->is_vram) {
+            int r = rdna3_gmc_vram_free(s->gmc, b->vram_offset, b->size);
+            if (r) { rc = r; continue; }
+        } else {
+            s->core->hal.dma_free(s->core->hal.ctx, b->opaque);
+        }
     }
     int r = rdna3_gart_unmap(s->core, s->gmc, s->fence_gart, 1);
     if (r) rc = r;
@@ -120,36 +125,63 @@ static uint32_t bo_create(rdna3_n48n_t* s, const struct n48n_gem_create_in* in, 
 {
     const uint64_t refused = N48N_GEM_CP_MQD_GFX9 | N48N_GEM_ENCRYPTED | N48N_GEM_PREEMPTIBLE;
     if (!in->bo_size || in->bo_size > RDNA3_N48N_MAX_BO || (in->alignment & (in->alignment - 1)) ||
+        in->alignment > RDNA3_N48N_MAX_BO ||
         !(in->domains & (N48N_GEM_DOMAIN_GTT | N48N_GEM_DOMAIN_VRAM)) ||
         (in->domains & ~(uint64_t)(N48N_GEM_DOMAIN_CPU | N48N_GEM_DOMAIN_GTT | N48N_GEM_DOMAIN_VRAM)) ||
         (in->domain_flags & refused))
         return RDNA3_KR_BAD_ARGUMENT;
 
     const uint64_t size = (in->bo_size + PAGE - 1) & ~(PAGE - 1);
-    if (size > 2 * RDNA3_N48N_HEAP_CAP - s->used_vram - s->used_gtt) return RDNA3_KR_NO_MEMORY;
+    if (!size || size < in->bo_size) return RDNA3_KR_BAD_ARGUMENT;
+    const uint64_t align = in->alignment ? in->alignment : PAGE;
+    if (align < PAGE) return RDNA3_KR_BAD_ARGUMENT;
 
     uint32_t h = 1;
-    while (h < N48N_MAX_BOS && s->bo[h].opaque) h++;
+    while (h < N48N_MAX_BOS && (s->bo[h].opaque || s->bo[h].is_vram)) h++;
     if (h == N48N_MAX_BOS) return RDNA3_KR_NO_RESOURCES;
 
+    rdna3_n48n_bo_t* b = &s->bo[h];
+    memset(b, 0, sizeof(*b));
+
+    /* Prefer physical VRAM when requested and a VRAM allocator is available. */
+    if ((in->domains & N48N_GEM_DOMAIN_VRAM) && s->gmc && s->gmc->vram.ready) {
+        if (size > s->gmc->vram.total || s->used_vram > s->gmc->vram.total - size)
+            return RDNA3_KR_NO_MEMORY;
+        uint64_t vram_off = 0;
+        int rc = rdna3_gmc_vram_alloc(s->gmc, size, align, &vram_off);
+        if (rc) return kr_of(rc == RDNA3_E_NOSPC ? RDNA3_E_NOMEM : rc);
+        b->is_vram = 1;
+        b->vram_offset = vram_off;
+        b->iova = s->gmc->info.fbOffset + vram_off;
+        b->cpu = (uint64_t*)rdna3_gmc_vram_cpu_ptr(s->gmc, vram_off, size);
+        b->size = size;
+        b->domain = N48N_GEM_DOMAIN_VRAM;
+        b->uncached = (in->domain_flags & N48N_GEM_UNCACHED) != 0;
+        if (b->cpu) memset(b->cpu, 0, (size_t)size);
+        s->used_vram += size;
+        out[0] = h;
+        out[1] = size;
+        out[2] = N48N_GEM_DOMAIN_VRAM;
+        out[3] = N48N_PLACED_ZEROED | (b->cpu ? N48N_PLACED_CPU_MAPPABLE : 0);
+        return RDNA3_KR_SUCCESS;
+    }
+
+    if (size > 2 * RDNA3_N48N_HEAP_CAP - s->used_vram - s->used_gtt) return RDNA3_KR_NO_MEMORY;
     rdna3_table_t t;                         /* page-aligned, contiguous, zeroed DMA memory */
     int rc = rdna3_table_alloc(s->core, size, &t);
     if (rc) return kr_of(rc == RDNA3_E_NOSPC ? RDNA3_E_NOMEM : rc);
 
-    rdna3_n48n_bo_t* b = &s->bo[h];
-    memset(b, 0, sizeof(*b));
     b->opaque = t.opaque;
     b->iova = t.iova;
     b->cpu = t.cpu;
     b->size = size;
-    b->domain = (in->domains & N48N_GEM_DOMAIN_VRAM) ? N48N_GEM_DOMAIN_VRAM : N48N_GEM_DOMAIN_GTT;
+    b->domain = N48N_GEM_DOMAIN_GTT;
     b->uncached = (in->domain_flags & N48N_GEM_UNCACHED) != 0;
-    if (b->domain == N48N_GEM_DOMAIN_VRAM) s->used_vram += size;
-    else s->used_gtt += size;
+    s->used_gtt += size;
 
     out[0] = h;
     out[1] = size;
-    out[2] = N48N_GEM_DOMAIN_GTT;            /* where it really is */
+    out[2] = N48N_GEM_DOMAIN_GTT;
     out[3] = N48N_PLACED_CPU_MAPPABLE | N48N_PLACED_ZEROED;
     return RDNA3_KR_SUCCESS;
 }
@@ -183,7 +215,12 @@ static uint32_t bo_free(rdna3_n48n_t* s, uint64_t h)
             return RDNA3_KR_ABORTED;
         }
     }
-    s->core->hal.dma_free(s->core->hal.ctx, b->opaque);
+    if (b->is_vram) {
+        int rc = rdna3_gmc_vram_free(s->gmc, b->vram_offset, b->size);
+        if (rc) { s->lost = 1; return RDNA3_KR_ABORTED; }
+    } else {
+        s->core->hal.dma_free(s->core->hal.ctx, b->opaque);
+    }
     if (b->domain == N48N_GEM_DOMAIN_VRAM) s->used_vram -= b->size;
     else s->used_gtt -= b->size;
     memset(b, 0, sizeof(*b));
@@ -217,7 +254,7 @@ static uint32_t gem_va(rdna3_n48n_t* s, const struct n48n_gem_va* v)
         (v->offset_in_bo & (PAGE - 1)))
         return RDNA3_KR_BAD_ARGUMENT;
 
-    uint32_t flags = RDNA3_VM_SYSTEM;
+    uint32_t flags = b->is_vram ? 0u : RDNA3_VM_SYSTEM;
     if (v->flags & N48N_VM_PAGE_READABLE)   flags |= RDNA3_VM_READ;
     if (v->flags & N48N_VM_PAGE_WRITEABLE)  flags |= RDNA3_VM_WRITE;
     if (v->flags & N48N_VM_PAGE_EXECUTABLE) flags |= RDNA3_VM_EXEC;
@@ -325,6 +362,10 @@ static uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* s
         if ((h.fence_offset & 7) || b->size > RDNA3_N48N_FENCE_BO_MAX ||
             h.fence_offset > b->size - 8)
             return RDNA3_KR_BAD_ARGUMENT;
+        if (b->is_vram) {
+            /* RELEASE_MEM uses a GART/system address; VRAM fence BOs are not supported. */
+            return RDNA3_KR_BAD_ARGUMENT;
+        }
         if (!b->gart) {                      /* RELEASE_MEM runs in VMID 0 */
             uint64_t pages[RDNA3_N48N_FENCE_BO_MAX / PAGE];
             const uint32_t n = (uint32_t)(b->size / PAGE);
@@ -358,8 +399,19 @@ static void query_info(const rdna3_n48n_t* s, struct n48n_info* i)
     i->gb_addr_config = s->gb_addr_config;
     i->gc_version = s->gmc->info.gcVersion;
     i->max_ibs = N48N_MAX_IBS;
-    i->vram_vis_total = RDNA3_N48N_HEAP_CAP;
-    i->vram_vis_free = s->used_vram < RDNA3_N48N_HEAP_CAP ? RDNA3_N48N_HEAP_CAP - s->used_vram : 0;
+    if (s->gmc->vram.ready) {
+        i->vram_vis_total = s->gmc->info.visibleVramSize;
+        i->vram_hi_total = s->gmc->info.vramSize > s->gmc->info.visibleVramSize ?
+            s->gmc->info.vramSize - s->gmc->info.visibleVramSize : 0;
+        /* Conservative: report free as total minus tracked N48N VRAM usage (allocator owns the rest). */
+        uint64_t vis_used = s->used_vram < i->vram_vis_total ? s->used_vram : i->vram_vis_total;
+        i->vram_vis_free = i->vram_vis_total - vis_used;
+        uint64_t hi_used = s->used_vram > i->vram_vis_total ? s->used_vram - i->vram_vis_total : 0;
+        i->vram_hi_free = hi_used < i->vram_hi_total ? i->vram_hi_total - hi_used : 0;
+    } else {
+        i->vram_vis_total = RDNA3_N48N_HEAP_CAP;
+        i->vram_vis_free = s->used_vram < RDNA3_N48N_HEAP_CAP ? RDNA3_N48N_HEAP_CAP - s->used_vram : 0;
+    }
     i->gtt_cap = RDNA3_N48N_HEAP_CAP;
     i->gtt_used = s->used_gtt;
     i->gtt_max_bo = RDNA3_N48N_MAX_BO;
@@ -463,3 +515,6 @@ uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
     }
     }
 }
+
+
+

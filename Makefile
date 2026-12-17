@@ -6,14 +6,15 @@ CORE := driver/core/rdna3_core.c driver/core/rdna3_ring.c
 DISC := driver/core/rdna3_discovery.c
 HDRS := $(wildcard common/*.h driver/*/*.h)
 
-TESTS := core discovery smu rebar vm gmc psp fw ring ih gfx mes dcn n48n
+TESTS := core discovery smu rebar vm vram gmc psp fw ring ih gfx mes dcn n48n
 
 SRCS_core      := $(CORE)
 SRCS_discovery := $(CORE) $(DISC)
 SRCS_smu       := $(CORE) $(DISC) driver/smu/rdna3_smu.c
 SRCS_rebar     := driver/core/rdna3_rebar.c
 SRCS_vm        := driver/gmc/rdna3_vm.c
-SRCS_gmc       := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_gmc.c
+SRCS_vram      := driver/gmc/rdna3_vram.c
+SRCS_gmc       := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c
 SRCS_psp := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c
 SRCS_fw  := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c
 SRCS_ring := $(CORE)
@@ -21,7 +22,7 @@ SRCS_ih := $(CORE) $(DISC) driver/core/rdna3_ih.c
 SRCS_gfx := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c
 SRCS_mes := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_mes.c
 SRCS_dcn := $(CORE) $(DISC) driver/dcn/rdna3_dcn.c
-SRCS_n48n := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_gmc.c driver/native/rdna3_n48n.c
+SRCS_n48n := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/native/rdna3_n48n.c
 
 .PHONY: test test-c test-rust zip clean
 test: test-c test-rust
@@ -53,3 +54,4 @@ test-mesa: | $(BUILD)
 	  $(SRCS_n48n) $(MESA_DIR)/src/amd/common/darwin/ac_darwin_kext.c tests/mesa_loopback.c \
 	  -o $(BUILD)/mesa_loopback
 	$(BUILD)/mesa_loopback
+

@@ -59,12 +59,14 @@ typedef struct {
 } rdna3_n48n_ring_t;
 
 typedef struct {
-    void*    opaque;          /* hal dma handle; NULL = slot free */
+    void*    opaque;          /* hal dma handle for GTT; NULL for VRAM or free */
     uint64_t iova, size;
     uint64_t* cpu;
     uint64_t gart;            /* non-zero once used as a user fence */
-    uint32_t domain;          /* requested: N48N_GEM_DOMAIN_VRAM or _GTT */
+    uint32_t domain;          /* placed: N48N_GEM_DOMAIN_VRAM or _GTT */
     uint32_t uncached;
+    uint64_t vram_offset;     /* valid when domain == VRAM */
+    uint8_t  is_vram;
 } rdna3_n48n_bo_t;
 
 typedef struct {
@@ -110,3 +112,4 @@ const rdna3_n48n_bo_t* rdna3_n48n_bo(const rdna3_n48n_t* s, uint64_t handle);
 }
 #endif
 #endif
+

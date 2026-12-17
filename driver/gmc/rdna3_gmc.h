@@ -19,6 +19,7 @@
 #include "rdna3_discovery.h"
 #include "rdna3_gmc_regs.h"
 #include "rdna3_vm.h"
+#include "rdna3_vram.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,8 +41,17 @@ extern "C" {
 #define RDNA3_GMC_SCRATCH_FROM_END   (64ull << 20)
 
 typedef struct {
+    uint64_t offset;
+    uint64_t size;
+} rdna3_gmc_reserved_t;
+
+typedef struct {
     uint64_t gart_size;              /* 0 = default; multiple of 2 MB, <= max */
     uint64_t scratch_vram_offset;    /* 0 = vram_size - RDNA3_GMC_SCRATCH_FROM_END */
+    void*    bar0_cpu;               /* optional CPU mapping of BAR0/visible VRAM */
+    uint64_t bar0_cpu_size;          /* bytes valid at bar0_cpu */
+    const rdna3_gmc_reserved_t* reserved;
+    uint32_t reserved_count;
 } rdna3_gmc_config_t;
 
 typedef struct {
@@ -60,6 +70,9 @@ typedef struct {
     uint32_t      gart_pages;
     uint32_t      gart_used[RDNA3_GART_MAX_PAGES / 32];
     rdna3_vm_t    vm[RDNA3_VMID_COUNT];   /* index = VMID - RDNA3_VMID_FIRST */
+    rdna3_vram_t  vram;                /* physical VRAM allocator (offsets within VRAM) */
+    void*         bar0_cpu;            /* optional CPU view of BAR0 */
+    uint64_t      bar0_cpu_size;
 } rdna3_gmc_t;
 
 /* Read-only: record the MC address of VRAM offset 0 and the BAR0-visible VRAM size
@@ -97,7 +110,14 @@ int rdna3_vm_unmap(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid, uint64_t va, 
 /* Is [offset, offset+size) of VRAM reachable by the CPU through BAR0? */
 int rdna3_gmc_vram_cpu_visible(const rdna3_gmc_t* g, uint64_t offset, uint64_t size);
 
+/* Physical VRAM allocation (offsets within VRAM; MC address = fbOffset + offset). */
+int rdna3_gmc_vram_alloc(rdna3_gmc_t* g, uint64_t size, uint64_t align, uint64_t* offset);
+int rdna3_gmc_vram_free(rdna3_gmc_t* g, uint64_t offset, uint64_t size);
+/* CPU pointer for a visible VRAM range, or NULL when not safely mappable. */
+void* rdna3_gmc_vram_cpu_ptr(const rdna3_gmc_t* g, uint64_t offset, uint64_t size);
+
 #ifdef __cplusplus
 }
 #endif
 #endif
+

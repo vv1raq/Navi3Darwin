@@ -30,16 +30,23 @@ int main(void)
 
     assert(call(N48N_SEL_QUERYINFO, 0, 0, 0, 0, 0, 0, &info, sizeof(info)) == 0);
     assert(info.reserved[2] == 0 && info.max_ibs == N48N_MAX_IBS);
-    assert(info.vram_vis_total == (384ull << 20) && info.gtt_cap == (384ull << 20));
+    /* VRAM comes from GMC allocator (visible BAR0 window). GTT remains a system heap. */
+    assert(info.vram_vis_total == (256ull << 20));
+    assert(info.vram_hi_total == ((16ull << 30) - (256ull << 20)));
+    assert(info.gtt_cap == (384ull << 20));
     assert(call(N48N_SEL_QUERYINFO, 0, 0, 0, 0, 0, 0, &info, 8) == RDNA3_KR_BAD_ARGUMENT);
 
+    /* VRAM BO: allocated from physical VRAM allocator when available. */
     struct n48n_gem_create_in g = { 0x1001, 4096, N48N_GEM_DOMAIN_VRAM, 0 };
     assert(call(N48N_SEL_BOCREATE, 0, 0, &g, sizeof(g), out, 4, 0, 0) == 0 && out[1] == 0x2000);
-    const uint64_t h = out[0];
+    const uint64_t h_vram = out[0];
+    assert(out[2] == N48N_GEM_DOMAIN_VRAM);
+    /* VRAM BO is not CPU-mappable without BAR0 CPU view in this mock. */
+    assert((out[3] & N48N_PLACED_ZEROED) != 0);
     g.bo_size = ~0ull;
     assert(call(N48N_SEL_BOCREATE, 0, 0, &g, sizeof(g), out, 4, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
 
-    struct n48n_gem_va v = { .handle = (uint32_t)h, .operation = N48N_VA_OP_MAP,
+    struct n48n_gem_va v = { .handle = (uint32_t)h_vram, .operation = N48N_VA_OP_MAP,
         .flags = N48N_VM_PAGE_PRT | N48N_VM_PAGE_READABLE, .va_address = 0x200000, .map_size = 0x2000 };
     assert(call(N48N_SEL_GEMVA, 0, 0, &v, sizeof(v), 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
     v.flags = N48N_VM_PAGE_READABLE;
@@ -52,18 +59,26 @@ int main(void)
     assert(call(N48N_SEL_GEMVA, 0, 0, &v, sizeof(v), 0, 0, 0, 0) == 0);
     assert(call(N48N_SEL_GEMVA, 0, 0, &v, sizeof(v), 0, 0, 0, 0) == RDNA3_KR_BAD_ARGUMENT); /* overlap */
 
+    /* GTT BO: still supported (system memory path) and used for submission. */
+    struct n48n_gem_create_in g2 = { 0x1000, 4096, N48N_GEM_DOMAIN_GTT, 0 };
+    assert(call(N48N_SEL_BOCREATE, 0, 0, &g2, sizeof(g2), out, 4, 0, 0) == 0 && out[2] == N48N_GEM_DOMAIN_GTT);
+    const uint64_t h_gtt = out[0];
+    struct n48n_gem_va v2 = { .handle = (uint32_t)h_gtt, .operation = N48N_VA_OP_MAP,
+        .flags = N48N_VM_PAGE_READABLE | N48N_VM_PAGE_WRITEABLE, .va_address = 0x300000, .map_size = 0x1000 };
+    assert(call(N48N_SEL_GEMVA, 0, 0, &v2, sizeof(v2), 0, 0, 0, 0) == 0);
+
     struct n48n_ctx c = { N48N_CTX_OP_ALLOC, 0, 0, 0 }, co;
     assert(call(N48N_SEL_CTX, 0, 0, &c, sizeof(c), 0, 0, &co, sizeof(co)) == 0 && co.op == 1);
 
     struct { struct n48n_cs_in h; struct n48n_cs_ib ib; } cs = {
-        { .abi = 1, .ctx_id = 1, .num_ibs = 1 }, { .va_start = 0x200000, .ib_bytes = 16 } };
+        { .abi = 1, .ctx_id = 1, .num_ibs = 1 }, { .va_start = 0x300000, .ib_bytes = 16 } };
     assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == RDNA3_KR_NOT_READY);
     srv.ring.emit = not_ready_emit;                                          /* CP not enabled yet */
     assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == RDNA3_KR_NOT_READY);
     srv.ring.emit = cp_emit;
     cs.ib.va_start = 0x400000;                                               /* unmapped */
     assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
-    cs.ib.va_start = 0x200000;
+    cs.ib.va_start = 0x300000;
     assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs) - 4, out, 1, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
 
     /* A GPU that never retires: wait reports busy and close leaks instead of freeing. */
@@ -80,3 +95,4 @@ int main(void)
     puts("n48n: OK");
     return 0;
 }
+
