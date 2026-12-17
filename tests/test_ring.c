@@ -149,8 +149,12 @@ int main(void)
     assert(rdna3_ring_submit(&core, idx, dslot, 1024) == RDNA3_OK);            /* exactly fits */
     assert(rdna3_ring_head(&core, idx, &head1) == RDNA3_OK && head1 == head0 + 1);
     assert(g_doorbell_n == db0 + 1 && g_doorbell_val[g_doorbell_n - 1] == head1);
+    assert(rdna3_dma_free(&core, dslot) == RDNA3_E_REJECT); /* in-flight: GPU may still fetch submitted IB */
     assert(rdna3_ring_dequeue(&core, idx, &slot, &param, 0) == RDNA3_OK);
     assert(slot == dslot && param == 1024);                                     /* {dma slot, dwords} */
+    assert(rdna3_dma_free(&core, dslot) == RDNA3_OK); /* retired on completion (rptr advanced past submit) */
+    /* Re-alloc for remaining negative tests that need a valid non-ring slot. */
+    assert(rdna3_dma_alloc(&core, 4096, &dslot, &diova) == RDNA3_OK);
     assert(rdna3_ring_head(&core, 99, &head1) == RDNA3_E_NOENT);               /* unknown ring */
     assert(rdna3_ring_head(&core, idx, NULL) == RDNA3_E_INVAL);
     assert(rdna3_ring_bind_vmid(&core, idx, 16) == RDNA3_E_INVAL);             /* out of range */
@@ -164,7 +168,7 @@ int main(void)
         assert(rdna3_ring_get(&core, idx, &self) == RDNA3_OK);
         assert(rdna3_ring_submit(&core, idx, self.slot, 4) == RDNA3_E_INVAL);
     }
-    assert(rdna3_dma_free(&core, dslot) == RDNA3_E_REJECT); /* CP may still fetch submitted IB */
+    assert(rdna3_dma_free(&core, dslot) == RDNA3_OK);
 
     /* ring buffer address */
     assert(rdna3_ring_slot_addr(&r4, 0) == r4.iova);
@@ -202,11 +206,77 @@ int main(void)
     /* destroy */
     rdna3_ring_destroy(&core, idx2);
     rdna3_ring_destroy(&core, idx);
-    assert(rdna3_dma_free(&core, dslot) == RDNA3_OK); /* ring teardown retires its outstanding refs */
     RDNA3Ring r7 = {};
     assert(rdna3_ring_get(&core, idx, &r7) == RDNA3_E_NOENT);
     assert(core.nrings == 0);
     assert(g_live_dma == 0);
+
+    /* ---- submit / retire / free (mock HAL) ---- */
+    {
+        uint32_t r0 = 0, r1 = 0;
+        uint32_t s0 = 0, s1 = 0;
+        uint64_t i0 = 0, i1 = 0;
+        uint32_t out_slot = 0, out_param = 0;
+
+        assert(rdna3_ring_create(&core, -1, 4, &r0) == RDNA3_OK);
+        assert(rdna3_ring_bind_vmid(&core, r0, 1) == RDNA3_OK);
+        assert(rdna3_dma_alloc(&core, 4096, &s0, &i0) == RDNA3_OK);
+        assert(rdna3_dma_alloc(&core, 4096, &s1, &i1) == RDNA3_OK);
+
+        /* In-flight submit: FreeDMA must reject until completion is retired. */
+        assert(rdna3_ring_submit(&core, r0, s0, 16) == RDNA3_OK);
+        assert(rdna3_dma_free(&core, s0) == RDNA3_E_REJECT);
+        assert(rdna3_ring_get(&core, r0, &r6) == RDNA3_OK && r6.rptr == 0 && r6.wptr == 1);
+
+        /* Explicit retire before completion is a no-op (rptr not advanced). */
+        assert(rdna3_ring_retire(&core, r0) == RDNA3_OK);
+        assert(rdna3_dma_free(&core, s0) == RDNA3_E_REJECT);
+
+        /* Completion via consumer advance (rptr/wptr sequence): slot becomes freeable. */
+        rdna3_ring_advance(&core, r0, 1);
+        assert(rdna3_ring_get(&core, r0, &r6) == RDNA3_OK && r6.rptr == 1);
+        assert(rdna3_dma_free(&core, s0) == RDNA3_OK);
+
+        /* Multiple in-flight submissions of the same DMA slot are refcounted. */
+        assert(rdna3_dma_alloc(&core, 4096, &s0, &i0) == RDNA3_OK);
+        assert(rdna3_ring_submit(&core, r0, s0, 4) == RDNA3_OK);
+        assert(rdna3_ring_submit(&core, r0, s0, 8) == RDNA3_OK);
+        assert(rdna3_dma_free(&core, s0) == RDNA3_E_REJECT);
+        rdna3_ring_advance(&core, r0, 1); /* retires first submit only */
+        assert(rdna3_dma_free(&core, s0) == RDNA3_E_REJECT);
+        rdna3_ring_advance(&core, r0, 1); /* retires second submit */
+        assert(rdna3_dma_free(&core, s0) == RDNA3_OK);
+
+        /* FIFO retirement across different slots; dequeue is a completion signal. */
+        assert(rdna3_dma_alloc(&core, 4096, &s0, &i0) == RDNA3_OK);
+        assert(rdna3_ring_submit(&core, r0, s0, 4) == RDNA3_OK);
+        assert(rdna3_ring_submit(&core, r0, s1, 8) == RDNA3_OK);
+        assert(rdna3_dma_free(&core, s0) == RDNA3_E_REJECT);
+        assert(rdna3_dma_free(&core, s1) == RDNA3_E_REJECT);
+        assert(rdna3_ring_dequeue(&core, r0, &out_slot, &out_param, 0) == RDNA3_OK);
+        assert(out_slot == s0 && out_param == 4);
+        assert(rdna3_dma_free(&core, s0) == RDNA3_OK);
+        assert(rdna3_dma_free(&core, s1) == RDNA3_E_REJECT);
+        assert(rdna3_ring_dequeue(&core, r0, &out_slot, &out_param, 0) == RDNA3_OK);
+        assert(out_slot == s1 && out_param == 8);
+        assert(rdna3_dma_free(&core, s1) == RDNA3_OK);
+
+        /* Teardown safety net: unretired in-flight submissions are released on destroy. */
+        assert(rdna3_dma_alloc(&core, 4096, &s0, &i0) == RDNA3_OK);
+        assert(rdna3_ring_submit(&core, r0, s0, 4) == RDNA3_OK);
+        assert(rdna3_dma_free(&core, s0) == RDNA3_E_REJECT);
+        rdna3_ring_destroy(&core, r0);
+        assert(rdna3_dma_free(&core, s0) == RDNA3_OK);
+
+        /* Retire is predictable for bad/idle rings. */
+        assert(rdna3_ring_retire(&core, 99) == RDNA3_E_NOENT);
+        assert(rdna3_ring_create(&core, -1, 4, &r1) == RDNA3_OK);
+        assert(rdna3_ring_bind_vmid(&core, r1, 1) == RDNA3_OK);
+        assert(rdna3_ring_retire(&core, r1) == RDNA3_OK); /* idle, nothing to retire */
+        rdna3_ring_destroy(&core, r1);
+
+        assert(g_live_dma == 0);
+    }
 
     puts("ring: OK");
     return 0;

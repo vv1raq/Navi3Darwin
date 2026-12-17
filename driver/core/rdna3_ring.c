@@ -55,9 +55,35 @@ static int ring_cpu_ptr(rdna3_core_t* c, const RDNA3Ring* r, uint8_t** out)
     return RDNA3_OK;
 }
 
+static void ring_retire_one(rdna3_core_t* c, uint32_t ring_index, RDNA3Ring* r, uint32_t seq)
+{
+    uint32_t pos;
+    uint16_t dma_slot;
+    if (!c || !r || !r->used || r->nslots == 0) return;
+    pos = seq % r->nslots;
+    if (pos >= RDNA3_RING_MAX_TRACKED) return;
+    if (!c->ring_submit_live[ring_index][pos]) return;
+    dma_slot = c->ring_submit_dma[ring_index][pos];
+    c->ring_submit_live[ring_index][pos] = 0;
+    c->ring_submit_dma[ring_index][pos] = 0xFFFFu;
+    if (dma_slot < RDNA3_MAX_DMA && c->ring_dma_refs[ring_index][dma_slot] > 0) {
+        c->ring_dma_refs[ring_index][dma_slot]--;
+        (void)rdna3_dma_unpin(c, dma_slot);
+    }
+}
+
+static void ring_retire_upto(rdna3_core_t* c, uint32_t ring_index, RDNA3Ring* r, uint32_t target_rptr)
+{
+    while (c->ring_retired_seq[ring_index] != target_rptr) {
+        ring_retire_one(c, ring_index, r, c->ring_retired_seq[ring_index]);
+        c->ring_retired_seq[ring_index]++;
+    }
+}
+
 int rdna3_ring_create(rdna3_core_t* c, int32_t ip_index, uint32_t nslots, uint32_t* index_out)
 {
     if (!c || !index_out || nslots == 0 || nslots > 0xFFFFu) return RDNA3_E_INVAL;
+    if (nslots > RDNA3_RING_MAX_TRACKED) return RDNA3_E_INVAL; /* submission retirement tracks per ring-slot position */
     int ip = (ip_index >= 0) ? ip_index : rdna3_ring_find_ip(c);
     if (ip < 0 || (uint32_t)ip >= RDNA3_MAX_IP || (uint32_t)ip >= c->ip_info.numIPs) return RDNA3_E_NOENT;
     if (!ring_hw_ok(c->ip[ip].hwID)) {
@@ -95,6 +121,9 @@ int rdna3_ring_create(rdna3_core_t* c, int32_t ip_index, uint32_t nslots, uint32
     r->flags = kRDNA3RingFlagDoorbell;
     r->iova = iova;
     memset(c->ring_dma_refs[index], 0, sizeof(c->ring_dma_refs[index]));
+    memset(c->ring_submit_dma[index], 0xFF, sizeof(c->ring_submit_dma[index]));
+    memset(c->ring_submit_live[index], 0, sizeof(c->ring_submit_live[index]));
+    c->ring_retired_seq[index] = 0;
     if (rdna3_dma_pin(c, slot) != RDNA3_OK) { memset(r, 0, sizeof(*r)); c->nrings--; rdna3_dma_free(c, slot); return RDNA3_E_NOSPC; }
 
     if (index_out) *index_out = index;
@@ -171,11 +200,27 @@ int rdna3_ring_submit(rdna3_core_t* c, uint32_t index, uint32_t dma_slot, uint32
     for (uint32_t i = 0; i < RDNA3_MAX_RINGS; i++)
         if (c->rings[i].used && c->rings[i].slot == dma_slot) return RDNA3_E_INVAL;
     if (c->ring_dma_refs[index][dma_slot] == UINT16_MAX) return RDNA3_E_NOSPC;
+
+    uint32_t pos = r->wptr % r->nslots;
+    uint32_t seq = r->wptr;
+    if (pos >= RDNA3_RING_MAX_TRACKED) return RDNA3_E_NOSPC;
+    if (c->ring_submit_live[index][pos]) return RDNA3_E_IO; /* stale in-flight tracking would corrupt retirement */
+
     int rc = rdna3_dma_pin(c, dma_slot);
     if (rc) return rc;
     rc = ring_push(c, r, dma_slot, dword_count);
-    if (rc) { (void)rdna3_dma_unpin(c, dma_slot); return rc; }
+    if (rc) {
+        /* If push advanced wptr, the entry is committed in ring memory; keep the ref
+         * so FreeDMA cannot race the consumer. If not, the push did not publish it. */
+        if (r->wptr == seq) { (void)rdna3_dma_unpin(c, dma_slot); return rc; }
+        c->ring_dma_refs[index][dma_slot]++;
+        c->ring_submit_dma[index][pos] = (uint16_t)dma_slot;
+        c->ring_submit_live[index][pos] = 1;
+        return rc;
+    }
     c->ring_dma_refs[index][dma_slot]++;
+    c->ring_submit_dma[index][pos] = (uint16_t)dma_slot;
+    c->ring_submit_live[index][pos] = 1;
     return RDNA3_OK;
 }
 
@@ -217,6 +262,7 @@ int rdna3_ring_dequeue(rdna3_core_t* c, uint32_t index, uint32_t* slot, uint32_t
     memcpy(slot, &mem[off], sizeof(*slot));
     memcpy(param, &mem[off + 4], sizeof(*param));
     r->rptr++;    /* rptr is free-running too; the slot index is rptr % nslots */
+    ring_retire_upto(c, index, r, r->rptr);
     return RDNA3_OK;
 }
 
@@ -226,6 +272,17 @@ void rdna3_ring_advance(rdna3_core_t* c, uint32_t index, uint32_t n)
     if (ring_lookup(c, index, &r) != RDNA3_OK) return;
     if (n > r->wptr - r->rptr) n = r->wptr - r->rptr;   /* rptr may not pass wptr */
     r->rptr += n;
+    ring_retire_upto(c, index, r, r->rptr);
+}
+
+int rdna3_ring_retire(rdna3_core_t* c, uint32_t index)
+{
+    RDNA3Ring* r = NULL;
+    if (!c) return RDNA3_E_INVAL;
+    int rc = ring_lookup(c, index, &r);
+    if (rc) return rc;
+    ring_retire_upto(c, index, r, r->rptr);
+    return RDNA3_OK;
 }
 
 int rdna3_ring_fence(rdna3_core_t* c, uint32_t index)
@@ -309,6 +366,9 @@ void rdna3_ring_destroy(rdna3_core_t* c, uint32_t index)
     if (r->used) {
         if (r->irq_source != 0xFFFFFFFFu && c->hal.irq_destroy)
             c->hal.irq_destroy(c->hal.ctx, r->irq_source);
+        /* Retire any consumed-but-not-yet-collected entries, then release remaining
+         * in-flight refs as a final teardown safety net. */
+        ring_retire_upto(c, index, r, r->rptr);
         for (uint32_t i = 0; i < RDNA3_MAX_DMA; i++) {
             uint16_t refs = c->ring_dma_refs[index][i];
             while (refs--) (void)rdna3_dma_unpin(c, i);
@@ -318,8 +378,17 @@ void rdna3_ring_destroy(rdna3_core_t* c, uint32_t index)
     }
     uint32_t last = c->nrings - 1;
     c->rings[index] = c->rings[last];
-    if (index != last) memcpy(c->ring_dma_refs[index], c->ring_dma_refs[last], sizeof(c->ring_dma_refs[index]));
+    c->ring_retired_seq[index] = c->ring_retired_seq[last];
+    if (index != last) {
+        memcpy(c->ring_dma_refs[index], c->ring_dma_refs[last], sizeof(c->ring_dma_refs[index]));
+        memcpy(c->ring_submit_dma[index], c->ring_submit_dma[last], sizeof(c->ring_submit_dma[index]));
+        memcpy(c->ring_submit_live[index], c->ring_submit_live[last], sizeof(c->ring_submit_live[index]));
+    }
+    memset(&c->rings[last], 0, sizeof(c->rings[last]));
     memset(c->ring_dma_refs[last], 0, sizeof(c->ring_dma_refs[last]));
+    memset(c->ring_submit_dma[last], 0xFF, sizeof(c->ring_submit_dma[last]));
+    memset(c->ring_submit_live[last], 0, sizeof(c->ring_submit_live[last]));
+    c->ring_retired_seq[last] = 0;
     c->nrings--;
     if (index < c->nrings) {
         c->rings[index].index = index;

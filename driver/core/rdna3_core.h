@@ -32,6 +32,7 @@ extern "C" {
 #define RDNA3_MMIO_MAX_SIZE (1024ull * 1024)
 #define RDNA3_DMA_MAX_SIZE  (256ull * 1024 * 1024)
 #define RDNA3_DMA_DEVICE_LIMIT (1024ull * 1024 * 1024)
+#define RDNA3_RING_MAX_TRACKED 256u
 
 typedef struct rdna3_hal {
     void* ctx;
@@ -94,7 +95,10 @@ typedef struct {
     struct { uint64_t offset, size; } vram_reserved[4]; /* active firmware/display scanout surfaces */
     RDNA3Ring       rings[RDNA3_MAX_RINGS];   /* rings created through rdna3_ring_* */
     uint32_t        nrings;
-    uint16_t        ring_dma_refs[RDNA3_MAX_RINGS][RDNA3_MAX_DMA]; /* submitted buffers held until ring teardown */
+    uint16_t        ring_dma_refs[RDNA3_MAX_RINGS][RDNA3_MAX_DMA]; /* outstanding submit refs per DMA slot */
+    uint16_t        ring_submit_dma[RDNA3_MAX_RINGS][RDNA3_RING_MAX_TRACKED]; /* DMA slot per tracked in-flight submit position */
+    uint8_t         ring_submit_live[RDNA3_MAX_RINGS][RDNA3_RING_MAX_TRACKED]; /* 1 if position holds an in-flight submit ref */
+    uint32_t        ring_retired_seq[RDNA3_MAX_RINGS]; /* next submission seq to retire (free-running, matches rptr) */
 } rdna3_core_t;
 
 int  rdna3_is_supported(uint16_t vendor, uint16_t device);

@@ -92,8 +92,13 @@ int rdna3_ring_head(rdna3_core_t* c, uint32_t index, uint32_t* wptr);
  * (hang detection: the ring gets kRDNA3RingFlagHung). */
 int rdna3_ring_dequeue(rdna3_core_t* c, uint32_t index, uint32_t* slot, uint32_t* param, uint32_t timeout_ms);
 
-/* Advance the software counters by n (bounded by wptr). */
+/* Advance the software counters by n (bounded by wptr). Retires completed
+ * submit refs for the consumed entries. */
 void rdna3_ring_advance(rdna3_core_t* c, uint32_t index, uint32_t n);
+
+/* Retire in-flight submit DMA refs for entries the consumer has already
+ * completed (rptr advanced past them). Safe to call repeatedly. */
+int rdna3_ring_retire(rdna3_core_t* c, uint32_t index);
 
 /* Fence: write the doorbell BAR fence register of the ring's doorbell BAR.
  * Returns RDNA3_OK or a negative error. */

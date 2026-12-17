@@ -57,7 +57,7 @@ not implemented.
 
 ## Known gaps (unverified on hardware)
 
-- `FreeDMA` refuses pinned slots. Internal MES/GFX/RS64/IH/ring allocations are pinned while owned; submitted command-buffer slots remain pinned until their ring is destroyed because this transport has no verified per-submit completion retirement. `AllocDMA` is capped at 1 GiB aggregate per device (the DMA table is shared by all user clients).
+- `FreeDMA` refuses pinned slots. Internal MES/GFX/RS64/IH/ring allocations are pinned while owned. Command-buffer DMA slots submitted via `rdna3_ring_submit` are tracked as in-flight per ring and are retired (unrefed/unpinned) only after confirmed completion of that submission, i.e. when the ring consumer advances `rptr` past it (`rdna3_ring_dequeue` / `rdna3_ring_advance`; `rdna3_ring_retire` is idempotent). `FreeDMA` therefore rejects still in-flight submit slots but succeeds once retired; ring teardown remains a final safety net for any unretired refs. `AllocDMA` is capped at 1 GiB aggregate per device (the DMA table is shared by all user clients).
 - `kRDNA3MesMapQueue` validates MQD, write-pointer and page-table ranges against
   allocated, non-internal DMA slots, rejects overlap, and pins the backing slots
   until the MES queue is successfully removed or MES is stopped. This is slot
