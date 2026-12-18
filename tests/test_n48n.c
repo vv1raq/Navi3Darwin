@@ -22,14 +22,24 @@ int main(void)
     struct n48n_info info;
     assert(call(N48N_SEL_QUERYINFO, 0, 0, 0, 0, 0, 0, &info, sizeof(info)) == RDNA3_KR_NOT_READY);
     const uint64_t hello[2] = { 1, N48N_HELLO_F_MINOR };
-    assert(call(N48N_SEL_HELLO, hello, 2, 0, 0, out, 4, 0, 0) == 0 && out[0] == 1);
-    assert(call(N48N_SEL_READREGS, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    assert(call(N48N_SEL_HELLO, hello, 2, 0, 0, out, 4, 0, 0) == 0 && out[0] == (1u | ((uint64_t)RDNA3_N48N_ABI_MINOR << 16)));
+    /* ReadRegs is implemented (ABI 1.0 selector 2): bad shape / bad args are rejected. */
+    assert(call(N48N_SEL_READREGS, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
+    {   uint64_t rr_in[3] = { 0x100, 2, 0xFFFFFFFFu }; uint32_t rr_out[2] = {0};
+        regs[0x100/4] = 0x11223344u; regs[0x104/4] = 0x55667788u;
+        assert(call(N48N_SEL_READREGS, rr_in, 3, 0, 0, 0, 0, rr_out, sizeof(rr_out)) == 0);
+        assert(rr_out[0] == 0x11223344u && rr_out[1] == 0x55667788u);
+    }
+    {   uint64_t rr_bad[3] = { 2, 1, 0xFFFFFFFFu }; uint32_t rr_out[1] = {0};
+        assert(call(N48N_SEL_READREGS, rr_bad, 3, 0, 0, 0, 0, rr_out, sizeof(rr_out)) == RDNA3_KR_BAD_ARGUMENT);
+    }
+    /* Selectors 9..26 remain unsupported in this portable core, but are ABI-shaped. */
     assert(call(N48N_SEL_SCAN_QUERY, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
     assert(call(N48N_SEL_BO_IMPORT_HOST, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
     assert(call(N48N_SEL_SCANX_ACQUIRE, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
 
     assert(call(N48N_SEL_QUERYINFO, 0, 0, 0, 0, 0, 0, &info, sizeof(info)) == 0);
-    assert(info.reserved[2] == 0 && info.max_ibs == N48N_MAX_IBS);
+    assert(info.reserved[2] == RDNA3_N48N_ABI_MINOR && info.max_ibs == N48N_MAX_IBS);
     /* VRAM comes from GMC allocator (visible BAR0 window). GTT remains a system heap. */
     assert(info.vram_vis_total == (256ull << 20));
     assert(info.vram_hi_total == ((16ull << 30) - (256ull << 20)));
@@ -81,15 +91,31 @@ int main(void)
     cs.ib.va_start = 0x300000;
     assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs) - 4, out, 1, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
 
+    /* Compute queue (same PM4 format) can be registered and used. */
+    rdna3_n48n_ring_t compute_ring = { 0, cp_emit };
+    assert(rdna3_n48n_set_queue(&srv, N48N_HW_IP_COMPUTE, 0, 1, &compute_ring) == RDNA3_OK);
+    cs.ib.ip_type = N48N_HW_IP_COMPUTE;
+    cs.ib.ring = 1;
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0 && out[0] == 1);
+    /* Unknown queue is rejected. */
+    cs.ib.ip_type = N48N_HW_IP_SDMA;
+    cs.ib.ip_instance = 0;
+    cs.ib.ring = 0;
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == RDNA3_KR_NOT_READY);
+    /* Restore GFX submit shape for following checks. */
+    cs.ib.ip_type = N48N_HW_IP_GFX;
+    cs.ib.ip_instance = 0;
+    cs.ib.ring = 0;
+
     /* A GPU that never retires: wait reports busy and close leaks instead of freeing. */
     cp_stall = 1;
-    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0 && out[0] == 1);
-    const uint64_t w[3] = { 1, 5000000, 0 };
-    assert(call(N48N_SEL_WAITSEQ, w, 3, 0, 0, out, 3, 0, 0) == 0 && out[0] == 1 && out[1] == 0);
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0 && out[0] == 2);
+    const uint64_t w[3] = { 2, 5000000, 0 };
+    assert(call(N48N_SEL_WAITSEQ, w, 3, 0, 0, out, 3, 0, 0) == 0 && out[0] == 1 && out[1] == 1);
     const int before = live;
     assert(rdna3_n48n_close(&srv) == RDNA3_E_TIMEDOUT && live == before);
 
-    srv.fence.cpu[0] = 1;                                                    /* it retires after all */
+    srv.fence.cpu[0] = 2;                                                    /* it retires after all */
     assert(rdna3_n48n_close(&srv) == RDNA3_OK);
     assert(rdna3_gmc_fini(&core, &gmc) == RDNA3_OK && live == 0);
     puts("n48n: OK");

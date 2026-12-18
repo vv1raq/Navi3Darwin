@@ -23,18 +23,20 @@ Status
   the known constant. RADV_DARWIN_ALLOW_ADDRCFG=1 overrides a mismatch.
 - 0011 (ours): the IOKit transport also looks up the RDNA3Driver DriverKit extension when the
   Navi48 kext class is not present.
-- Kernel half (ours): driver/native/rdna3_n48n.c implements only the N48N v1.0 selectors:
-  Hello (0), QueryInfo (1), BoCreate (3), BoFree (4), GemVa (5, map/unmap), Ctx (6), Submit (7)
-  and WaitSeq (8). Hello and QueryInfo report ABI major 1, minor 0, so Mesa keeps the ABI >= 1.1
-  scanout API (0003) and the ABI >= 1.9 host-pointer import (0004) disabled. ReadRegs (2) and
-  every selector 9..26 (scanout, DAL/mode trial, Metal nub, host-memory import, instance-2
-  scanout) answer Unsupported before touching hardware.
+- Kernel half (ours): driver/native/rdna3_n48n.c implements the N48N v1.0 core selectors:
+  Hello (0), QueryInfo (1), ReadRegs (2, RREG32 read-only MMIO window), BoCreate (3), BoFree (4),
+  GemVa (5, map/unmap), Ctx (6), Submit (7) and WaitSeq (8). Hello and QueryInfo report ABI major 1,
+  minor 1. Minor 1 advertises ReadRegs + multi-queue submit + strict selector validation; it does
+  NOT claim scanout/DAL/metal/host-import support. Selectors 9..26 (scanout, DAL/mode trial, Metal
+  nub, host-memory import, instance-2 scanout) answer Unsupported (shape-validated) before touching
+  hardware.
 - Memory: every BO is a system-memory DMA allocation (rdna3_table_alloc), including BOs
   requested in the VRAM domain; there is no physical VRAM allocator and no BAR0 CPU mapping of
   BOs. QueryInfo reports 384 MiB for each heap (combined allocation cap 768 MiB) and a 256 MiB
-  per-BO cap. GemVa rejects PRT/sparse mappings (Unsupported). No host-memory import, no
-  scanout/WSI, no compute/SDMA/VCN queue: Submit accepts only N48N_HW_IP_GFX with instance 0
-  and ring 0.
+  per-BO cap. GemVa rejects PRT/sparse mappings (Unsupported). No host-memory import, no scanout/WSI.
+  Submit routes by (ip_type, instance, ring): GFX/COMPUTE use GFX PM4 IB packets; SDMA uses SDMA IB
+  packets when a matching queue emitter is registered; VCN queue IDs are validated/routed but packet
+  wrapping is not implemented in this portable core (Unsupported). Legacy open registers GFX/0/0.
 - GFX submission: the dext maps the GFX ring through the GART in bring-up mode
   (RDNA3Driver::InitRings) and OpenNative() wires rdna3_gfx_ring_emit() into
   rdna3_n48n_open(). It copies PM4 dwords into the ring, publishes the writeback wptr and rings

@@ -87,7 +87,10 @@ int rdna3_n48n_open(rdna3_n48n_t* s, rdna3_core_t* c, rdna3_gmc_t* g, const rdna
     s->core = c;
     s->gmc = g;
     s->gb_addr_config = gb;
-    if (ring) s->ring = *ring;
+    if (ring) {
+        s->ring = *ring;
+        (void)rdna3_n48n_set_queue(s, N48N_HW_IP_GFX, 0, 0, ring);
+    }
     return RDNA3_OK;
 }
 
@@ -314,6 +317,74 @@ static uint32_t* release_mem(uint32_t* p, uint64_t addr, uint64_t value)
     return p;
 }
 
+static const rdna3_n48n_ring_t* find_queue(const rdna3_n48n_t* s, uint32_t ip_type, uint32_t inst, uint32_t ring_id)
+{
+    for (uint32_t i = 0; i < s->num_queues; i++) {
+        const rdna3_n48n_queue_t* q = &s->queues[i];
+        if (q->q.emit && q->ip_type == ip_type && q->ip_instance == inst && q->ring == ring_id)
+            return &q->q;
+    }
+    if (s->ring.emit && ip_type == N48N_HW_IP_GFX && inst == 0 && ring_id == 0)
+        return &s->ring;
+    return 0;
+}
+
+static int ip_type_supported(uint32_t ip_type)
+{
+    return ip_type == N48N_HW_IP_GFX || ip_type == N48N_HW_IP_COMPUTE ||
+           ip_type == N48N_HW_IP_SDMA || ip_type == N48N_HW_IP_VCN_DEC ||
+           ip_type == N48N_HW_IP_VCN_ENC || ip_type == N48N_HW_IP_VCN_JPEG;
+}
+
+static int ip_uses_gfx_pm4(uint32_t ip_type)
+{
+    return ip_type == N48N_HW_IP_GFX || ip_type == N48N_HW_IP_COMPUTE;
+}
+
+/* SDMA indirect buffer packet: DWORD0 op/sub-op, VA_LO/HI (dword aligned), COUNT(20 bits), RESV.
+ * This matches the common SDMA IB packet layout (op 4, sub-op 0). */
+static uint32_t* sdma_indirect(uint32_t* p, uint64_t va, uint32_t ib_bytes)
+{
+    *p++ = (4u << 0) | (0u << 8); /* SDMA_OP_INDIRECT_BUFFER, sub-op 0 */
+    *p++ = (uint32_t)va;
+    *p++ = (uint32_t)(va >> 32);
+    *p++ = ib_bytes & 0xFFFFFu;
+    *p++ = 0;
+    return p;
+}
+
+/* SDMA fence: write 64-bit value to addr (op 5 fence). */
+static uint32_t* sdma_fence(uint32_t* p, uint64_t addr, uint64_t value)
+{
+    *p++ = (5u << 0) | (0u << 8); /* SDMA_OP_FENCE */
+    *p++ = (uint32_t)addr;
+    *p++ = (uint32_t)(addr >> 32);
+    *p++ = (uint32_t)value;
+    *p++ = (uint32_t)(value >> 32);
+    return p;
+}
+
+int rdna3_n48n_set_queue(rdna3_n48n_t* s, uint32_t ip_type, uint32_t ip_instance, uint32_t ring_id,
+                         const rdna3_n48n_ring_t* q)
+{
+    if (!s || !s->vmid || !q || !q->emit || !ip_type_supported(ip_type))
+        return RDNA3_E_INVAL;
+    for (uint32_t i = 0; i < s->num_queues; i++) {
+        rdna3_n48n_queue_t* e = &s->queues[i];
+        if (e->ip_type == ip_type && e->ip_instance == ip_instance && e->ring == ring_id) {
+            e->q = *q;
+            return RDNA3_OK;
+        }
+    }
+    if (s->num_queues >= RDNA3_N48N_MAX_QUEUES) return RDNA3_E_NOSPC;
+    rdna3_n48n_queue_t* e = &s->queues[s->num_queues++];
+    e->ip_type = ip_type;
+    e->ip_instance = ip_instance;
+    e->ring = ring_id;
+    e->q = *q;
+    return RDNA3_OK;
+}
+
 static int range_mapped(const rdna3_n48n_t* s, uint64_t va, uint64_t bytes)
 {
     const rdna3_vm_t* vm = &s->gmc->vm[s->vmid - RDNA3_VMID_FIRST];
@@ -335,24 +406,51 @@ static uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* s
     if (!h.ctx_id || h.ctx_id > N48N_MAX_CTX || !(s->ctx_used & (1ull << (h.ctx_id - 1))))
         return RDNA3_KR_NOT_FOUND;
     if (s->lost) return RDNA3_KR_ABORTED;
-    if (!s->ring.emit) return RDNA3_KR_NOT_READY;
 
-    uint32_t pm4[RDNA3_N48N_PM4_MAX], *p = pm4;
+    /* Validate IBs and select a single target queue (all IBs in one submit must target same queue). */
+    const rdna3_n48n_ring_t* q = 0;
+    uint32_t q_ip = 0, q_inst = 0, q_ring = 0;
     const uint32_t accepted = N48N_IB_FLAG_PREAMBLE | N48N_IB_FLAG_PREEMPT |
                               N48N_IB_FLAG_TC_WB_NOT_INVALIDATE;
     for (uint32_t i = 0; i < h.num_ibs; i++) {
         struct n48n_cs_ib ib;
         memcpy(&ib, (const uint8_t*)in + sizeof(h) + i * sizeof(ib), sizeof(ib));
         const uint64_t va = ib.va_start & VA_MASK;
-        if ((ib.flags & ~accepted) || ib.ip_type != N48N_HW_IP_GFX || ib.ip_instance || ib.ring)
+        if ((ib.flags & ~accepted) || !ip_type_supported(ib.ip_type))
             return RDNA3_KR_UNSUPPORTED;
         if (!va_canon(ib.va_start) || (va & 3) || !ib.ib_bytes || (ib.ib_bytes & 3) ||
             ib.ib_bytes / 4 > RDNA3_N48N_IB_MAX_DW || !range_mapped(s, va, ib.ib_bytes))
             return RDNA3_KR_BAD_ARGUMENT;
-        *p++ = PKT3(IT_INDIRECT_BUFFER, 2);
-        *p++ = (uint32_t)va;
-        *p++ = (uint32_t)(va >> 32);
-        *p++ = ib.ib_bytes / 4 | (s->vmid << 24);
+        if (i == 0) {
+            q_ip = ib.ip_type; q_inst = ib.ip_instance; q_ring = ib.ring;
+            q = find_queue(s, q_ip, q_inst, q_ring);
+            if (!q) {
+                /* Queue type is known but not registered in this driver instance. */
+                return RDNA3_KR_NOT_READY;
+            }
+        } else if (ib.ip_type != q_ip || ib.ip_instance != q_inst || ib.ring != q_ring) {
+            return RDNA3_KR_BAD_ARGUMENT; /* mixed queues in one submit are not supported */
+        }
+    }
+    if (!q || !q->emit) return RDNA3_KR_NOT_READY;
+
+    uint32_t pm4[RDNA3_N48N_PM4_MAX], *p = pm4;
+    const int gfx_pm4 = ip_uses_gfx_pm4(q_ip);
+    for (uint32_t i = 0; i < h.num_ibs; i++) {
+        struct n48n_cs_ib ib;
+        memcpy(&ib, (const uint8_t*)in + sizeof(h) + i * sizeof(ib), sizeof(ib));
+        const uint64_t va = ib.va_start & VA_MASK;
+        if (gfx_pm4) {
+            *p++ = PKT3(IT_INDIRECT_BUFFER, 2);
+            *p++ = (uint32_t)va;
+            *p++ = (uint32_t)(va >> 32);
+            *p++ = ib.ib_bytes / 4 | (s->vmid << 24);
+        } else if (q_ip == N48N_HW_IP_SDMA) {
+            p = sdma_indirect(p, va, ib.ib_bytes);
+        } else {
+            /* VCN_DEC/ENC/JPEG: queue routing is accepted but IB packet format is not built here. */
+            return RDNA3_KR_UNSUPPORTED;
+        }
     }
 
     const uint64_t seq = s->seq + 1;
@@ -373,12 +471,18 @@ static uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* s
             int rc = rdna3_gart_map(s->core, s->gmc, pages, n, &b->gart);
             if (rc) { b->gart = 0; return kr_of(rc); }
         }
-        p = release_mem(p, b->gart + h.fence_offset, seq);
+        if (gfx_pm4) p = release_mem(p, b->gart + h.fence_offset, seq);
+        else if (q_ip == N48N_HW_IP_SDMA) p = sdma_fence(p, b->gart + h.fence_offset, seq);
+        else return RDNA3_KR_UNSUPPORTED;
     }
-    p = release_mem(p, s->fence_gart, seq);
+    if (gfx_pm4) p = release_mem(p, s->fence_gart, seq);
+    else if (q_ip == N48N_HW_IP_SDMA) p = sdma_fence(p, s->fence_gart, seq);
+    else return RDNA3_KR_UNSUPPORTED;
+
+    if ((uint32_t)(p - pm4) > RDNA3_N48N_PM4_MAX) return RDNA3_KR_BAD_ARGUMENT;
 
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    int erc = s->ring.emit(s->ring.ctx, pm4, (uint32_t)(p - pm4));
+    int erc = q->emit(q->ctx, pm4, (uint32_t)(p - pm4));
     if (erc) {
         if (erc == RDNA3_E_NOTREADY) return RDNA3_KR_NOT_READY;
         return RDNA3_KR_NO_RESOURCES;
@@ -422,7 +526,9 @@ static void query_info(const rdna3_n48n_t* s, struct n48n_info* i)
     i->va_high_first = 0xFFFF800000000000ull;
     i->va_high_last = 0xFFFFFFFFFFFFFFFFull;
     i->max_bos = N48N_MAX_BOS;
+    i->fence_slots = N48N_FENCE_SLOTS;
     i->reserved[2] = RDNA3_N48N_ABI_MINOR;
+    /* reserved[0]/[1] remain 0 (native write counter not used by this backend). */
 }
 
 /* Exact input count and size, enough room for the output. */
@@ -430,6 +536,60 @@ static int shape(uint32_t nsin, uint32_t ni, size_t stinsz, size_t si,
                  uint32_t ncap, uint32_t no, size_t ocap, size_t so)
 {
     return nsin == ni && stinsz == si && ncap >= no && ocap >= so;
+}
+
+static uint32_t read_regs(const rdna3_n48n_t* s, uint64_t off, uint64_t count, uint64_t inst,
+                           void* stout, size_t stoutsz)
+{
+    if (count < 1 || count > 16) return RDNA3_KR_BAD_ARGUMENT;
+    if (inst != 0xFFFFFFFFull && inst != 0) return RDNA3_KR_BAD_ARGUMENT;
+    if ((off & 3) || off > UINT32_MAX) return RDNA3_KR_BAD_ARGUMENT;
+    const uint64_t bytes = count * 4;
+    if (off + bytes < off) return RDNA3_KR_BAD_ARGUMENT;
+    if (s->core->mmio_size && off + bytes > s->core->mmio_size) return RDNA3_KR_BAD_ARGUMENT;
+    if (stoutsz < bytes) return RDNA3_KR_BAD_ARGUMENT;
+    uint32_t* out = (uint32_t*)stout;
+    for (uint64_t i = 0; i < count; i++) {
+        uint32_t v = 0;
+        int rc = rdna3_reg_read(s->core, (uint32_t)(off + i * 4), &v);
+        if (rc) return kr_of(rc);
+        out[i] = v;
+    }
+    return RDNA3_KR_SUCCESS;
+}
+
+static uint32_t unsupported_selector(uint32_t sel, uint32_t nsin, size_t stinsz, uint32_t ncap, size_t ocap)
+{
+    /* Selectors 9..26 exist in ABI but are not backed by this portable core.
+     * Validate basic shape to avoid silent misuse, then report Unsupported. */
+    (void)nsin; (void)stinsz; (void)ncap; (void)ocap;
+    switch (sel) {
+    case N48N_SEL_SCAN_QUERY:
+    case N48N_SEL_SCAN_STATUS:
+        if (nsin != 0 || stinsz != 0) return RDNA3_KR_BAD_ARGUMENT;
+        return RDNA3_KR_UNSUPPORTED;
+    case N48N_SEL_SCAN_ACQUIRE:
+    case N48N_SEL_SCAN_RELEASE:
+    case N48N_SEL_SCANX_ACQUIRE:
+    case N48N_SEL_SCANX_RELEASE:
+    case N48N_SEL_METAL_NUB_WITHDRAW:
+        if (stinsz != 0) return RDNA3_KR_BAD_ARGUMENT;
+        return RDNA3_KR_UNSUPPORTED;
+    case N48N_SEL_SCAN_REGISTER:
+    case N48N_SEL_SCAN_PRESENT:
+    case N48N_SEL_DAL_STEP:
+    case N48N_SEL_MODE_TRIAL:
+    case N48N_SEL_MODE_HOLD:
+    case N48N_SEL_MODE_RELEASE:
+    case N48N_SEL_METAL_NUB_PUBLISH:
+    case N48N_SEL_BO_IMPORT_HOST:
+    case N48N_SEL_SCANX_REGISTER:
+    case N48N_SEL_SCANX_PRESENT:
+    case N48N_SEL_SCANX_STATUS:
+        return RDNA3_KR_UNSUPPORTED;
+    default:
+        return RDNA3_KR_UNSUPPORTED;
+    }
 }
 
 uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
@@ -449,17 +609,15 @@ uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
         if (sin[0] != N48N_ABI_VERSION || (sin[1] & ~(uint64_t)N48N_HELLO_F_MINOR))
             return RDNA3_KR_BAD_ARGUMENT;
         sout[0] = N48N_ABI_VERSION | (sin[1] ? (uint64_t)RDNA3_N48N_ABI_MINOR << 16 : 0);
-        sout[1] = 0;
+        sout[1] = 0; /* kext build unknown in portable core */
         sout[2] = N48N_MAX_IBS;
         sout[3] = s->vmid;
         if (nsout) *nsout = 4;
         s->hello = 1;
         return RDNA3_KR_SUCCESS;
     }
-    if (sel != N48N_SEL_QUERYINFO && sel != N48N_SEL_BOCREATE && sel != N48N_SEL_BOFREE &&
-        sel != N48N_SEL_GEMVA && sel != N48N_SEL_CTX && sel != N48N_SEL_SUBMIT &&
-        sel != N48N_SEL_WAITSEQ)
-        return RDNA3_KR_UNSUPPORTED;
+
+    /* Hello must come first for every other selector. */
     if (!s->hello) return RDNA3_KR_NOT_READY;
 
     switch (sel) {
@@ -470,6 +628,13 @@ uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
         memcpy(stout, &i, sizeof(i));
         if (stoutsz) *stoutsz = sizeof(i);
         return RDNA3_KR_SUCCESS;
+    }
+    case N48N_SEL_READREGS: {
+        if (nsin < 2 || nsin > 3 || stinsz != 0 || ncap != 0) return RDNA3_KR_BAD_ARGUMENT;
+        const uint64_t inst = (nsin == 3) ? sin[2] : 0xFFFFFFFFull;
+        uint32_t kr = read_regs(s, sin[0], sin[1], inst, stout, ocap);
+        if (!kr && stoutsz) *stoutsz = (size_t)sin[1] * 4;
+        return kr;
     }
     case N48N_SEL_BOCREATE: {
         if (!shape(nsin, 0, stinsz, sizeof(struct n48n_gem_create_in), ncap, 4, ocap, 0)) return RDNA3_KR_BAD_ARGUMENT;
@@ -502,7 +667,7 @@ uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
         if (!kr && nsout) *nsout = 1;
         return kr;
     }
-    default: {                               /* WaitSeq */
+    case N48N_SEL_WAITSEQ: {
         if (!shape(nsin, 3, stinsz, 0, ncap, 3, ocap, 0)) return RDNA3_KR_BAD_ARGUMENT;
         const uint64_t seq = sin[0] == N48N_SEQ_LAST ? s->seq : sin[0];
         if (seq > s->seq) return RDNA3_KR_BAD_ARGUMENT;
@@ -513,6 +678,27 @@ uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
         if (nsout) *nsout = 3;
         return RDNA3_KR_SUCCESS;
     }
+    case N48N_SEL_SCAN_QUERY:
+    case N48N_SEL_SCAN_ACQUIRE:
+    case N48N_SEL_SCAN_REGISTER:
+    case N48N_SEL_SCAN_PRESENT:
+    case N48N_SEL_SCAN_STATUS:
+    case N48N_SEL_SCAN_RELEASE:
+    case N48N_SEL_DAL_STEP:
+    case N48N_SEL_MODE_TRIAL:
+    case N48N_SEL_MODE_HOLD:
+    case N48N_SEL_MODE_RELEASE:
+    case N48N_SEL_METAL_NUB_PUBLISH:
+    case N48N_SEL_METAL_NUB_WITHDRAW:
+    case N48N_SEL_BO_IMPORT_HOST:
+    case N48N_SEL_SCANX_ACQUIRE:
+    case N48N_SEL_SCANX_REGISTER:
+    case N48N_SEL_SCANX_PRESENT:
+    case N48N_SEL_SCANX_STATUS:
+    case N48N_SEL_SCANX_RELEASE:
+        return unsupported_selector(sel, nsin, stinsz, ncap, ocap);
+    default:
+        return RDNA3_KR_UNSUPPORTED;
     }
 }
 

@@ -41,14 +41,14 @@ extern "C" {
 #define RDNA3_KR_ABORTED          0xe00002ebu
 #define RDNA3_KR_NOT_FOUND        0xe00002f0u
 
-#define RDNA3_N48N_ABI_MINOR      0u  /* only the v1.0 selectors are implemented */
+#define RDNA3_N48N_ABI_MINOR      1u  /* v1.0 + ReadRegs + multi-queue submit + strict selector validation */
 #define RDNA3_N48N_MAX_MAPS       8192u
 #define RDNA3_N48N_HEAP_CAP       (384ull << 20)  /* two heaps; together within RDNA3_VM_MAX_TABLES */
 #define RDNA3_N48N_MAX_BO         (256ull << 20)
 #define RDNA3_N48N_FENCE_BO_MAX   (64ull << 10)
 #define RDNA3_N48N_IB_MAX_DW      0xFFFFFu
-/* per IB: INDIRECT_BUFFER (4); at most two RELEASE_MEM (8 each) */
-#define RDNA3_N48N_PM4_MAX        (N48N_MAX_IBS * 4u + 2u * 8u)
+/* per IB: max INDIRECT_BUFFER (4 GFX) / SDMA IB (5); at most two fences (8 GFX / 5 SDMA) */
+#define RDNA3_N48N_PM4_MAX        (N48N_MAX_IBS * 8u + 2u * 8u)
 
 /* The GFX ring of VMID 0. emit() appends ndw dwords and rings the doorbell, all or
  * nothing; non-zero means no room. NULL = no working command processor: Submit
@@ -57,6 +57,16 @@ typedef struct {
     void* ctx;
     int (*emit)(void* ctx, const uint32_t* dw, uint32_t ndw);
 } rdna3_n48n_ring_t;
+
+typedef struct {
+    uint32_t ip_type;
+    uint32_t ip_instance;
+    uint32_t ring;
+    uint32_t _pad;
+    rdna3_n48n_ring_t q;
+} rdna3_n48n_queue_t;
+
+#define RDNA3_N48N_MAX_QUEUES 16u
 
 typedef struct {
     void*    opaque;          /* hal dma handle for GTT; NULL for VRAM or free */
@@ -78,7 +88,9 @@ typedef struct {
 typedef struct {
     rdna3_core_t*     core;
     rdna3_gmc_t*      gmc;
-    rdna3_n48n_ring_t ring;
+    rdna3_n48n_ring_t ring;          /* legacy GFX/0/0 */
+    rdna3_n48n_queue_t queues[RDNA3_N48N_MAX_QUEUES];
+    uint32_t          num_queues;
     uint32_t          vmid;           /* 0 = not open */
     uint32_t          hello;
     uint32_t          gb_addr_config;
@@ -94,6 +106,9 @@ typedef struct {
 
 /* `s` must be zeroed. Needs a ready GMC. ring may be NULL. Takes one VMID. */
 int rdna3_n48n_open(rdna3_n48n_t* s, rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_n48n_ring_t* ring);
+/* Register/replace a queue emitter for (ip_type, ip_instance, ring). May be called after open. */
+int rdna3_n48n_set_queue(rdna3_n48n_t* s, uint32_t ip_type, uint32_t ip_instance, uint32_t ring_id,
+                         const rdna3_n48n_ring_t* q);
 
 /* Frees everything. If the GPU is still busy after 2 s, or a TLB flush fails, the
  * memory it may still reach is deliberately leaked and an error returned. */

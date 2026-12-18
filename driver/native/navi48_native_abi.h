@@ -134,6 +134,14 @@ enum {
 #define N48N_CTX_QUERY2_GUILTY    (1ull << 2)
 
 #define N48N_HW_IP_GFX            0u
+#define N48N_HW_IP_COMPUTE        1u   /* RDNA: uses GFX PM4 IB format on this backend */
+#define N48N_HW_IP_SDMA           2u
+#define N48N_HW_IP_UVD            3u
+#define N48N_HW_IP_VCE            4u
+#define N48N_HW_IP_UVD_ENC        5u
+#define N48N_HW_IP_VCN_DEC        6u
+#define N48N_HW_IP_VCN_ENC        7u
+#define N48N_HW_IP_VCN_JPEG       8u
 #define N48N_IB_FLAG_CE                  (1u << 0)   /* Unsupported */
 #define N48N_IB_FLAG_PREAMBLE            (1u << 1)   /* accepted, ignored: a preamble is always executed */
 #define N48N_IB_FLAG_PREEMPT             (1u << 2)   /* accepted, ignored */
