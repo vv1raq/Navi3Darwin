@@ -733,6 +733,9 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
         if (!rc)
             rc = rdna3_mes_init_ring(&ivars->core, &ivars->mes,
                                      RDNA3_GFX_RING_SIZE);
+        if (!rc)
+            rc = rdna3_mes_init_kiq_ring(&ivars->core, &ivars->mes,
+                                         RDNA3_GFX_RING_SIZE);
         if (!rc) {
             uint8_t doorbellBar = 0;
             if (rdna3_ring_find_doorbell_bar(&ivars->core, &doorbellBar) != RDNA3_OK) {
@@ -741,14 +744,33 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
             } else {
                 rc = rdna3_mes_set_doorbell(&ivars->mes, doorbellBar,
                                             RDNA3_MES_DOORBELL_OFFSET);
+                if (!rc)
+                    rc = rdna3_mes_set_kiq_doorbell(&ivars->mes, doorbellBar,
+                                                    RDNA3_MES_KIQ_DOORBELL_OFFSET);
             }
+        }
+        if (!rc) {
+            (void)rdna3_mes_configure_vmid_masks(&ivars->mes, &ivars->gmc);
+            (void)rdna3_mes_init_scheduler_mqd(&ivars->core, &ivars->mes);
+            (void)rdna3_mes_init_log_buffer(&ivars->core, &ivars->mes, RDNA3_MES_LOG_DEFAULT_SIZE);
         }
         if (!rc)
             rc = rdna3_mes_start(&ivars->core, &ivars->mes);
         if (!rc) {
-            LOG("MES: pipe 0 booted from 0x%llx (ucode 0x%08x, data 0x%08x)",
+            /* Best-effort post-boot programming (non-fatal). */
+            int rc2 = rdna3_mes_set_scheduling_config(&ivars->core, &ivars->mes);
+            if (rc2) LOG("MES: SET_SCHEDULING_CONFIG failed: %d", rc2);
+            rc2 = rdna3_mes_set_hw_resources_1(&ivars->core, &ivars->mes);
+            if (rc2) LOG("MES: SET_HW_RESOURCES_1 failed: %d", rc2);
+            if (ivars->mes.log_slot != 0xFFFFFFFFu) {
+                rc2 = rdna3_mes_set_log_buffer(&ivars->core, &ivars->mes);
+                if (rc2) LOG("MES: SET_LOG_BUFFER failed: %d", rc2);
+            }
+            LOG("MES: pipes booted (sch=%u kiq=%u) from 0x%llx (ucode 0x%08x, data 0x%08x) hw1=%u sched=%u log=%u",
+                (unsigned)ivars->mes.booted, (unsigned)ivars->mes.kiq_booted,
                 ivars->mes.mes_uc_start_addr, ivars->mes.mes_ucode_version,
-                ivars->mes.mes_data_version);
+                ivars->mes.mes_data_version, (unsigned)ivars->mes.hw_resources_1_set,
+                (unsigned)ivars->mes.scheduling_config_set, (unsigned)ivars->mes.log_enabled);
         } else {
             LOG("MES: firmware load/start failed: %d", rc);
         }

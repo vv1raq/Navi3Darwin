@@ -207,6 +207,20 @@ Verified: against a mock register file (`tests/test_dcn.c`, also clean under ASa
 
 The driver exposes the module through `kRDNA3GetDCNInfo` (read-only probe, returns `RDNA3DCNInfo`) and `kRDNA3DCNSetScanout` (pipe + GPU address, write path gated by `RDNA3Bringup`). Rust mirrors the ABI in `proto.rs` (`DcnInfo`/`DcnPipe`) with `Device::dcn_info()` / `Device::dcn_set_scanout()`, and `rdna3ctl dcn` / `rdna3ctl scanout` exercise them. On a card the DCN block may be clock/power gated and return all ones (`RDNA3_E_NODEV`), and the effect of moving the address of a live pipe (flip timing, DCC/tiling mode the firmware used, GART vs. MC address) is untested. Linear vs. tiled layout of the firmware surface is not read; a tiled surface (`DCSURF_TILING_CONFIG`) would show garbage through BAR0.
 
+## MES (GC 11.0)
+
+driver/core/rdna3_mes.c/h implements a mock-hardware MES bring-up path for GC 11.0:
+- firmware load (mes_firmware_header_v1_0), scheduler ring + writeback + scheduler context allocation;
+- optional KIQ (pipe 1) ring/doorbell allocation;
+- pipe 0 boot via CP_MES backdoor (MINSTRET proof), and pipe 1 boot when KIQ is configured;
+- SET_HW_RESOURCES (opcode 0) with IP-discovery bases and GMC-derived VMID masks/paging fields;
+- SET_SCHEDULING_CONFIG (opcode 1);
+- scheduler MQD allocation and SET_HW_RESOURCES_1 (opcode 19);
+- log buffer allocation/readback and SET_LOG_BUFFER (opcode 9);
+- ADD_QUEUE/REMOVE_QUEUE with DMA-slot/VMID/doorbell/page-table validation and per-VMID queue removal helper.
+
+The KEXT LoadGCFirmware MES path loads firmware, initializes pipe0/KIQ rings and doorbells, configures VMID masks from GMC, boots MES, then submits scheduling/resources/log setup packets. See docs/MES_BOOT.md for details and limitations.
+
 ## N48N (RADV) backend
 driver/native/rdna3_n48n.c is the kernel side of RADV's Darwin connection: the KEXT's RDNA3NativeClient forwards ExternalMethod calls to 
 dna3_n48n_call() and maps BOs through clientMemoryForType / CopyClientMemoryForType. `driver/native/navi48_native_abi.h` contains the full upstream ABI 1.11 contract, not the subset this server implements.

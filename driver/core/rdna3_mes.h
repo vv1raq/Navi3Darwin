@@ -23,9 +23,12 @@ extern "C" {
 
 /* MES v11 scheduler opcodes (mes_v11_api_def.h). */
 #define RDNA3_MES_SCH_API_SET_HW_RESOURCES 0u
+#define RDNA3_MES_SCH_API_SET_SCHEDULING_CONFIG 1u
 #define RDNA3_MES_SCH_API_ADD_QUEUE        2u
 #define RDNA3_MES_SCH_API_REMOVE_QUEUE     3u
+#define RDNA3_MES_SCH_API_SET_LOG_BUFFER   9u
 #define RDNA3_MES_SCH_API_QUERY_SCHEDULER_STATUS 11u
+#define RDNA3_MES_SCH_API_SET_HW_RESOURCES_1 19u
 
 /* Bounds for queue parameters that come from user space (see rdna3_mes_add_queue()). */
 #define RDNA3_MES_MAX_PIPES      4u
@@ -37,6 +40,15 @@ extern "C" {
  * uses the dword index (<< 1). Byte offset inside BAR2 = index * 4. */
 #define RDNA3_MES_DOORBELL_INDEX (0x00Bu << 1)
 #define RDNA3_MES_DOORBELL_OFFSET (RDNA3_MES_DOORBELL_INDEX * 4u)
+/* KIQ (pipe 1) doorbell: AMDGPU_NAVI10_DOORBELL_MES_RING1 is 0x00C (64-bit slots). */
+#define RDNA3_MES_KIQ_DOORBELL_INDEX (0x00Cu << 1)
+#define RDNA3_MES_KIQ_DOORBELL_OFFSET (RDNA3_MES_KIQ_DOORBELL_INDEX * 4u)
+
+#define RDNA3_MES_PIPE_SCH 0u
+#define RDNA3_MES_PIPE_KIQ 1u
+
+#define RDNA3_MES_LOG_DEFAULT_SIZE 4096u
+#define RDNA3_MES_SCHQ_MQD_SIZE 512u
 
 typedef enum {
     RDNA3_MES_QUEUE_GFX = 0,
@@ -72,6 +84,42 @@ typedef struct {
     uint8_t doorbell_bar;
     uint32_t doorbell_offset; /* byte offset in doorbell BAR, not an index */
     uint8_t doorbell_configured;
+
+    /* KIQ (pipe 1) scheduler ring. Optional; when configured it is booted together with pipe 0. */
+    uint8_t  kiq_ready;
+    uint8_t  kiq_booted;
+    uint8_t  kiq_running;
+    uint8_t  kiq_hw_resources_set;
+    uint32_t kiq_ring_slot;
+    uint64_t kiq_ring_iova;
+    uint32_t kiq_ring_size;
+    uint64_t kiq_wptr;
+    uint64_t kiq_next_fence;
+    uint64_t kiq_sch_ctx_iova;
+    uint8_t  kiq_doorbell_bar;
+    uint32_t kiq_doorbell_offset;
+    uint8_t  kiq_doorbell_configured;
+
+    /* Scheduler MQD (driver-owned). Used for pipe 0 scheduler context bring-up. */
+    uint32_t schq_mqd_slot;
+    uint64_t schq_mqd_iova;
+    uint32_t schq_mqd_size;
+    uint8_t  schq_initialized;
+
+    /* MES event/log buffer (driver-owned DMA). */
+    uint32_t log_slot;
+    uint64_t log_iova;
+    uint32_t log_size;
+    uint8_t  log_enabled;
+
+    /* HW resources configuration (programmed into SET_HW_RESOURCES). */
+    uint32_t vmid_mask_mmhub;
+    uint32_t vmid_mask_gfxhub;
+    uint32_t gds_size;
+    uint32_t paging_vmid;
+    uint8_t  hw_resources_1_set;
+    uint8_t  scheduling_config_set;
+
     struct {
         uint8_t used;
         rdna3_mes_queue_type_t type;
@@ -81,6 +129,8 @@ typedef struct {
         uint32_t doorbell_offset;
         uint32_t mqd_slot, wptr_slot;
         uint64_t page_table_iova;   /* must match the registered VM root */
+        uint64_t mqd_iova;
+        uint64_t wptr_iova;
     } queues[RDNA3_MES_MAX_QUEUES];
 } rdna3_mes_t;
 
@@ -108,6 +158,36 @@ int rdna3_mes_set_doorbell(rdna3_mes_t* mes, uint8_t bar, uint32_t byte_offset);
 int rdna3_mes_start(rdna3_core_t* c, rdna3_mes_t* mes);
 /* Stop the hardware scheduler before releasing its DMA buffers. */
 int rdna3_mes_hw_stop(rdna3_core_t* c, rdna3_mes_t* mes);
+
+/* Configure KIQ (pipe 1) scheduler ring / doorbell. Optional. */
+int rdna3_mes_init_kiq_ring(rdna3_core_t* c, rdna3_mes_t* mes, uint32_t ring_size);
+int rdna3_mes_set_kiq_doorbell(rdna3_mes_t* mes, uint8_t bar, uint32_t byte_offset);
+
+/* Program VMID masks/GART-related HW resource fields from GMC state.
+ * The masks are applied to the next SET_HW_RESOURCES submission. */
+int rdna3_mes_configure_vmid_masks(rdna3_mes_t* mes, const rdna3_gmc_t* gmc);
+
+/* Scheduler MQD initialization (driver-owned DMA buffer). */
+int rdna3_mes_init_scheduler_mqd(rdna3_core_t* c, rdna3_mes_t* mes);
+
+/* MES logging buffer (driver-owned DMA). */
+int rdna3_mes_init_log_buffer(rdna3_core_t* c, rdna3_mes_t* mes, uint32_t size);
+int rdna3_mes_build_set_log_buffer(const rdna3_mes_t* mes,
+                                   uint32_t packet[RDNA3_MES_API_FRAME_DWORDS]);
+int rdna3_mes_set_log_buffer(rdna3_core_t* c, rdna3_mes_t* mes);
+int rdna3_mes_read_log(const rdna3_core_t* c, const rdna3_mes_t* mes,
+                       void* dst, uint32_t dst_size, uint32_t* out_size);
+
+/* SET_HW_RESOURCES_1 (MES v11 opcode 19). */
+int rdna3_mes_build_set_hw_resources_1(rdna3_core_t* c,
+                                       const rdna3_mes_t* mes,
+                                       uint32_t packet[RDNA3_MES_API_FRAME_DWORDS]);
+int rdna3_mes_set_hw_resources_1(rdna3_core_t* c, rdna3_mes_t* mes);
+
+/* SET_SCHEDULING_CONFIG (MES v11 opcode 1). */
+int rdna3_mes_build_set_scheduling_config(const rdna3_mes_t* mes,
+                                          uint32_t packet[RDNA3_MES_API_FRAME_DWORDS]);
+int rdna3_mes_set_scheduling_config(rdna3_core_t* c, rdna3_mes_t* mes);
 /* Compatibility guard: callers cannot mark MES running without a verified boot. */
 int rdna3_mes_set_running(rdna3_mes_t* mes, int running);
 /* Build MES v11 SET_HW_RESOURCES (opcode 0) from verified driver state only.
@@ -134,6 +214,10 @@ int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
 int rdna3_mes_remove_queue(rdna3_core_t* c, rdna3_mes_t* mes,
                            rdna3_mes_queue_type_t queue_type,
                            uint32_t pipe_id, uint32_t queue_id);
+
+/* Per-process queue management helpers. */
+int rdna3_mes_remove_queues_for_vmid(rdna3_core_t* c, rdna3_mes_t* mes, uint32_t vmid);
+int rdna3_mes_queue_count(const rdna3_mes_t* mes, uint32_t* out);
 int rdna3_mes_stop(rdna3_core_t* c, rdna3_mes_t* mes);
 
 #ifdef __cplusplus

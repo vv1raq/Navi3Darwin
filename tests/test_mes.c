@@ -8,6 +8,9 @@
 
 static uint8_t* g_last_dma;
 static uint64_t g_last_dma_size;
+static uint8_t* g_ring_dma[8];
+static uint64_t g_ring_dma_size[8];
+static uint32_t g_ring_dma_count;
 static uint64_t g_next_iova = 0x2000000;
 static uint64_t g_fence_value;
 static int g_mes_started;
@@ -40,46 +43,74 @@ static int mw(void* c, uint8_t b, uint32_t o, uint32_t v) {
     if (o == (0x3000u + 0x2807u) * 4u && (v & (1u << 2))) g_mes_started = 1;
     return 0;
 }
+static void mes_mock_complete_ring(uint8_t* dma, uint64_t dma_size, uint64_t v)
+{
+    if (!dma || dma_size < 8192) return;
+    const uint32_t ring_bytes = 4096;
+    uint32_t* ring = (uint32_t*)dma;
+    uint8_t* wb = dma + ring_bytes;
+    uint32_t ring_dwords = ring_bytes / 4;
+    uint32_t first = (uint32_t)((v - 128u) % ring_dwords);
+    uint32_t second = (first + 64u) % ring_dwords;
+    uint32_t op = (ring[first] >> 4) & 0xFFu;
+    uint32_t status = 37u;
+    if (op == RDNA3_MES_SCH_API_REMOVE_QUEUE) status = 5u;
+    else if (op == RDNA3_MES_SCH_API_SET_HW_RESOURCES) status = 50u;
+    else if (op == RDNA3_MES_SCH_API_SET_HW_RESOURCES_1) status = 1u;
+    else if (op == RDNA3_MES_SCH_API_SET_SCHEDULING_CONFIG) status = 32u;
+    else if (op == RDNA3_MES_SCH_API_SET_LOG_BUFFER) status = 6u;
+    g_last_ring_opcode = op;
+    g_last_api_status_dword = status;
+    g_last_wb_wptr_at_doorbell = *(uint64_t*)(void*)(wb + RDNA3_MES_WB_WPTR_OFF);
+    if (g_db_writes == 1) {
+        g_first_ring_opcode = op;
+        g_first_api_status_dword = status;
+        g_first_db_value = v;
+        g_first_wb_wptr_at_doorbell = g_last_wb_wptr_at_doorbell;
+        g_first_db_bar = g_db_bar;
+        g_first_db_off = g_db_off;
+        memcpy(g_capture_ring, ring + first, sizeof(g_capture_ring));
+    }
+    uint64_t api_value = (uint64_t)ring[first + status + 2] |
+                         ((uint64_t)ring[first + status + 3] << 32);
+    uint64_t ring_value = (uint64_t)ring[second + 3] | ((uint64_t)ring[second + 4] << 32);
+    *(uint64_t*)(void*)(wb + RDNA3_MES_WB_API_FENCE_OFF) = api_value;
+    *(uint64_t*)(void*)(wb + RDNA3_MES_WB_RING_FENCE_OFF) = ring_value;
+    ++g_fence_value;
+}
+
 static int mw64(void* c, uint8_t b, uint32_t o, uint64_t v) {
     (void)c;
     g_db_bar = b;
     g_db_off = o;
     g_last_db_value = v;
     g_db_writes++;
-    if (g_last_dma && g_last_dma_size >= 8192) {
-        /* Ring layout is [ring (4096)][WB (4096)][optional sch_ctx]. */
-        const uint32_t ring_bytes = 4096;
-        uint32_t* ring = (uint32_t*)g_last_dma;
-        uint8_t* wb = g_last_dma + ring_bytes;
-        uint32_t ring_dwords = ring_bytes / 4;
-        uint32_t first = (uint32_t)((v - 128u) % ring_dwords);
-        uint32_t second = (first + 64u) % ring_dwords;
-        uint32_t op = (ring[first] >> 4) & 0xFFu;
-        uint32_t status = 37u;
-        if (op == RDNA3_MES_SCH_API_REMOVE_QUEUE) status = 5u;
-        else if (op == RDNA3_MES_SCH_API_SET_HW_RESOURCES) status = 50u;
-        g_last_ring_opcode = op;
-        g_last_api_status_dword = status;
-        g_last_wb_wptr_at_doorbell = *(uint64_t*)(void*)(wb + RDNA3_MES_WB_WPTR_OFF);
-        if (g_db_writes == 1) {
-            g_first_ring_opcode = op;
-            g_first_api_status_dword = status;
-            g_first_db_value = v;
-            g_first_wb_wptr_at_doorbell = g_last_wb_wptr_at_doorbell;
-            g_first_db_bar = b;
-            g_first_db_off = o;
-            memcpy(g_capture_ring, ring + first, sizeof(g_capture_ring));
-        }
-        uint64_t api_value = (uint64_t)ring[first + status + 2] |
-                             ((uint64_t)ring[first + status + 3] << 32);
-        uint64_t ring_value = (uint64_t)ring[second + 3] | ((uint64_t)ring[second + 4] << 32);
-        *(uint64_t*)(void*)(wb + RDNA3_MES_WB_API_FENCE_OFF) = api_value;
-        *(uint64_t*)(void*)(wb + RDNA3_MES_WB_RING_FENCE_OFF) = ring_value;
-        ++g_fence_value;
+    /* Select ring buffer whose WB wptr matches the doorbell value.
+     * Iterate in reverse so the most recently allocated/used ring wins when
+     * multiple rings share the same wptr value. */
+    uint8_t* dma = NULL; uint64_t dma_size = 0;
+    for (int32_t i = (int32_t)g_ring_dma_count - 1; i >= 0; i--) {
+        uint8_t* d = g_ring_dma[i]; uint64_t sz = g_ring_dma_size[i];
+        if (!d || sz < 8192) continue;
+        uint64_t wb_wptr = *(uint64_t*)(void*)(d + 4096 + RDNA3_MES_WB_WPTR_OFF);
+        if (wb_wptr == v) { dma = d; dma_size = sz; break; }
     }
+    if (!dma && g_last_dma && g_last_dma_size >= 8192) { dma = g_last_dma; dma_size = g_last_dma_size; }
+    mes_mock_complete_ring(dma, dma_size, v);
     return 0;
 }
-static int da(void* c, uint64_t s, void** op, uint64_t* iova) { (void)c; *op = calloc(1, s); *iova = g_next_iova; g_next_iova += (s + 0xFFFFu) & ~0xFFFFull; if (s >= 8192) { g_last_dma = *op; g_last_dma_size = s; } return *op ? 0 : RDNA3_E_NOMEM; }
+static int da(void* c, uint64_t s, void** op, uint64_t* iova) {
+    (void)c; *op = calloc(1, s); *iova = g_next_iova; g_next_iova += (s + 0xFFFFu) & ~0xFFFFull;
+    if (s >= 8192) {
+        g_last_dma = *op; g_last_dma_size = s;
+        if (s == (4096u + RDNA3_MES_WB_SIZE + 4096u) && g_ring_dma_count < 8) {
+            g_ring_dma[g_ring_dma_count] = (uint8_t*)*op;
+            g_ring_dma_size[g_ring_dma_count] = s;
+            g_ring_dma_count++;
+        }
+    }
+    return *op ? 0 : RDNA3_E_NOMEM;
+}
 static void df(void* c, void* op) { (void)c; if (op == g_last_dma) { g_last_dma = NULL; g_last_dma_size = 0; } free(op); }
 static void* dc(void* c, void* op) { (void)c; return op; }
 static void put32(uint8_t* p, uint32_t v) { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); p[2]=(uint8_t)(v>>16); p[3]=(uint8_t)(v>>24); }
@@ -359,6 +390,140 @@ int main(void)
         assert(rdna3_dma_free(&c, mqd_slot) == RDNA3_OK);
         assert(rdna3_dma_free(&c, wptr_slot) == RDNA3_OK);
     }
+
+
+    /* ---- new features: VMID masks, scheduler MQD, log buffer, scheduling config, hw_resources_1, KIQ ---- */
+
+    /* VMID mask programming from GMC. */
+    rdna3_mes_t mes2;
+    assert(rdna3_mes_probe(&c, &mes2) == RDNA3_OK);
+    /* simulate loaded fw state for builder-only tests */
+    mes2.ready = 1;
+    mes2.mes_ring_slot = mes.mes_ring_slot; /* reuse not needed; will init own ring */
+    mes2.mes_ring_slot = 0xFFFFFFFFu;
+    assert(rdna3_mes_configure_vmid_masks(&mes2, &gmc) == RDNA3_OK);
+    assert(mes2.vmid_mask_gfxhub == ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7)));
+    assert(mes2.vmid_mask_mmhub == mes2.vmid_mask_gfxhub);
+    assert(mes2.paging_vmid == 0);
+
+    /* Fresh MES instance for end-to-end new-feature tests. */
+    rdna3_mes_t mes3;
+    assert(rdna3_mes_probe(&c, &mes3) == RDNA3_OK);
+    uint32_t fw_slot2; uint64_t fw_iova2;
+    assert(rdna3_dma_alloc(&c, 4096, &fw_slot2, &fw_iova2) == RDNA3_OK);
+    void* fw2_opaque = NULL;
+    assert(rdna3_dma_get(&c, fw_slot2, &fw2_opaque) == RDNA3_OK);
+    uint8_t* fw2 = (uint8_t*)dc(NULL, fw2_opaque);
+    put32(fw2, 104); put32(fw2 + 4, 72); put32(fw2 + 8, 1);
+    put32(fw2 + 32, 0x1234); put32(fw2 + 36, 16); put32(fw2 + 40, 72);
+    put32(fw2 + 44, 0x5678); put32(fw2 + 48, 16); put32(fw2 + 52, 88);
+    put32(fw2 + 56, 0x3000); put32(fw2 + 64, 0x4000);
+    memcpy(fw2 + 72, "abcdefghijklmnop", 16);
+    memcpy(fw2 + 88, "ponmlkjihgfedcba", 16);
+    assert(rdna3_mes_load_fw(&c, &mes3, fw_slot2, 104) == RDNA3_OK);
+    assert(rdna3_mes_init_ring(&c, &mes3, 4096) == RDNA3_OK);
+    assert(rdna3_mes_init_kiq_ring(&c, &mes3, 4096) == RDNA3_OK);
+    assert(mes3.kiq_ready == 1);
+    assert(mes3.kiq_ring_slot != 0xFFFFFFFFu);
+    assert(mes3.kiq_sch_ctx_iova == mes3.kiq_ring_iova + mes3.kiq_ring_size + RDNA3_MES_WB_SIZE);
+    assert(rdna3_mes_set_doorbell(&mes3, 2, RDNA3_MES_DOORBELL_OFFSET) == RDNA3_OK);
+    assert(rdna3_mes_set_kiq_doorbell(&mes3, 2, RDNA3_MES_KIQ_DOORBELL_OFFSET) == RDNA3_OK);
+
+    /* Scheduler MQD and log buffer. */
+    assert(rdna3_mes_init_scheduler_mqd(&c, &mes3) == RDNA3_OK);
+    assert(mes3.schq_initialized && mes3.schq_mqd_iova && mes3.schq_mqd_size == RDNA3_MES_SCHQ_MQD_SIZE);
+    assert(rdna3_mes_init_log_buffer(&c, &mes3, RDNA3_MES_LOG_DEFAULT_SIZE) == RDNA3_OK);
+    assert(mes3.log_iova && mes3.log_size == RDNA3_MES_LOG_DEFAULT_SIZE);
+
+    /* Configure VMID masks from GMC before start. */
+    assert(rdna3_mes_configure_vmid_masks(&mes3, &gmc) == RDNA3_OK);
+
+    /* SET_HW_RESOURCES packet should carry masks now. */
+    memset(packet, 0, sizeof(packet));
+    assert(rdna3_mes_build_set_hw_resources(&c, &mes3, packet) == RDNA3_OK);
+    assert(packet[1] == mes3.vmid_mask_mmhub);
+    assert(packet[2] == mes3.vmid_mask_gfxhub);
+    assert(packet[4] == 0); /* paging_vmid */
+
+    /* Boot (pipe 0 + pipe 1). */
+    g_mes_started = 0;
+    g_db_writes = 0;
+    g_first_ring_opcode = 0xFFFFFFFFu;
+    g_first_db_value = 0;
+    g_first_wb_wptr_at_doorbell = 0;
+    assert(rdna3_mes_start(&c, &mes3) == RDNA3_OK);
+    assert(mes3.booted && mes3.running);
+    assert(mes3.kiq_booted && mes3.kiq_running);
+    assert(mes3.hw_resources_set);
+
+    /* SET_SCHEDULING_CONFIG */
+    memset(packet, 0, sizeof(packet));
+    assert(rdna3_mes_build_set_scheduling_config(&mes3, packet) == RDNA3_OK);
+    assert(packet[0] == (1u | (RDNA3_MES_SCH_API_SET_SCHEDULING_CONFIG << 4) | (64u << 12)));
+    assert(packet[31] == 10u);
+    assert(rdna3_mes_set_scheduling_config(&c, &mes3) == RDNA3_OK);
+    assert(mes3.scheduling_config_set == 1);
+
+    /* SET_HW_RESOURCES_1 */
+    memset(packet, 0, sizeof(packet));
+    assert(rdna3_mes_build_set_hw_resources_1(&c, &mes3, packet) == RDNA3_OK);
+    assert(packet[0] == (1u | (RDNA3_MES_SCH_API_SET_HW_RESOURCES_1 << 4) | (64u << 12)));
+    assert(packet[7] == 1u);
+    assert(packet[10] == RDNA3_MES_SCHQ_MQD_SIZE);
+    {
+        uint64_t addr = (uint64_t)packet[8] | ((uint64_t)packet[9] << 32);
+        assert(addr == mes3.schq_mqd_iova);
+    }
+    assert(rdna3_mes_set_hw_resources_1(&c, &mes3) == RDNA3_OK);
+    assert(mes3.hw_resources_1_set == 1);
+
+    /* SET_LOG_BUFFER + readback */
+    memset(packet, 0, sizeof(packet));
+    assert(rdna3_mes_build_set_log_buffer(&mes3, packet) == RDNA3_OK);
+    assert(packet[0] == (1u | (RDNA3_MES_SCH_API_SET_LOG_BUFFER << 4) | (64u << 12)));
+    {
+        uint64_t addr = (uint64_t)packet[2] | ((uint64_t)packet[3] << 32);
+        assert(addr == mes3.log_iova);
+        assert(packet[4] > 0);
+    }
+    assert(rdna3_mes_set_log_buffer(&c, &mes3) == RDNA3_OK);
+    assert(mes3.log_enabled == 1);
+    {
+        uint8_t buf[64] = {0};
+        uint32_t got = 0;
+        assert(rdna3_mes_read_log(&c, &mes3, buf, sizeof(buf), &got) == RDNA3_OK);
+        assert(got == sizeof(buf));
+    }
+
+    /* Per-process queue management: remove_queues_for_vmid + queue_count. */
+    {
+        uint32_t qslot_mqd, qslot_wptr; uint64_t qmqd_iova, qwptr_iova;
+        assert(rdna3_dma_alloc(&c, 4096, &qslot_mqd, &qmqd_iova) == RDNA3_OK);
+        assert(rdna3_dma_alloc(&c, 4096, &qslot_wptr, &qwptr_iova) == RDNA3_OK);
+        rdna3_mes_queue_t q1 = {
+            .queue_type = RDNA3_MES_QUEUE_GFX,
+            .pipe_id = 0, .queue_id = 0, .doorbell_index = 0x200,
+            .mqd_iova = qmqd_iova, .wptr_iova = qwptr_iova + 8,
+            .page_table_iova = gmc.vm[0].tables[0].iova, .vmid = 1
+        };
+        rdna3_mes_queue_t q2 = q1;
+        q2.queue_id = 1; q2.doorbell_index = 0x208;
+        /* make q2 use different wptr slot to avoid overlap? wptr is in same slot but different offset is fine if non-overlapping with mqd; easier use other offsets */
+        q2.wptr_iova = qwptr_iova + 16;
+        assert(rdna3_mes_add_queue(&c, &mes3, &gmc, &q1) == RDNA3_OK);
+        assert(rdna3_mes_add_queue(&c, &mes3, &gmc, &q2) == RDNA3_OK);
+        uint32_t qcount = 0;
+        assert(rdna3_mes_queue_count(&mes3, &qcount) == RDNA3_OK);
+        assert(qcount == 2);
+        assert(rdna3_mes_remove_queues_for_vmid(&c, &mes3, 1) == RDNA3_OK);
+        assert(rdna3_mes_queue_count(&mes3, &qcount) == RDNA3_OK);
+        assert(qcount == 0);
+        assert(rdna3_mes_remove_queues_for_vmid(&c, &mes3, 1) == RDNA3_E_NOENT);
+        assert(rdna3_dma_free(&c, qslot_mqd) == RDNA3_OK);
+        assert(rdna3_dma_free(&c, qslot_wptr) == RDNA3_OK);
+    }
+
+    assert(rdna3_mes_stop(&c, &mes3) == RDNA3_OK);
 
     rdna3_vm_pt_fini(&c, &gmc.vm[0]);
     rdna3_vm_pt_fini(&c, &gmc.vm[3]);
