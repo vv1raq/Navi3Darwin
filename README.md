@@ -71,7 +71,7 @@ The checked-in project builds unsigned (`CODE_SIGNING_ALLOWED = NO`), so no Appl
   submissions (buffers/textures/samplers, MSL->SPIR-V compute/graphics pipelines, render passes,
   descriptor bindings, draws/dispatches, blits/mipmaps). No AMD RDNA 3 hardware/RADV runtime was
   available for end-to-end validation in this environment.
-- **WindowServer presentation is integrated at the Metal command-buffer level.** `presentDrawable:` forwards to the drawable's `present`/`presentAtTime:`/`presentAfterMinimumDuration:` methods, so system `CAMetalDrawable` presentation is wired. The tree also includes an experimental `Navi3MetalLayer` / `Navi3MetalDrawable` IOSurface-backed standalone WSI path and IOSurface-associated textures, but it is not wired into the Xcode project/build and is not hardware-validated.
+- **Custom CAMetalLayer/IOSurface scanout/standalone WSI is implemented in the Metal plugin.** `Navi3MetalLayer` is a CAMetalLayer-compatible layer that vends `Navi3MetalDrawable` objects backed by `Navi3MetalTexture` + `IOSurface`. `presentDrawable:` forwards to the drawable/layer presentation path, rendered frames are read back into IOSurfaces, and `Navi3StandalonePresenter` can display them in a standalone AppKit window or headless scanout sink without relying on the system CAMetalLayer. The new sources are wired into the Makefile and Xcode project; the path is still not hardware-validated in this environment.
 - The MSL compiler covers a broader practical subset for graphics/compute bring-up (global
   threadgroup/device/constant-buffer variables, array/depth/MS/cube-array texture forms,
   texture write/size/array/mip queries, non-literal switch case expressions via const-fold/if-else

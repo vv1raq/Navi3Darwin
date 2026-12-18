@@ -50,6 +50,19 @@ Objective-C Metal plugin wired to the Rust Vulkan/Metal bridge.
   - `supportsRaytracing*` / mesh/tile capability queries report unsupported.
 - **Synchronization**:
   - Fence/event/shared-event objects are provided for API compatibility.
+- **Custom CAMetalLayer / IOSurface scanout / standalone WSI**:
+  - `Navi3MetalLayer` is a CAMetalLayer-compatible `CALayer` subclass that vends
+    `Navi3MetalDrawable` objects (`CAMetalDrawable`/`MTLDrawable`) backed by
+    `Navi3MetalTexture` + `IOSurface`.
+  - `nextDrawable` allocates/reuses a drawable pool (IOSurface + GPU texture).
+    On present, the rendered texture is read back into the drawable's IOSurface
+    (`getBytes:`/`navi3_texture_get_bytes`), then published as layer contents and/or
+    forwarded to a scanout sink.
+  - `Navi3StandalonePresenter` provides a standalone WSI path: it can host a
+    `Navi3MetalLayer` in an AppKit `NSWindow` (no system CAMetalLayer) or run
+    headless with a scanout callback/sink for external scanout consumers.
+  - `Navi3MetalTexture` can be associated with an `IOSurface` (`iosurface` property
+    / `newTextureWithDescriptor:iosurface:plane:`) for scanout/display interop.
 
 ## Packaging
 
@@ -63,8 +76,12 @@ Objective-C Metal plugin wired to the Rust Vulkan/Metal bridge.
 
 - No hardware validation in this environment. Requires macOS + Vulkan loader +
   RADV ICD + supported AMD RDNA 3 GPU.
-- No CAMetalLayer/drawable presentation, IOSurface import, WindowServer
-  compositing integration.
+- IOSurface presentation uses CPU readback (`getBytes`) from the Vulkan-backed
+  texture into the IOSurface; there is no zero-copy IOSurface/Vulkan external-memory
+  import (`VK_EXT_metal_objects`) yet.
+- The standalone WSI displays IOSurface contents via a CALayer/AppKit window or a
+  headless scanout sink; it is not a WindowServer-private CAMetalLayer replacement
+  and does not program DCN scanout registers directly.
 - MSL compiler supports a broader practical subset (threadgroup/device globals, array/depth/MS texture forms, non-literal switch cases, typedef/using aliases), but still not full Metal shading language (no templates/full stdlib).
 - Native Apple metallib binary parsing is not implemented.
 - Argument buffers are Tier 1 CPU-encoded slots; no Tier 2 resource descriptors.

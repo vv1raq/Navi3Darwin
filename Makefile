@@ -47,7 +47,7 @@ test-metal-plugin:
 	@SDK=$$(xcrun --show-sdk-path 2>/dev/null || echo /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk); \
 	for f in runtime/metal_plugin/*.m; do \
 		echo "cc $$f"; \
-		clang -fsyntax-only -fobjc-arc -fmodules -ferror-limit=2 		  -isysroot "$$SDK" -Iruntime/include -Iruntime/metal_plugin 		  -framework Foundation -framework Metal -framework IOSurface 		  $$f || exit 1; \
+		clang -fsyntax-only -fobjc-arc -fmodules -ferror-limit=2 		  -isysroot "$$SDK" -Iruntime/include -Iruntime/metal_plugin 		  -framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics -framework IOSurface -framework AppKit 		  $$f || exit 1; \
 	done
 
 zip: | $(BUILD)
@@ -84,7 +84,7 @@ metal-plugin-bundle: $(BUILD)
 	clang -bundle -fobjc-arc -fmodules -O2 \
 		-isysroot "$(METAL_PLUGIN_SDK)" \
 		-Iruntime/include -Iruntime/metal_plugin \
-		-framework Foundation -framework Metal -framework IOSurface \
+		-framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics -framework IOSurface -framework AppKit \
 		$(METAL_PLUGIN_SRC) \
 		$(METAL_PLUGIN_RUSTLIB) \
 		-o "$(METAL_PLUGIN_DIR)/Contents/MacOS/$(METAL_PLUGIN_NAME)"

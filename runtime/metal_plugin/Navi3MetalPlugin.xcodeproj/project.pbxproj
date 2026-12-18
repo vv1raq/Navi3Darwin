@@ -29,6 +29,12 @@
 		A10000010000000000000030 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000010000000000000030 /* Foundation.framework */; };
 		A10000010000000000000031 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000010000000000000031 /* Metal.framework */; };
 		A10000010000000000000032 /* IOSurface.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000010000000000000032 /* IOSurface.framework */; };
+		A10000010000000000000014 /* Navi3MetalDrawable.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000014 /* Navi3MetalDrawable.m */; };
+		A10000010000000000000015 /* Navi3MetalLayer.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000015 /* Navi3MetalLayer.m */; };
+		A10000010000000000000016 /* Navi3StandalonePresenter.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000016 /* Navi3StandalonePresenter.m */; };
+		A10000010000000000000033 /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000010000000000000033 /* QuartzCore.framework */; };
+		A10000010000000000000034 /* CoreGraphics.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000010000000000000034 /* CoreGraphics.framework */; };
+		A10000010000000000000035 /* AppKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000010000000000000035 /* AppKit.framework */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -55,6 +61,15 @@
 		A20000010000000000000030 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
 		A20000010000000000000031 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
 		A20000010000000000000032 /* IOSurface.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOSurface.framework; path = System/Library/Frameworks/IOSurface.framework; sourceTree = SDKROOT; };
+		A20000010000000000000014 /* Navi3MetalDrawable.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalDrawable.m; sourceTree = "<group>"; };
+		A20000010000000000000015 /* Navi3MetalLayer.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalLayer.m; sourceTree = "<group>"; };
+		A20000010000000000000016 /* Navi3StandalonePresenter.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3StandalonePresenter.m; sourceTree = "<group>"; };
+		A20000010000000000000024 /* Navi3MetalDrawable.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Navi3MetalDrawable.h; sourceTree = "<group>"; };
+		A20000010000000000000025 /* Navi3MetalLayer.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Navi3MetalLayer.h; sourceTree = "<group>"; };
+		A20000010000000000000026 /* Navi3StandalonePresenter.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Navi3StandalonePresenter.h; sourceTree = "<group>"; };
+		A20000010000000000000033 /* QuartzCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuartzCore.framework; path = System/Library/Frameworks/QuartzCore.framework; sourceTree = SDKROOT; };
+		A20000010000000000000034 /* CoreGraphics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreGraphics.framework; path = System/Library/Frameworks/CoreGraphics.framework; sourceTree = SDKROOT; };
+		A20000010000000000000035 /* AppKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppKit.framework; path = System/Library/Frameworks/AppKit.framework; sourceTree = SDKROOT; };
 		A30000010000000000000001 /* Navi3MetalPlugin.metalplugin */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = Navi3MetalPlugin.metalplugin; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -66,6 +81,9 @@
 				A10000010000000000000030 /* Foundation.framework in Frameworks */,
 				A10000010000000000000031 /* Metal.framework in Frameworks */,
 				A10000010000000000000032 /* IOSurface.framework in Frameworks */,
+				A10000010000000000000033 /* QuartzCore.framework in Frameworks */,
+				A10000010000000000000034 /* CoreGraphics.framework in Frameworks */,
+				A10000010000000000000035 /* AppKit.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -103,6 +121,12 @@
 				A20000010000000000000011 /* Navi3MetalResidencySet.m */,
 				A20000010000000000000012 /* Navi3MetalSync.m */,
 				A20000010000000000000013 /* Navi3MetalRayTracing.m */,
+				A20000010000000000000014 /* Navi3MetalDrawable.m */,
+				A20000010000000000000015 /* Navi3MetalLayer.m */,
+				A20000010000000000000016 /* Navi3StandalonePresenter.m */,
+				A20000010000000000000024 /* Navi3MetalDrawable.h */,
+				A20000010000000000000025 /* Navi3MetalLayer.h */,
+				A20000010000000000000026 /* Navi3StandalonePresenter.h */,
 				A20000010000000000000020 /* Info.plist */,
 			);
 			name = MetalPlugin;
@@ -114,6 +138,9 @@
 				A20000010000000000000030 /* Foundation.framework */,
 				A20000010000000000000031 /* Metal.framework */,
 				A20000010000000000000032 /* IOSurface.framework */,
+				A20000010000000000000033 /* QuartzCore.framework */,
+				A20000010000000000000034 /* CoreGraphics.framework */,
+				A20000010000000000000035 /* AppKit.framework */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -203,6 +230,9 @@
 				A10000010000000000000011 /* Navi3MetalResidencySet.m in Sources */,
 				A10000010000000000000012 /* Navi3MetalSync.m in Sources */,
 				A10000010000000000000013 /* Navi3MetalRayTracing.m in Sources */,
+				A10000010000000000000014 /* Navi3MetalDrawable.m in Sources */,
+				A10000010000000000000015 /* Navi3MetalLayer.m in Sources */,
+				A10000010000000000000016 /* Navi3StandalonePresenter.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

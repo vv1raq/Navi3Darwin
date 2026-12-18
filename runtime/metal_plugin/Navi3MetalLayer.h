@@ -28,7 +28,7 @@ typedef NS_ENUM(NSUInteger, Navi3PresentMode) {
 /// compositor can consume frames without WindowServer's CAMetalLayer.
 @protocol Navi3MetalScanoutSink <NSObject>
 @optional
-- (void)navi3PresentDrawable:(Navi3MetalDrawable *)drawable
+- (void)navi3PresentDrawable:(Navi3MetalDrawable *_Nullable)drawable
                    iosurface:(nullable IOSurfaceRef)iosurface
                       pixels:(nullable const void *)pixels
                  bytesPerRow:(NSUInteger)bytesPerRow
@@ -56,7 +56,7 @@ typedef NS_ENUM(NSUInteger, Navi3PresentMode) {
 @property (nonatomic, assign) CGColorSpaceRef colorspace;
 @property (nonatomic, assign) Navi3PresentMode presentMode;
 @property (nonatomic, weak, nullable) id<Navi3MetalScanoutSink> scanoutSink;
-@property (nonatomic, copy, nullable) void (^scanoutHandler)(Navi3MetalDrawable *drawable,
+@property (nonatomic, copy, nullable) void (^scanoutHandler)(Navi3MetalDrawable *_Nullable drawable,
                                                          IOSurfaceRef _Nullable iosurface,
                                                          NSUInteger width,
                                                          NSUInteger height,
