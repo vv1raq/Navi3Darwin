@@ -296,12 +296,12 @@ fn print_dcn(d: &rdna3::proto::DcnInfo) {
     println!("DCN v{}.{}.{} base 0x{:x} (dwords), {} pipe(s), {} active",
              d.major, d.minor, d.revision, d.base, d.npipes, d.active_pipes);
     for p in &d.pipe {
-        if !p.otg_enabled { continue; }
+        if p.otg_enabled == 0 { continue; }
         println!("  pipe {}: {}x{} total, {}x{} active, fmt {} ({} bpp), pitch {} px, surface 0x{:x}{}{}",
                  p.pipe, p.h_total, p.v_total, p.h_active, p.v_active,
                  p.pixel_format, p.bpp, p.pitch_pixels, p.surface_mc,
-                 if p.in_vram { format!(", VRAM+0x{:x}", p.vram_offset) } else { String::new() },
-                 if p.cpu_visible { ", CPU visible" } else { "" });
+                 if p.in_vram != 0 { format!(", VRAM+0x{:x}", p.vram_offset) } else { String::new() },
+                 if p.cpu_visible != 0 { ", CPU visible" } else { "" });
     }
 }
 

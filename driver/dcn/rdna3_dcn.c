@@ -156,8 +156,13 @@ int rdna3_dcn_set_scanout(rdna3_core_t* c, uint32_t pipe, uint64_t mc_addr, rdna
                   mc_addr <= c->gart_end && span - 1u <= c->gart_end - mc_addr;
     if (!in_vram && !in_gart) return RDNA3_E_INVAL;
 
+    /* Re-pointing a pipe at the surface it already scans out is a no-op: allow it
+     * even if the layout has an overlapping reservation (e.g. a scratch page that
+     * was carved inside the firmware's framebuffer range). */
+    const int same_surface = (mc_addr == cur.surface_mc);
+
     /* Single source of truth: reject moves into reserved VRAM regions. */
-    if (in_vram) {
+    if (in_vram && !same_surface) {
         uint64_t off = mc_addr - c->vram_fb_start;
         if (c->vram_layout) {
             const rdna3_vram_layout_t* l = c->vram_layout;

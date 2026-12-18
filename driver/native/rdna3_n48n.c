@@ -52,12 +52,12 @@ static int wait_seq(const rdna3_n48n_t* s, uint64_t seq, uint64_t ms)
 
 static rdna3_n48n_bo_t* bo_of(rdna3_n48n_t* s, uint64_t h)
 {
-    return h && h < N48N_MAX_BOS && s->bo[h].opaque ? &s->bo[h] : 0;
+    return h && h < N48N_MAX_BOS && (s->bo[h].opaque || s->bo[h].is_vram) ? &s->bo[h] : 0;
 }
 
 const rdna3_n48n_bo_t* rdna3_n48n_bo(const rdna3_n48n_t* s, uint64_t h)
 {
-    return s && h && h < N48N_MAX_BOS && s->bo[h].opaque ? &s->bo[h] : 0;
+    return s && h && h < N48N_MAX_BOS && (s->bo[h].opaque || s->bo[h].is_vram) ? &s->bo[h] : 0;
 }
 
 /* ---- open / close ---- */
