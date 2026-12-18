@@ -23,46 +23,61 @@ Objective-C Metal plugin wired to the Rust Vulkan/Metal bridge.
 - **Binary archives / metallib loading**:
   - `MTLBinaryArchive` (`Navi3MetalBinaryArchive`) can collect pipeline/function
     descriptors and serialize an archive manifest to URL/data.
-  - `newLibraryWithData:` / `newLibraryWithURL:` / `newLibraryWithFile:` load
-    either a UTF-8 MSL source payload or an `N3MSL` source container
-    (`"N3MSL" + uint32_le source length + UTF-8 MSL source`).
-  - Native Apple `.metallib` binaries are not parsed (format is proprietary).
+  - `newLibraryWithData:` / `newLibraryWithURL:` / `newLibraryWithFile:` go through
+    the Rust binary loader (`navi3_library_load_binary`) with explicit diagnostics.
+  - Supported formats: UTF-8 MSL source, `N3MSL` source container
+    (`"N3MSL" + uint32_le source length + UTF-8 MSL source`), `N3SPV1` single-function
+    SPIR-V container, and raw LLVM bitcode/wrapper containing AIR (disassembled via
+    `llvm-dis` and compiled by the Navi3 AIR->SPIR-V translator when tools are available).
+  - Apple `.metallib` / Mach-O containers are handled by best-effort embedded LLVM AIR
+    bitcode extraction. If no compilable embedded AIR bitcode is present, the loader
+    returns a clear unsupported-format diagnostic (native Apple archives without
+    extractable AIR bitcode are not loadable in this backend).
 - **Argument buffers**:
-  - `Navi3MetalArgumentEncoder` (Tier 1 layout) encodes buffer/texture/sampler
-    arguments into a `MTLBuffer` as 32-byte slots (kind/value/offset/length).
-  - Argument buffers can be bound through normal buffer binding points.
+  - `Navi3MetalArgumentEncoder` uses a deterministic Tier 2 32-byte slot layout
+    (kind/value/offset/length) for buffer/texture/sampler/constant records.
+  - Runtime can decode/materialize Tier 2 argument-buffer bindings from a host-visible
+    argument buffer via `navi3_cmd_bind_argument_buffer` (real binding-application path).
+  - Device reports `MTLArgumentBuffersTier2`.
 - **Indirect command buffers**:
-  - `Navi3MetalIndirectCommandBuffer` stores CPU-recorded indirect commands.
-  - Render/compute encoders execute indirect command buffers by replaying
-    recorded draw/dispatch commands.
-  - GPU-indirect range buffers fall back to executing the full command range.
+  - `Navi3MetalIndirectCommandBuffer` stores CPU-encoded Metal ICB commands (Metal API model).
+  - Execution uses real Vulkan indirect commands (`vkCmdDrawIndirect`,
+    `vkCmdDrawIndexedIndirect`, `vkCmdDispatchIndirect`) with indirect parameters read
+    from Vulkan buffers.
+  - `executeCommandsInBuffer:indirectBuffer:...` reads execution ranges from the indirect
+    range buffer (GPU-provided range buffer path) and executes those ranges through the
+    Vulkan indirect command path.
 - **Residency / heaps**:
-  - `Navi3MetalHeap` tracks allocations and creates buffers/textures from heap
-    descriptors.
-  - `Navi3MetalResidencySet` tracks allocations; commit/request/end are explicit
-    no-ops because Vulkan allocations in this backend are already resident.
-- **Ray tracing / mesh / tile (API surface)**:
-  - Acceleration structure objects and acceleration-structure command encoder are
-    exposed as API stubs; build/refit/copy operations are no-ops because the
-    Vulkan backend does not wire `VK_KHR_acceleration_structure`.
-  - Mesh/tile pipeline creation selectors are implemented and return clear
-    "not supported" errors (no mesh/tile shader backend path).
-  - `supportsRaytracing*` / mesh/tile capability queries report unsupported.
+  - `Navi3MetalHeap` is backed by a real Rust/Vulkan heap object (`navi3_heap_*`) that
+    allocates `VkDeviceMemory` and performs linear suballocation tracking tied to Vulkan memory.
+  - `Navi3MetalResidencySet` is wired to Rust residency FFI (`navi3_residency_set_*`);
+    commit/request/end pin tracked allocations and synchronize residency with Vulkan device
+    memory lifetime/visibility (real residency management, not a no-op).
+- **Ray tracing / mesh / tile**:
+  - Capability queries are explicit (`supportsRaytracing*` / mesh/tile unsupported where not wired).
+  - Acceleration-structure build/refit/copy/compaction paths report explicit unsupported
+    errors when `VK_KHR_acceleration_structure` is not enabled in the Vulkan backend (not silent no-ops).
+  - Mesh/tile pipeline creation returns clear unsupported errors (no mesh/tile shader backend path).
 - **Synchronization**:
   - Fence/event/shared-event objects are provided for API compatibility.
-- **Custom CAMetalLayer / IOSurface scanout / standalone WSI**:
+- **Custom CAMetalLayer / IOSurface scanout / standalone WSI / WindowServer integration**:
   - `Navi3MetalLayer` is a CAMetalLayer-compatible `CALayer` subclass that vends
     `Navi3MetalDrawable` objects (`CAMetalDrawable`/`MTLDrawable`) backed by
     `Navi3MetalTexture` + `IOSurface`.
   - `nextDrawable` allocates/reuses a drawable pool (IOSurface + GPU texture).
-    On present, the rendered texture is read back into the drawable's IOSurface
-    (`getBytes:`/`navi3_texture_get_bytes`), then published as layer contents and/or
-    forwarded to a scanout sink.
+    The device tries to import the IOSurface as a Vulkan image via
+    `VK_EXT_metal_objects` (`navi3_texture_create_from_iosurface`), so rendering
+    can write directly into IOSurface memory (zero-copy). If import is unavailable,
+    present falls back to CPU readback (`getBytes:`/`navi3_texture_get_bytes`) into
+    the IOSurface.
+  - `presentDrawable` publishes IOSurface contents through CALayer (`contents = IOSurface`)
+    for WindowServer/CoreAnimation composition; scanout sink/callback remains available.
   - `Navi3StandalonePresenter` provides a standalone WSI path: it can host a
     `Navi3MetalLayer` in an AppKit `NSWindow` (no system CAMetalLayer) or run
     headless with a scanout callback/sink for external scanout consumers.
   - `Navi3MetalTexture` can be associated with an `IOSurface` (`iosurface` property
-    / `newTextureWithDescriptor:iosurface:plane:`) for scanout/display interop.
+    / `newTextureWithDescriptor:iosurface:plane:`) for scanout/display interop and
+    reports zero-copy status via `isIOSurfaceBacked`.
 
 ## Packaging
 
@@ -76,15 +91,19 @@ Objective-C Metal plugin wired to the Rust Vulkan/Metal bridge.
 
 - No hardware validation in this environment. Requires macOS + Vulkan loader +
   RADV ICD + supported AMD RDNA 3 GPU.
-- IOSurface presentation uses CPU readback (`getBytes`) from the Vulkan-backed
-  texture into the IOSurface; there is no zero-copy IOSurface/Vulkan external-memory
-  import (`VK_EXT_metal_objects`) yet.
+- Zero-copy IOSurface presentation depends on `VK_EXT_metal_objects` and a
+  MoltenVK/driver stack that accepts IOSurface import for the selected format.
+  When unavailable, the layer falls back to CPU readback (`getBytes`).
 - The standalone WSI displays IOSurface contents via a CALayer/AppKit window or a
   headless scanout sink; it is not a WindowServer-private CAMetalLayer replacement
   and does not program DCN scanout registers directly.
 - MSL compiler supports a broader practical subset (threadgroup/device globals, array/depth/MS texture forms, non-literal switch cases, typedef/using aliases), but still not full Metal shading language (no templates/full stdlib).
-- Native Apple metallib binary parsing is not implemented.
-- Argument buffers are Tier 1 CPU-encoded slots; no Tier 2 resource descriptors.
-- Indirect command buffers are CPU-recorded/replayed; not GPU-written.
-- Ray tracing/mesh/tile are API-surface stubs; no Vulkan RT/mesh/tile execution.
-- Residency set is a tracking/no-op wrapper (no explicit Vulkan residency management).
+- Apple metallib binaries are only loadable when they contain embedded LLVM AIR bitcode
+  that the Navi3 translator can compile; fully proprietary metallib archives without
+  extractable AIR bitcode are rejected with diagnostics.
+- Argument buffers are Tier 2 encoded/materialized in the bridge; full GPU descriptor
+  indexing/Metal argument-buffer ABI parity is not implemented.
+- Indirect command execution uses real Vulkan indirect draw/dispatch commands; Metal ICB
+  encoding remains CPU-side and some advanced ICB features (tessellation/resource inheritance) are unsupported.
+- Ray tracing/mesh/tile require Vulkan extensions/features not enabled by this backend;
+  unsupported RT operations return explicit errors and mesh/tile pipelines are reported unsupported.

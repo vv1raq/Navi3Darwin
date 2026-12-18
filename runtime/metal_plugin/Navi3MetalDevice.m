@@ -60,7 +60,7 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet { (void)featureSet; return NO; }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount { return sampleCount==1||sampleCount==2||sampleCount==4||sampleCount==8; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier1; }
-- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
+- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
 - (BOOL)supports32BitFloatFiltering { return YES; }
 - (BOOL)supports32BitMSAA { return YES; }
@@ -117,10 +117,6 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane {
     if (!_vulkanHandle || !descriptor) return nil;
-    // Create a normal GPU texture and associate the IOSurface as the backing
-    // store for standalone WSI/scanout. The IOSurface contents are synchronized
-    // by Navi3MetalLayer/Navi3StandalonePresenter on present (CPU readback).
-    // A future path can import IOSurface memory via VK_EXT_metal_objects.
     Navi3TextureDesc d = {0};
     d.texture_type = (uint32_t)descriptor.textureType;
     d.pixel_format = (uint32_t)descriptor.pixelFormat;
@@ -136,6 +132,18 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
     d.swizzle_g = navi3_swizzle(descriptor.swizzle.green);
     d.swizzle_b = navi3_swizzle(descriptor.swizzle.blue);
     d.swizzle_a = navi3_swizzle(descriptor.swizzle.alpha);
+
+    // Zero-copy path: import IOSurface as VkImage via VK_EXT_metal_objects.
+    // When available, the Vulkan image and IOSurface share memory, so present
+    // does not need CPU readback.
+    if (iosurface) {
+        void *h = navi3_texture_create_from_iosurface(_vulkanHandle, &d, iosurface, (uint32_t)plane);
+        if (h) {
+            return [[Navi3MetalTexture alloc] initWithHandle:h device:self descriptor:descriptor iosurface:iosurface plane:plane];
+        }
+    }
+
+    // Fallback: regular GPU texture + CPU readback into IOSurface on present.
     void *h = navi3_texture_create(_vulkanHandle, &d);
     if (!h) return nil;
     return [[Navi3MetalTexture alloc] initWithHandle:h device:self descriptor:descriptor iosurface:iosurface plane:plane];
@@ -227,22 +235,17 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
         if (error) *error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"No Vulkan device or empty metallib data"}];
         return nil;
     }
-    // Navi3 serialized archive format: bplist/dict produced by Navi3MetalBinaryArchive, or raw "N3MSL" source container.
-    // For "N3MSL" container: magic(5) + uint32 source_len + source bytes (UTF-8 MSL).
-    const unsigned char *bytes = (const unsigned char *)data.bytes;
-    if (data.length > 9 && memcmp(bytes, "N3MSL", 5) == 0) {
-        uint32_t slen = 0; memcpy(&slen, bytes + 5, sizeof(slen));
-        if ((uint64_t)9 + slen <= data.length) {
-            NSString *src = [[NSString alloc] initWithBytes:bytes+9 length:slen encoding:NSUTF8StringEncoding];
-            if (src) return [self newLibraryWithSource:src options:nil error:error];
-        }
+
+    // Try Rust binary loader (N3MSL, N3SPV1, UTF-8 MSL, LLVM bitcode/AIR, Apple metallib with embedded AIR bitcode).
+    char errbuf[1024] = {0};
+    void *h = navi3_library_load_binary((const uint8_t *)data.bytes, data.length, errbuf, sizeof(errbuf));
+    if (h) {
+        return [[Navi3MetalLibrary alloc] initWithHandle:h device:self];
     }
-    // Try to interpret as UTF-8 MSL source (useful for tests/dev).
-    NSString *asText = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    if (asText && [asText containsString:@"vertex "] || [asText containsString:@"fragment "] || [asText containsString:@"kernel "]) {
-        return [self newLibraryWithSource:asText options:nil error:error];
-    }
-    if (error) *error=[NSError errorWithDomain:@"Navi3Metal" code:-2 userInfo:@{NSLocalizedDescriptionKey:@"Unsupported metallib format. Supported: N3MSL source container or UTF-8 MSL source. Native Apple metallib binaries are not parsed by this backend."}];
+
+    NSString *msg = [NSString stringWithUTF8String:errbuf];
+    if (msg.length == 0) msg = @"Unsupported metallib/binary shader format";
+    if (error) *error = [NSError errorWithDomain:@"Navi3Metal" code:-2 userInfo:@{NSLocalizedDescriptionKey:msg}];
     return nil;
 }
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {

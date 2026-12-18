@@ -5,14 +5,16 @@
 #import "Navi3MetalSampler.h"
 
 /*
- * Tier 1 argument buffer layout (simple, deterministic):
+ * Tier 2 argument buffer layout (deterministic, Vulkan-bridge friendly):
  * Each argument is encoded as a 32-byte slot:
- *   uint64_t kind   (0=buffer,1=texture,2=sampler,3=constant)
- *   uint64_t value  (gpuAddress/handle or constant bits)
- *   uint64_t offset (buffer offset / 0)
- *   uint64_t length (buffer length / 0)
- * This is sufficient for CPU-side encoding and for our backend to decode
- * when an argument buffer is bound as a regular buffer.
+ *   uint64_t kind   (0=buffer,1=texture,2=sampler,3=constant,4=argumentBuffer)
+ *   uint64_t value  (runtime handle / inline constant bits)
+ *   uint64_t offset (buffer offset / constant byte offset)
+ *   uint64_t length (buffer length / constant byte length)
+ *
+ * The buffer is host-visible and can be decoded by the runtime when bound via
+ * navi3_cmd_bind_argument_buffer (Tier 2 materialization path). Slots are also
+ * directly writable by the CPU encoder (Tier 1-compatible layout).
  */
 typedef struct Navi3ArgSlot {
     uint64_t kind;

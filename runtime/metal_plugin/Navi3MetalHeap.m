@@ -8,6 +8,7 @@
     NSUInteger _used;
     NSMutableArray<id<MTLResource>> *_resources;
     NSString *_label;
+    void *_handle;
 }
 - (instancetype)initWithDevice:(Navi3MetalDevice *)device descriptor:(MTLHeapDescriptor *)descriptor {
     if ((self = [super init])) {
@@ -17,10 +18,20 @@
         _used = 0;
         _resources = [NSMutableArray array];
         _label = nil;
+        _handle = navi3_heap_create(device.vulkanHandle, (uint64_t)descriptor.size, (uint32_t)descriptor.storageMode);
     }
     return self;
 }
+- (void)dealloc {
+    if (_handle) { navi3_heap_destroy(_handle); _handle = NULL; }
+}
 - (BOOL)trackAllocation:(NSUInteger)size {
+    if (_handle) {
+        uint64_t off = navi3_heap_alloc(_handle, (uint64_t)size, 256);
+        if (off == UINT64_MAX) return NO;
+        _used = (NSUInteger)navi3_heap_used(_handle);
+        return YES;
+    }
     if (_used + size > _size && _size != 0) return NO;
     _used += size;
     return YES;

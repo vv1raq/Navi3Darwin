@@ -298,39 +298,57 @@ Implemented (software/translation path, hardware requires RADV + AMD GPU):
 - `Navi3MetalLibrary` compiles MSL source with the built-in Rust
   `runtime/src/shader/msl.rs` compiler (MSL subset -> SPIR-V 1.3), returns
   `Navi3MetalFunction` handles, and pipelines are built from compiled SPIR-V.
+- Binary library loading (`navi3_library_load_binary`) supports UTF-8 MSL source,
+  `N3MSL` source containers, `N3SPV1` SPIR-V containers, raw LLVM bitcode/wrapper
+  AIR (disassembled via `llvm-dis` and compiled by the Navi3 AIR->SPIR-V translator
+  when tools are available), and best-effort Apple `.metallib`/Mach-O embedded
+  LLVM AIR bitcode extraction with clear diagnostics when no compilable AIR blob exists.
 - `Navi3MetalCommandBuffer` records commands through the C ABI in
   `runtime/include/navi3_metal.h`. On commit, Rust translates the recorded
   stream into Vulkan command buffers (render passes/framebuffers, graphics and
   compute pipelines, descriptor sets, vertex/index bindings, draws,
   dispatches, buffer/image copies/fills, mip generation) and submits to the
   RADV graphics queue. Submission is serialized and waited on before return.
-- `Navi3MetalRenderEncoder` records render pass begin/state/bind/draw commands.
-  `Navi3MetalComputeEncoder` records compute bind/dispatch. `Navi3MetalBlitEncoder`
-  records copy/fill/mipmap commands.
-- Textures/buffers are Vulkan-backed (`VkImage`/`VkBuffer` with device memory);
-  host-visible buffers are mapped for `contents`. Texture upload/readback uses
-  staging buffers and one-shot command submission.
-- `runtime/src/metal/mod.rs` exposes a C ABI for queue/command buffer/resource/
-  pipeline/encoder operations; `navi3_queue_create` requires a real
-  `VulkanDevice` handle. The legacy raw `navi3_create_queue`/`navi3_submit`
-  entry points remain fail-closed.
+- Argument buffers are Tier 2 encoded/materialized: `Navi3MetalArgumentEncoder`
+  writes deterministic 32-byte slots and Rust can decode/apply them via
+  `navi3_cmd_bind_argument_buffer`.
+- Indirect command buffers execute through real Vulkan indirect commands
+  (`vkCmdDrawIndirect` / `vkCmdDrawIndexedIndirect` / `vkCmdDispatchIndirect`);
+  GPU-indirect range buffers (`executeCommandsInBuffer:indirectBuffer:...`) are read
+  for execution ranges and executed through the Vulkan indirect path.
+- Residency/heaps: `Navi3MetalHeap` uses a real Rust/Vulkan heap (`VkDeviceMemory`
+  allocation + linear suballocation tracking), and `Navi3MetalResidencySet` uses
+  Rust residency FFI to pin/commit/request/end tracked allocations.
+- Presentation/WSI: `Navi3MetalLayer` provides CAMetalDrawable/IOSurface-backed
+  drawables, zero-copy IOSurface import via `VK_EXT_metal_objects` when available,
+  CPU readback fallback, CALayer IOSurface presentation for WindowServer/CoreAnimation
+  composition, and `Navi3StandalonePresenter` for standalone window/headless scanout.
+- Ray tracing/mesh/tile: capability queries are explicit. RT build/refit/copy/compaction
+  report explicit unsupported errors when `VK_KHR_acceleration_structure` is not enabled;
+  mesh/tile pipeline creation returns clear unsupported errors.
 
 Not implemented / limitations:
 
 - No real hardware validation in this environment (no AMD RDNA 3 GPU, no RADV
   ICD/Vulkan loader runtime exercised here). `cargo test --features accel`
   covers host-side translation/validation/refusal paths only.
-- No display/WindowServer presentation path: `presentDrawable:` is still a no-op
-  and there is no CAMetalLayer/IOSurface/scanout/WSI integration.
-- MSL compiler supports a broader practical subset (scalar/vector/matrix types,
-  buffer/texture/sampler bindings including global threadgroup/device/constant-buffer variables,
-  entry-point attributes, control flow including const-folded/non-literal switch cases,
-  common math/builtins, array/depth/MS/cube-array texture forms, texture write/size queries,
-  and `typedef`/`using` aliases). It is still not a full Metal compiler (no templates/metaprogramming
-  and incomplete Metal stdlib coverage).
-- No Metal binary archive/metallib loading, no argument buffers, no indirect
-  command buffers, no ray tracing/mesh/tile shaders, no residency/heap
-  management, no IOSurface import.
+- Zero-copy IOSurface presentation depends on `VK_EXT_metal_objects` and a
+  MoltenVK/driver stack that accepts IOSurface import for the selected format.
+  When unavailable, the layer falls back to CPU readback (`getBytes`).
+- The standalone WSI displays IOSurface contents via CALayer/AppKit or a headless
+  scanout sink; it is not a WindowServer-private CAMetalLayer replacement and does
+  not program DCN scanout registers directly.
+- MSL compiler supports a broader practical subset but still not full Metal shading
+  language (no templates/full stdlib).
+- Apple metallib binaries are only loadable when they contain embedded LLVM AIR
+  bitcode compilable by the Navi3 translator; proprietary archives without extractable
+  AIR bitcode are rejected with diagnostics.
+- Argument buffers are Tier 2 encoded/materialized in the bridge; full GPU descriptor
+  indexing/Metal argument-buffer ABI parity is not implemented.
+- Indirect command execution uses real Vulkan indirect draw/dispatch commands; Metal
+  ICB encoding remains CPU-side and some advanced ICB features are unsupported.
+- Ray tracing/mesh/tile require Vulkan extensions/features not enabled by this backend;
+  unsupported RT operations return explicit errors and mesh/tile pipelines are reported unsupported.
 - No code in this repository instantiates `Navi3MetalDevice` from the dext
   IOKit path; the plugin is not packaged/loaded by the Xcode project.
 

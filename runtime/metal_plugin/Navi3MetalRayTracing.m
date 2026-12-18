@@ -2,6 +2,7 @@
 #import "Navi3MetalDevice.h"
 #import "Navi3MetalCommandBuffer.h"
 #import "Navi3MetalBuffer.h"
+#import "Navi3MetalFFI.h"
 
 @implementation Navi3MetalAccelerationStructure
 - (instancetype)initWithDevice:(Navi3MetalDevice *)device size:(NSUInteger)size {
@@ -34,15 +35,29 @@
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
 - (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure descriptor:(MTLAccelerationStructureDescriptor *)descriptor scratchBuffer:(id<MTLBuffer>)scratchBuffer scratchBufferOffset:(NSUInteger)scratchBufferOffset {
     (void)accelerationStructure; (void)descriptor; (void)scratchBuffer; (void)scratchBufferOffset;
-    /* Ray tracing acceleration structure build requires VK_KHR_acceleration_structure; not wired in this backend. */
+    /* Real path not available: requires VK_KHR_acceleration_structure enabled on Vulkan device. */
+    navi3_set_last_error("ray tracing acceleration-structure build is unsupported: VK_KHR_acceleration_structure is not enabled in this Vulkan backend");
 }
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure descriptor:(MTLAccelerationStructureDescriptor *)descriptor destinationAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure scratchBuffer:(id<MTLBuffer>)scratchBuffer scratchBufferOffset:(NSUInteger)scratchBufferOffset {
     (void)sourceAccelerationStructure; (void)descriptor; (void)destinationAccelerationStructure; (void)scratchBuffer; (void)scratchBufferOffset;
+    navi3_set_last_error("ray tracing acceleration-structure refit is unsupported: VK_KHR_acceleration_structure is not enabled in this Vulkan backend");
 }
-- (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure { (void)sourceAccelerationStructure; (void)destinationAccelerationStructure; }
-- (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure toBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset { (void)accelerationStructure; (void)buffer; (void)offset; }
-- (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure toBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset sizeDataType:(MTLDataType)sizeDataType { (void)accelerationStructure; (void)buffer; (void)offset; (void)sizeDataType; }
-- (void)copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure { (void)sourceAccelerationStructure; (void)destinationAccelerationStructure; }
+- (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
+    (void)sourceAccelerationStructure; (void)destinationAccelerationStructure;
+    navi3_set_last_error("ray tracing acceleration-structure copy is unsupported: VK_KHR_acceleration_structure is not enabled in this Vulkan backend");
+}
+- (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure toBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
+    (void)accelerationStructure; (void)buffer; (void)offset;
+    navi3_set_last_error("ray tracing compaction-size query is unsupported: VK_KHR_acceleration_structure is not enabled in this Vulkan backend");
+}
+- (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure toBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset sizeDataType:(MTLDataType)sizeDataType {
+    (void)accelerationStructure; (void)buffer; (void)offset; (void)sizeDataType;
+    navi3_set_last_error("ray tracing compaction-size query is unsupported: VK_KHR_acceleration_structure is not enabled in this Vulkan backend");
+}
+- (void)copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
+    (void)sourceAccelerationStructure; (void)destinationAccelerationStructure;
+    navi3_set_last_error("ray tracing copy+compact is unsupported: VK_KHR_acceleration_structure is not enabled in this Vulkan backend");
+}
 - (void)updateFence:(id<MTLFence>)fence { (void)fence; }
 - (void)waitForFence:(id<MTLFence>)fence { (void)fence; }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage { (void)resource; (void)usage; }

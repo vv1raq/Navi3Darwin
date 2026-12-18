@@ -59,6 +59,8 @@ pub enum Command {
     BindBuffer { stage: u32, index: u32, buffer: *mut Buffer, offset: u64 },
     BindTexture { stage: u32, index: u32, texture: *mut Texture },
     BindSampler { stage: u32, index: u32, sampler: *mut Sampler },
+    /// Tier 2 argument buffer: decode N3A2/Navi3ArgSlot records from a buffer and apply bindings.
+    BindArgumentBuffer { stage: u32, index: u32, buffer: *mut Buffer, offset: u64 },
     Draw {
         primitive: u32,
         vertex_start: u32,
@@ -133,6 +135,24 @@ pub enum Command {
     },
     GenerateMipmaps(*mut Texture),
     Present(*mut Texture),
+    DrawIndirect {
+        buffer: *mut Buffer,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    },
+    DrawIndexedIndirect {
+        buffer: *mut Buffer,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        index_buffer: *mut Buffer,
+        index_type: u32,
+    },
+    DispatchIndirect {
+        buffer: *mut Buffer,
+        offset: u64,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -510,6 +530,59 @@ impl<'a> Exec<'a> {
                         map.insert(*index, Bound::Sampler(*sampler));
                     }
                 }
+                Command::BindArgumentBuffer { stage, index: _index, buffer, offset } => {
+                    if *stage > 2 {
+                        return Err(format!("invalid argument buffer stage {stage}"));
+                    }
+                    if (*buffer).is_null() {
+                        return Err("null argument buffer".into());
+                    }
+                    // Decode Tier 2 argument slots from host-visible buffer contents.
+                    // Slot layout (32 bytes): u64 kind, u64 value(handle), u64 offset, u64 length
+                    // kind: 0=buffer, 1=texture, 2=sampler, 3=constant(bytes inline in value/offset/length)
+                    unsafe {
+                        let b = &*(*buffer);
+                        let base = b.mapped as *const u8;
+                        if base.is_null() {
+                            return Err("argument buffer must be host-visible/mapped for Tier 2 decoding".into());
+                        }
+                        let total = b.size as u64;
+                        let mut off = *offset;
+                        let slot_size: u64 = 32;
+                        // Read up to 256 slots max for safety.
+                        for slot_idx in 0u32..256u32 {
+                            if off + slot_size > total { break; }
+                            let p = base.add(off as usize);
+                            let mut raw = [0u8; 32];
+                            std::ptr::copy_nonoverlapping(p, raw.as_mut_ptr(), 32);
+                            let kind = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                            let value = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                            let aoff = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+                            let _alen = u64::from_le_bytes(raw[24..32].try_into().unwrap());
+                            match kind {
+                                0 => { // buffer
+                                    if value != 0 {
+                                        self.bindings[*stage as usize].insert(slot_idx, Bound::Buffer(value as *mut Buffer, aoff));
+                                    }
+                                }
+                                1 => { // texture
+                                    if value != 0 {
+                                        self.bindings[*stage as usize].insert(slot_idx, Bound::Texture(value as *mut Texture));
+                                    }
+                                }
+                                2 => { // sampler
+                                    if value != 0 {
+                                        self.bindings[*stage as usize].insert(slot_idx, Bound::Sampler(value as *mut Sampler));
+                                    }
+                                }
+                                3 => { /* constant data inline - no descriptor binding needed */ }
+                                0xFFFF_FFFF_FFFF_FFFF => break, // end marker
+                                _ => { /* unknown kind: stop decoding */ break; }
+                            }
+                            off += slot_size;
+                        }
+                    }
+                }
                 Command::Draw { primitive, vertex_start, vertex_count, instance_count, base_instance } => {
                     self.draw(*primitive, *vertex_start, *vertex_count, *instance_count, *base_instance)?;
                 }
@@ -533,6 +606,15 @@ impl<'a> Exec<'a> {
                         *instance_count,
                         *base_instance,
                     )?;
+                }
+                Command::DrawIndirect { buffer, offset, draw_count, stride } => {
+                    self.draw_indirect(*buffer, *offset, *draw_count, *stride)?;
+                }
+                Command::DrawIndexedIndirect { buffer, offset, draw_count, stride, index_buffer, index_type } => {
+                    self.draw_indexed_indirect(*buffer, *offset, *draw_count, *stride, *index_buffer, *index_type)?;
+                }
+                Command::DispatchIndirect { buffer, offset } => {
+                    self.dispatch_indirect(*buffer, *offset)?;
                 }
                 Command::BeginCompute => {
                     if self.render.is_some() {
@@ -1226,6 +1308,138 @@ impl<'a> Exec<'a> {
                 vertex_start,
                 base_instance,
             );
+        }
+        Ok(())
+    }
+
+    fn bind_graphics_state(&mut self, primitive: u32) -> Result<(*mut RenderPipeline, vk::Pipeline), String> {
+        let render = self.render.as_ref().ok_or_else(|| "draw outside a render encoder".to_string())?;
+        let pipeline_ptr = self.render_pipeline.ok_or_else(|| "draw without a render pipeline".to_string())?;
+        let pipeline = unsafe { &*pipeline_ptr };
+        self.validate_pipeline_formats(pipeline, &render.key)?;
+        let depth_desc = match self.depth_state {
+            Some(p) if !p.is_null() => unsafe { (*p).desc },
+            _ => DepthStencilDesc::default(),
+        };
+        let key = PipelineKey {
+            render_pass: render.key.clone(),
+            depth: depth_desc,
+            cull: self.cull,
+            winding: self.winding,
+            fill: self.fill,
+            topology: primitive,
+            depth_clip: self.depth_clip,
+        };
+        let render_pass_handle = render.render_pass;
+        let rp_key = render.key.clone();
+        let vk_pipeline = pipeline.get_or_create_pipeline(render_pass_handle, &key, &rp_key)?;
+        let d = self.device.device();
+        unsafe {
+            d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, vk_pipeline);
+            let vp = [vk::Viewport {
+                x: self.viewport.0,
+                y: self.viewport.1 + self.viewport.3,
+                width: self.viewport.2,
+                height: -self.viewport.3,
+                min_depth: self.viewport.4,
+                max_depth: self.viewport.5,
+            }];
+            d.cmd_set_viewport(self.cmd, 0, &vp);
+            let area_w = render.area.0 as i32;
+            let area_h = render.area.1 as i32;
+            let sx = self.scissor.0.max(0);
+            let sy = self.scissor.1.max(0);
+            let sw = (self.scissor.0 + self.scissor.2 as i32 - sx).max(0).min(area_w - sx).max(0) as u32;
+            let sh = (self.scissor.1 + self.scissor.3 as i32 - sy).max(0).min(area_h - sy).max(0) as u32;
+            let sc = [vk::Rect2D {
+                offset: vk::Offset2D { x: sx, y: sy },
+                extent: vk::Extent2D { width: sw, height: sh },
+            }];
+            d.cmd_set_scissor(self.cmd, 0, &sc);
+            d.cmd_set_depth_bias(self.cmd, self.depth_bias.0, self.depth_bias.2, self.depth_bias.1);
+            d.cmd_set_blend_constants(self.cmd, &self.blend_color);
+            d.cmd_set_stencil_reference(self.cmd, vk::StencilFaceFlags::FRONT_AND_BACK, self.stencil_reference);
+            for vb in &pipeline.vertex_bindings {
+                let bound = self.bindings[0]
+                    .get(&vb.binding)
+                    .ok_or_else(|| format!("missing vertex buffer binding {}", vb.binding))?;
+                let Bound::Buffer(ptr, offset) = *bound else {
+                    return Err(format!("vertex binding {} is not a buffer", vb.binding));
+                };
+                if ptr.is_null() { return Err(format!("vertex binding {} has a null buffer", vb.binding)); }
+                let buffer = &*ptr;
+                if offset >= buffer.size { return Err(format!("vertex buffer offset {} out of range", offset)); }
+                d.cmd_bind_vertex_buffers(self.cmd, vb.binding, &[buffer.handle], &[offset]);
+            }
+            let mut sets: Vec<vk::DescriptorSet> = Vec::new();
+            let mut first_set = 0u32;
+            let set0 = self.build_descriptor_set(pipeline.set_layouts[0], &pipeline.set_bindings[0], &self.bindings[0])?;
+            let set1 = self.build_descriptor_set(pipeline.set_layouts[1], &pipeline.set_bindings[1], &self.bindings[1])?;
+            if !set0.is_null() { sets.push(set0); }
+            if !set1.is_null() { if sets.is_empty() { first_set = 1; } sets.push(set1); }
+            if !sets.is_empty() {
+                d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline.layout, first_set, &sets, &[]);
+            }
+        }
+        Ok((pipeline_ptr, vk_pipeline))
+    }
+
+    fn draw_indirect(&mut self, buffer: *mut Buffer, offset: u64, draw_count: u32, stride: u32) -> Result<(), String> {
+        if buffer.is_null() { return Err("indirect draw buffer is null".into()); }
+        if draw_count == 0 { return Ok(()); }
+        if self.viewport.2 <= 0.0 || self.viewport.3 <= 0.0 || self.scissor.2 == 0 || self.scissor.3 == 0 { return Ok(()); }
+        // Use current primitive topology 3 (triangle) as default for indirect; pipeline key uses it.
+        let _ = self.bind_graphics_state(3)?; // triangle
+        let b = unsafe { &*buffer };
+        let d = self.device.device();
+        let stride = if stride == 0 { 16 } else { stride };
+        unsafe { d.cmd_draw_indirect(self.cmd, b.handle, offset, draw_count, stride); }
+        Ok(())
+    }
+
+    fn draw_indexed_indirect(&mut self, buffer: *mut Buffer, offset: u64, draw_count: u32, stride: u32, index_buffer: *mut Buffer, index_type_raw: u32) -> Result<(), String> {
+        if buffer.is_null() || index_buffer.is_null() { return Err("indirect indexed draw buffer is null".into()); }
+        if draw_count == 0 { return Ok(()); }
+        if self.viewport.2 <= 0.0 || self.viewport.3 <= 0.0 || self.scissor.2 == 0 || self.scissor.3 == 0 { return Ok(()); }
+        let _ = self.bind_graphics_state(3)?;
+        let b = unsafe { &*buffer };
+        let ib = unsafe { &*index_buffer };
+        let it = index_type(index_type_raw)?;
+        let d = self.device.device();
+        let stride = if stride == 0 { 20 } else { stride };
+        unsafe {
+            d.cmd_bind_index_buffer(self.cmd, ib.handle, 0, it);
+            d.cmd_draw_indexed_indirect(self.cmd, b.handle, offset, draw_count, stride);
+        }
+        Ok(())
+    }
+
+    fn dispatch_indirect(&mut self, buffer: *mut Buffer, offset: u64) -> Result<(), String> {
+        if !self.in_compute { return Err("dispatch_indirect outside a compute encoder".into()); }
+        if buffer.is_null() { return Err("indirect dispatch buffer is null".into()); }
+        let pipeline_ptr = self.compute_pipeline.ok_or_else(|| "dispatch_indirect without a compute pipeline".to_string())?;
+        let pipeline = unsafe { &*pipeline_ptr };
+        let vk_pipeline = pipeline.get_or_create_pipeline(pipeline.workgroup_size)?;
+        let d = self.device.device();
+        unsafe {
+            d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, vk_pipeline);
+            let set = self.build_descriptor_set(
+                pipeline.set_layout,
+                &pipeline.bindings,
+                &self.bindings[2],
+            )?;
+            if !set.is_null() {
+                d.cmd_bind_descriptor_sets(
+                    self.cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pipeline.layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+            }
+            let b = &*buffer;
+            d.cmd_dispatch_indirect(self.cmd, b.handle, offset);
         }
         Ok(())
     }

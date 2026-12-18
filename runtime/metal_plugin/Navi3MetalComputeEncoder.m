@@ -1,5 +1,7 @@
 #import "Navi3MetalComputeEncoder.h"
 #import "Navi3MetalCommandBuffer.h"
+#import "Navi3MetalCommandQueue.h"
+#import "Navi3MetalDevice.h"
 #import "Navi3MetalBuffer.h"
 #import "Navi3MetalTexture.h"
 #import "Navi3MetalSampler.h"
@@ -69,35 +71,55 @@ static inline void *samplerHandle(id<MTLSamplerState> s) { return [s isKindOfCla
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange {
     if (![indirectCommandBuffer isKindOfClass:[Navi3MetalIndirectCommandBuffer class]]) return;
     Navi3MetalIndirectCommandBuffer *icb = (Navi3MetalIndirectCommandBuffer *)indirectCommandBuffer;
+    Navi3MetalDevice *dev = _cb.navi3Queue.navi3Device;
+    void *vk = dev ? dev.vulkanHandle : NULL;
     NSUInteger end = MIN(executionRange.location + executionRange.length, [icb maxCommandCount]);
     for (NSUInteger i = executionRange.location; i < end; i++) {
         const Navi3ICBCommand *c = [icb commandAtIndex:i];
         if (!c) continue;
-        if (c->type == Navi3ICBCommandDispatchThreadgroups) {
+        if (c->type == Navi3ICBCommandDispatchThreadgroups || c->type == Navi3ICBCommandDispatchThreads) {
             for (uint32_t b = 0; b < c->kernelBufferCount && b < 31; b++) {
                 if (c->kernelBufferHandle[b])
                     navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_COMPUTE, b, (void *)(uintptr_t)c->kernelBufferHandle[b], c->kernelBufferOffset[b]);
             }
             if (c->computePipelineHandle) navi3_cmd_set_compute_pipeline(_cb.handle, (void *)(uintptr_t)c->computePipelineHandle);
-            navi3_cmd_dispatch(_cb.handle, c->threadgroupsPerGrid[0], c->threadgroupsPerGrid[1], c->threadgroupsPerGrid[2],
-                               c->threadsPerThreadgroup[0], c->threadsPerThreadgroup[1], c->threadsPerThreadgroup[2]);
-        } else if (c->type == Navi3ICBCommandDispatchThreads) {
-            for (uint32_t b = 0; b < c->kernelBufferCount && b < 31; b++) {
-                if (c->kernelBufferHandle[b])
-                    navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_COMPUTE, b, (void *)(uintptr_t)c->kernelBufferHandle[b], c->kernelBufferOffset[b]);
+            uint32_t gx = c->threadgroupsPerGrid[0], gy = c->threadgroupsPerGrid[1], gz = c->threadgroupsPerGrid[2];
+            if (c->type == Navi3ICBCommandDispatchThreads) {
+                uint32_t tx = c->threadsPerThreadgroup[0] ? c->threadsPerThreadgroup[0] : 1;
+                uint32_t ty = c->threadsPerThreadgroup[1] ? c->threadsPerThreadgroup[1] : 1;
+                uint32_t tz = c->threadsPerThreadgroup[2] ? c->threadsPerThreadgroup[2] : 1;
+                gx = (gx + tx - 1) / tx; gy = (gy + ty - 1) / ty; gz = (gz + tz - 1) / tz;
             }
-            if (c->computePipelineHandle) navi3_cmd_set_compute_pipeline(_cb.handle, (void *)(uintptr_t)c->computePipelineHandle);
-            MTLSize tg = {c->threadsPerThreadgroup[0], c->threadsPerThreadgroup[1], c->threadsPerThreadgroup[2]};
-            MTLSize grid = {c->threadgroupsPerGrid[0], c->threadgroupsPerGrid[1], c->threadgroupsPerGrid[2]};
-            MTLSize groups = { (grid.width + tg.width - 1)/tg.width, (grid.height + tg.height - 1)/tg.height, (grid.depth + tg.depth - 1)/tg.depth };
-            navi3_cmd_dispatch(_cb.handle, (uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth,
-                               (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth);
+            // Real GPU-indirect dispatch path: params read by Vulkan from indirect buffer.
+            typedef struct { uint32_t x, y, z; } VkDispatchIndirectCommandLike;
+            VkDispatchIndirectCommandLike args = { gx, gy, gz };
+            void *ind = navi3_buffer_create(vk, sizeof(args), 0);
+            if (ind) {
+                void *p = navi3_buffer_contents(ind);
+                if (p) memcpy(p, &args, sizeof(args));
+                navi3_cmd_dispatch_indirect(_cb.handle, ind, 0);
+                Navi3MetalBuffer *wrap = [[Navi3MetalBuffer alloc] initWithHandle:ind device:dev];
+                if (wrap) [_transientBuffers addObject:wrap]; else navi3_buffer_destroy(ind);
+            } else {
+                navi3_cmd_dispatch(_cb.handle, gx, gy, gz,
+                                   c->threadsPerThreadgroup[0], c->threadsPerThreadgroup[1], c->threadsPerThreadgroup[2]);
+            }
         }
     }
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuffer indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     if (![indirectCommandbuffer isKindOfClass:[Navi3MetalIndirectCommandBuffer class]]) return;
     Navi3MetalIndirectCommandBuffer *icb = (Navi3MetalIndirectCommandBuffer *)indirectCommandbuffer;
+    if ([indirectRangeBuffer isKindOfClass:[Navi3MetalBuffer class]]) {
+        Navi3MetalBuffer *rangeBuf = (Navi3MetalBuffer *)indirectRangeBuffer;
+        const uint8_t *base = (const uint8_t *)rangeBuf.contents;
+        if (base) {
+            typedef struct { uint32_t location; uint32_t length; } Range;
+            const Range *r = (const Range *)(base + indirectBufferOffset);
+            [self executeCommandsInBuffer:indirectCommandbuffer withRange:NSMakeRange(r->location, r->length)];
+            return;
+        }
+    }
     (void)indirectRangeBuffer; (void)indirectBufferOffset;
     [self executeCommandsInBuffer:indirectCommandbuffer withRange:NSMakeRange(0, [icb maxCommandCount])];
 }

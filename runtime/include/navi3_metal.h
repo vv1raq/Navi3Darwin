@@ -19,10 +19,13 @@ extern "C" {
 
 /* Return the message for the last failed call on the calling thread. */
 const char *navi3_last_error(void);
+void navi3_set_last_error(const char *msg);
 
 /* Release device-owned caches (render passes). Call before destroying the
  * Vulkan device after all queues/resources have been released. */
 void navi3_device_cleanup(void *vk_device);
+/* Wait for all GPU work on the Vulkan device to complete. */
+int navi3_device_wait_idle(void *vk_device);
 
 /* ---- queue / command buffers ---- */
 
@@ -61,6 +64,11 @@ typedef struct Navi3TextureDesc {
 } Navi3TextureDesc;
 
 void *navi3_texture_create(void *vk_device, const Navi3TextureDesc *desc);
+/// Create a texture whose VkImage is imported from an IOSurface (zero-copy).
+/// Returns NULL when IOSurface import is unavailable; caller may fall back.
+void *navi3_texture_create_from_iosurface(void *vk_device, const Navi3TextureDesc *desc,
+                                          void *iosurface, uint32_t plane);
+uint32_t navi3_texture_is_iosurface_backed(void *texture);
 void  navi3_texture_destroy(void *texture);
 void *navi3_texture_create_view(void *texture, uint32_t pixel_format, uint32_t texture_type,
                                 uint32_t base_mip, uint32_t mip_count,
@@ -132,9 +140,26 @@ typedef struct Navi3DepthStencilDesc {
 void *navi3_depth_stencil_create(void *vk_device, const Navi3DepthStencilDesc *desc);
 void  navi3_depth_stencil_destroy(void *state);
 
+/* ---- heap / residency ---- */
+
+void    *navi3_heap_create(void *vk_device, uint64_t size, uint32_t storage_mode);
+void     navi3_heap_destroy(void *heap);
+uint64_t navi3_heap_size(void *heap);
+uint64_t navi3_heap_used(void *heap);
+uint64_t navi3_heap_alloc(void *heap, uint64_t size, uint64_t align);
+
+void *navi3_residency_set_create(void *vk_device);
+void  navi3_residency_set_destroy(void *set);
+void  navi3_residency_set_add(void *set, void *allocation);
+void  navi3_residency_set_remove(void *set, void *allocation);
+void  navi3_residency_set_commit(void *set);
+void  navi3_residency_set_request(void *set);
+void  navi3_residency_set_end(void *set);
+
 /* ---- shader libraries ---- */
 
 void     *navi3_library_compile(const char *source, size_t length, char *errbuf, size_t errcap);
+void     *navi3_library_load_binary(const uint8_t *data, size_t length, char *errbuf, size_t errcap);
 void      navi3_library_destroy(void *library);
 uint32_t  navi3_library_function_count(void *library);
 void     *navi3_library_function_at(void *library, uint32_t index);
@@ -251,6 +276,7 @@ void navi3_cmd_bind_buffer(void *cmdbuf, uint32_t stage, uint32_t index,
                            void *buffer, uint64_t offset);
 void navi3_cmd_bind_texture(void *cmdbuf, uint32_t stage, uint32_t index, void *texture);
 void navi3_cmd_bind_sampler(void *cmdbuf, uint32_t stage, uint32_t index, void *sampler);
+void navi3_cmd_bind_argument_buffer(void *cmdbuf, uint32_t stage, uint32_t index, void *buffer, uint64_t offset);
 void navi3_cmd_draw(void *cmdbuf, uint32_t primitive, uint32_t vertex_start,
                     uint32_t vertex_count, uint32_t instance_count, uint32_t base_instance);
 void navi3_cmd_draw_indexed(void *cmdbuf, uint32_t primitive, uint32_t index_count,
@@ -262,6 +288,10 @@ void navi3_cmd_begin_compute(void *cmdbuf);
 void navi3_cmd_set_compute_pipeline(void *cmdbuf, void *pipeline);
 void navi3_cmd_dispatch(void *cmdbuf, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z,
                         uint32_t local_x, uint32_t local_y, uint32_t local_z);
+void navi3_cmd_draw_indirect(void *cmdbuf, void *buffer, uint64_t offset, uint32_t draw_count, uint32_t stride);
+void navi3_cmd_draw_indexed_indirect(void *cmdbuf, void *buffer, uint64_t offset, uint32_t draw_count, uint32_t stride,
+                                     void *index_buffer, uint32_t index_type);
+void navi3_cmd_dispatch_indirect(void *cmdbuf, void *buffer, uint64_t offset);
 
 void navi3_cmd_begin_blit(void *cmdbuf);
 void navi3_cmd_copy_buffer(void *cmdbuf, void *src, uint64_t src_offset,
