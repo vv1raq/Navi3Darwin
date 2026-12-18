@@ -6,6 +6,8 @@
     MTLTextureDescriptor *_desc;
     __weak Navi3MetalTexture *_parent;
     BOOL _owns;
+    IOSurfaceRef _iosurface;
+    NSUInteger _iosurfacePlane;
 }
 - (instancetype)initWithHandle:(void *)handle device:(Navi3MetalDevice *)device descriptor:(MTLTextureDescriptor *)descriptor {
     return [self initWithHandle:handle device:device parent:nil descriptor:descriptor];
@@ -17,10 +19,28 @@
         _desc = [descriptor copy];
         _parent = parent;
         _owns = YES;
+        _iosurface = NULL;
+        _iosurfacePlane = 0;
     }
     return self;
 }
+- (instancetype)initWithHandle:(void *)handle device:(Navi3MetalDevice *)device descriptor:(MTLTextureDescriptor *)descriptor iosurface:(nullable IOSurfaceRef)iosurface plane:(NSUInteger)plane {
+    if ((self = [self initWithHandle:handle device:device parent:nil descriptor:descriptor])) {
+        if (iosurface) {
+            _iosurface = (IOSurfaceRef)CFRetain(iosurface);
+            _iosurfacePlane = plane;
+        }
+    }
+    return self;
+}
+- (void)_setIOSurface:(nullable IOSurfaceRef)iosurface {
+    if (_iosurface == iosurface) return;
+    if (_iosurface) CFRelease(_iosurface);
+    _iosurface = iosurface;
+    if (_iosurface) CFRetain(_iosurface);
+}
 - (void)dealloc {
+    if (_iosurface) { CFRelease(_iosurface); _iosurface = NULL; }
     if (_handle && _owns) { navi3_texture_destroy(_handle); _handle = NULL; }
 }
 - (id<MTLDevice>)device { return (id)_navi3Device; }
@@ -51,8 +71,8 @@
 - (id<MTLBuffer>)buffer { return nil; }
 - (NSUInteger)bufferOffset { return 0; }
 - (NSUInteger)bufferBytesPerRow { return 0; }
-- (IOSurfaceRef)iosurface { return NULL; }
-- (NSUInteger)iosurfacePlane { return 0; }
+- (IOSurfaceRef)iosurface { return _iosurface; }
+- (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
 - (MTLTextureSwizzleChannels)swizzle { MTLTextureSwizzleChannels c = {MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha}; return c; }
 - (NSUInteger)firstMipmapInTail { return 0; }
 - (NSUInteger)tailSizeInBytes { return 0; }

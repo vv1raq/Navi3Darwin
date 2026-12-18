@@ -116,7 +116,29 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
     return [[Navi3MetalTexture alloc] initWithHandle:h device:self descriptor:descriptor];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane {
-    (void)iosurface; (void)plane; return [self newTextureWithDescriptor:descriptor];
+    if (!_vulkanHandle || !descriptor) return nil;
+    // Create a normal GPU texture and associate the IOSurface as the backing
+    // store for standalone WSI/scanout. The IOSurface contents are synchronized
+    // by Navi3MetalLayer/Navi3StandalonePresenter on present (CPU readback).
+    // A future path can import IOSurface memory via VK_EXT_metal_objects.
+    Navi3TextureDesc d = {0};
+    d.texture_type = (uint32_t)descriptor.textureType;
+    d.pixel_format = (uint32_t)descriptor.pixelFormat;
+    d.width = (uint32_t)descriptor.width;
+    d.height = (uint32_t)descriptor.height;
+    d.depth = (uint32_t)MAX(1, descriptor.depth);
+    d.mipmap_level_count = (uint32_t)MAX(1, descriptor.mipmapLevelCount);
+    d.sample_count = (uint32_t)MAX(1, descriptor.sampleCount);
+    d.array_length = (uint32_t)MAX(1, descriptor.arrayLength);
+    d.usage = (uint32_t)descriptor.usage;
+    d.storage_mode = (uint32_t)descriptor.storageMode;
+    d.swizzle_r = navi3_swizzle(descriptor.swizzle.red);
+    d.swizzle_g = navi3_swizzle(descriptor.swizzle.green);
+    d.swizzle_b = navi3_swizzle(descriptor.swizzle.blue);
+    d.swizzle_a = navi3_swizzle(descriptor.swizzle.alpha);
+    void *h = navi3_texture_create(_vulkanHandle, &d);
+    if (!h) return nil;
+    return [[Navi3MetalTexture alloc] initWithHandle:h device:self descriptor:descriptor iosurface:iosurface plane:plane];
 }
 - (id<MTLTexture>)newTextureViewFrom:(Navi3MetalTexture *)parent descriptor:(MTLTextureDescriptor *)descriptor {
     if (!_vulkanHandle || !parent) return nil;
