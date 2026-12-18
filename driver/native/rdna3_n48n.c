@@ -52,12 +52,12 @@ static int wait_seq(const rdna3_n48n_t* s, uint64_t seq, uint64_t ms)
 
 static rdna3_n48n_bo_t* bo_of(rdna3_n48n_t* s, uint64_t h)
 {
-    return h && h < N48N_MAX_BOS && (s->bo[h].opaque || s->bo[h].is_vram) ? &s->bo[h] : 0;
+    return h && h < N48N_MAX_BOS && (s->bo[h].opaque || s->bo[h].is_vram || s->bo[h].is_import) ? &s->bo[h] : 0;
 }
 
 const rdna3_n48n_bo_t* rdna3_n48n_bo(const rdna3_n48n_t* s, uint64_t h)
 {
-    return s && h && h < N48N_MAX_BOS && (s->bo[h].opaque || s->bo[h].is_vram) ? &s->bo[h] : 0;
+    return s && h && h < N48N_MAX_BOS && (s->bo[h].opaque || s->bo[h].is_vram || s->bo[h].is_import) ? &s->bo[h] : 0;
 }
 
 /* ---- open / close ---- */
@@ -103,7 +103,7 @@ int rdna3_n48n_close(rdna3_n48n_t* s)
     if (rc) return rc;
     for (uint32_t h = 1; h < N48N_MAX_BOS; h++) {
         rdna3_n48n_bo_t* b = &s->bo[h];
-        if (!b->opaque && !b->is_vram) continue;
+        if (!b->opaque && !b->is_vram && !b->is_import) continue;
         if (b->gart) {
             int r = rdna3_gart_unmap(s->core, s->gmc, b->gart, (uint32_t)(b->size / PAGE));
             if (r) { rc = r; continue; }
@@ -111,6 +111,10 @@ int rdna3_n48n_close(rdna3_n48n_t* s)
         if (b->is_vram) {
             int r = rdna3_gmc_vram_free(s->gmc, b->vram_offset, b->size);
             if (r) { rc = r; continue; }
+        } else if (b->is_import) {
+            if (s->importer.unpin)
+                s->importer.unpin(s->importer.ctx, b->host_va, b->size, b->import_tbl.cpu, b->import_npages);
+            rdna3_table_free(s->core, &b->import_tbl);
         } else {
             s->core->hal.dma_free(s->core->hal.ctx, b->opaque);
         }
@@ -221,12 +225,134 @@ static uint32_t bo_free(rdna3_n48n_t* s, uint64_t h)
     if (b->is_vram) {
         int rc = rdna3_gmc_vram_free(s->gmc, b->vram_offset, b->size);
         if (rc) { s->lost = 1; return RDNA3_KR_ABORTED; }
+    } else if (b->is_import) {
+        if (s->importer.unpin)
+            s->importer.unpin(s->importer.ctx, b->host_va, b->size, b->import_tbl.cpu, b->import_npages);
+        rdna3_table_free(s->core, &b->import_tbl);
+        if (s->used_import >= b->size) s->used_import -= b->size;
+        else s->used_import = 0;
+        memset(b, 0, sizeof(*b));
+        return RDNA3_KR_SUCCESS;
     } else {
         s->core->hal.dma_free(s->core->hal.ctx, b->opaque);
     }
     if (b->domain == N48N_GEM_DOMAIN_VRAM) s->used_vram -= b->size;
     else s->used_gtt -= b->size;
     memset(b, 0, sizeof(*b));
+    return RDNA3_KR_SUCCESS;
+}
+
+static uint32_t bo_import_host(rdna3_n48n_t* s, const uint64_t* sin, uint64_t* out)
+{
+    const uint64_t host_va = sin[0];
+    const uint64_t size = sin[1];
+    const uint64_t flags = sin[2];
+    const uint64_t gpu_va_in = sin[3];
+
+    if (!s->importer.pin || !s->importer.unpin) return RDNA3_KR_UNSUPPORTED;
+    if (!size || (size & (PAGE - 1)) || (host_va & (PAGE - 1))) return RDNA3_KR_BAD_ARGUMENT;
+    if (size < PAGE || size > RDNA3_N48N_IMPORT_MAX_BO) return RDNA3_KR_BAD_ARGUMENT;
+    if (host_va > UINT64_MAX - size) return RDNA3_KR_BAD_ARGUMENT;
+    if (s->used_import > RDNA3_N48N_IMPORT_CAP - size) return RDNA3_KR_NO_RESOURCES;
+
+    const uint32_t npages = (uint32_t)(size / PAGE);
+    if ((uint64_t)npages != size / PAGE) return RDNA3_KR_BAD_ARGUMENT;
+
+    /* If mapping at import, validate VA/flags now (no partial side effects). */
+    uint32_t map_flags = RDNA3_VM_SYSTEM;
+    uint64_t map_va = 0;
+    if (gpu_va_in) {
+        if (!va_canon(gpu_va_in)) return RDNA3_KR_BAD_ARGUMENT;
+        map_va = gpu_va_in & VA_MASK;
+        if ((map_va & (PAGE - 1)) || map_va < RDNA3_VA_MIN || map_va >= RDNA3_VA_LIMIT ||
+            size > RDNA3_VA_LIMIT - map_va)
+            return RDNA3_KR_BAD_ARGUMENT;
+        const uint64_t allowed = (uint64_t)N48N_VM_PAGE_READABLE | N48N_VM_PAGE_WRITEABLE |
+                                 N48N_VM_PAGE_EXECUTABLE | N48N_VM_PAGE_PRT | N48N_VM_MTYPE_MASK;
+        if (flags & ~allowed) return RDNA3_KR_BAD_ARGUMENT;
+        if (flags & N48N_VM_PAGE_READABLE)   map_flags |= RDNA3_VM_READ;
+        if (flags & N48N_VM_PAGE_WRITEABLE)  map_flags |= RDNA3_VM_WRITE;
+        if (flags & N48N_VM_PAGE_EXECUTABLE) map_flags |= RDNA3_VM_EXEC;
+        if (flags & N48N_VM_PAGE_PRT)        map_flags |= RDNA3_VM_PRT;
+        if ((flags & N48N_VM_MTYPE_MASK) == N48N_VM_MTYPE_UC) map_flags |= RDNA3_VM_UNCACHED;
+        if (!(map_flags & (RDNA3_VM_READ | RDNA3_VM_WRITE | RDNA3_VM_EXEC | RDNA3_VM_PRT)))
+            return RDNA3_KR_BAD_ARGUMENT;
+    } else if (flags) {
+        return RDNA3_KR_BAD_ARGUMENT;
+    }
+
+    uint32_t h = 1;
+    while (h < N48N_MAX_BOS && (s->bo[h].opaque || s->bo[h].is_vram || s->bo[h].is_import)) h++;
+    if (h == N48N_MAX_BOS) return RDNA3_KR_NO_RESOURCES;
+
+    rdna3_n48n_bo_t* b = &s->bo[h];
+    memset(b, 0, sizeof(*b));
+
+    uint64_t tbl_size = ((uint64_t)npages * 8 + PAGE - 1) & ~(PAGE - 1);
+    int rc = rdna3_table_alloc(s->core, tbl_size, &b->import_tbl);
+    if (rc) return kr_of(rc == RDNA3_E_NOSPC ? RDNA3_E_NOMEM : rc);
+
+    rc = s->importer.pin(s->importer.ctx, host_va, size, b->import_tbl.cpu, npages);
+    if (rc) {
+        rdna3_table_free(s->core, &b->import_tbl);
+        return kr_of(rc);
+    }
+    for (uint32_t i = 0; i < npages; i++) {
+        uint64_t p = b->import_tbl.cpu[i];
+        if (!p || (p & (PAGE - 1)) || (p & ~RDNA3_PTE_ADDR_MASK)) {
+            s->importer.unpin(s->importer.ctx, host_va, size, b->import_tbl.cpu, npages);
+            rdna3_table_free(s->core, &b->import_tbl);
+            return RDNA3_KR_BAD_ARGUMENT;
+        }
+    }
+
+    b->is_import = 1;
+    b->host_va = host_va;
+    b->iova = b->import_tbl.cpu[0];
+    b->size = size;
+    b->domain = N48N_GEM_DOMAIN_GTT; /* system pages */
+    b->uncached = 0;
+    b->import_npages = npages;
+    s->used_import += size;
+
+    /* Optional immediate mapping. */
+    if (gpu_va_in) {
+        /* Find a free map slot first. */
+        uint32_t slot = 0;
+        while (slot < RDNA3_N48N_MAX_MAPS && s->map[slot].handle) slot++;
+        if (slot == RDNA3_N48N_MAX_MAPS) {
+            s->used_import -= size;
+            s->importer.unpin(s->importer.ctx, host_va, size, b->import_tbl.cpu, npages);
+            rdna3_table_free(s->core, &b->import_tbl);
+            memset(b, 0, sizeof(*b));
+            return RDNA3_KR_NO_RESOURCES;
+        }
+        /* Map per-page because imported pages may be discontiguous. */
+        for (uint32_t i = 0; i < npages; i++) {
+            rc = rdna3_vm_map(s->core, s->gmc, s->vmid, map_va + (uint64_t)i * PAGE,
+                              b->import_tbl.cpu[i], PAGE, map_flags);
+            if (rc) {
+                /* rollback mapped pages */
+                for (uint32_t j = 0; j < i; j++)
+                    (void)rdna3_vm_unmap(s->core, s->gmc, s->vmid, map_va + (uint64_t)j * PAGE, PAGE);
+                s->used_import -= size;
+                s->importer.unpin(s->importer.ctx, host_va, size, b->import_tbl.cpu, npages);
+                rdna3_table_free(s->core, &b->import_tbl);
+                memset(b, 0, sizeof(*b));
+                return kr_of(rc == RDNA3_E_NOSPC ? RDNA3_E_INVAL : rc);
+            }
+        }
+        s->map[slot].va = map_va;
+        s->map[slot].size = size;
+        s->map[slot].handle = h;
+        out[2] = map_va;
+    } else {
+        out[2] = 0;
+    }
+
+    out[0] = h;
+    out[1] = size;
+    out[3] = N48N_PLACED_HOST_IMPORT;
     return RDNA3_KR_SUCCESS;
 }
 
@@ -252,23 +378,38 @@ static uint32_t gem_va(rdna3_n48n_t* s, const struct n48n_gem_va* v)
         return RDNA3_KR_NOT_FOUND;
     }
 
-    if (v->flags & N48N_VM_PAGE_PRT) return RDNA3_KR_UNSUPPORTED;
     if (v->offset_in_bo >= b->size || v->map_size > b->size - v->offset_in_bo ||
         (v->offset_in_bo & (PAGE - 1)))
         return RDNA3_KR_BAD_ARGUMENT;
 
-    uint32_t flags = b->is_vram ? 0u : RDNA3_VM_SYSTEM;
+    uint32_t flags = (b->is_vram ? 0u : RDNA3_VM_SYSTEM);
     if (v->flags & N48N_VM_PAGE_READABLE)   flags |= RDNA3_VM_READ;
     if (v->flags & N48N_VM_PAGE_WRITEABLE)  flags |= RDNA3_VM_WRITE;
     if (v->flags & N48N_VM_PAGE_EXECUTABLE) flags |= RDNA3_VM_EXEC;
+    if (v->flags & N48N_VM_PAGE_PRT)        flags |= RDNA3_VM_PRT;
     if (b->uncached || (v->flags & N48N_VM_MTYPE_MASK) == N48N_VM_MTYPE_UC) flags |= RDNA3_VM_UNCACHED;
 
     uint32_t slot = 0;
     while (slot < RDNA3_N48N_MAX_MAPS && s->map[slot].handle) slot++;
     if (slot == RDNA3_N48N_MAX_MAPS) return RDNA3_KR_NO_RESOURCES;
 
-    int rc = rdna3_vm_map(s->core, s->gmc, s->vmid, va, b->iova + v->offset_in_bo, v->map_size, flags);
-    if (rc) return kr_of(rc == RDNA3_E_NOSPC ? RDNA3_E_INVAL : rc);
+    int rc = RDNA3_OK;
+    if (b->is_import) {
+        const uint32_t first = (uint32_t)(v->offset_in_bo / PAGE);
+        const uint32_t npages = (uint32_t)(v->map_size / PAGE);
+        for (uint32_t i = 0; i < npages; i++) {
+            rc = rdna3_vm_map(s->core, s->gmc, s->vmid, va + (uint64_t)i * PAGE,
+                              b->import_tbl.cpu[first + i], PAGE, flags);
+            if (rc) {
+                for (uint32_t j = 0; j < i; j++)
+                    (void)rdna3_vm_unmap(s->core, s->gmc, s->vmid, va + (uint64_t)j * PAGE, PAGE);
+                return kr_of(rc == RDNA3_E_NOSPC ? RDNA3_E_INVAL : rc);
+            }
+        }
+    } else {
+        rc = rdna3_vm_map(s->core, s->gmc, s->vmid, va, b->iova + v->offset_in_bo, v->map_size, flags);
+        if (rc) return kr_of(rc == RDNA3_E_NOSPC ? RDNA3_E_INVAL : rc);
+    }
     s->map[slot].va = va;
     s->map[slot].size = v->map_size;
     s->map[slot].handle = v->handle;
@@ -647,6 +788,12 @@ uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
     case N48N_SEL_BOFREE:
         if (!shape(nsin, 1, stinsz, 0, ncap, 0, ocap, 0)) return RDNA3_KR_BAD_ARGUMENT;
         return bo_free(s, sin[0]);
+    case N48N_SEL_BO_IMPORT_HOST: {
+        if (!shape(nsin, 4, stinsz, 0, ncap, 4, ocap, 0)) return RDNA3_KR_BAD_ARGUMENT;
+        uint32_t kr = bo_import_host(s, sin, sout);
+        if (!kr && nsout) *nsout = 4;
+        return kr;
+    }
     case N48N_SEL_GEMVA: {
         if (!shape(nsin, 0, stinsz, sizeof(struct n48n_gem_va), ncap, 0, ocap, 0)) return RDNA3_KR_BAD_ARGUMENT;
         struct n48n_gem_va v;
@@ -690,7 +837,6 @@ uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
     case N48N_SEL_MODE_RELEASE:
     case N48N_SEL_METAL_NUB_PUBLISH:
     case N48N_SEL_METAL_NUB_WITHDRAW:
-    case N48N_SEL_BO_IMPORT_HOST:
     case N48N_SEL_SCANX_ACQUIRE:
     case N48N_SEL_SCANX_REGISTER:
     case N48N_SEL_SCANX_PRESENT:

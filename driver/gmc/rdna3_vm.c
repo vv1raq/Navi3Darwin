@@ -130,7 +130,7 @@ int rdna3_vm_pt_map(rdna3_core_t* c, rdna3_vm_t* vm, uint64_t va, uint64_t pa,
     if (!c || !vm || !vm->used || !range_ok(va, size)) return RDNA3_E_INVAL;
     if ((pa & ~RDNA3_PTE_ADDR_MASK) || size - RDNA3_GPU_PAGE_SIZE > RDNA3_PTE_ADDR_MASK - pa)
         return RDNA3_E_INVAL;
-    if (!(flags & (RDNA3_VM_READ | RDNA3_VM_WRITE | RDNA3_VM_EXEC))) return RDNA3_E_INVAL;
+    if (!(flags & (RDNA3_VM_READ | RDNA3_VM_WRITE | RDNA3_VM_EXEC | RDNA3_VM_PRT))) return RDNA3_E_INVAL;
 
     /* A table holds at most 2 MB, so this also bounds the loops below. */
     if (size > (uint64_t)RDNA3_VM_MAX_TABLES * PTB_SPAN) return RDNA3_E_NOSPC;
@@ -148,6 +148,7 @@ int rdna3_vm_pt_map(rdna3_core_t* c, rdna3_vm_t* vm, uint64_t va, uint64_t pa,
     if (flags & RDNA3_VM_WRITE) bits |= RDNA3_PTE_WRITEABLE;
     if (flags & RDNA3_VM_EXEC)  bits |= RDNA3_PTE_EXECUTABLE;
     if (flags & RDNA3_VM_SYSTEM) bits |= RDNA3_PTE_SYSTEM | RDNA3_PTE_SNOOPED;
+    if (flags & RDNA3_VM_PRT)    bits |= RDNA3_PTE_PRT;
     bits |= RDNA3_PTE_MTYPE((flags & RDNA3_VM_UNCACHED) ? RDNA3_MTYPE_UC : RDNA3_MTYPE_NC);
 
     /* ... then fill the PTEs, which cannot fail. */

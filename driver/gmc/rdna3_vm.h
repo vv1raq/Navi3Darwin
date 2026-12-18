@@ -26,6 +26,7 @@ extern "C" {
 #define RDNA3_PTE_READABLE    (1ull << 5)
 #define RDNA3_PTE_WRITEABLE   (1ull << 6)
 #define RDNA3_PTE_MTYPE(m)    ((uint64_t)(m) << 48)
+#define RDNA3_PTE_PRT         (1ull << 51)   /* partially resident / sparse */
 #define RDNA3_PDE_PTE         (1ull << 54)
 #define RDNA3_PTE_TF          (1ull << 56)   /* in a PDB0 PDE: translate further */
 #define RDNA3_PDE_BFS(n)      ((uint64_t)(n) << 59)
@@ -39,6 +40,7 @@ extern "C" {
 #define RDNA3_VM_EXEC         (1u << 2)
 #define RDNA3_VM_SYSTEM       (1u << 3)      /* system memory (snooped); otherwise VRAM */
 #define RDNA3_VM_UNCACHED     (1u << 4)
+#define RDNA3_VM_PRT          (1u << 5)      /* sparse/partially-resident mapping */
 
 #define RDNA3_VA_MIN          0x1000ull                /* page 0 is never mapped */
 #define RDNA3_VA_LIMIT        0x0001000000000000ull    /* 48 bits; callers pass canonical VAs masked */

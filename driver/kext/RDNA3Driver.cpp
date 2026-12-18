@@ -139,6 +139,28 @@ static int hMmioWrite64(void* c, uint8_t bar, uint32_t o, uint64_t v)
     return 0;
 }
 
+static int hBarReassign(void* c, uint8_t bar, uint64_t size)
+{
+    auto* iv = (RDNA3Driver::IVars*)c;
+    (void)size;
+    /* Dangerous by default: BAR reassignment can break an active device mapping.
+     * Only an explicit bring-up property enables this path. */
+    OSBoolean* bringup = OSDynamicCast(OSBoolean, iv->pci->getProperty("RDNA3Bringup"));
+    OSBoolean* allow = OSDynamicCast(OSBoolean, iv->pci->getProperty("RDNA3RebarResize"));
+    if (bringup != kOSBooleanTrue || allow != kOSBooleanTrue) return RDNA3_E_UNSUPP;
+    if (bar != 0) return RDNA3_E_UNSUPP;
+
+    /* Best-effort: re-affirm the current BAR0 base after size programming.
+     * This does not relocate the BAR; platform/firmware must have room. */
+    uint32_t lo = iv->pci->configRead32(kIOPCIConfigBaseAddress0);
+    uint32_t hi = iv->pci->configRead32(kIOPCIConfigBaseAddress1);
+    if ((lo & 0x6) == 0x4) { /* 64-bit memory BAR */
+        iv->pci->configWrite32(kIOPCIConfigBaseAddress1, hi);
+    }
+    iv->pci->configWrite32(kIOPCIConfigBaseAddress0, lo);
+    return 0;
+}
+
 static int hDmaAlloc(void* c, uint64_t size, void** opaque, uint64_t* iova)
 {
     auto* iv = (RDNA3Driver::IVars*)c;
@@ -296,7 +318,7 @@ bool RDNA3Driver::start(IOService* provider)
     hal.delay_ms = hDelayMs;
     hal.cfg_read32 = hCfgRead32;
     hal.cfg_write32 = hCfgWrite32;
-    hal.bar_reassign = nullptr;      // kext cannot safely move a BAR
+    hal.bar_reassign = hBarReassign; /* gated: RDNA3Bringup + RDNA3RebarResize */
     hal.dma_cpu = hDmaCpu;
     hal.irq_create = hIrqCreate;
     hal.irq_destroy = hIrqDestroy;
@@ -322,6 +344,24 @@ bool RDNA3Driver::start(IOService* provider)
             1ull << rebar.current_code, rebar.supported);
     else
         LOG("BAR0: %llu MB, no resizable BAR capability", ivars->core.info.barSize[0] >> 20);
+
+    /* Explicitly gated BAR0 resize path (bring-up only, no HW validation).
+     * Dangerous: disabled by default. Requires RDNA3Bringup + RDNA3RebarResize and
+     * optional RDNA3RebarMB target. Runs before discovery/MMIO-heavy bring-up. */
+    OSBoolean* rebarGate = OSDynamicCast(OSBoolean, getProperty("RDNA3RebarResize"));
+    OSNumber* rebarMB = OSDynamicCast(OSNumber, getProperty("RDNA3RebarMB"));
+    if (BringupRequested() && rebarGate == kOSBooleanTrue && rebarMB) {
+        uint64_t want = ((uint64_t)rebarMB->unsigned64BitValue()) << 20;
+        rdna3_rebar_t rb = {};
+        if (want && rdna3_rebar_query(&ivars->core, &rb) == RDNA3_OK) {
+            uint8_t best = rb.current_code;
+            if (rdna3_rebar_best_code(&rb, want, &best) == RDNA3_OK) {
+                int rrc = rdna3_rebar_resize(&ivars->core, best);
+                LOG("BAR0 resize gated: want %llu MB code %u -> rc %d (now %llu MB)",
+                    want >> 20, best, rrc, ivars->core.info.barSize[0] >> 20);
+            }
+        }
+    }
 
     DiscoverIPs();
 

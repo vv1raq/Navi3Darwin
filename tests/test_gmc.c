@@ -129,6 +129,43 @@ static void run(uint8_t gc_rev, uint8_t mm_rev)
     for (unsigned h = 0; h < 2; h++) assert(regs[at(h, HR_VM_CONTEXT0_CNTL)] == 0);
 }
 
+static void test_scanout_wsi_vram(void)
+{
+    setup(0, 0);
+    assert(rdna3_gmc_init(&core, &gmc, 0) == RDNA3_OK);
+
+    /* Visible allocation for scanout/WSI must be inside BAR0. */
+    uint64_t off = 0;
+    assert(rdna3_gmc_vram_alloc_visible(&gmc, 0x4000, 0x10000, &off) == RDNA3_OK);
+    assert((off % 0x10000) == 0);
+    assert(rdna3_gmc_vram_cpu_visible(&gmc, off, 0x4000));
+    /* Allocated range is visible but now occupied, so a conflict check reports NOSPC. */
+    assert(rdna3_gmc_vram_check_visible(&gmc, off, 0x4000, NULL) == RDNA3_E_NOSPC);
+
+    /* Map visible VRAM into VM (WSI/scanout path). */
+    uint32_t vmid = 0;
+    uint64_t pte = 0;
+    assert(rdna3_vm_create(&core, &gmc, &vmid) == RDNA3_OK);
+    assert(rdna3_gmc_vm_map_vram_visible(&core, &gmc, vmid, 0x900000, off, 0x4000,
+                                          RDNA3_VM_READ | RDNA3_VM_WRITE) == RDNA3_OK);
+    assert(rdna3_vm_pt_lookup(&gmc.vm[vmid - 1], 0x900000, &pte) == RDNA3_OK);
+    assert(!(pte & RDNA3_PTE_SYSTEM));
+    assert((pte & RDNA3_PTE_ADDR_MASK) == gmc.info.fbOffset + off);
+
+    /* Non-visible range rejected by visible mapping helper. */
+    assert(rdna3_gmc_vm_map_vram_visible(&core, &gmc, vmid, 0xA00000, gmc.info.visibleVramSize,
+                                          0x1000, RDNA3_VM_READ) == RDNA3_E_INVAL);
+
+    assert(rdna3_vm_unmap(&core, &gmc, vmid, 0x900000, 0x4000) == RDNA3_OK);
+    assert(rdna3_vm_destroy(&core, &gmc, vmid) == RDNA3_OK);
+    assert(rdna3_gmc_vram_free(&gmc, off, 0x4000) == RDNA3_OK);
+
+    /* Visible allocation cannot exceed BAR0 window. */
+    assert(rdna3_gmc_vram_alloc_visible(&gmc, gmc.info.visibleVramSize + 0x1000, 0x1000, &off) == RDNA3_E_NOSPC);
+
+    assert(rdna3_gmc_fini(&core, &gmc) == RDNA3_OK && live == 0);
+}
+
 /* The read-only aperture probe runs before the PSP and must not program anything. */
 static void test_probe_aperture(void)
 {
@@ -169,6 +206,7 @@ static void test_probe_aperture(void)
 int main(void)
 {
     test_probe_aperture();
+    test_scanout_wsi_vram();
 
     run(0, 0);     /* Navi 31 */
     run(2, 2);     /* Navi 33 */

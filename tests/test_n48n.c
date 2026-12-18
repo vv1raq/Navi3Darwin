@@ -14,6 +14,22 @@ static int not_ready_emit(void* ctx, const uint32_t* dw, uint32_t ndw)
     return RDNA3_E_NOTREADY;
 }
 
+static int imp_pin_calls, imp_unpin_calls;
+static uint64_t imp_last_va, imp_last_size;
+static int mock_import_pin(void* ctx, uint64_t host_va, uint64_t size, uint64_t* page_iovas, uint32_t npages)
+{
+    (void)ctx;
+    if (host_va == 0 || (host_va & 0xFFF) || (size & 0xFFF)) return RDNA3_E_INVAL;
+    imp_pin_calls++; imp_last_va = host_va; imp_last_size = size;
+    for (uint32_t i = 0; i < npages; i++) page_iovas[i] = 0x80000000ull + (uint64_t)i * 0x1000ull;
+    return 0;
+}
+static void mock_import_unpin(void* ctx, uint64_t host_va, uint64_t size, const uint64_t* page_iovas, uint32_t npages)
+{
+    (void)ctx; (void)page_iovas; (void)npages;
+    if (host_va == imp_last_va && size == imp_last_size) imp_unpin_calls++;
+}
+
 int main(void)
 {
     uint64_t out[4];
@@ -33,9 +49,14 @@ int main(void)
     {   uint64_t rr_bad[3] = { 2, 1, 0xFFFFFFFFu }; uint32_t rr_out[1] = {0};
         assert(call(N48N_SEL_READREGS, rr_bad, 3, 0, 0, 0, 0, rr_out, sizeof(rr_out)) == RDNA3_KR_BAD_ARGUMENT);
     }
-    /* Selectors 9..26 remain unsupported in this portable core, but are ABI-shaped. */
+    /* Selectors 9..26 remain mostly unsupported in this portable core, but are ABI-shaped. */
     assert(call(N48N_SEL_SCAN_QUERY, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
-    assert(call(N48N_SEL_BO_IMPORT_HOST, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    /* BO_IMPORT_HOST is implemented but requires an importer; bad shape is rejected. */
+    assert(call(N48N_SEL_BO_IMPORT_HOST, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
+    {
+        uint64_t in[4] = { 0x1000, 0x1000, 0, 0 };
+        assert(call(N48N_SEL_BO_IMPORT_HOST, in, 4, 0, 0, out, 4, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    }
     assert(call(N48N_SEL_SCANX_ACQUIRE, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
 
     assert(call(N48N_SEL_QUERYINFO, 0, 0, 0, 0, 0, 0, &info, sizeof(info)) == 0);
@@ -58,7 +79,19 @@ int main(void)
 
     struct n48n_gem_va v = { .handle = (uint32_t)h_vram, .operation = N48N_VA_OP_MAP,
         .flags = N48N_VM_PAGE_PRT | N48N_VM_PAGE_READABLE, .va_address = 0x200000, .map_size = 0x2000 };
-    assert(call(N48N_SEL_GEMVA, 0, 0, &v, sizeof(v), 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    assert(call(N48N_SEL_GEMVA, 0, 0, &v, sizeof(v), 0, 0, 0, 0) == 0); /* PRT/sparse supported */
+    {
+        uint64_t pte = 0;
+        rdna3_vm_t* vm = &gmc.vm[srv.vmid - RDNA3_VMID_FIRST];
+        assert(rdna3_vm_pt_lookup(vm, 0x200000, &pte) == RDNA3_OK);
+        assert((pte & RDNA3_PTE_PRT) != 0);
+        assert((pte & RDNA3_PTE_VALID) != 0);
+    }
+    /* Unmap PRT mapping so we can reuse the range for normal mapping checks. */
+    v.operation = N48N_VA_OP_UNMAP;
+    assert(call(N48N_SEL_GEMVA, 0, 0, &v, sizeof(v), 0, 0, 0, 0) == 0);
+    v.operation = N48N_VA_OP_MAP;
+
     v.flags = N48N_VM_PAGE_READABLE;
     v.map_size = 0x3000;
     assert(call(N48N_SEL_GEMVA, 0, 0, &v, sizeof(v), 0, 0, 0, 0) == RDNA3_KR_BAD_ARGUMENT); /* past the BO */
@@ -106,6 +139,53 @@ int main(void)
     cs.ib.ip_type = N48N_HW_IP_GFX;
     cs.ib.ip_instance = 0;
     cs.ib.ring = 0;
+
+    /* Host-memory import (BO/import path) with ownership/alignment/lifecycle validation. */
+    {
+        srv.importer.ctx = 0;
+        srv.importer.pin = mock_import_pin;
+        srv.importer.unpin = mock_import_unpin;
+        imp_pin_calls = imp_unpin_calls = 0;
+        imp_last_va = imp_last_size = 0;
+
+        uint64_t in_bad[4] = { 0x1001, 0x2000, 0, 0 }; /* misaligned host VA */
+        assert(call(N48N_SEL_BO_IMPORT_HOST, in_bad, 4, 0, 0, out, 4, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
+        uint64_t in[4] = { 0x400000, 0x2000, 0, 0 };
+        assert(call(N48N_SEL_BO_IMPORT_HOST, in, 4, 0, 0, out, 4, 0, 0) == 0);
+        assert(out[1] == 0x2000 && out[2] == 0 && out[3] == N48N_PLACED_HOST_IMPORT);
+        assert(imp_pin_calls == 1);
+        const uint64_t h_imp = out[0];
+
+        /* Map imported BO (discontiguous page list handled per-page). */
+        struct n48n_gem_va vim = { .handle = (uint32_t)h_imp, .operation = N48N_VA_OP_MAP,
+            .flags = N48N_VM_PAGE_READABLE | N48N_VM_PAGE_WRITEABLE, .va_address = 0x500000, .map_size = 0x2000 };
+        assert(call(N48N_SEL_GEMVA, 0, 0, &vim, sizeof(vim), 0, 0, 0, 0) == 0);
+        {
+            uint64_t pte = 0;
+            rdna3_vm_t* vm = &gmc.vm[srv.vmid - RDNA3_VMID_FIRST];
+            assert(rdna3_vm_pt_lookup(vm, 0x500000, &pte) == RDNA3_OK);
+            assert((pte & RDNA3_PTE_ADDR_MASK) == 0x80000000ull);
+            assert(rdna3_vm_pt_lookup(vm, 0x501000, &pte) == RDNA3_OK);
+            assert((pte & RDNA3_PTE_ADDR_MASK) == 0x80001000ull);
+        }
+        const uint64_t free_in[1] = { h_imp };
+        assert(call(N48N_SEL_BOFREE, free_in, 1, 0, 0, 0, 0, 0, 0) == 0);
+        assert(imp_unpin_calls == 1);
+
+        /* Import with immediate mapping. */
+        uint64_t in_map[4] = { 0x600000, 0x1000, N48N_VM_PAGE_READABLE, 0x700000 };
+        assert(call(N48N_SEL_BO_IMPORT_HOST, in_map, 4, 0, 0, out, 4, 0, 0) == 0);
+        assert(out[2] == 0x700000);
+        {
+            uint64_t pte = 0;
+            rdna3_vm_t* vm = &gmc.vm[srv.vmid - RDNA3_VMID_FIRST];
+            assert(rdna3_vm_pt_lookup(vm, 0x700000, &pte) == RDNA3_OK);
+            assert((pte & RDNA3_PTE_SYSTEM) != 0);
+        }
+        const uint64_t free_in2[1] = { out[0] };
+        assert(call(N48N_SEL_BOFREE, free_in2, 1, 0, 0, 0, 0, 0, 0) == 0);
+        assert(imp_unpin_calls == 2);
+    }
 
     /* A GPU that never retires: wait reports busy and close leaks instead of freeing. */
     cp_stall = 1;

@@ -43,6 +43,14 @@ int main(void)
     assert(rdna3_rebar_resize(&c, 14) == RDNA3_E_UNSUPP);
     assert(cfg[0x208 / 4] == ((1u << 5) | (8u << 8)) && cmd_reg == 6);
 
+    /* Safety: missing cfg_write32 also blocks resize (no partial programming). */
+    {
+        rdna3_core_t c2 = c;
+        c2.hal.cfg_write32 = 0;
+        c2.hal.bar_reassign = reassign;
+        assert(rdna3_rebar_resize(&c2, 14) == RDNA3_E_UNSUPP);
+    }
+
     c.hal.bar_reassign = reassign;
     assert(rdna3_rebar_resize(&c, 10) == RDNA3_E_INVAL);
     reassign_fail = 1;

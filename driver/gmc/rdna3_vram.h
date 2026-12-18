@@ -68,6 +68,8 @@ int  rdna3_vram_init(rdna3_vram_t* v, uint64_t total, uint64_t visible);
 int  rdna3_vram_reserve(rdna3_vram_t* v, uint64_t offset, uint64_t size);
 /* Allocate `size` bytes aligned to `align` (power of two, >= page). Returns offset. */
 int  rdna3_vram_alloc(rdna3_vram_t* v, uint64_t size, uint64_t align, uint64_t* offset);
+/* Allocate within [0, limit). limit==0 means no explicit limit (whole VRAM). */
+int  rdna3_vram_alloc_range(rdna3_vram_t* v, uint64_t size, uint64_t align, uint64_t limit, uint64_t* offset);
 /* Free a previous allocation. Reserved ranges cannot be freed. */
 int  rdna3_vram_free(rdna3_vram_t* v, uint64_t offset, uint64_t size);
 void rdna3_vram_fini(rdna3_vram_t* v);

@@ -4,17 +4,14 @@
  * Plain C, no DriverKit: the dext forwards ExternalMethod here, and the host tests
  * drive it through Mesa's own marshaller (ac_darwin_kext.c).
  *
- * Implemented v1.0 selectors: Hello, QueryInfo, BoCreate, BoFree, GemVa (map/unmap),
- * Ctx, Submit, WaitSeq. ReadRegs (2) and every selector 9..26 (scanout, DAL/mode,
- * host-memory import, instance-2 scanout) answer Unsupported before touching the
- * hardware. ABI minor 0 is reported, so Mesa keeps scanout (minor >= 1) and
- * host-memory import (minor >= 9) disabled; navi48_native_abi.h contains the full
- * ABI 1.11 contract, not the set this server implements.
+ * Implemented selectors: Hello, QueryInfo, ReadRegs, BoCreate, BoFree, BoImportHost,
+ * GemVa (map/unmap, incl. PRT/sparse flag), Ctx, Submit, WaitSeq. Scanout/DAL/mode/
+ * metal-nub selectors remain Unsupported. Host import requires an importer callback
+ * (platform wires IOMemoryDescriptor; tests provide a mock) and validates alignment,
+ * ownership/lifecycle and per-client caps.
  *
- * Every BO lives in system memory (there is no physical VRAM allocator or BAR0 CPU
- * mapping of BOs); VRAM requests are served from it. QueryInfo reports 384 MiB for each
- * heap (combined allocation cap 768 MiB, per-BO cap 256 MiB). There is no sparse/PRT,
- * compute queue or host import support.
+ * VRAM BOs use the GMC VRAM allocator when available; otherwise/system BOs use DMA.
+ * Imported BOs are SYSTEM pages pinned by the importer and mapped per-page.
  *
  * One client. Not thread safe: the caller serialises all calls. */
 #ifndef RDNA3_N48N_H
@@ -41,7 +38,7 @@ extern "C" {
 #define RDNA3_KR_ABORTED          0xe00002ebu
 #define RDNA3_KR_NOT_FOUND        0xe00002f0u
 
-#define RDNA3_N48N_ABI_MINOR      1u  /* v1.0 + ReadRegs + multi-queue submit + strict selector validation */
+#define RDNA3_N48N_ABI_MINOR      9u  /* portable core: ReadRegs, queues, strict validation, PRT/sparse, host import */
 #define RDNA3_N48N_MAX_MAPS       8192u
 #define RDNA3_N48N_HEAP_CAP       (384ull << 20)  /* two heaps; together within RDNA3_VM_MAX_TABLES */
 #define RDNA3_N48N_MAX_BO         (256ull << 20)
@@ -49,6 +46,8 @@ extern "C" {
 #define RDNA3_N48N_IB_MAX_DW      0xFFFFFu
 /* per IB: max INDIRECT_BUFFER (4 GFX) / SDMA IB (5); at most two fences (8 GFX / 5 SDMA) */
 #define RDNA3_N48N_PM4_MAX        (N48N_MAX_IBS * 8u + 2u * 8u)
+#define RDNA3_N48N_IMPORT_MAX_BO  N48N_IMPORT_MAX_BO
+#define RDNA3_N48N_IMPORT_CAP     N48N_IMPORT_CAP
 
 /* The GFX ring of VMID 0. emit() appends ndw dwords and rings the doorbell, all or
  * nothing; non-zero means no room. NULL = no working command processor: Submit
@@ -68,15 +67,29 @@ typedef struct {
 
 #define RDNA3_N48N_MAX_QUEUES 16u
 
+/* Optional host-memory importer for BO_IMPORT_HOST. The portable core does not know
+ * about IOMemoryDescriptor; the platform/kext shim or tests provide this. */
 typedef struct {
-    void*    opaque;          /* hal dma handle for GTT; NULL for VRAM or free */
+    void* ctx;
+    /* Pin caller-owned host pages and return one bus/iova per 4KB page. */
+    int (*pin)(void* ctx, uint64_t host_va, uint64_t size, uint64_t* page_iovas, uint32_t npages);
+    /* Release previously pinned pages. */
+    void (*unpin)(void* ctx, uint64_t host_va, uint64_t size, const uint64_t* page_iovas, uint32_t npages);
+} rdna3_n48n_importer_t;
+
+typedef struct {
+    void*    opaque;          /* hal dma handle for GTT; NULL for VRAM/import or free */
     uint64_t iova, size;
     uint64_t* cpu;
     uint64_t gart;            /* non-zero once used as a user fence */
-    uint32_t domain;          /* placed: N48N_GEM_DOMAIN_VRAM or _GTT */
+    uint32_t domain;          /* placed: N48N_GEM_DOMAIN_VRAM, _GTT, or imported */
     uint32_t uncached;
     uint64_t vram_offset;     /* valid when domain == VRAM */
     uint8_t  is_vram;
+    uint8_t  is_import;       /* caller-owned host memory pinned via importer */
+    uint64_t host_va;
+    rdna3_table_t import_tbl; /* holds npages page IOVAs (uint64_t[npages]) */
+    uint32_t import_npages;
 } rdna3_n48n_bo_t;
 
 typedef struct {
@@ -99,7 +112,8 @@ typedef struct {
     uint64_t          seq;            /* last emitted */
     rdna3_table_t     fence;          /* one page the CP writes the sequence into */
     uint64_t          fence_gart;
-    uint64_t          used_vram, used_gtt;
+    uint64_t          used_vram, used_gtt, used_import;
+    rdna3_n48n_importer_t importer;  /* optional, for BO_IMPORT_HOST */
     rdna3_n48n_bo_t   bo[N48N_MAX_BOS];
     rdna3_n48n_map_t  map[RDNA3_N48N_MAX_MAPS];
 } rdna3_n48n_t;

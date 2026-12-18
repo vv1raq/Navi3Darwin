@@ -119,10 +119,16 @@ int rdna3_vram_reserve(rdna3_vram_t* v, uint64_t offset, uint64_t size)
 
 int rdna3_vram_alloc(rdna3_vram_t* v, uint64_t size, uint64_t align, uint64_t* offset)
 {
+    return rdna3_vram_alloc_range(v, size, align, 0, offset);
+}
+
+int rdna3_vram_alloc_range(rdna3_vram_t* v, uint64_t size, uint64_t align, uint64_t limit, uint64_t* offset)
+{
     if (!v || !v->ready || !offset) return RDNA3_E_INVAL;
     if (!size) return RDNA3_E_INVAL;
     if (!align) align = RDNA3_VRAM_PAGE;
     if (!is_pow2(align) || align < RDNA3_VRAM_PAGE) return RDNA3_E_INVAL;
+    if (limit == 0 || limit > v->total) limit = v->total;
 
     uint64_t asize;
     int rc = align_up_u64(size, RDNA3_VRAM_PAGE, &asize);
@@ -131,25 +137,34 @@ int rdna3_vram_alloc(rdna3_vram_t* v, uint64_t size, uint64_t align, uint64_t* o
     for (uint32_t i = 0; i < v->nblocks; i++) {
         rdna3_vram_block_t* b = &v->block[i];
         if (b->used) continue;
+        if (b->offset >= limit) continue;
+        /* Do not allocate past limit: split off the portion above limit. */
+        uint64_t b_end = b->offset + b->size;
+        if (b_end > limit) {
+            uint64_t keep = limit - b->offset;
+            uint64_t right = b->size - keep;
+            b->size = keep;
+            rc = ins_block(v, i + 1, limit, right, 0, 0);
+            if (rc) return rc;
+            b = &v->block[i];
+            b_end = b->offset + b->size;
+        }
         uint64_t aoff;
         rc = align_up_u64(b->offset, align, &aoff);
         if (rc) continue;
-        if (aoff < b->offset) continue;
-        uint64_t b_end = b->offset + b->size;
-        if (aoff >= b_end) continue;
+        if (aoff < b->offset || aoff >= b_end) continue;
         uint64_t tail = b_end - aoff;
         if (tail < asize) continue;
 
         /* Split: [b->offset,aoff) free, [aoff,aoff+asize) used, [aoff+asize,b_end) free */
         if (aoff > b->offset) {
             uint64_t left = aoff - b->offset;
-            uint64_t right = b_end - aoff;
+            uint64_t right = b->size - left;
             b->size = left;
             rc = ins_block(v, i + 1, aoff, right, 0, 0);
             if (rc) return rc;
             i++;
             b = &v->block[i];
-            b_end = b->offset + b->size;
         }
         if (asize < b->size) {
             uint64_t right = b->size - asize;

@@ -104,6 +104,9 @@ int rdna3_vm_destroy(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid);
 /* addr is a bus address with RDNA3_VM_SYSTEM, otherwise an offset into VRAM. */
 int rdna3_vm_map(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid, uint64_t va, uint64_t addr,
                  uint64_t size, uint32_t flags);
+/* Map a BAR0-visible VRAM range into a VM (scanout/WSI). */
+int rdna3_gmc_vm_map_vram_visible(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid, uint64_t va,
+                                  uint64_t vram_offset, uint64_t size, uint32_t flags);
 /* On a flush error the PTEs are already cleared but stale TLB entries may remain, so the
  * memory behind the range must not be reused. */
 int rdna3_vm_unmap(rdna3_core_t* c, rdna3_gmc_t* g, uint32_t vmid, uint64_t va, uint64_t size);
@@ -113,6 +116,8 @@ int rdna3_gmc_vram_cpu_visible(const rdna3_gmc_t* g, uint64_t offset, uint64_t s
 
 /* Physical VRAM allocation (offsets within VRAM; MC address = fbOffset + offset). */
 int rdna3_gmc_vram_alloc(rdna3_gmc_t* g, uint64_t size, uint64_t align, uint64_t* offset);
+/* Allocate VRAM that is CPU-visible through BAR0 (scanout/WSI surfaces). */
+int rdna3_gmc_vram_alloc_visible(rdna3_gmc_t* g, uint64_t size, uint64_t align, uint64_t* offset);
 int rdna3_gmc_vram_free(rdna3_gmc_t* g, uint64_t offset, uint64_t size);
 /* CPU pointer for a visible VRAM range, or NULL when not safely mappable. */
 void* rdna3_gmc_vram_cpu_ptr(const rdna3_gmc_t* g, uint64_t offset, uint64_t size);

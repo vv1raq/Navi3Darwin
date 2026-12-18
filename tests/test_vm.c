@@ -57,6 +57,18 @@ int main(void)
     assert(rdna3_vm_pt_unmap(&vm, va, 0x2000) == RDNA3_OK);
     assert(rdna3_vm_pt_lookup(&vm, va, &pte) == RDNA3_E_NOENT);
 
+    /* PRT/sparse mapping: valid bit + PRT bit, can be used as sparse reservation. */
+    uint64_t sparse_va = 0x500000000000ull;
+    assert(rdna3_vm_pt_map(&core, &vm, sparse_va, 0x0, 0x2000,
+                           RDNA3_VM_PRT | RDNA3_VM_READ | RDNA3_VM_SYSTEM) == RDNA3_OK);
+    assert(rdna3_vm_pt_lookup(&vm, sparse_va, &pte) == RDNA3_OK);
+    assert((pte & RDNA3_PTE_VALID) && (pte & RDNA3_PTE_PRT));
+    assert((pte & RDNA3_PTE_READABLE) && (pte & RDNA3_PTE_SYSTEM));
+    assert(rdna3_vm_pt_lookup(&vm, sparse_va + 0x1000, &pte) == RDNA3_OK);
+    assert((pte & RDNA3_PTE_PRT));
+    assert(rdna3_vm_pt_unmap(&vm, sparse_va, 0x2000) == RDNA3_OK);
+    assert(rdna3_vm_pt_lookup(&vm, sparse_va, &pte) == RDNA3_E_NOENT);
+
     /* Bad arguments. */
     assert(rdna3_vm_pt_map(&core, &vm, 0, 0, 0x1000, RDNA3_VM_READ) == RDNA3_E_INVAL);
     assert(rdna3_vm_pt_map(&core, &vm, 0x1001, 0, 0x1000, RDNA3_VM_READ) == RDNA3_E_INVAL);
