@@ -34,3 +34,15 @@ exercised by the host tests.
 
 The `accel` Rust tests cover only the `navi3_*` FFI lifecycle and the
 argument/refusal paths; they do not exercise Objective-C or Metal.
+
+
+## Vulkan device bring-up
+
+The Rust runtime's `accel` feature now includes `vulkan.rs`, which loads the system Vulkan
+loader, creates a Vulkan 1.1 instance, enumerates AMD vendor `0x1002` adapters, selects the
+requested AMD index, creates a logical device and obtains its graphics queue. The Objective-C
+Metal device attempts to create this context at initialization and uses the enumerated adapter
+name. `newCommandQueue` returns nil if Vulkan/RADV cannot be initialized. This is device and
+queue bring-up only: Metal encoders are not yet translated into Vulkan command buffers, and
+this does not make Metal rendering operational. Build the runtime with `--features accel`;
+install a Vulkan loader and a RADV ICD built with the project's Mesa patches.

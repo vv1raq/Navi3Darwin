@@ -14,6 +14,8 @@ pub mod proto;
 pub mod shader;
 #[cfg(feature = "accel")]
 pub mod metal;
+#[cfg(feature = "accel")]
+pub mod vulkan;
 
 #[cfg(target_os = "macos")]
 mod sys;

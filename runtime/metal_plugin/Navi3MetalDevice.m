@@ -1,7 +1,6 @@
 // Navi3MetalDevice.m
-// Core MTLDevice implementation. Most methods are stubs until RADV provides a
-// real Vulkan device on top of the dext handle. Buffers are host memory, not
-// dext DMA or VRAM allocations; see runtime/metal_plugin/README.md.
+// Core MTLDevice implementation. Vulkan device discovery is performed by the
+// Rust runtime; Metal resource and command translation remain incomplete.
 
 #import "Navi3MetalDevice.h"
 #import "Navi3MetalCommandQueue.h"
@@ -11,6 +10,11 @@
 extern void *navi3_create_queue(void *dext_handle, void *vk_queue);
 extern int   navi3_submit(void *queue_handle, void **cmds, uint32_t count);
 extern void  navi3_destroy_queue(void *queue_handle);
+extern void *navi3_vk_device_create(uint32_t amd_device_index);
+extern void navi3_vk_device_destroy(void *handle);
+extern size_t navi3_vk_device_name(void *handle, uint8_t *out, size_t capacity);
+extern void *navi3_vk_device_raw(void *handle);
+extern void *navi3_vk_queue_raw(void *handle);
 
 @implementation Navi3MetalDevice
 
@@ -18,12 +22,18 @@ extern void  navi3_destroy_queue(void *queue_handle);
     self = [super init];
     if (self) {
         _dextHandle = handle;
+        // Uses the system Vulkan loader and the installed RADV ICD. Fail closed
+        // when no AMD Vulkan physical device is enumerated.
+        _vulkanHandle = navi3_vk_device_create(0);
     }
     return self;
 }
 
 - (NSString *)name {
-    return @"Navi3Darwin Metal (bring-up)";
+    if (_vulkanHandle == NULL) return @"Navi3Darwin (RADV unavailable)";
+    uint8_t name[256] = {0};
+    navi3_vk_device_name(_vulkanHandle, name, sizeof(name));
+    return [NSString stringWithUTF8String:(const char *)name] ?: @"AMD Vulkan device";
 }
 
 - (uint64_t)registryID {
@@ -56,9 +66,10 @@ extern void  navi3_destroy_queue(void *queue_handle);
 }
 
 - (nullable id<MTLCommandQueue>)newCommandQueue {
-    // No Vulkan queue exists yet, so the queue handle carries only the dext
-    // handle (vk_device/vk_queue stay NULL).
-    void *handle = navi3_create_queue(self.dextHandle, NULL);
+    if (_vulkanHandle == NULL) return nil;
+    void *vkDevice = navi3_vk_device_raw(_vulkanHandle);
+    void *vkQueue = navi3_vk_queue_raw(_vulkanHandle);
+    void *handle = navi3_create_queue(vkDevice, vkQueue);
     if (handle == NULL) {
         return nil;
     }
@@ -120,6 +131,13 @@ extern void  navi3_destroy_queue(void *queue_handle);
                                  userInfo:@{NSLocalizedDescriptionKey: @"Metal library compilation not implemented"}];
     }
     return nil;
+}
+
+- (void)dealloc {
+    if (_vulkanHandle != NULL) {
+        navi3_vk_device_destroy(_vulkanHandle);
+        _vulkanHandle = NULL;
+    }
 }
 
 @end

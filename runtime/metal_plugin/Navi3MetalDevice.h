@@ -11,8 +11,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Opaque dext IOUserClient handle passed from the kernel driver.
 @property (nonatomic, assign, readonly) void *dextHandle;
+/// Opaque Rust-owned Vulkan instance/device context. NULL when RADV is unavailable.
+@property (nonatomic, assign, readonly) void *vulkanHandle;
 
-/// Creates a device bound to a dext handle.
+/// Creates a device bound to a dext handle and attempts RADV Vulkan bring-up.
 - (instancetype)initWithDextHandle:(void *)handle;
 
 @end

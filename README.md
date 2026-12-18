@@ -65,9 +65,12 @@ The checked-in project builds unsigned (`CODE_SIGNING_ALLOWED = NO`), so no Appl
 
 ## Known Limitations
 
-- No graphics acceleration, no Metal, no WindowServer compositing
-- The Metal plugin bundle records commands but has no Vulkan/PM4 translation,
-  compute, blit or presentation path; it is not wired to the driver/KEXT
+- Vulkan device bring-up is implemented but not hardware-verified. The runtime loads the system
+  Vulkan loader, enumerates AMD physical devices, creates an AMD logical device and graphics queue
+  through the installed RADV-compatible ICD, and exposes command-pool/command-buffer primitives.
+  The Metal plugin attempts this bring-up and reports RADV unavailable if enumeration fails.
+- Full graphics acceleration and WindowServer compositing are not available: Metal draw/dispatch
+  translation, descriptor/resource binding and presentation are not implemented; no Metal work is submitted.
 - The shader translator handles only a strict textual LLVM IR subset with one
   AIR stage metadata line; it does not consume real Metal AIR metadata,
   arguments, stage interfaces or MSL intrinsics, and emitted SPIR-V is not

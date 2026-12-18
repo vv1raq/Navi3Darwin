@@ -1,8 +1,8 @@
 //! Metal-to-Vulkan bridge exposed to the Objective-C plugin bundle.
 //!
-//! This is a skeleton: no Vulkan device or queue is attached yet. An empty
-//! submission (used to exercise the queue path during bring-up) succeeds, but a
-//! non-empty submission is refused instead of being reported as completed.
+//! This is a fail-closed skeleton: no Vulkan device/queue is created by the
+//! Metal plugin yet. It refuses queue creation without real Vulkan handles and
+//! never reports an empty or non-empty command buffer as completed GPU work.
 
 use std::ffi::c_void;
 
@@ -25,17 +25,20 @@ pub extern "C" fn navi3_create_queue(
     vk_device: *mut c_void,
     vk_queue: *mut c_void,
 ) -> *mut c_void {
+    // A queue without both Vulkan objects is not a usable GPU queue. Never
+    // manufacture a handle that can make an empty/no-op submission look real.
+    if vk_device.is_null() || vk_queue.is_null() {
+        return std::ptr::null_mut();
+    }
     Box::into_raw(Box::new(QueueHandle { device: vk_device, queue: vk_queue }))
         as *mut c_void
 }
 
 /// Called when Metal submits a command buffer.
 ///
-/// `cmds` is an array of `VkCommandBuffer` handles (opaque). An empty submit
-/// (`cmd_count == 0`) is accepted: the command buffer uses it at bring-up to
-/// exercise the queue path. A non-empty submit returns
-/// [`NAVI3_SUBMIT_UNSUPPORTED`] because no Vulkan device/queue is attached yet;
-/// pretending that real work completed would hide the gap from the caller.
+/// `cmds` is an array of `VkCommandBuffer` handles (opaque). The function
+/// validates caller arguments, then refuses work until a real Vulkan
+/// `vkQueueSubmit` dispatch is connected.
 #[no_mangle]
 pub extern "C" fn navi3_submit(
     queue_handle: *mut c_void,
@@ -45,8 +48,13 @@ pub extern "C" fn navi3_submit(
     if queue_handle.is_null() {
         return NAVI3_SUBMIT_INVALID;
     }
+    let queue = unsafe { &*(queue_handle as *mut QueueHandle) };
+    if queue.device.is_null() || queue.queue.is_null() {
+        return NAVI3_SUBMIT_UNSUPPORTED;
+    }
     if cmd_count == 0 {
-        return NAVI3_SUBMIT_OK;
+        // Empty command buffers are not evidence that a GPU submit occurred.
+        return NAVI3_SUBMIT_UNSUPPORTED;
     }
     if cmds.is_null() {
         return NAVI3_SUBMIT_INVALID;
@@ -82,9 +90,13 @@ mod tests {
     #[test]
     fn queue_lifecycle() {
         let q = navi3_create_queue(ptr::null_mut(), ptr::null_mut());
+        assert!(q.is_null());
+        let vk_device = 1usize as *mut c_void;
+        let vk_queue = 2usize as *mut c_void;
+        let q = navi3_create_queue(vk_device, vk_queue);
         assert!(!q.is_null());
-        // An empty submit needs no command array.
-        assert_eq!(navi3_submit(q, ptr::null(), 0), NAVI3_SUBMIT_OK);
+        // An empty command buffer is not a completed GPU submission.
+        assert_eq!(navi3_submit(q, ptr::null(), 0), NAVI3_SUBMIT_UNSUPPORTED);
         assert_eq!(
             navi3_submit(ptr::null_mut(), ptr::null(), 0),
             NAVI3_SUBMIT_INVALID

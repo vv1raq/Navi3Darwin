@@ -18,9 +18,12 @@ path = "src/bin/rdna3ctl.rs"
 default = []
 # Graphics acceleration path: AIR -> SPIR-V translation + Metal bridge.
 # Keep off for bring-up builds so host tests don't pull in extra work.
-accel = ["dep:serde", "dep:serde_json"]
+accel = ["dep:serde", "dep:serde_json", "dep:ash"]
 
 [dependencies]
 # Only needed by the `accel` feature; optional so bring-up builds stay lean.
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
+
+# Vulkan loader/device/queue API used by the RADV Darwin ICD.
+ash = { version = "0.38", optional = true, features = ["loaded"] }
