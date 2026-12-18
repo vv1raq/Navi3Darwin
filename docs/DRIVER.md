@@ -254,29 +254,54 @@ The `shader::compile(input, stage, scratch)` pipeline:
 - AIR buffer-arg lowering limitations: element type must be inferrable from a typed GEP/load/store using the parameter; buffer access is the direct element-pointer pattern (GEP from the buffer param with a dynamic/constant element index). No nested/struct runtime-array inference beyond the typed element itself, no pointer aliasing/phi/call of buffer params, no non-kernel entry params.
 - Bindings are synthetic sequential `DescriptorSet 0` bindings for ordinary globals; for the real-AIR kernel-arg buffer subset the binding comes from `air.location_index` (also `DescriptorSet 0`). Not Metal argument-buffer tables. The module has not been loaded by a Vulkan driver/Mesa, translated to PM4, or executed on RDNA 3 hardware. The translator is not connected to the GPU execution path automatically. Host validation only checks `spirv-val` with whichever LLVM/SPIRV-Tools version is on `PATH`; 8/16-bit storage capabilities and Vulkan target-environment constraints remain unverified.
 
-## Metal plugin (skeleton)
+## Metal / Vulkan graphics acceleration bridge
 
-`runtime/metal_plugin/` is an Objective-C `MTLDevice` / `MTLCommandQueue`
-skeleton that the driver advertises through `MetalPluginName` /
-`MetalPluginClassName`. It is not a Metal driver, has no build target, and is
-not built by the host tests.
+`runtime/metal_plugin/` contains an Objective-C Metal plugin (`MTLDevice` /
+`MTLCommandQueue` / resources / encoders) backed by the Rust `accel` bridge.
+It is syntax-checked by `make test-metal-plugin` (macOS SDK, no link, no GPU);
+it is not linked into a loadable Metal plugin bundle by the host tests.
 
-- `Navi3MetalRenderEncoder` records render state (pipeline, viewport, scissor,
-  cull mode, winding, depth-stencil, buffer/texture/bytes bindings) and draw
-  calls in order. `Navi3MetalCommandBuffer` stores the lists, supports empty
-  submissions, runs scheduled/completed handlers synchronously, and reports
-  `MTLCommandBufferStatusError` if a command buffer contains recorded work.
-- `runtime/src/metal/mod.rs::navi3_submit()` has no Vulkan bridge. It accepts
-  an empty submit (bring-up liveness) and returns `-2`
-  (`NAVI3_SUBMIT_UNSUPPORTED`) for non-empty input; null arguments return `-1`.
-- Missing: command translation to Vulkan/PM4, `vkQueueSubmit`, compute/blit
-  encoders, shader/pipeline compilation, texture objects, samplers,
-  depth-stencil objects, presentation/scanout/WSI, and any driver DMA/VRAM
-  allocation. Buffers are host `malloc` memory; `registryID` and
-  `recommendedMaxWorkingSetSize` are placeholders.
-- No code in this repository instantiates `Navi3MetalDevice` or passes it a
-  driver handle, and nothing here has been compiled with the macOS SDK or run on
-  a GPU. Status: `runtime/metal_plugin/README.md`.
+Implemented (software/translation path, hardware requires RADV + AMD GPU):
+
+- `Navi3MetalDevice` creates a Vulkan context via `navi3_vk_device_create`
+  (system Vulkan loader + RADV ICD enumerating an AMD `0x1002` adapter), owns
+  the Vulkan device lifetime, and exposes buffer/texture/sampler/depth-stencil/
+  library/render-pipeline/compute-pipeline creation.
+- `Navi3MetalLibrary` compiles MSL source with the built-in Rust
+  `runtime/src/shader/msl.rs` compiler (MSL subset -> SPIR-V 1.3), returns
+  `Navi3MetalFunction` handles, and pipelines are built from compiled SPIR-V.
+- `Navi3MetalCommandBuffer` records commands through the C ABI in
+  `runtime/include/navi3_metal.h`. On commit, Rust translates the recorded
+  stream into Vulkan command buffers (render passes/framebuffers, graphics and
+  compute pipelines, descriptor sets, vertex/index bindings, draws,
+  dispatches, buffer/image copies/fills, mip generation) and submits to the
+  RADV graphics queue. Submission is serialized and waited on before return.
+- `Navi3MetalRenderEncoder` records render pass begin/state/bind/draw commands.
+  `Navi3MetalComputeEncoder` records compute bind/dispatch. `Navi3MetalBlitEncoder`
+  records copy/fill/mipmap commands.
+- Textures/buffers are Vulkan-backed (`VkImage`/`VkBuffer` with device memory);
+  host-visible buffers are mapped for `contents`. Texture upload/readback uses
+  staging buffers and one-shot command submission.
+- `runtime/src/metal/mod.rs` exposes a C ABI for queue/command buffer/resource/
+  pipeline/encoder operations; `navi3_queue_create` requires a real
+  `VulkanDevice` handle. The legacy raw `navi3_create_queue`/`navi3_submit`
+  entry points remain fail-closed.
+
+Not implemented / limitations:
+
+- No real hardware validation in this environment (no AMD RDNA 3 GPU, no RADV
+  ICD/Vulkan loader runtime exercised here). `cargo test --features accel`
+  covers host-side translation/validation/refusal paths only.
+- No display/WindowServer presentation path: `presentDrawable:` is still a no-op
+  and there is no CAMetalLayer/IOSurface/scanout/WSI integration.
+- MSL compiler supports a practical subset (scalar/vector/matrix types,
+  buffer/texture/sampler bindings, entry-point attributes, control flow,
+  common math/builtins). It is not a full Metal compiler.
+- No Metal binary archive/metallib loading, no argument buffers, no indirect
+  command buffers, no ray tracing/mesh/tile shaders, no residency/heap
+  management, no IOSurface import.
+- No code in this repository instantiates `Navi3MetalDevice` from the dext
+  IOKit path; the plugin is not packaged/loaded by the Xcode project.
 
 ## Queue bring-up status
 

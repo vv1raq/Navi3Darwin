@@ -10,6 +10,7 @@ pub mod air;
 pub mod emit;
 pub mod ir;
 pub mod llvm;
+pub mod msl;
 pub mod validate;
 
 use std::path::Path;

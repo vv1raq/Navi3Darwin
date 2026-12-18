@@ -51,7 +51,7 @@ cd Navi3Darwin
 make test
 ```
 
-`make test` runs the C host tests and the Rust tests (including the `accel` feature: the minimal AIR/LLVM-IR -> SPIR-V translator and the `navi3_*` Metal FFI lifecycle/refusal tests). The Objective-C Metal plugin is a recording skeleton and is not built here. The shader tests use `llvm-as`/`llvm-dis` and `spirv-val` when they are installed and skip those checks otherwise. `shader::compile` itself requires `spirv-val`, and `llvm-dis` for bitcode input, on `PATH`; see [docs/DRIVER.md](docs/DRIVER.md#air-to-spir-v-shader-translator) for the supported IR subset and the Metal AIR gaps.
+`make test` runs the C host tests and the Rust tests (including the `accel` feature: MSL/AIR->SPIR-V translation and Vulkan/Metal bridge tests). `make test-metal-plugin` syntax-checks the Objective-C Metal plugin against the macOS SDK (no link, no GPU). Real rendering requires a macOS system with Vulkan loader + RADV ICD and an AMD RDNA 3 GPU.
 
 ### Kernel extension (KEXT)
 
@@ -65,16 +65,17 @@ The checked-in project builds unsigned (`CODE_SIGNING_ALLOWED = NO`), so no Appl
 
 ## Known Limitations
 
-- Vulkan device bring-up is implemented but not hardware-verified. The runtime loads the system
-  Vulkan loader, enumerates AMD physical devices, creates an AMD logical device and graphics queue
-  through the installed RADV-compatible ICD, and exposes command-pool/command-buffer primitives.
-  The Metal plugin attempts this bring-up and reports RADV unavailable if enumeration fails.
-- Full graphics acceleration and WindowServer compositing are not available: Metal draw/dispatch
-  translation, descriptor/resource binding and presentation are not implemented; no Metal work is submitted.
-- The shader translator handles only a strict textual LLVM IR subset with one
-  AIR stage metadata line; it does not consume real Metal AIR metadata,
-  arguments, stage interfaces or MSL intrinsics, and emitted SPIR-V is not
-  connected to any driver or GPU path
+- **Vulkan/Metal graphics bridge is implemented but not hardware-verified.** The runtime loads the
+  system Vulkan loader, enumerates AMD physical devices, creates an AMD logical device/graphics queue
+  through the installed RADV-compatible ICD, and translates recorded Metal commands into Vulkan
+  submissions (buffers/textures/samplers, MSL->SPIR-V compute/graphics pipelines, render passes,
+  descriptor bindings, draws/dispatches, blits/mipmaps). No AMD RDNA 3 hardware/RADV runtime was
+  available for end-to-end validation in this environment.
+- **WindowServer/compositor presentation is not integrated.** There is no CAMetalLayer/IOSurface/
+  scanout/WSI presentation path; `presentDrawable:` is a no-op.
+- The MSL compiler covers a practical subset for graphics/compute bring-up; it is not a full
+  Metal shader compiler. The old AIR/LLVM textual IR translator remains available for tests but is
+  not a full Metal AIR frontend.
 - Display output limited to firmware framebuffer level (if any)
 - Nothing has been run on real RDNA 3 hardware; all driver code is tested against mocks only
 - No signed binary or installer is shipped; build and sign the `.kext` yourself

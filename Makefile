@@ -40,6 +40,16 @@ $(BUILD):
 test-rust:
 	cd runtime && cargo test && cargo test --features accel
 
+# Syntax-check the Objective-C Metal plugin against the macOS SDK.
+# This does not link the Rust staticlib and does not require a GPU.
+.PHONY: test-metal-plugin
+test-metal-plugin:
+	@SDK=$$(xcrun --show-sdk-path 2>/dev/null || echo /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk); \
+	for f in runtime/metal_plugin/*.m; do \
+		echo "cc $$f"; \
+		clang -fsyntax-only -fobjc-arc -fmodules -ferror-limit=2 		  -isysroot "$$SDK" -Iruntime/include -Iruntime/metal_plugin 		  -framework Foundation -framework Metal -framework IOSurface 		  $$f || exit 1; \
+	done
+
 zip: | $(BUILD)
 	git archive --format=zip --prefix=Navi3Darwin/ -o $(BUILD)/Navi3Darwin.zip HEAD
 

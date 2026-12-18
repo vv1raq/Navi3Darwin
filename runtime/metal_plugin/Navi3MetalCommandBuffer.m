@@ -1,186 +1,89 @@
-// Navi3MetalCommandBuffer.m
-//
-// Records encoded commands and completes submissions synchronously. There is
-// no Vulkan/PM4 translation yet, so a command buffer that contains recorded
-// work finishes in the error state instead of pretending the work ran. An
-// empty command buffer still performs an empty `navi3_submit` call to exercise
-// the queue path.
-
 #import "Navi3MetalCommandBuffer.h"
 #import "Navi3MetalCommandQueue.h"
 #import "Navi3MetalRenderEncoder.h"
-
-// Rust FFI (runtime/src/metal/mod.rs).
-extern int navi3_submit(void *queue_handle, void **cmds, uint32_t count);
-
-enum {
-    NAVI3_SUBMIT_OK = 0,
-    NAVI3_SUBMIT_INVALID = -1,
-    NAVI3_SUBMIT_UNSUPPORTED = -2,
-};
+#import "Navi3MetalComputeEncoder.h"
+#import "Navi3MetalBlitEncoder.h"
+#import "Navi3MetalFFI.h"
 
 @implementation Navi3MetalCommandBuffer {
-    NSMutableArray *_scheduledHandlers;
-    NSMutableArray *_completedHandlers;
     MTLCommandBufferStatus _status;
     NSError *_error;
+    NSMutableArray *_scheduled;
+    NSMutableArray *_completed;
+    BOOL _committed;
+    double _gpuStart;
+    double _gpuEnd;
 }
-
-- (instancetype)initWithQueue:(Navi3MetalCommandQueue *)queue {
-    self = [super init];
-    if (self) {
-        _queue = queue;
-        _committed = NO;
-        _completed = NO;
-        _status = MTLCommandBufferStatusNotEnqueued;
-        _error = nil;
-        _recordedCommands = [NSMutableArray array];
-        _scheduledHandlers = [NSMutableArray array];
-        _completedHandlers = [NSMutableArray array];
+- (instancetype)initWithHandle:(void *)handle queue:(Navi3MetalCommandQueue *)queue {
+    if ((self=[super init])) {
+        _handle = handle; _navi3Queue = queue; _status = MTLCommandBufferStatusNotEnqueued;
+        _scheduled = [NSMutableArray array]; _completed = [NSMutableArray array];
     }
     return self;
 }
-
-- (MTLCommandBufferStatus)status {
-    return _status;
-}
-
-- (nullable NSError *)error {
-    return _error;
-}
-
-- (void)recordEncoderCommands:(NSArray<NSDictionary *> *)commands {
-    if (self.committed || commands.count == 0) {
-        return;
-    }
-    [self.recordedCommands addObject:commands];
-}
-
-- (nullable id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
-    if (self.committed || desc == nil) {
-        return nil;
-    }
-    return [[Navi3MetalRenderEncoder alloc] initWithCommandBuffer:self
-                                                        descriptor:desc];
-}
-
-- (nullable id<MTLComputeCommandEncoder>)computeCommandEncoder {
-    // No compute pipeline translation yet.
-    return nil;
-}
-
-- (nullable id<MTLBlitCommandEncoder>)blitCommandEncoder {
-    // No copy/blit translation yet.
-    return nil;
-}
-
-- (void)runScheduledHandlers {
-    NSArray *handlers = [_scheduledHandlers copy];
-    [_scheduledHandlers removeAllObjects];
-    for (MTLCommandBufferHandler handler in handlers) {
-        handler(self);
-    }
-}
-
-- (void)runCompletedHandlers {
-    NSArray *handlers = [_completedHandlers copy];
-    [_completedHandlers removeAllObjects];
-    for (MTLCommandBufferHandler handler in handlers) {
-        handler(self);
-    }
-}
-
+- (void)dealloc { if (_handle) { navi3_cmdbuf_destroy(_handle); _handle=NULL; } }
+- (id<MTLDevice>)device { return (id)_navi3Queue.device; }
+- (id<MTLCommandQueue>)commandQueue { return (id)_navi3Queue; }
+- (BOOL)retainedReferences { return YES; }
+- (MTLCommandBufferErrorOption)errorOptions { return 0; }
+- (NSString *)label { return nil; }
+- (void)setLabel:(NSString *)label { (void)label; }
+- (CFTimeInterval)kernelStartTime { return 0; }
+- (CFTimeInterval)kernelEndTime { return 0; }
+- (CFTimeInterval)GPUStartTime { return _gpuStart; }
+- (CFTimeInterval)GPUEndTime { return _gpuEnd; }
+- (MTLCommandBufferStatus)status { return _status; }
+- (NSError *)error { return _error; }
+- (void)enqueue { if (_status==MTLCommandBufferStatusNotEnqueued) _status = MTLCommandBufferStatusEnqueued; }
 - (void)commit {
-    if (self.committed) {
-        return;
-    }
-    self.committed = YES;
+    if (_committed) return;
+    _committed = YES;
     _status = MTLCommandBufferStatusCommitted;
-
-    if (self.recordedCommands.count > 0) {
-        // There is real recorded work, but no translation/submit path. Do not
-        // call the empty-submit helper and do not report success.
-        _status = MTLCommandBufferStatusError;
-        _error = [NSError errorWithDomain:@"Navi3Metal"
-                                     code:NAVI3_SUBMIT_UNSUPPORTED
-                                 userInfo:@{
-            NSLocalizedDescriptionKey:
-                @"Metal command translation is not implemented; recorded commands were not submitted"
-        }];
-    } else if (self.queue.handle == NULL) {
-        _status = MTLCommandBufferStatusError;
-        _error = [NSError errorWithDomain:@"Navi3Metal"
-                                     code:NAVI3_SUBMIT_INVALID
-                                 userInfo:@{
-            NSLocalizedDescriptionKey: @"Command queue has no device handle"
-        }];
+    for (MTLCommandBufferHandler h in _scheduled) h(self);
+    [_scheduled removeAllObjects];
+    _status = MTLCommandBufferStatusCommitted;
+    _gpuStart = CFAbsoluteTimeGetCurrent();
+    int rc = _handle ? navi3_cmdbuf_commit(_handle) : -1;
+    _gpuEnd = CFAbsoluteTimeGetCurrent();
+    if (rc == 0) {
+        _status = MTLCommandBufferStatusCompleted;
     } else {
-        int rc = navi3_submit(self.queue.handle, NULL, 0);
-        if (rc == NAVI3_SUBMIT_OK) {
-            _status = MTLCommandBufferStatusCompleted;
-        } else {
-            _status = MTLCommandBufferStatusError;
-            _error = [NSError errorWithDomain:@"Navi3Metal"
-                                         code:rc
-                                     userInfo:@{
-                NSLocalizedDescriptionKey: @"Empty queue submission failed"
-            }];
-        }
+        const char *msg = navi3_last_error();
+        _error = [NSError errorWithDomain:@"Navi3Metal" code:rc userInfo:@{NSLocalizedDescriptionKey: msg?[NSString stringWithUTF8String:msg]:@"Command buffer commit failed"}];
+        _status = MTLCommandBufferStatusError;
     }
-
-    self.completed = (_status == MTLCommandBufferStatusCompleted);
-    [self runScheduledHandlers];
-    [self runCompletedHandlers];
+    for (MTLCommandBufferHandler h in _completed) h(self);
+    [_completed removeAllObjects];
 }
-
-- (void)enqueue {
-    if (!self.committed) {
-        _status = MTLCommandBufferStatusEnqueued;
-    }
+- (void)addScheduledHandler:(MTLCommandBufferHandler)block { if(block) [_scheduled addObject:[block copy]]; }
+- (void)presentDrawable:(id<MTLDrawable>)drawable { (void)drawable; }
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime { (void)drawable; (void)presentationTime; }
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration { (void)drawable; (void)duration; }
+- (void)waitUntilScheduled { if(!_committed) [self commit]; }
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block { if(block) { if(_status==MTLCommandBufferStatusCompleted||_status==MTLCommandBufferStatusError) block(self); else [_completed addObject:[block copy]]; } }
+- (void)waitUntilCompleted { if(!_committed) [self commit]; }
+- (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    if (!_handle) return nil;
+    navi3_cmd_begin_blit(_handle);
+    return [[Navi3MetalBlitEncoder alloc] initWithCommandBuffer:self];
 }
-
-- (void)waitUntilCompleted {
-    if (!self.committed) {
-        [self commit];
-    }
+- (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor {
+    if (!_handle || !renderPassDescriptor) return nil;
+    return [[Navi3MetalRenderEncoder alloc] initWithCommandBuffer:self descriptor:renderPassDescriptor];
 }
-
-- (void)waitUntilScheduled {
-    if (!self.committed) {
-        [self commit];
-    }
+- (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+    if (!_handle) return nil;
+    navi3_cmd_begin_compute(_handle);
+    return [[Navi3MetalComputeEncoder alloc] initWithCommandBuffer:self];
 }
-
-- (void)presentDrawable:(id<MTLDrawable>)drawable {
-    // No scanout/WSI path: the drawable is not presented.
-}
-
-- (void)presentDrawable:(id<MTLDrawable>)drawable
-    afterMinimumDuration:(CFTimeInterval)duration {
-    // No scanout/WSI path: the drawable is not presented.
-}
-
-- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
-    if (block == nil) {
-        return;
-    }
-    if (self.committed) {
-        // Work completes synchronously, so a late handler can run immediately.
-        block(self);
-        return;
-    }
-    [_completedHandlers addObject:[block copy]];
-}
-
-- (void)addScheduledHandler:(MTLCommandBufferHandler)block {
-    if (block == nil) {
-        return;
-    }
-    if (self.committed) {
-        block(self);
-        return;
-    }
-    [_scheduledHandlers addObject:[block copy]];
-}
-
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)computePassDescriptor { (void)computePassDescriptor; return [self computeCommandEncoder]; }
+- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)blitPassDescriptor { (void)blitPassDescriptor; return [self blitCommandEncoder]; }
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value { (void)event; (void)value; }
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value { (void)event; (void)value; }
+- (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor { (void)renderPassDescriptor; return nil; }
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder { return nil; }
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)resourceStatePassDescriptor { (void)resourceStatePassDescriptor; return nil; }
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder { return nil; }
+- (void)pushDebugGroup:(NSString *)string { (void)string; }
+- (void)popDebugGroup { }
 @end

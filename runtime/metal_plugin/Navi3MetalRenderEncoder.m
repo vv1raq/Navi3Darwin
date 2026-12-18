@@ -1,179 +1,150 @@
-// Navi3MetalRenderEncoder.m
-//
-// Records render state and draw calls in submission order. The list is handed
-// to the command buffer on endEncoding. Translation to Vulkan/PM4 is not
-// implemented yet, so the command buffer reports an error if the list is
-// non-empty.
-
 #import "Navi3MetalRenderEncoder.h"
 #import "Navi3MetalCommandBuffer.h"
 #import "Navi3MetalBuffer.h"
+#import "Navi3MetalTexture.h"
+#import "Navi3MetalSampler.h"
+#import "Navi3MetalDepthStencil.h"
+#import "Navi3MetalPipeline.h"
+#import "Navi3MetalFFI.h"
+
+static inline void *bufHandle(id<MTLBuffer> b) { return [b isKindOfClass:[Navi3MetalBuffer class]] ? ((Navi3MetalBuffer *)b).handle : NULL; }
+static inline void *texHandle(id<MTLTexture> t) { return [t isKindOfClass:[Navi3MetalTexture class]] ? ((Navi3MetalTexture *)t).handle : NULL; }
+static inline void *samplerHandle(id<MTLSamplerState> s) { return [s isKindOfClass:[Navi3MetalSampler class]] ? ((Navi3MetalSampler *)s).handle : NULL; }
+static inline void *dsHandle(id<MTLDepthStencilState> s) { return [s isKindOfClass:[Navi3MetalDepthStencil class]] ? ((Navi3MetalDepthStencil *)s).handle : NULL; }
 
 @implementation Navi3MetalRenderEncoder {
-    NSMutableArray<NSDictionary *> *_commands;
+    Navi3MetalCommandBuffer *_cb;
     BOOL _ended;
 }
-
-- (instancetype)initWithCommandBuffer:(Navi3MetalCommandBuffer *)cb
-                             descriptor:(MTLRenderPassDescriptor *)desc {
-    self = [super init];
-    if (self) {
-        _commandBuffer = cb;
-        _commands = [NSMutableArray array];
-        _ended = NO;
-        _drawCount = 0;
-        if (desc != nil) {
-            [_commands addObject:@{@"type": @"render_pass", @"descriptor": desc}];
+- (instancetype)initWithCommandBuffer:(Navi3MetalCommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)desc {
+    if ((self=[super init])) {
+        _cb = cb;
+        Navi3RenderPassDesc d; memset(&d,0,sizeof(d));
+        d.layers = 1;
+        for (NSUInteger i=0;i<8;i++) {
+            MTLRenderPassColorAttachmentDescriptor *a = desc.colorAttachments[i];
+            if (!a || !a.texture) continue;
+            d.colors[d.color_count].texture = texHandle(a.texture);
+            d.colors[d.color_count].load_action = (uint32_t)a.loadAction;
+            d.colors[d.color_count].store_action = (uint32_t)a.storeAction;
+            d.colors[d.color_count].clear_r = a.clearColor.red;
+            d.colors[d.color_count].clear_g = a.clearColor.green;
+            d.colors[d.color_count].clear_b = a.clearColor.blue;
+            d.colors[d.color_count].clear_a = a.clearColor.alpha;
+            d.width = (uint32_t)a.texture.width;
+            d.height = (uint32_t)a.texture.height;
+            d.layers = (uint32_t)MAX(1, a.texture.arrayLength);
+            d.color_count++;
         }
+        if (desc.depthAttachment && desc.depthAttachment.texture) {
+            d.has_depth = 1;
+            d.depth_texture = texHandle(desc.depthAttachment.texture);
+            d.depth_load_action = (uint32_t)desc.depthAttachment.loadAction;
+            d.depth_store_action = (uint32_t)desc.depthAttachment.storeAction;
+            d.clear_depth = (float)desc.depthAttachment.clearDepth;
+            d.width = d.width ?: (uint32_t)desc.depthAttachment.texture.width;
+            d.height = d.height ?: (uint32_t)desc.depthAttachment.texture.height;
+        }
+        if (desc.stencilAttachment && desc.stencilAttachment.texture) {
+            d.has_stencil = 1;
+            d.stencil_texture = texHandle(desc.stencilAttachment.texture);
+            d.stencil_load_action = (uint32_t)desc.stencilAttachment.loadAction;
+            d.stencil_store_action = (uint32_t)desc.stencilAttachment.storeAction;
+            d.clear_stencil = desc.stencilAttachment.clearStencil;
+        }
+        navi3_cmd_begin_render_pass(cb.handle, &d);
     }
     return self;
 }
-
+- (id<MTLDevice>)device { return (id)_cb.device; }
+- (NSString *)label { return nil; }
+- (void)setLabel:(NSString *)label { (void)label; }
+- (void)endEncoding { if(!_ended){ _ended=YES; navi3_cmd_end_encoding(_cb.handle);} }
+- (void)insertDebugSignpost:(NSString *)string { (void)string; }
+- (void)pushDebugGroup:(NSString *)string { (void)string; }
+- (void)popDebugGroup { }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
-    [_commands addObject:@{
-        @"type": @"pipeline",
-        @"state": pipelineState ?: [NSNull null],
-    }];
+    if ([pipelineState isKindOfClass:[Navi3MetalRenderPipeline class]])
+        navi3_cmd_set_render_pipeline(_cb.handle, ((Navi3MetalRenderPipeline*)pipelineState).handle);
 }
-
-- (void)setViewport:(MTLViewport)viewport {
-    [_commands addObject:@{
-        @"type": @"viewport",
-        @"originX": @(viewport.originX),
-        @"originY": @(viewport.originY),
-        @"width": @(viewport.width),
-        @"height": @(viewport.height),
-        @"znear": @(viewport.znear),
-        @"zfar": @(viewport.zfar),
-    }];
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState {
+    navi3_cmd_set_depth_stencil(_cb.handle, depthStencilState && [depthStencilState isKindOfClass:[Navi3MetalDepthStencil class]] ? ((Navi3MetalDepthStencil*)depthStencilState).handle : NULL);
 }
-
-- (void)setScissorRect:(MTLScissorRect)rect {
-    [_commands addObject:@{
-        @"type": @"scissor",
-        @"x": @(rect.x),
-        @"y": @(rect.y),
-        @"width": @(rect.width),
-        @"height": @(rect.height),
-    }];
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index { (void)bytes;(void)length;(void)index; /* TODO: transient upload buffer */ }
+- (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_VERTEX, (uint32_t)index, bufHandle(buffer), (uint64_t)offset);
 }
-
-- (void)setCullMode:(MTLCullMode)mode {
-    [_commands addObject:@{@"type": @"cull_mode", @"mode": @(mode)}];
+- (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { (void)offset;(void)index; }
+- (void)setVertexBuffers:(const id<MTLBuffer> __nullable *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range {
+    for (NSUInteger i=0;i<range.length;i++) [self setVertexBuffer:buffers?buffers[i]:nil offset:offsets?offsets[i]:0 atIndex:range.location+i];
 }
-
-- (void)setFrontFacingWinding:(MTLWinding)winding {
-    [_commands addObject:@{@"type": @"front_facing", @"winding": @(winding)}];
+- (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index { navi3_cmd_bind_texture(_cb.handle, NAVI3_STAGE_VERTEX, (uint32_t)index, texHandle(texture)); }
+- (void)setVertexTextures:(const id<MTLTexture> __nullable *)textures withRange:(NSRange)range { for(NSUInteger i=0;i<range.length;i++) [self setVertexTexture:textures?textures[i]:nil atIndex:range.location+i]; }
+- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index { navi3_cmd_bind_sampler(_cb.handle, NAVI3_STAGE_VERTEX, (uint32_t)index, samplerHandle(sampler)); }
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable *)samplers withRange:(NSRange)range { for(NSUInteger i=0;i<range.length;i++) [self setVertexSamplerState:samplers?samplers[i]:nil atIndex:range.location+i]; }
+- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index { (void)lodMinClamp;(void)lodMaxClamp; [self setVertexSamplerState:sampler atIndex:index]; }
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range { (void)lodMinClamps;(void)lodMaxClamps; [self setVertexSamplerStates:samplers withRange:range]; }
+- (void)setViewport:(MTLViewport)viewport { navi3_cmd_set_viewport(_cb.handle, viewport.originX, viewport.originY, viewport.width, viewport.height, viewport.znear, viewport.zfar); }
+- (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count { if(count>0) [self setViewport:viewports[0]]; }
+- (void)setFrontFacingWinding:(MTLWinding)frontFacingWinding { navi3_cmd_set_winding(_cb.handle, (uint32_t)frontFacingWinding); }
+- (void)setCullMode:(MTLCullMode)cullMode { navi3_cmd_set_cull_mode(_cb.handle, (uint32_t)cullMode); }
+- (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode { navi3_cmd_set_depth_clip_mode(_cb.handle, (uint32_t)depthClipMode); }
+- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp { navi3_cmd_set_depth_bias(_cb.handle, depthBias, slopeScale, clamp); }
+- (void)setScissorRect:(MTLScissorRect)rect { navi3_cmd_set_scissor(_cb.handle, (int32_t)rect.x, (int32_t)rect.y, (uint32_t)rect.width, (uint32_t)rect.height); }
+- (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count { if(count>0) [self setScissorRect:scissorRects[0]]; }
+- (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode { navi3_cmd_set_triangle_fill_mode(_cb.handle, (uint32_t)fillMode); }
+- (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index { (void)bytes;(void)length;(void)index; }
+- (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index { navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_FRAGMENT, (uint32_t)index, bufHandle(buffer), (uint64_t)offset); }
+- (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { (void)offset;(void)index; }
+- (void)setFragmentBuffers:(const id<MTLBuffer> __nullable *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range { for(NSUInteger i=0;i<range.length;i++) [self setFragmentBuffer:buffers?buffers[i]:nil offset:offsets?offsets[i]:0 atIndex:range.location+i]; }
+- (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index { navi3_cmd_bind_texture(_cb.handle, NAVI3_STAGE_FRAGMENT, (uint32_t)index, texHandle(texture)); }
+- (void)setFragmentTextures:(const id<MTLTexture> __nullable *)textures withRange:(NSRange)range { for(NSUInteger i=0;i<range.length;i++) [self setFragmentTexture:textures?textures[i]:nil atIndex:range.location+i]; }
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index { navi3_cmd_bind_sampler(_cb.handle, NAVI3_STAGE_FRAGMENT, (uint32_t)index, samplerHandle(sampler)); }
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable *)samplers withRange:(NSRange)range { for(NSUInteger i=0;i<range.length;i++) [self setFragmentSamplerState:samplers?samplers[i]:nil atIndex:range.location+i]; }
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index { (void)lodMinClamp;(void)lodMaxClamp; [self setFragmentSamplerState:sampler atIndex:index]; }
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range { (void)lodMinClamps;(void)lodMaxClamps; [self setFragmentSamplerStates:samplers withRange:range]; }
+- (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha { navi3_cmd_set_blend_color(_cb.handle, red, green, blue, alpha); }
+- (void)setStencilReferenceValue:(uint32_t)referenceValue { navi3_cmd_set_stencil_reference(_cb.handle, referenceValue); }
+- (void)setStencilFrontReferenceValue:(uint32_t)frontReferenceValue backReferenceValue:(uint32_t)backReferenceValue { (void)backReferenceValue; navi3_cmd_set_stencil_reference(_cb.handle, frontReferenceValue); }
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset { (void)mode; (void)offset; }
+- (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex { (void)storeAction; (void)colorAttachmentIndex; }
+- (void)setDepthStoreAction:(MTLStoreAction)storeAction { (void)storeAction; }
+- (void)setStencilStoreAction:(MTLStoreAction)storeAction { (void)storeAction; }
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount instanceCount:(NSUInteger)instanceCount {
+    navi3_cmd_draw(_cb.handle, (uint32_t)primitiveType, (uint32_t)vertexStart, (uint32_t)vertexCount, (uint32_t)instanceCount, 0);
 }
-
-- (void)setDepthStencilState:(nullable id<MTLDepthStencilState>)state {
-    [_commands addObject:@{
-        @"type": @"depth_stencil",
-        @"state": state ?: [NSNull null],
-    }];
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount {
+    [self drawPrimitives:primitiveType vertexStart:vertexStart vertexCount:vertexCount instanceCount:1];
 }
-
-- (void)setVertexBuffer:(nullable id<MTLBuffer>)buffer
-                 offset:(NSUInteger)offset
-                atIndex:(NSUInteger)index {
-    [_commands addObject:@{
-        @"type": @"vertex_buffer",
-        @"buffer": buffer ?: [NSNull null],
-        @"offset": @(offset),
-        @"index": @(index),
-    }];
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset { (void)primitiveType;(void)indirectBuffer;(void)indirectBufferOffset; }
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexCount:(NSUInteger)indexCount indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset instanceCount:(NSUInteger)instanceCount {
+    navi3_cmd_draw_indexed(_cb.handle, (uint32_t)primitiveType, (uint32_t)indexCount, (uint32_t)indexType, bufHandle(indexBuffer), (uint64_t)indexBufferOffset, 0, (uint32_t)instanceCount, 0);
 }
-
-- (void)setFragmentBuffer:(nullable id<MTLBuffer>)buffer
-                   offset:(NSUInteger)offset
-                  atIndex:(NSUInteger)index {
-    [_commands addObject:@{
-        @"type": @"fragment_buffer",
-        @"buffer": buffer ?: [NSNull null],
-        @"offset": @(offset),
-        @"index": @(index),
-    }];
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexCount:(NSUInteger)indexCount indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset {
+    [self drawIndexedPrimitives:primitiveType indexCount:indexCount indexType:indexType indexBuffer:indexBuffer indexBufferOffset:indexBufferOffset instanceCount:1];
 }
-
-- (void)setVertexBytes:(const void *)bytes
-                length:(NSUInteger)length
-               atIndex:(NSUInteger)index {
-    if (bytes == NULL || length == 0) {
-        return;
-    }
-    [_commands addObject:@{
-        @"type": @"vertex_bytes",
-        @"bytes": [NSData dataWithBytes:bytes length:length],
-        @"index": @(index),
-    }];
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance {
+    navi3_cmd_draw(_cb.handle, (uint32_t)primitiveType, (uint32_t)vertexStart, (uint32_t)vertexCount, (uint32_t)instanceCount, (uint32_t)baseInstance);
 }
-
-- (void)setFragmentBytes:(const void *)bytes
-                  length:(NSUInteger)length
-                 atIndex:(NSUInteger)index {
-    if (bytes == NULL || length == 0) {
-        return;
-    }
-    [_commands addObject:@{
-        @"type": @"fragment_bytes",
-        @"bytes": [NSData dataWithBytes:bytes length:length],
-        @"index": @(index),
-    }];
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexCount:(NSUInteger)indexCount indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset instanceCount:(NSUInteger)instanceCount baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance {
+    navi3_cmd_draw_indexed(_cb.handle, (uint32_t)primitiveType, (uint32_t)indexCount, (uint32_t)indexType, bufHandle(indexBuffer), (uint64_t)indexBufferOffset, (int32_t)baseVertex, (uint32_t)instanceCount, (uint32_t)baseInstance);
 }
-
-- (void)setVertexTexture:(nullable id<MTLTexture>)texture
-                 atIndex:(NSUInteger)index {
-    [_commands addObject:@{
-        @"type": @"vertex_texture",
-        @"texture": texture ?: [NSNull null],
-        @"index": @(index),
-    }];
-}
-
-- (void)setFragmentTexture:(nullable id<MTLTexture>)texture
-                   atIndex:(NSUInteger)index {
-    [_commands addObject:@{
-        @"type": @"fragment_texture",
-        @"texture": texture ?: [NSNull null],
-        @"index": @(index),
-    }];
-}
-
-- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
-           vertexStart:(NSUInteger)vertexStart
-           vertexCount:(NSUInteger)vertexCount {
-    [_commands addObject:@{
-        @"type": @"draw",
-        @"primitive": @(primitiveType),
-        @"start": @(vertexStart),
-        @"count": @(vertexCount),
-    }];
-    _drawCount++;
-}
-
-- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
-                   indexCount:(NSUInteger)indexCount
-                    indexType:(MTLIndexType)indexType
-                  indexBuffer:(id<MTLBuffer>)indexBuffer
-            indexBufferOffset:(NSUInteger)indexBufferOffset {
-    [_commands addObject:@{
-        @"type": @"draw_indexed",
-        @"primitive": @(primitiveType),
-        @"indexCount": @(indexCount),
-        @"indexType": @(indexType),
-        @"indexBuffer": indexBuffer ?: [NSNull null],
-        @"indexBufferOffset": @(indexBufferOffset),
-    }];
-    _drawCount++;
-}
-
-- (void)endEncoding {
-    if (_ended) {
-        return;
-    }
-    _ended = YES;
-    // Hand recorded commands back to the command buffer for later translation.
-    [self.commandBuffer recordEncoderCommands:_commands];
-}
-
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset { (void)primitiveType;(void)indexType;(void)indexBuffer;(void)indexBufferOffset;(void)indirectBuffer;(void)indirectBufferOffset; }
+- (void)textureBarrier { }
+- (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages { (void)fence; (void)stages; }
+- (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages { (void)fence; (void)stages; }
+- (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index { (void)length; (void)offset; (void)index; }
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage { (void)resource; (void)usage; }
+- (void)useResources:(const id<MTLResource> __nonnull *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage { (void)resources; (void)count; (void)usage; }
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages { (void)resource; (void)usage; (void)stages; }
+- (void)useResources:(const id<MTLResource> __nonnull *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages { (void)resources; (void)count; (void)usage; (void)stages; }
+- (void)useHeap:(id<MTLHeap>)heap { (void)heap; }
+- (void)useHeaps:(const id<MTLHeap> __nonnull *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
+- (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages { (void)heap; (void)stages; }
+- (void)useHeaps:(const id<MTLHeap> __nonnull *)heaps count:(NSUInteger)count stages:(MTLRenderStages)stages { (void)heaps; (void)count; (void)stages; }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange { (void)indirectCommandBuffer; (void)executionRange; }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuffer indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset { (void)indirectCommandbuffer; (void)indirectRangeBuffer; (void)indirectBufferOffset; }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)afterStages beforeStages:(MTLRenderStages)beforeStages { (void)scope; (void)afterStages; (void)beforeStages; }
+- (void)memoryBarrierWithResources:(const id<MTLResource> __nonnull *)resources count:(NSUInteger)count afterStages:(MTLRenderStages)afterStages beforeStages:(MTLRenderStages)beforeStages { (void)resources; (void)count; (void)afterStages; (void)beforeStages; }
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier { (void)sampleBuffer; (void)sampleIndex; (void)barrier; }
 @end

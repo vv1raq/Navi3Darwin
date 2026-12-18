@@ -1,0 +1,6111 @@
+//! Direct Metal Shading Language -> SPIR-V 1.3 compiler for
+//! `newLibraryWithSource:`.
+//!
+//! This is a self-contained front end for a practical subset of MSL. It does
+//! not shell out to any tool: source text is lexed, parsed and lowered straight
+//! to SPIR-V binary words. Unsupported constructs are rejected with a
+//! descriptive error instead of being silently miscompiled.
+//!
+//! Supported: structs, helper functions (no recursion), `vertex`/`fragment`/
+//! `kernel` entry points, buffer/texture/sampler bindings, stage-in/out,
+//! compute built-ins, locals, structured control flow, vector/matrix
+//! arithmetic, constructors, swizzles and the common math intrinsics.
+//!
+//! `half` and `double` are represented as 32-bit floats internally; this keeps
+//! the generated module free of optional 16/64-bit float capabilities while
+//! preserving arithmetic behaviour for the subset accepted here.
+
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Vertex,
+    Fragment,
+    Kernel,
+}
+
+impl Stage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stage::Vertex => "vertex",
+            Stage::Fragment => "fragment",
+            Stage::Kernel => "kernel",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingKind {
+    UniformBuffer,
+    StorageBuffer,
+    SampledImage,
+    Sampler,
+}
+
+#[derive(Clone, Debug)]
+pub struct BindingInfo {
+    pub set: u32,
+    pub binding: u32,
+    pub msl_index: u32,
+    pub kind: BindingKind,
+    pub stage: Stage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarKind {
+    Float,
+    Int,
+    Uint,
+}
+
+#[derive(Clone, Debug)]
+pub struct VertexInputInfo {
+    pub location: u32,
+    pub components: u32,
+    pub scalar: ScalarKind,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledMsl {
+    pub spirv: Vec<u8>,
+    pub stage: Stage,
+    pub entry_point: String,
+    pub workgroup_size: [u32; 3],
+    pub bindings: Vec<BindingInfo>,
+    pub vertex_inputs: Vec<VertexInputInfo>,
+}
+
+/// Compile one entry point by name from `source`.
+pub fn compile_entry(source: &str, entry_point: &str) -> Result<CompiledMsl, String> {
+    let module = parse_module(source)?;
+    let idx = module
+        .funcs
+        .iter()
+        .rposition(|f| f.name == entry_point)
+        .ok_or_else(|| format!("entry point `{entry_point}` not found"))?;
+    compile_module(module, idx)
+}
+
+/// Compile every vertex/fragment/kernel entry function in source order.
+pub fn compile_source(source: &str) -> Result<Vec<CompiledMsl>, String> {
+    let module = parse_module(source)?;
+    let mut out = Vec::new();
+    for idx in 0..module.funcs.len() {
+        if module.funcs[idx].stage.is_some() && module.funcs[idx].body.is_some() {
+            out.push(compile_module(module.clone(), idx)?);
+        }
+    }
+    if out.is_empty() {
+        return Err("source contains no vertex, fragment or kernel entry point".into());
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Lexer / preprocessor
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Ident(String),
+    Int(u64, Option<char>),
+    Float(f64, Option<char>),
+    Op(&'static str),
+    Eof,
+}
+
+fn preprocess(src: &str) -> (String, HashMap<String, String>) {
+    let mut defs = HashMap::new();
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let rest = rest.trim_start();
+            if let Some(body) = rest.strip_prefix("define") {
+                let body = body.trim_start();
+                let mut it = body.splitn(2, char::is_whitespace);
+                let name = it.next().unwrap_or("").trim();
+                if !name.is_empty() && !name.contains('(') {
+                    let val = it.next().unwrap_or("").trim();
+                    defs.insert(name.to_string(), val.to_string());
+                }
+            }
+            // Every other directive (#include, #pragma, #if, ...) is dropped.
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    (out, defs)
+}
+
+fn lex(src: &str, defs: &HashMap<String, String>, depth: u32) -> Result<Vec<Tok>, String> {
+    if depth > 16 {
+        return Err("macro expansion is too deep".into());
+    }
+    let b = src.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &src[start..i];
+            if let Some(body) = defs.get(word) {
+                out.extend(lex(body, defs, depth + 1)?);
+            } else {
+                out.push(Tok::Ident(word.to_string()));
+            }
+            continue;
+        }
+        if c.is_ascii_digit() || (c == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit()) {
+            let (tok, next) = lex_number(src, i)?;
+            out.push(tok);
+            i = next;
+            continue;
+        }
+        let (op, len) = match_op(&src[i..]);
+        if len == 0 {
+            return Err(format!("unexpected character `{}` in MSL source", src[i..].chars().next().unwrap_or('?')));
+        }
+        out.push(Tok::Op(op));
+        i += len;
+    }
+    out.push(Tok::Eof);
+    Ok(out)
+}
+
+fn lex_number(src: &str, start: usize) -> Result<(Tok, usize), String> {
+    let b = src.as_bytes();
+    let mut i = start;
+    let mut is_float = false;
+    if b[i] == b'0' && i + 1 < b.len() && (b[i + 1] == b'x' || b[i + 1] == b'X') {
+        i += 2;
+        let s = i;
+        while i < b.len() && b[i].is_ascii_hexdigit() {
+            i += 1;
+        }
+        if i == s {
+            return Err("malformed hexadecimal literal".into());
+        }
+        let text = &src[s..i];
+        let v = u64::from_str_radix(text, 16)
+            .map_err(|e| format!("bad hexadecimal literal `{text}`: {e}"))?;
+        let suffix = take_int_suffix(b, &mut i);
+        return Ok((Tok::Int(v, suffix), i));
+    }
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        is_float = true;
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let save = i;
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        if j < b.len() && b[j].is_ascii_digit() {
+            is_float = true;
+            i = j;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+        } else {
+            i = save;
+        }
+    }
+    let text = &src[start..i];
+    if is_float {
+        let mut j = i;
+        let suffix = take_float_suffix(b, &mut j);
+        let v: f64 = text
+            .parse()
+            .map_err(|e| format!("bad floating literal `{text}`: {e}"))?;
+        Ok((Tok::Float(v, suffix), j))
+    } else {
+        let suffix = take_int_suffix(b, &mut i);
+        let v: u64 = text
+            .parse()
+            .map_err(|e| format!("bad integer literal `{text}`: {e}"))?;
+        Ok((Tok::Int(v, suffix), i))
+    }
+}
+
+fn take_int_suffix(b: &[u8], i: &mut usize) -> Option<char> {
+    if *i < b.len() && matches!(b[*i], b'u' | b'U' | b'l' | b'L') {
+        let c = b[*i] as char;
+        *i += 1;
+        if *i < b.len() && (b[*i] == b'u' || b[*i] == b'U' || b[*i] == b'l' || b[*i] == b'L') {
+            *i += 1;
+        }
+        Some(c)
+    } else {
+        None
+    }
+}
+
+fn take_float_suffix(b: &[u8], i: &mut usize) -> Option<char> {
+    if *i < b.len() && matches!(b[*i], b'f' | b'F' | b'h' | b'H') {
+        let c = b[*i] as char;
+        *i += 1;
+        Some(c)
+    } else {
+        None
+    }
+}
+
+fn match_op(s: &str) -> (&'static str, usize) {
+    const OPS: &[&str] = &[
+        "<<=", ">>=", "...", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||",
+        "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "::",
+    ];
+    for op in OPS {
+        if s.starts_with(op) {
+            return (op, op.len());
+        }
+    }
+    let c = s.chars().next().unwrap_or('\0');
+    let one = match c {
+        '+' | '-' | '*' | '/' | '%' | '<' | '>' | '=' | '!' | '&' | '|' | '^' | '~' | '?'
+        | ':' | ';' | ',' | '.' | '(' | ')' | '{' | '}' | '[' | ']' => c,
+        _ => '\0',
+    };
+    if one == '\0' {
+        ("", 0)
+    } else {
+        // SAFETY: every matched character above is ASCII.
+        let stat: &'static str = match one {
+            '+' => "+",
+            '-' => "-",
+            '*' => "*",
+            '/' => "/",
+            '%' => "%",
+            '<' => "<",
+            '>' => ">",
+            '=' => "=",
+            '!' => "!",
+            '&' => "&",
+            '|' => "|",
+            '^' => "^",
+            '~' => "~",
+            '?' => "?",
+            ':' => ":",
+            ';' => ";",
+            ',' => ",",
+            '.' => ".",
+            '(' => "(",
+            ')' => ")",
+            '{' => "{",
+            '}' => "}",
+            '[' => "[",
+            ']' => "]",
+            _ => unreachable!(),
+        };
+        (stat, 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ImageTy {
+    sampled: Box<Ty>,
+    dim: u32,
+    arrayed: bool,
+    ms: bool,
+    /// 1 = sampled image, 2 = storage image.
+    sampled_flag: u32,
+    /// SPIR-V image format; Unknown (0) for sampled/storage images.
+    format: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Ty {
+    Void,
+    Bool,
+    Int(u32, bool),
+    Float(u32),
+    Vector(Box<Ty>, u32),
+    /// element, columns, rows (column-major)
+    Matrix(Box<Ty>, u32, u32),
+    Array(Box<Ty>, u32),
+    /// Array with an explicit buffer layout (bool: std140).
+    BufArray(Box<Ty>, u32, bool),
+    RuntimeArray(Box<Ty>),
+    /// Runtime array with an explicit buffer layout (bool: std140).
+    BufRuntimeArray(Box<Ty>, bool),
+    Struct(u32),
+    Image(Box<ImageTy>),
+    SampledImage(Box<Ty>),
+    Sampler,
+    Ptr(Box<Ty>, u32),
+    Function(Box<Ty>, Vec<Ty>),
+}
+
+impl Ty {
+    fn scalar_int(signed: bool) -> Ty {
+        Ty::Int(32, signed)
+    }
+    fn f32() -> Ty {
+        Ty::Float(32)
+    }
+    fn vec(elem: Ty, n: u32) -> Ty {
+        Ty::Vector(Box::new(elem), n)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FieldDef {
+    name: String,
+    ty: Ty,
+    attrs: Vec<Attr>,
+}
+
+#[derive(Clone, Debug)]
+struct StructDef {
+    name: String,
+    fields: Vec<FieldDef>,
+}
+
+#[derive(Clone, Debug)]
+enum AttrArg {
+    Num(u32),
+    Ident(String),
+}
+
+#[derive(Clone, Debug)]
+struct Attr {
+    name: String,
+    args: Vec<AttrArg>,
+}
+
+#[derive(Clone, Debug)]
+struct Param {
+    name: String,
+    ty: Ty,
+    is_ref: bool,
+    space: Option<u32>,
+    attrs: Vec<Attr>,
+}
+
+#[derive(Clone, Debug)]
+struct FnDef {
+    name: String,
+    stage: Option<Stage>,
+    ret: Ty,
+    params: Vec<Param>,
+    body: Option<Stmt>,
+    attrs: Vec<Attr>,
+}
+
+#[derive(Clone, Debug)]
+struct GlobalConst {
+    name: String,
+    ty: Ty,
+    init: Expr,
+}
+
+#[derive(Clone, Debug)]
+struct Module {
+    structs: Vec<StructDef>,
+    struct_names: HashMap<String, u32>,
+    funcs: Vec<FnDef>,
+    globals: Vec<GlobalConst>,
+}
+
+// ---------------------------------------------------------------------------
+// AST
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AssignOp {
+    Assign,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnOp {
+    Neg,
+    Plus,
+    Not,
+    BitNot,
+    PreInc,
+    PreDec,
+    PostInc,
+    PostDec,
+    Deref,
+    AddrOf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CastKind {
+    Convert,
+    Bitcast,
+}
+
+#[derive(Clone, Debug)]
+enum Expr {
+    IntLit(u64, Option<char>),
+    FloatLit(f64, Option<char>),
+    BoolLit(bool),
+    Ident(String),
+    Unary(UnOp, Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Assign(AssignOp, Box<Expr>, Box<Expr>),
+    Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
+    Call(Box<Expr>, Vec<Expr>),
+    Construct(Ty, Vec<Expr>),
+    Cast(Ty, Box<Expr>, CastKind),
+    Member(Box<Expr>, String, bool),
+    Index(Box<Expr>, Box<Expr>),
+    InitList(Vec<Expr>),
+}
+
+#[derive(Clone, Debug)]
+enum Stmt {
+    Block(Vec<Stmt>),
+    Decl(Ty, String, Option<Expr>),
+    Expr(Expr),
+    If(Expr, Box<Stmt>, Option<Box<Stmt>>),
+    For(Option<Box<Stmt>>, Option<Expr>, Option<Expr>, Box<Stmt>),
+    While(Expr, Box<Stmt>),
+    DoWhile(Box<Stmt>, Expr),
+    Break,
+    Continue,
+    Return(Option<Expr>),
+    Discard,
+    Empty,
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+fn parse_module(source: &str) -> Result<Module, String> {
+    let (clean, defs) = preprocess(source);
+    let toks = lex(&clean, &defs, 0)?;
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        structs: Vec::new(),
+        struct_names: HashMap::new(),
+        funcs: Vec::new(),
+        globals: Vec::new(),
+    };
+    p.parse_items()?;
+    Ok(Module {
+        structs: p.structs,
+        struct_names: p.struct_names,
+        funcs: p.funcs,
+        globals: p.globals,
+    })
+}
+
+struct Parser {
+    toks: Vec<Tok>,
+    pos: usize,
+    structs: Vec<StructDef>,
+    struct_names: HashMap<String, u32>,
+    funcs: Vec<FnDef>,
+    globals: Vec<GlobalConst>,
+}
+
+const STORAGE_UNIFORM: u32 = 2;
+const STORAGE_FUNCTION: u32 = 7;
+const STORAGE_STORAGE_BUFFER: u32 = 12;
+
+#[derive(Clone, Debug)]
+struct ParsedType {
+    ty: Ty,
+    is_ref: bool,
+    space: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Quals {
+    stage: Option<Stage>,
+    space: Option<u32>,
+    is_const: bool,
+    constexpr: bool,
+}
+
+fn tok_desc(t: &Tok) -> String {
+    match t {
+        Tok::Ident(s) => format!("identifier `{s}`"),
+        Tok::Int(v, _) => format!("integer `{v}`"),
+        Tok::Float(v, _) => format!("float `{v}`"),
+        Tok::Op(o) => format!("`{o}`"),
+        Tok::Eof => "end of file".into(),
+    }
+}
+
+impl Parser {
+    fn peek(&self) -> &Tok {
+        let i = self.pos.min(self.toks.len().saturating_sub(1));
+        &self.toks[i]
+    }
+    fn peek_n(&self, n: usize) -> &Tok {
+        let i = (self.pos + n).min(self.toks.len().saturating_sub(1));
+        &self.toks[i]
+    }
+    fn bump(&mut self) -> Tok {
+        let t = self.peek().clone();
+        if self.pos + 1 < self.toks.len() {
+            self.pos += 1;
+        }
+        t
+    }
+    fn at_op(&self, s: &str) -> bool {
+        matches!(self.peek(), Tok::Op(o) if *o == s)
+    }
+    fn at_op_n(&self, n: usize, s: &str) -> bool {
+        matches!(self.peek_n(n), Tok::Op(o) if *o == s)
+    }
+    fn eat_op(&mut self, s: &str) -> bool {
+        if self.at_op(s) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn expect_op(&mut self, s: &str) -> Result<(), String> {
+        if self.eat_op(s) {
+            Ok(())
+        } else {
+            Err(format!("expected `{s}`, found {}", tok_desc(self.peek())))
+        }
+    }
+    fn at_ident(&self, name: &str) -> bool {
+        matches!(self.peek(), Tok::Ident(s) if s == name)
+    }
+    fn eat_ident_kw(&mut self, name: &str) -> bool {
+        if self.at_ident(name) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn expect_ident(&mut self) -> Result<String, String> {
+        match self.peek().clone() {
+            Tok::Ident(s) => {
+                self.pos += 1;
+                Ok(s)
+            }
+            other => Err(format!("expected identifier, found {}", tok_desc(&other))),
+        }
+    }
+    fn expect_eof(&self) -> Result<(), String> {
+        if matches!(self.peek(), Tok::Eof) {
+            Ok(())
+        } else {
+            Err(format!("unexpected {} after declarations", tok_desc(self.peek())))
+        }
+    }
+    fn skip_to_semi(&mut self) -> Result<(), String> {
+        loop {
+            match self.peek() {
+                Tok::Eof => return Err("expected `;` before end of file".into()),
+                Tok::Op(";") => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
+    fn parse_quals(&mut self) -> Result<Quals, String> {
+        let mut q = Quals::default();
+        loop {
+            if let Tok::Ident(s) = self.peek().clone() {
+                match s.as_str() {
+                    "vertex" | "fragment" | "kernel" => {
+                        let st = match s.as_str() {
+                            "vertex" => Stage::Vertex,
+                            "fragment" => Stage::Fragment,
+                            _ => Stage::Kernel,
+                        };
+                        if q.stage.is_some() {
+                            return Err("conflicting stage qualifiers".into());
+                        }
+                        q.stage = Some(st);
+                        self.pos += 1;
+                    }
+                    "device" => {
+                        q.space = Some(STORAGE_STORAGE_BUFFER);
+                        self.pos += 1;
+                    }
+                    "constant" => {
+                        q.space = Some(STORAGE_UNIFORM);
+                        self.pos += 1;
+                    }
+                    "thread" => {
+                        q.space = Some(STORAGE_FUNCTION);
+                        self.pos += 1;
+                    }
+                    "threadgroup" => {
+                        q.space = Some(4);
+                        self.pos += 1;
+                    }
+                    "const" => {
+                        q.is_const = true;
+                        self.pos += 1;
+                    }
+                    "constexpr" => {
+                        q.constexpr = true;
+                        q.is_const = true;
+                        self.pos += 1;
+                    }
+                    "inline" | "static" | "extern" | "volatile" => {
+                        self.pos += 1;
+                    }
+                    _ => break,
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(q)
+    }
+
+    fn parse_items(&mut self) -> Result<(), String> {
+        loop {
+            if matches!(self.peek(), Tok::Eof) {
+                break;
+            }
+            if self.eat_op(";") {
+                continue;
+            }
+            if self.at_ident("struct") {
+                self.parse_struct()?;
+                continue;
+            }
+            if self.at_ident("using") {
+                self.skip_to_semi()?;
+                continue;
+            }
+            if self.at_ident("typedef") || self.at_ident("template") {
+                return Err(format!(
+                    "`{}` declarations are not supported",
+                    match self.peek() {
+                        Tok::Ident(s) => s.clone(),
+                        _ => String::new(),
+                    }
+                ));
+            }
+            let quals = self.parse_quals()?;
+            let pty = self.parse_type(quals.space)?;
+            let name = self.expect_ident()?;
+            if self.at_op("(") {
+                self.parse_function(quals, pty, name)?;
+            } else {
+                self.parse_global(quals, pty, name)?;
+            }
+        }
+        self.expect_eof()
+    }
+
+    fn parse_struct(&mut self) -> Result<(), String> {
+        self.pos += 1; // struct
+        let name = self.expect_ident()?;
+        if self.struct_names.contains_key(&name) {
+            return Err(format!("duplicate struct `{name}`"));
+        }
+        self.expect_op("{")?;
+        let mut fields = Vec::new();
+        while !self.at_op("}") {
+            if matches!(self.peek(), Tok::Eof) {
+                return Err(format!("unterminated struct `{name}`"));
+            }
+            let q = self.parse_quals()?;
+            if q.stage.is_some() {
+                return Err("stage qualifier is not valid on a struct field".into());
+            }
+            let pty = self.parse_type(q.space)?;
+            if pty.ty == Ty::Void {
+                return Err(format!("struct `{name}` field cannot have type void"));
+            }
+            let fname = self.expect_ident()?;
+            let mut ty = pty.ty;
+            let dims = self.parse_array_dims()?;
+            for d in dims.into_iter().rev() {
+                ty = Ty::Array(Box::new(ty), d);
+            }
+            let attrs = self.parse_attrs()?;
+            self.expect_op(";")?;
+            fields.push(FieldDef {
+                name: fname,
+                ty,
+                attrs,
+            });
+        }
+        self.expect_op("}")?;
+        let _ = self.eat_op(";");
+        let id = self.structs.len() as u32;
+        self.structs.push(StructDef { name: name.clone(), fields });
+        self.struct_names.insert(name, id);
+        Ok(())
+    }
+
+    fn parse_function(&mut self, quals: Quals, ret: ParsedType, name: String) -> Result<(), String> {
+        if ret.is_ref {
+            return Err(format!("function `{name}` cannot return a reference"));
+        }
+        self.expect_op("(")?;
+        let mut params = Vec::new();
+        if !self.at_op(")") {
+            loop {
+                if self.at_op(")") {
+                    break;
+                }
+                let pq = self.parse_quals()?;
+                if pq.stage.is_some() {
+                    return Err(format!("stage qualifier is not valid on parameter of `{name}`"));
+                }
+                let pty = self.parse_type(pq.space)?;
+                if pty.ty == Ty::Void && params.is_empty() && self.at_op(")") {
+                    break;
+                }
+                let pname = self.expect_ident()?;
+                let mut ty = pty.ty;
+                let dims = self.parse_array_dims()?;
+                for d in dims.into_iter().rev() {
+                    ty = Ty::Array(Box::new(ty), d);
+                }
+                let attrs = self.parse_attrs()?;
+                params.push(Param {
+                    name: pname,
+                    ty,
+                    is_ref: pty.is_ref,
+                    space: pty.space,
+                    attrs,
+                });
+                if self.eat_op(",") {
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect_op(")")?;
+        let attrs = self.parse_attrs()?;
+        let body = if self.eat_op("{") {
+            self.pos -= 1;
+            Some(self.parse_block()?)
+        } else {
+            self.expect_op(";")?;
+            None
+        };
+        let f = FnDef {
+            name: name.clone(),
+            stage: quals.stage,
+            ret: ret.ty,
+            params,
+            body,
+            attrs,
+        };
+        if let Some(existing) = self.funcs.iter_mut().find(|x| x.name == name) {
+            if existing.body.is_some() && f.body.is_some() {
+                return Err(format!("duplicate definition of function `{name}`"));
+            }
+            if existing.body.is_none() {
+                *existing = f;
+            }
+            // A prototype after a definition is ignored.
+        } else {
+            self.funcs.push(f);
+        }
+        Ok(())
+    }
+
+    fn parse_global(&mut self, quals: Quals, pty: ParsedType, name: String) -> Result<(), String> {
+        let is_const_global = quals.is_const || quals.constexpr || quals.space == Some(STORAGE_UNIFORM);
+        let mut ty = pty.ty.clone();
+        let dims = self.parse_array_dims()?;
+        for d in dims.into_iter().rev() {
+            ty = Ty::Array(Box::new(ty), d);
+        }
+        let init = if self.eat_op("=") {
+            Some(self.parse_assign()?)
+        } else {
+            None
+        };
+        if !is_const_global {
+            return Err(format!(
+                "global variable `{name}` is not supported; only constant globals are accepted"
+            ));
+        }
+        let init = init.ok_or_else(|| format!("constant global `{name}` requires an initializer"))?;
+        self.globals.push(GlobalConst {
+            name: name.clone(),
+            ty,
+            init,
+        });
+        // Extra declarators (rare).
+        while self.eat_op(",") {
+            let n2 = self.expect_ident()?;
+            let d2 = self.parse_array_dims()?;
+            let mut t2 = pty.ty.clone();
+            for d in d2.into_iter().rev() {
+                t2 = Ty::Array(Box::new(t2), d);
+            }
+            let i2 = if self.eat_op("=") {
+                Some(self.parse_assign()?)
+            } else {
+                return Err(format!("constant global `{n2}` requires an initializer"));
+            };
+            self.globals.push(GlobalConst {
+                name: n2,
+                ty: t2,
+                init: i2.unwrap(),
+            });
+        }
+        self.expect_op(";")?;
+        Ok(())
+    }
+
+    fn parse_array_dims(&mut self) -> Result<Vec<u32>, String> {
+        let mut dims = Vec::new();
+        // `[[...]]` after a declarator is an MSL attribute, not an array bound.
+        while self.at_op("[") && !self.at_op_n(1, "[") {
+            self.pos += 1;
+            let n = self.parse_const_u32()?;
+            self.expect_op("]")?;
+            dims.push(n);
+        }
+        Ok(dims)
+    }
+
+    fn parse_const_u32(&mut self) -> Result<u32, String> {
+        let v = self.parse_const_expr()?;
+        u32::try_from(v).map_err(|_| format!("constant value {v} is out of range"))
+    }
+
+    fn parse_const_expr(&mut self) -> Result<i64, String> {
+        fn parse_term(p: &mut Parser) -> Result<i64, String> {
+            if p.eat_op("(") {
+                let v = parse_sum(p)?;
+                p.expect_op(")")?;
+                return Ok(v);
+            }
+            if p.eat_op("-") {
+                return Ok(-parse_term(p)?);
+            }
+            match p.peek().clone() {
+                Tok::Int(v, _) => {
+                    p.pos += 1;
+                    i64::try_from(v).map_err(|_| format!("integer literal {v} is too large"))
+                }
+                other => Err(format!(
+                    "expected constant integer expression, found {}",
+                    tok_desc(&other)
+                )),
+            }
+        }
+        fn parse_prod(p: &mut Parser) -> Result<i64, String> {
+            let mut v = parse_term(p)?;
+            loop {
+                if p.eat_op("*") {
+                    v = v.checked_mul(parse_term(p)?).ok_or("constant expression overflow")?;
+                } else if p.eat_op("/") {
+                    let d = parse_term(p)?;
+                    if d == 0 {
+                        return Err("division by zero in constant expression".into());
+                    }
+                    v /= d;
+                } else {
+                    break;
+                }
+            }
+            Ok(v)
+        }
+        fn parse_sum(p: &mut Parser) -> Result<i64, String> {
+            let mut v = parse_prod(p)?;
+            loop {
+                if p.eat_op("+") {
+                    v = v.checked_add(parse_prod(p)?).ok_or("constant expression overflow")?;
+                } else if p.eat_op("-") {
+                    v = v.checked_sub(parse_prod(p)?).ok_or("constant expression overflow")?;
+                } else {
+                    break;
+                }
+            }
+            Ok(v)
+        }
+        let v = parse_sum(self)?;
+        if v < 0 {
+            return Err(format!("negative size {v} is not allowed"));
+        }
+        Ok(v)
+    }
+
+    fn parse_type(&mut self, prefix_space: Option<u32>) -> Result<ParsedType, String> {
+        if self.at_ident("metal") && self.at_op_n(1, "::") {
+            self.pos += 2;
+        }
+        let base = self.parse_base_type()?;
+        let mut ty = base;
+        let mut is_ref = false;
+        let mut space = prefix_space;
+        if self.at_op("*") {
+            self.pos += 1;
+            if self.at_op("*") {
+                return Err("pointer-to-pointer types are not supported".into());
+            }
+            let sc = prefix_space.unwrap_or(STORAGE_FUNCTION);
+            ty = Ty::Ptr(Box::new(ty), sc);
+            space = Some(sc);
+        } else if self.at_op("&") {
+            self.pos += 1;
+            let sc = prefix_space.ok_or_else(|| {
+                "reference parameters require an address space (e.g. `constant T&`)".to_string()
+            })?;
+            ty = Ty::Ptr(Box::new(ty), sc);
+            is_ref = true;
+            space = Some(sc);
+        }
+        Ok(ParsedType { ty, is_ref, space })
+    }
+
+    fn parse_base_type(&mut self) -> Result<Ty, String> {
+        let name = self.expect_ident()?;
+        if name == "metal" && self.eat_op("::") {
+            return self.parse_base_type();
+        }
+        if self.at_op("<") {
+            return self.parse_template_type(&name);
+        }
+        if name == "sampler" {
+            return Ok(Ty::Sampler);
+        }
+        if name.starts_with("texture") {
+            return Err(format!("`{name}` requires template arguments, e.g. `texture2d<float>`"));
+        }
+        if let Some(t) = self.primitive_type(&name) {
+            return Ok(t);
+        }
+        if let Some(t) = self.vector_type(&name) {
+            return Ok(t);
+        }
+        if let Some(t) = self.matrix_type(&name) {
+            return Ok(t);
+        }
+        if let Some(&id) = self.struct_names.get(&name) {
+            return Ok(Ty::Struct(id));
+        }
+        Err(format!("unknown type `{name}`"))
+    }
+
+    fn primitive_type(&self, name: &str) -> Option<Ty> {
+        let n = name.strip_prefix("packed_").unwrap_or(name);
+        Some(match n {
+            "void" => Ty::Void,
+            "bool" => Ty::Bool,
+            "float" | "half" | "double" | "float32_t" | "float16_t" | "float64_t" => Ty::Float(32),
+            "int" | "int32_t" | "short" | "int16_t" | "char" | "int8_t" | "ptrdiff_t"
+            | "intptr_t" => Ty::Int(32, true),
+            "uint" | "uint32_t" | "ushort" | "uint16_t" | "uchar" | "uint8_t" | "size_t"
+            | "uintptr_t" => Ty::Int(32, false),
+            "long" | "int64_t" => Ty::Int(64, true),
+            "ulong" | "uint64_t" => Ty::Int(64, false),
+            _ => return None,
+        })
+    }
+
+    fn vector_type(&self, name: &str) -> Option<Ty> {
+        let n = name.strip_prefix("packed_").unwrap_or(name);
+        let (base, count) = split_vec_name(n)?;
+        let elem = match base {
+            "float" | "half" | "double" | "float32_t" => Ty::Float(32),
+            "int" | "int32_t" | "short" | "char" => Ty::Int(32, true),
+            "uint" | "uint32_t" | "ushort" | "uchar" => Ty::Int(32, false),
+            "long" => Ty::Int(64, true),
+            "ulong" => Ty::Int(64, false),
+            "bool" => Ty::Bool,
+            _ => return None,
+        };
+        Some(Ty::Vector(Box::new(elem), count))
+    }
+
+    fn matrix_type(&self, name: &str) -> Option<Ty> {
+        let n = name.strip_prefix("packed_").unwrap_or(name);
+        let idx = n.find('x')?;
+        let (lhs, rhs) = (&n[..idx], &n[idx + 1..]);
+        if rhs.len() != 1 {
+            return None;
+        }
+        let rows: u32 = rhs.parse().ok()?;
+        if !(2..=4).contains(&rows) {
+            return None;
+        }
+        if lhs.len() < 2 {
+            return None;
+        }
+        let (base, cols_s) = lhs.split_at(lhs.len() - 1);
+        let cols: u32 = cols_s.parse().ok()?;
+        if !(2..=4).contains(&cols) {
+            return None;
+        }
+        let elem = match base {
+            "float" | "half" | "double" | "float32_t" => Ty::Float(32),
+            _ => return None,
+        };
+        Some(Ty::Matrix(Box::new(elem), cols, rows))
+    }
+
+    fn parse_template_type(&mut self, name: &str) -> Result<Ty, String> {
+        self.expect_op("<")?;
+        match name {
+            "vec" => {
+                let elem = self.parse_type(None)?.ty;
+                self.expect_op(",")?;
+                let n = self.parse_const_u32()?;
+                self.expect_op(">")?;
+                if !(2..=4).contains(&n) {
+                    return Err(format!("vector width {n} is not supported"));
+                }
+                Ok(Ty::Vector(Box::new(elem), n))
+            }
+            "array" => {
+                let elem = self.parse_type(None)?.ty;
+                self.expect_op(",")?;
+                let n = self.parse_const_u32()?;
+                self.expect_op(">")?;
+                Ok(Ty::Array(Box::new(elem), n))
+            }
+            "matrix" => {
+                let elem = self.parse_type(None)?.ty;
+                self.expect_op(",")?;
+                let cols = self.parse_const_u32()?;
+                self.expect_op(",")?;
+                let rows = self.parse_const_u32()?;
+                self.expect_op(">")?;
+                if !(2..=4).contains(&cols) || !(2..=4).contains(&rows) {
+                    return Err(format!("matrix shape {cols}x{rows} is not supported"));
+                }
+                Ok(Ty::Matrix(Box::new(elem), cols, rows))
+            }
+            _ if name.starts_with("texture") => {
+                let dim = match name {
+                    "texture1d" => 0u32,
+                    "texture2d" => 1,
+                    "texture3d" => 2,
+                    "texturecube" => 3,
+                    _ => return Err(format!("unsupported texture type `{name}`")),
+                };
+                let elem = self.parse_type(None)?.ty;
+                let mut sampled_flag = 1u32;
+                if self.eat_op(",") {
+                    let ns = self.expect_ident()?;
+                    if ns != "access" {
+                        return Err(format!("expected `access::...`, found `{ns}`"));
+                    }
+                    self.expect_op("::")?;
+                    let kind = self.expect_ident()?;
+                    sampled_flag = match kind.as_str() {
+                        "sample" => 1,
+                        "read" | "write" | "read_write" => 2,
+                        other => return Err(format!("unsupported texture access `{other}`")),
+                    };
+                }
+                self.expect_op(">")?;
+                if !matches!(elem, Ty::Float(_) | Ty::Int(_, _)) {
+                    return Err("texture sampled type must be float, half, int or uint".into());
+                }
+                Ok(Ty::Image(Box::new(ImageTy {
+                    sampled: Box::new(elem),
+                    dim,
+                    arrayed: false,
+                    ms: false,
+                    sampled_flag,
+                    format: 0,
+                })))
+            }
+            other => Err(format!("unknown template type `{other}`")),
+        }
+    }
+
+    fn parse_attrs(&mut self) -> Result<Vec<Attr>, String> {
+        let mut out = Vec::new();
+        while self.at_op("[") && self.at_op_n(1, "[") {
+            self.pos += 2;
+            if self.at_op("]") {
+                // empty `[[]]` is not meaningful but tolerate
+                self.pos += 1;
+                self.expect_op("]")?;
+                continue;
+            }
+            loop {
+                let name = self.expect_ident()?;
+                let mut args = Vec::new();
+                if self.eat_op("(") {
+                    if !self.at_op(")") {
+                        loop {
+                            match self.peek().clone() {
+                                Tok::Int(v, _) => {
+                                    self.pos += 1;
+                                    args.push(AttrArg::Num(u32::try_from(v).map_err(|_| {
+                                        format!("attribute value {v} out of range")
+                                    })?));
+                                }
+                                Tok::Ident(s) => {
+                                    self.pos += 1;
+                                    if let Some(rest) = s.strip_prefix("locn") {
+                                        if let Ok(n) = rest.parse::<u32>() {
+                                            args.push(AttrArg::Num(n));
+                                        } else {
+                                            args.push(AttrArg::Ident(s));
+                                        }
+                                    } else if let Ok(n) = s.parse::<u32>() {
+                                        args.push(AttrArg::Num(n));
+                                    } else {
+                                        args.push(AttrArg::Ident(s));
+                                    }
+                                }
+                                Tok::Op(",") => {
+                                    self.pos += 1;
+                                    continue;
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "unsupported attribute argument {}",
+                                        tok_desc(&other)
+                                    ));
+                                }
+                            }
+                            if self.eat_op(")") {
+                                break;
+                            }
+                            if !self.eat_op(",") {
+                                return Err(format!(
+                                    "expected `,` or `)` in attribute, found {}",
+                                    tok_desc(self.peek())
+                                ));
+                            }
+                        }
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                out.push(Attr { name, args });
+                if self.eat_op(",") {
+                    continue;
+                }
+                break;
+            }
+            self.expect_op("]")?;
+            self.expect_op("]")?;
+        }
+        Ok(out)
+    }
+
+    fn parse_block(&mut self) -> Result<Stmt, String> {
+        self.expect_op("{")?;
+        let mut stmts = Vec::new();
+        while !self.at_op("}") {
+            if matches!(self.peek(), Tok::Eof) {
+                return Err("unterminated block (missing `}`)".into());
+            }
+            stmts.push(self.parse_stmt()?);
+        }
+        self.expect_op("}")?;
+        Ok(Stmt::Block(stmts))
+    }
+
+    fn starts_decl(&mut self) -> bool {
+        let save = self.pos;
+        let ok = (|| -> bool {
+            let Ok(q) = self.parse_quals() else {
+                return false;
+            };
+            if q.stage.is_some() {
+                return false;
+            }
+            if self.parse_type(q.space).is_err() {
+                return false;
+            }
+            matches!(self.peek(), Tok::Ident(_))
+        })();
+        self.pos = save;
+        ok
+    }
+
+    fn parse_decl(&mut self) -> Result<Stmt, String> {
+        let q = self.parse_quals()?;
+        if q.stage.is_some() {
+            return Err("stage qualifier is not valid inside a function".into());
+        }
+        let pty = self.parse_type(q.space)?;
+        if pty.ty == Ty::Void {
+            return Err("variable cannot be declared with type void".into());
+        }
+        let mut decls = Vec::new();
+        loop {
+            let name = self.expect_ident()?;
+            let mut ty = pty.ty.clone();
+            let dims = self.parse_array_dims()?;
+            for d in dims.into_iter().rev() {
+                ty = Ty::Array(Box::new(ty), d);
+            }
+            let init = if self.eat_op("=") {
+                Some(self.parse_assign()?)
+            } else {
+                None
+            };
+            decls.push(Stmt::Decl(ty, name, init));
+            if self.eat_op(",") {
+                continue;
+            }
+            break;
+        }
+        self.expect_op(";")?;
+        if decls.len() == 1 {
+            Ok(decls.pop().unwrap())
+        } else {
+            Ok(Stmt::Block(decls))
+        }
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        if self.at_op("{") {
+            return self.parse_block();
+        }
+        if self.eat_op(";") {
+            return Ok(Stmt::Empty);
+        }
+        if self.at_ident("if") {
+            self.pos += 1;
+            self.expect_op("(")?;
+            let cond = self.parse_expr()?;
+            self.expect_op(")")?;
+            let then = Box::new(self.parse_stmt()?);
+            let els = if self.eat_ident_kw("else") {
+                Some(Box::new(self.parse_stmt()?))
+            } else {
+                None
+            };
+            return Ok(Stmt::If(cond, then, els));
+        }
+        if self.at_ident("for") {
+            self.pos += 1;
+            self.expect_op("(")?;
+            let init = if self.eat_op(";") {
+                None
+            } else if self.starts_decl() {
+                Some(Box::new(self.parse_decl()?))
+            } else {
+                let e = self.parse_expr()?;
+                self.expect_op(";")?;
+                Some(Box::new(Stmt::Expr(e)))
+            };
+            let cond = if self.eat_op(";") {
+                None
+            } else {
+                let e = self.parse_expr()?;
+                self.expect_op(";")?;
+                Some(e)
+            };
+            let step = if self.eat_op(")") {
+                None
+            } else {
+                let e = self.parse_expr()?;
+                self.expect_op(")")?;
+                Some(e)
+            };
+            let body = Box::new(self.parse_stmt()?);
+            return Ok(Stmt::For(init, cond, step, body));
+        }
+        if self.at_ident("while") {
+            self.pos += 1;
+            self.expect_op("(")?;
+            let cond = self.parse_expr()?;
+            self.expect_op(")")?;
+            let body = Box::new(self.parse_stmt()?);
+            return Ok(Stmt::While(cond, body));
+        }
+        if self.at_ident("do") {
+            self.pos += 1;
+            let body = Box::new(self.parse_stmt()?);
+            if !self.eat_ident_kw("while") {
+                return Err("expected `while` after `do` body".into());
+            }
+            self.expect_op("(")?;
+            let cond = self.parse_expr()?;
+            self.expect_op(")")?;
+            self.expect_op(";")?;
+            return Ok(Stmt::DoWhile(body, cond));
+        }
+        if self.eat_ident_kw("break") {
+            self.expect_op(";")?;
+            return Ok(Stmt::Break);
+        }
+        if self.eat_ident_kw("continue") {
+            self.expect_op(";")?;
+            return Ok(Stmt::Continue);
+        }
+        if self.eat_ident_kw("return") {
+            if self.eat_op(";") {
+                return Ok(Stmt::Return(None));
+            }
+            let e = self.parse_expr()?;
+            self.expect_op(";")?;
+            return Ok(Stmt::Return(Some(e)));
+        }
+        if self.at_ident("switch") {
+            return Err("`switch` statements are not supported".into());
+        }
+        if self.starts_decl() {
+            return self.parse_decl();
+        }
+        let e = self.parse_expr()?;
+        self.expect_op(";")?;
+        Ok(Stmt::Expr(e))
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.parse_assign()
+    }
+
+    fn parse_assign(&mut self) -> Result<Expr, String> {
+        let lhs = self.parse_ternary()?;
+        let op = match self.peek() {
+            Tok::Op("=") => Some(AssignOp::Assign),
+            Tok::Op("+=") => Some(AssignOp::Add),
+            Tok::Op("-=") => Some(AssignOp::Sub),
+            Tok::Op("*=") => Some(AssignOp::Mul),
+            Tok::Op("/=") => Some(AssignOp::Div),
+            Tok::Op("%=") => Some(AssignOp::Mod),
+            Tok::Op("&=") => Some(AssignOp::And),
+            Tok::Op("|=") => Some(AssignOp::Or),
+            Tok::Op("^=") => Some(AssignOp::Xor),
+            Tok::Op("<<=") => Some(AssignOp::Shl),
+            Tok::Op(">>=") => Some(AssignOp::Shr),
+            _ => None,
+        };
+        if let Some(op) = op {
+            self.pos += 1;
+            let rhs = self.parse_assign()?;
+            return Ok(Expr::Assign(op, Box::new(lhs), Box::new(rhs)));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_ternary(&mut self) -> Result<Expr, String> {
+        let cond = self.parse_bin(0)?;
+        if self.eat_op("?") {
+            let a = self.parse_assign()?;
+            self.expect_op(":")?;
+            let b = self.parse_assign()?;
+            return Ok(Expr::Ternary(Box::new(cond), Box::new(a), Box::new(b)));
+        }
+        Ok(cond)
+    }
+
+    fn parse_bin(&mut self, level: usize) -> Result<Expr, String> {
+        if level >= 10 {
+            return self.parse_unary();
+        }
+        let mut lhs = self.parse_bin(level + 1)?;
+        loop {
+            let op = match (level, self.peek()) {
+                (0, Tok::Op("||")) => BinOp::Or,
+                (1, Tok::Op("&&")) => BinOp::And,
+                (2, Tok::Op("|")) => BinOp::BitOr,
+                (3, Tok::Op("^")) => BinOp::BitXor,
+                (4, Tok::Op("&")) => BinOp::BitAnd,
+                (5, Tok::Op("==")) => BinOp::Eq,
+                (5, Tok::Op("!=")) => BinOp::Ne,
+                (6, Tok::Op("<")) => BinOp::Lt,
+                (6, Tok::Op("<=")) => BinOp::Le,
+                (6, Tok::Op(">")) => BinOp::Gt,
+                (6, Tok::Op(">=")) => BinOp::Ge,
+                (7, Tok::Op("<<")) => BinOp::Shl,
+                (7, Tok::Op(">>")) => BinOp::Shr,
+                (8, Tok::Op("+")) => BinOp::Add,
+                (8, Tok::Op("-")) => BinOp::Sub,
+                (9, Tok::Op("*")) => BinOp::Mul,
+                (9, Tok::Op("/")) => BinOp::Div,
+                (9, Tok::Op("%")) => BinOp::Mod,
+                _ => break,
+            };
+            self.pos += 1;
+            let rhs = self.parse_bin(level + 1)?;
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        let op = match self.peek() {
+            Tok::Op("-") => Some(UnOp::Neg),
+            Tok::Op("+") => Some(UnOp::Plus),
+            Tok::Op("!") => Some(UnOp::Not),
+            Tok::Op("~") => Some(UnOp::BitNot),
+            Tok::Op("++") => Some(UnOp::PreInc),
+            Tok::Op("--") => Some(UnOp::PreDec),
+            Tok::Op("*") => Some(UnOp::Deref),
+            Tok::Op("&") => Some(UnOp::AddrOf),
+            _ => None,
+        };
+        if let Some(op) = op {
+            self.pos += 1;
+            let e = self.parse_unary()?;
+            return Ok(Expr::Unary(op, Box::new(e)));
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let mut e = self.parse_primary()?;
+        loop {
+            if self.eat_op("(") {
+                let args = self.parse_call_args(")")?;
+                e = Expr::Call(Box::new(e), args);
+            } else if self.eat_op("[") {
+                let idx = self.parse_expr()?;
+                self.expect_op("]")?;
+                e = Expr::Index(Box::new(e), Box::new(idx));
+            } else if self.eat_op(".") {
+                let name = self.expect_ident()?;
+                e = Expr::Member(Box::new(e), name, false);
+            } else if self.eat_op("->") {
+                let name = self.expect_ident()?;
+                e = Expr::Member(Box::new(e), name, true);
+            } else if self.eat_op("++") {
+                e = Expr::Unary(UnOp::PostInc, Box::new(e));
+            } else if self.eat_op("--") {
+                e = Expr::Unary(UnOp::PostDec, Box::new(e));
+            } else {
+                break;
+            }
+        }
+        Ok(e)
+    }
+
+    fn parse_call_args(&mut self, close: &str) -> Result<Vec<Expr>, String> {
+        let mut args = Vec::new();
+        if self.eat_op(close) {
+            return Ok(args);
+        }
+        loop {
+            args.push(self.parse_assign()?);
+            if self.eat_op(close) {
+                break;
+            }
+            self.expect_op(",")?;
+        }
+        Ok(args)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        match self.peek().clone() {
+            Tok::Int(v, s) => {
+                self.pos += 1;
+                Ok(Expr::IntLit(v, s))
+            }
+            Tok::Float(v, s) => {
+                self.pos += 1;
+                Ok(Expr::FloatLit(v, s))
+            }
+            Tok::Op("(") => {
+                self.pos += 1;
+                let e = self.parse_expr()?;
+                self.expect_op(")")?;
+                Ok(e)
+            }
+            Tok::Op("{") => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                if !self.at_op("}") {
+                    loop {
+                        items.push(self.parse_assign()?);
+                        if !self.eat_op(",") {
+                            break;
+                        }
+                        if self.at_op("}") {
+                            break;
+                        }
+                    }
+                }
+                self.expect_op("}")?;
+                Ok(Expr::InitList(items))
+            }
+            Tok::Ident(name) => {
+                self.pos += 1;
+                self.parse_ident_expr(name)
+            }
+            other => Err(format!("unexpected {} in expression", tok_desc(&other))),
+        }
+    }
+
+    fn is_template_type_name(name: &str) -> bool {
+        matches!(name, "vec" | "array" | "matrix")
+            || name.starts_with("texture")
+    }
+
+    fn looks_like_ctor_name(&self, name: &str) -> bool {
+        if Self::is_template_type_name(name) {
+            return self.at_op("<");
+        }
+        if name == "sampler" {
+            return false;
+        }
+        self.primitive_type(name).is_some()
+            || self.vector_type(name).is_some()
+            || self.matrix_type(name).is_some()
+            || self.struct_names.contains_key(name)
+    }
+
+    fn parse_ident_expr(&mut self, name: String) -> Result<Expr, String> {
+        if name == "true" {
+            return Ok(Expr::BoolLit(true));
+        }
+        if name == "false" {
+            return Ok(Expr::BoolLit(false));
+        }
+        if name == "metal" && self.eat_op("::") {
+            let next = self.expect_ident()?;
+            return self.parse_ident_expr(next);
+        }
+        if name == "as_type" && self.at_op("<") {
+            self.pos += 1;
+            let ty = self.parse_type(None)?.ty;
+            self.expect_op(">")?;
+            self.expect_op("(")?;
+            let e = self.parse_expr()?;
+            self.expect_op(")")?;
+            return Ok(Expr::Cast(ty, Box::new(e), CastKind::Bitcast));
+        }
+        if (name == "static_cast" || name == "reinterpret_cast") && self.at_op("<") {
+            self.pos += 1;
+            let ty = self.parse_type(None)?.ty;
+            self.expect_op(">")?;
+            self.expect_op("(")?;
+            let e = self.parse_expr()?;
+            self.expect_op(")")?;
+            let kind = if name == "reinterpret_cast" {
+                CastKind::Bitcast
+            } else {
+                CastKind::Convert
+            };
+            return Ok(Expr::Cast(ty, Box::new(e), kind));
+        }
+        if self.looks_like_ctor_name(&name) && (self.at_op("(") || self.at_op("<")) {
+            let save = self.pos;
+            let ty_res = if name == "metal" {
+                Err("metal".to_string())
+            } else {
+                let ty = if self.at_op("<") {
+                    self.parse_template_type(&name)
+                } else {
+                    self.parse_known_type(&name)
+                };
+                ty
+            };
+            match ty_res {
+                Ok(ty) if self.at_op("(") => {
+                    self.pos += 1;
+                    let args = self.parse_call_args(")")?;
+                    return Ok(Expr::Construct(ty, args));
+                }
+                _ => {
+                    self.pos = save;
+                }
+            }
+        }
+        Ok(Expr::Ident(name))
+    }
+
+    fn parse_known_type(&self, name: &str) -> Result<Ty, String> {
+        if let Some(t) = self.primitive_type(name) {
+            return Ok(t);
+        }
+        if let Some(t) = self.vector_type(name) {
+            return Ok(t);
+        }
+        if let Some(t) = self.matrix_type(name) {
+            return Ok(t);
+        }
+        if let Some(&id) = self.struct_names.get(name) {
+            return Ok(Ty::Struct(id));
+        }
+        Err(format!("`{name}` is not a known type"))
+    }
+}
+
+fn split_vec_name(name: &str) -> Option<(&str, u32)> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let last = *bytes.last().unwrap() as char;
+    let n: u32 = match last {
+        '2' => 2,
+        '3' => 3,
+        '4' => 4,
+        _ => return None,
+    };
+    let base = &name[..name.len() - 1];
+    if base.is_empty() {
+        return None;
+    }
+    Some((base, n))
+}
+
+// ---------------------------------------------------------------------------
+// SPIR-V constants / helpers
+// ---------------------------------------------------------------------------
+
+fn hdr(op: u32, wc: u32) -> u32 {
+    (wc << 16) | op
+}
+
+fn encode_str(s: &str) -> Vec<u32> {
+    let mut b = s.as_bytes().to_vec();
+    b.push(0);
+    while b.len() % 4 != 0 {
+        b.push(0);
+    }
+    b.chunks(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn inst(op: u32, ops: &[u32]) -> Vec<u32> {
+    let mut v = Vec::with_capacity(ops.len() + 1);
+    v.push(hdr(op, 1 + ops.len() as u32));
+    v.extend_from_slice(ops);
+    v
+}
+
+// Storage classes.
+const SC_UNIFORM_CONSTANT: u32 = 0;
+const SC_INPUT: u32 = 1;
+const SC_UNIFORM: u32 = 2;
+const SC_OUTPUT: u32 = 3;
+const SC_FUNCTION: u32 = 7;
+const SC_STORAGE_BUFFER: u32 = 12;
+
+// Decorations.
+const DEC_BLOCK: u32 = 2;
+const DEC_COL_MAJOR: u32 = 5;
+const DEC_ARRAY_STRIDE: u32 = 6;
+const DEC_MATRIX_STRIDE: u32 = 7;
+const DEC_BUILTIN: u32 = 11;
+const DEC_FLAT: u32 = 14;
+const DEC_LOCATION: u32 = 30;
+const DEC_BINDING: u32 = 33;
+const DEC_DESCRIPTOR_SET: u32 = 34;
+const DEC_OFFSET: u32 = 35;
+
+// Built-ins.
+const BI_POSITION: u32 = 0;
+const BI_POINT_SIZE: u32 = 1;
+const BI_FRAG_COORD: u32 = 15;
+const BI_POINT_COORD: u32 = 16;
+const BI_FRONT_FACING: u32 = 17;
+const BI_FRAG_DEPTH: u32 = 22;
+const BI_NUM_WORKGROUPS: u32 = 24;
+const BI_WORKGROUP_ID: u32 = 26;
+const BI_LOCAL_INVOCATION_ID: u32 = 27;
+const BI_GLOBAL_INVOCATION_ID: u32 = 28;
+const BI_LOCAL_INVOCATION_INDEX: u32 = 29;
+const BI_VERTEX_INDEX: u32 = 42;
+const BI_INSTANCE_INDEX: u32 = 43;
+
+// GLSL.std.450 instructions.
+const GLSL_ROUND: u32 = 1;
+const GLSL_FABS: u32 = 4;
+const GLSL_SABS: u32 = 5;
+const GLSL_FSIGN: u32 = 6;
+const GLSL_SSIGN: u32 = 7;
+const GLSL_FLOOR: u32 = 8;
+const GLSL_CEIL: u32 = 9;
+const GLSL_FRACT: u32 = 10;
+const GLSL_RADIANS: u32 = 11;
+const GLSL_DEGREES: u32 = 12;
+const GLSL_SIN: u32 = 13;
+const GLSL_COS: u32 = 14;
+const GLSL_TAN: u32 = 15;
+const GLSL_ASIN: u32 = 16;
+const GLSL_ACOS: u32 = 17;
+const GLSL_ATAN: u32 = 18;
+const GLSL_ATAN2: u32 = 25;
+const GLSL_POW: u32 = 26;
+const GLSL_EXP: u32 = 27;
+const GLSL_LOG: u32 = 28;
+const GLSL_EXP2: u32 = 29;
+const GLSL_LOG2: u32 = 30;
+const GLSL_SQRT: u32 = 31;
+const GLSL_INVERSE_SQRT: u32 = 32;
+const GLSL_FMIN: u32 = 37;
+const GLSL_UMIN: u32 = 38;
+const GLSL_SMIN: u32 = 39;
+const GLSL_FMAX: u32 = 40;
+const GLSL_UMAX: u32 = 41;
+const GLSL_SMAX: u32 = 42;
+const GLSL_FCLAMP: u32 = 43;
+const GLSL_UCLAMP: u32 = 44;
+const GLSL_SCLAMP: u32 = 45;
+const GLSL_FMIX: u32 = 46;
+const GLSL_STEP: u32 = 48;
+const GLSL_SMOOTH_STEP: u32 = 49;
+const GLSL_FMA: u32 = 50;
+const GLSL_LENGTH: u32 = 66;
+const GLSL_DISTANCE: u32 = 67;
+const GLSL_CROSS: u32 = 68;
+const GLSL_NORMALIZE: u32 = 69;
+const GLSL_REFLECT: u32 = 71;
+const GLSL_REFRACT: u32 = 72;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Layout {
+    Std140,
+    Std430,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ConstKey {
+    Bits(u64),
+    Bool(bool),
+    Null,
+    Composite(Vec<u32>),
+}
+
+fn round_up(v: u32, a: u32) -> u32 {
+    if a <= 1 {
+        v
+    } else {
+        let v64 = v as u64;
+        let a64 = a as u64;
+        (((v64 + a64 - 1) / a64) * a64).min(u32::MAX as u64) as u32
+    }
+}
+
+fn ty_size_align(ty: &Ty, structs: &[StructDef], l: Layout) -> Result<(u32, u32), String> {
+    match ty {
+        Ty::Bool => Ok((4, 4)),
+        Ty::Int(w, _) => {
+            let b = w / 8;
+            Ok((b, b))
+        }
+        Ty::Float(w) => {
+            let b = w / 8;
+            Ok((b, b))
+        }
+        Ty::Vector(elem, n) => {
+            let (s, _) = ty_size_align(elem, structs, l)?;
+            let size = s
+                .checked_mul(*n)
+                .ok_or_else(|| "vector layout overflow".to_string())?;
+            let align = if *n == 2 { 2 * s } else { 4 * s };
+            Ok((size, align))
+        }
+        Ty::Matrix(elem, cols, rows) => {
+            let col = Ty::Vector(elem.clone(), *rows);
+            let (csize, calign) = ty_size_align(&col, structs, l)?;
+            let stride = match l {
+                Layout::Std140 => round_up(csize, 16),
+                Layout::Std430 => round_up(csize, calign),
+            };
+            let size = stride
+                .checked_mul(*cols)
+                .ok_or_else(|| "matrix layout overflow".to_string())?;
+            Ok((size, calign))
+        }
+        Ty::Array(elem, n) | Ty::BufArray(elem, n, _) => {
+            let (esize, ealign) = ty_size_align(elem, structs, l)?;
+            let stride = array_stride_for(esize, ealign, l);
+            let size = stride
+                .checked_mul(*n)
+                .ok_or_else(|| "array layout overflow".to_string())?;
+            let align = match l {
+                Layout::Std140 => 16,
+                Layout::Std430 => ealign,
+            };
+            Ok((size, align))
+        }
+        Ty::RuntimeArray(elem) | Ty::BufRuntimeArray(elem, _) => {
+            let (_, ealign) = ty_size_align(elem, structs, l)?;
+            let align = match l {
+                Layout::Std140 => 16,
+                Layout::Std430 => ealign,
+            };
+            Ok((0, align))
+        }
+        Ty::Struct(sid) => {
+            let def = structs
+                .get(*sid as usize)
+                .ok_or_else(|| format!("internal: invalid struct id {sid}"))?;
+            let mut offset = 0u32;
+            let mut max_align = 1u32;
+            for f in &def.fields {
+                let (fs, fa) = ty_size_align(&f.ty, structs, l)?;
+                offset = round_up(offset, fa);
+                offset = offset.checked_add(fs).ok_or("struct layout overflow")?;
+                max_align = max_align.max(fa);
+            }
+            let align = match l {
+                Layout::Std140 => round_up(max_align, 16),
+                Layout::Std430 => max_align,
+            };
+            Ok((round_up(offset, align.max(1)), align.max(1)))
+        }
+        other => Err(format!("type {other:?} is not valid in a shader buffer")),
+    }
+}
+
+fn array_stride_for(esize: u32, ealign: u32, l: Layout) -> u32 {
+    match l {
+        Layout::Std140 => round_up(esize, 16),
+        Layout::Std430 => round_up(esize, ealign),
+    }
+}
+
+/// Returns the stride of a matrix reached through (possibly nested) arrays, if
+/// the type contains a matrix.
+fn matrix_stride_of(ty: &Ty, structs: &[StructDef], l: Layout) -> Result<Option<u32>, String> {
+    match ty {
+        Ty::Matrix(elem, _cols, rows) => {
+            let col = Ty::Vector(elem.clone(), *rows);
+            let (csize, calign) = ty_size_align(&col, structs, l)?;
+            Ok(Some(match l {
+                Layout::Std140 => round_up(csize, 16),
+                Layout::Std430 => round_up(csize, calign),
+            }))
+        }
+        Ty::Array(e, _) | Ty::BufArray(e, _, _) | Ty::RuntimeArray(e)
+        | Ty::BufRuntimeArray(e, _) => matrix_stride_of(e, structs, l),
+        _ => Ok(None),
+    }
+}
+
+fn array_view(ty: &Ty) -> Option<(&Ty, Option<u32>)> {
+    match ty {
+        Ty::Array(e, n) | Ty::BufArray(e, n, _) => Some((e, Some(*n))),
+        Ty::RuntimeArray(e) | Ty::BufRuntimeArray(e, _) => Some((e, None)),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compiler state: types, constants, decorations, layouts
+// ---------------------------------------------------------------------------
+
+struct Compiler {
+    structs: Vec<StructDef>,
+    struct_names: HashMap<String, u32>,
+    funcs: Vec<FnDef>,
+    globals: Vec<GlobalConst>,
+    global_const_map: HashMap<String, usize>,
+
+    next_id: u32,
+    ext_glsl: u32,
+    caps: Vec<u32>,
+    cap_set: HashSet<u32>,
+    ext_imports: Vec<u32>,
+    decls: Vec<u32>,
+    annotations: Vec<u32>,
+    globals_code: Vec<u32>,
+    funcs_code: Vec<u32>,
+
+    ty_cache: HashMap<Ty, u32>,
+    const_cache: HashMap<(Ty, ConstKey), u32>,
+    null_cache: HashMap<u32, u32>,
+    func_ids: Vec<u32>,
+    compiled: HashSet<usize>,
+    compiling: HashSet<usize>,
+
+    wrapper_cache: HashMap<(Ty, Layout, bool), (u32, Ty)>,
+    layout_cache: HashMap<(u32, Layout), u32>,
+    decorated_arrays: HashSet<u32>,
+
+    interface: Vec<u32>,
+    bindings: Vec<BindingInfo>,
+    vertex_inputs: Vec<VertexInputInfo>,
+    stage: Stage,
+    workgroup_size: [u32; 3],
+}
+
+impl Compiler {
+    fn new(module: Module) -> Result<Self, String> {
+        let mut c = Compiler {
+            structs: module.structs,
+            struct_names: module.struct_names,
+            funcs: module.funcs,
+            globals: module.globals,
+            global_const_map: HashMap::new(),
+            next_id: 1,
+            ext_glsl: 1,
+            caps: Vec::new(),
+            cap_set: HashSet::new(),
+            ext_imports: Vec::new(),
+            decls: Vec::new(),
+            annotations: Vec::new(),
+            globals_code: Vec::new(),
+            funcs_code: Vec::new(),
+            ty_cache: HashMap::new(),
+            const_cache: HashMap::new(),
+            null_cache: HashMap::new(),
+            func_ids: Vec::new(),
+            compiled: HashSet::new(),
+            compiling: HashSet::new(),
+            wrapper_cache: HashMap::new(),
+            layout_cache: HashMap::new(),
+            decorated_arrays: HashSet::new(),
+            interface: Vec::new(),
+            bindings: Vec::new(),
+            vertex_inputs: Vec::new(),
+            stage: Stage::Vertex,
+            workgroup_size: [1, 1, 1],
+        };
+        c.capability(1); // Shader
+        for (i, g) in c.globals.iter().enumerate() {
+            if c.global_const_map.insert(g.name.clone(), i).is_some() {
+                return Err(format!("duplicate global constant `{}`", g.name));
+            }
+        }
+        // OpExtInstImport for GLSL.std.450.
+        let name = encode_str("GLSL.std.450");
+        let ext = c.id();
+        c.ext_imports.push(hdr(11, 2 + name.len() as u32));
+        c.ext_imports.push(ext);
+        c.ext_imports.extend(name);
+        c.ext_glsl = ext;
+        // Allocate all function ids up front.
+        for _ in 0..c.funcs.len() {
+            let id = c.id();
+            c.func_ids.push(id);
+        }
+        Ok(c)
+    }
+
+    fn id(&mut self) -> u32 {
+        let i = self.next_id;
+        self.next_id += 1;
+        i
+    }
+
+    fn capability(&mut self, cap: u32) {
+        if self.cap_set.insert(cap) {
+            self.caps.push(hdr(17, 2));
+            self.caps.push(cap);
+        }
+    }
+
+    fn decorate(&mut self, target: u32, dec: u32, args: &[u32]) {
+        let mut ops = Vec::with_capacity(2 + args.len());
+        ops.push(target);
+        ops.push(dec);
+        ops.extend_from_slice(args);
+        self.annotations.extend(inst(71, &ops));
+    }
+
+    fn member_decorate(&mut self, target: u32, member: u32, dec: u32, args: &[u32]) {
+        let mut ops = Vec::with_capacity(3 + args.len());
+        ops.push(target);
+        ops.push(member);
+        ops.push(dec);
+        ops.extend_from_slice(args);
+        self.annotations.extend(inst(72, &ops));
+    }
+
+    fn ty_id(&mut self, ty: &Ty) -> Result<u32, String> {
+        if let Some(&id) = self.ty_cache.get(ty) {
+            return Ok(id);
+        }
+        let id = self.id();
+        let words: Vec<u32> = match ty {
+            Ty::Void => vec![hdr(19, 2), id],
+            Ty::Bool => vec![hdr(20, 2), id],
+            Ty::Int(w, signed) => {
+                if *w == 64 {
+                    self.capability(11); // Int64
+                } else if *w == 16 {
+                    self.capability(22);
+                } else if *w == 8 {
+                    self.capability(39);
+                }
+                if *w != 8 && *w != 16 && *w != 32 && *w != 64 {
+                    return Err(format!("unsupported integer width {w}"));
+                }
+                vec![hdr(21, 4), id, *w, if *signed { 1 } else { 0 }]
+            }
+            Ty::Float(w) => {
+                if *w == 16 {
+                    self.capability(9);
+                } else if *w == 64 {
+                    self.capability(10);
+                } else if *w != 32 {
+                    return Err(format!("unsupported float width {w}"));
+                }
+                vec![hdr(22, 3), id, *w]
+            }
+            Ty::Vector(elem, n) => {
+                if !(2..=4).contains(n) {
+                    return Err(format!("unsupported vector width {n}"));
+                }
+                if !matches!(**elem, Ty::Bool | Ty::Int(_, _) | Ty::Float(_)) {
+                    return Err("vector element type must be a scalar".into());
+                }
+                let e = self.ty_id(elem)?;
+                vec![hdr(23, 4), id, e, *n]
+            }
+            Ty::Matrix(elem, cols, rows) => {
+                if !(2..=4).contains(cols) || !(2..=4).contains(rows) {
+                    return Err(format!("unsupported matrix shape {cols}x{rows}"));
+                }
+                if !matches!(**elem, Ty::Float(_)) {
+                    return Err("matrix element type must be floating-point".into());
+                }
+                let col = Ty::Vector(elem.clone(), *rows);
+                let cid = self.ty_id(&col)?;
+                vec![hdr(24, 4), id, cid, *cols]
+            }
+            Ty::Array(elem, n) | Ty::BufArray(elem, n, _) => {
+                if *n == 0 {
+                    return Err("zero-length arrays are not supported".into());
+                }
+                let e = self.ty_id(elem)?;
+                let len = self.const_u32(*n)?;
+                vec![hdr(28, 4), id, e, len]
+            }
+            Ty::RuntimeArray(elem) | Ty::BufRuntimeArray(elem, _) => {
+                let e = self.ty_id(elem)?;
+                vec![hdr(29, 3), id, e]
+            }
+            Ty::Struct(sid) => {
+                let fields: Vec<Ty> = self
+                    .structs
+                    .get(*sid as usize)
+                    .ok_or_else(|| format!("internal: invalid struct id {sid}"))?
+                    .fields
+                    .iter()
+                    .map(|f| f.ty.clone())
+                    .collect();
+                let mut fids = Vec::with_capacity(fields.len());
+                for f in &fields {
+                    fids.push(self.ty_id(f)?);
+                }
+                let mut w = Vec::with_capacity(2 + fids.len());
+                w.push(hdr(30, 2 + fids.len() as u32));
+                w.push(id);
+                w.extend(fids);
+                w
+            }
+            Ty::Image(img) => {
+                if !matches!(*img.sampled, Ty::Float(_) | Ty::Int(_, _)) {
+                    return Err("image sampled type must be a scalar float or integer".into());
+                }
+                if img.sampled_flag == 2 && img.format == 0 {
+                    // Storage images with Unknown format.
+                    self.capability(24); // StorageImageReadWithoutFormat
+                    self.capability(25); // StorageImageWriteWithoutFormat
+                }
+                let s = self.ty_id(&img.sampled)?;
+                let mut ops = vec![
+                    id,
+                    s,
+                    img.dim,
+                    0, // Depth: not a depth image
+                    if img.arrayed { 1 } else { 0 },
+                    if img.ms { 1 } else { 0 },
+                    img.sampled_flag,
+                    img.format,
+                ];
+                // 1 result + 8 operands = 9 words total.
+                let mut w = vec![hdr(25, 1 + ops.len() as u32)];
+                w.append(&mut ops);
+                w
+            }
+            Ty::SampledImage(inner) => {
+                if !matches!(**inner, Ty::Image(_)) {
+                    return Err("SampledImage must wrap an Image type".into());
+                }
+                let img_id = self.ty_id(inner)?;
+                vec![hdr(27, 3), id, img_id]
+            }
+            Ty::Sampler => vec![hdr(26, 2), id],
+            Ty::Ptr(pointee, sc) => {
+                let p = self.ty_id(pointee)?;
+                vec![hdr(32, 4), id, *sc, p]
+            }
+            Ty::Function(ret, params) => {
+                let r = self.ty_id(ret)?;
+                let mut pids = Vec::with_capacity(params.len());
+                for p in params {
+                    pids.push(self.ty_id(p)?);
+                }
+                let mut w = Vec::with_capacity(3 + pids.len());
+                w.push(hdr(33, 3 + pids.len() as u32));
+                w.push(id);
+                w.push(r);
+                w.extend(pids);
+                w
+            }
+        };
+        self.decls.extend(words);
+        self.ty_cache.insert(ty.clone(), id);
+        Ok(id)
+    }
+
+    fn const_bits(&mut self, ty: &Ty, bits: u64) -> Result<u32, String> {
+        let key = (ty.clone(), ConstKey::Bits(bits));
+        if let Some(&id) = self.const_cache.get(&key) {
+            return Ok(id);
+        }
+        let tid = self.ty_id(ty)?;
+        let id = self.id();
+        match ty {
+            Ty::Int(w, _) if *w <= 32 => {
+                self.decls.extend([hdr(43, 4), tid, id, bits as u32]);
+            }
+            Ty::Int(w, _) if *w == 64 => {
+                self.decls
+                    .extend([hdr(43, 5), tid, id, bits as u32, (bits >> 32) as u32]);
+            }
+            Ty::Float(32) => {
+                self.decls.extend([hdr(43, 4), tid, id, bits as u32]);
+            }
+            other => return Err(format!("unsupported scalar constant type {other:?}")),
+        }
+        self.const_cache.insert(key, id);
+        Ok(id)
+    }
+
+    fn const_u32(&mut self, v: u32) -> Result<u32, String> {
+        self.const_bits(&Ty::Int(32, false), v as u64)
+    }
+
+    fn const_i32(&mut self, v: i32) -> Result<u32, String> {
+        self.const_bits(&Ty::Int(32, true), v as u32 as u64)
+    }
+
+    fn const_i64(&mut self, v: i64) -> Result<u32, String> {
+        self.const_bits(&Ty::Int(64, true), v as u64)
+    }
+
+    fn const_f32(&mut self, v: f32) -> Result<u32, String> {
+        self.const_bits(&Ty::Float(32), v.to_bits() as u64)
+    }
+
+    fn const_bool(&mut self, b: bool) -> Result<u32, String> {
+        let key = (Ty::Bool, ConstKey::Bool(b));
+        if let Some(&id) = self.const_cache.get(&key) {
+            return Ok(id);
+        }
+        let tid = self.ty_id(&Ty::Bool)?;
+        let id = self.id();
+        self.decls
+            .extend([hdr(if b { 41 } else { 42 }, 3), tid, id]);
+        self.const_cache.insert(key, id);
+        Ok(id)
+    }
+
+    fn const_null(&mut self, ty: &Ty) -> Result<u32, String> {
+        if matches!(ty, Ty::Void | Ty::Ptr(..) | Ty::Image(_) | Ty::SampledImage(_) | Ty::Sampler) {
+            return Err(format!("cannot create a null constant of type {ty:?}"));
+        }
+        let tid = self.ty_id(ty)?;
+        if let Some(&id) = self.null_cache.get(&tid) {
+            return Ok(id);
+        }
+        let id = self.id();
+        self.decls.extend([hdr(46, 3), tid, id]);
+        self.null_cache.insert(tid, id);
+        Ok(id)
+    }
+
+    fn const_composite(&mut self, ty: &Ty, elems: &[u32]) -> Result<u32, String> {
+        let key = (ty.clone(), ConstKey::Composite(elems.to_vec()));
+        if let Some(&id) = self.const_cache.get(&key) {
+            return Ok(id);
+        }
+        let tid = self.ty_id(ty)?;
+        let id = self.id();
+        let mut w = Vec::with_capacity(3 + elems.len());
+        w.push(hdr(44, 3 + elems.len() as u32));
+        w.push(tid);
+        w.push(id);
+        w.extend_from_slice(elems);
+        self.decls.extend(w);
+        self.const_cache.insert(key, id);
+        Ok(id)
+    }
+
+    fn undef(&mut self, ty: &Ty) -> Result<u32, String> {
+        let tid = self.ty_id(ty)?;
+        let id = self.id();
+        self.decls.extend([hdr(1, 3), tid, id]);
+        Ok(id)
+    }
+
+    /// Lay out `ty` for a buffer with the given layout, producing a distinct
+    /// type id for each layout so decorations never conflict.
+    fn layout_ty(&mut self, ty: &Ty, l: Layout) -> Result<Ty, String> {
+        match ty {
+            Ty::Struct(sid) => {
+                let new_id = self.layout_struct(*sid, l)?;
+                Ok(Ty::Struct(new_id))
+            }
+            Ty::Array(elem, n) => {
+                let ne = self.layout_ty(elem, l)?;
+                let (esize, ealign) = ty_size_align(&ne, &self.structs, l)?;
+                let stride = array_stride_for(esize, ealign, l);
+                let arr = Ty::BufArray(Box::new(ne), *n, l == Layout::Std140);
+                let tid = self.ty_id(&arr)?;
+                self.ensure_array_stride(tid, stride);
+                Ok(arr)
+            }
+            Ty::RuntimeArray(elem) => {
+                let ne = self.layout_ty(elem, l)?;
+                let (esize, ealign) = ty_size_align(&ne, &self.structs, l)?;
+                let stride = array_stride_for(esize, ealign, l);
+                let arr = Ty::BufRuntimeArray(Box::new(ne), l == Layout::Std140);
+                let tid = self.ty_id(&arr)?;
+                self.ensure_array_stride(tid, stride);
+                Ok(arr)
+            }
+            Ty::BufArray(..) | Ty::BufRuntimeArray(..) => Ok(ty.clone()),
+            Ty::Vector(..) | Ty::Matrix(..) | Ty::Int(..) | Ty::Float(..) | Ty::Bool => {
+                Ok(ty.clone())
+            }
+            other => Err(format!("type {other:?} cannot be placed in a buffer")),
+        }
+    }
+
+    fn layout_struct(&mut self, sid: u32, l: Layout) -> Result<u32, String> {
+        if let Some(&n) = self.layout_cache.get(&(sid, l)) {
+            return Ok(n);
+        }
+        let orig = self
+            .structs
+            .get(sid as usize)
+            .ok_or_else(|| format!("internal: invalid struct id {sid}"))?
+            .clone();
+        let mut fields = Vec::with_capacity(orig.fields.len());
+        for f in &orig.fields {
+            let ft = self.layout_ty(&f.ty, l)?;
+            fields.push(FieldDef {
+                name: f.name.clone(),
+                ty: ft,
+                attrs: f.attrs.clone(),
+            });
+        }
+        let mut offsets = Vec::with_capacity(fields.len());
+        let mut offset = 0u32;
+        let mut max_align = 1u32;
+        for f in &fields {
+            let (fs, fa) = ty_size_align(&f.ty, &self.structs, l)?;
+            offset = round_up(offset, fa);
+            offsets.push(offset);
+            offset = offset.checked_add(fs).ok_or("struct layout overflow")?;
+            max_align = max_align.max(fa);
+        }
+        let new_id = self.structs.len() as u32;
+        self.structs.push(StructDef {
+            name: format!("{}_layout", orig.name),
+            fields: fields.clone(),
+        });
+        let ty = Ty::Struct(new_id);
+        let tid = self.ty_id(&ty)?;
+        for (i, f) in fields.iter().enumerate() {
+            self.member_decorate(tid, i as u32, DEC_OFFSET, &[offsets[i]]);
+            if let Some(stride) = matrix_stride_of(&f.ty, &self.structs, l)? {
+                self.member_decorate(tid, i as u32, DEC_COL_MAJOR, &[]);
+                self.member_decorate(tid, i as u32, DEC_MATRIX_STRIDE, &[stride]);
+            }
+        }
+        let _ = max_align;
+        self.layout_cache.insert((sid, l), new_id);
+        self.layout_cache.insert((new_id, l), new_id);
+        Ok(new_id)
+    }
+
+    /// Build a Block wrapper struct around a buffer element type. `is_array`
+    /// selects `{ RuntimeArray<T> }` (pointer parameters) versus `{ T }`
+    /// (reference or by-value buffer parameters).
+    fn buffer_wrapper(
+        &mut self,
+        elem: &Ty,
+        l: Layout,
+        is_array: bool,
+    ) -> Result<(Ty, Ty), String> {
+        let key = (elem.clone(), l, is_array);
+        if let Some((wid, laid)) = self.wrapper_cache.get(&key) {
+            return Ok((Ty::Struct(*wid), laid.clone()));
+        }
+        let laid = self.layout_ty(elem, l)?;
+        let field_ty = if is_array {
+            let (esize, ealign) = ty_size_align(&laid, &self.structs, l)?;
+            let stride = array_stride_for(esize, ealign, l);
+            let arr = Ty::BufRuntimeArray(Box::new(laid.clone()), l == Layout::Std140);
+            let arr_id = self.ty_id(&arr)?;
+            self.ensure_array_stride(arr_id, stride);
+            arr
+        } else {
+            laid.clone()
+        };
+        let wid = self.structs.len() as u32;
+        self.structs.push(StructDef {
+            name: "<buffer>".into(),
+            fields: vec![FieldDef {
+                name: "data".into(),
+                ty: field_ty.clone(),
+                attrs: Vec::new(),
+            }],
+        });
+        let wt = Ty::Struct(wid);
+        let tid = self.ty_id(&wt)?;
+        self.decorate(tid, DEC_BLOCK, &[]);
+        self.member_decorate(tid, 0, DEC_OFFSET, &[0]);
+        if let Some(stride) = matrix_stride_of(&field_ty, &self.structs, l)? {
+            self.member_decorate(tid, 0, DEC_COL_MAJOR, &[]);
+            self.member_decorate(tid, 0, DEC_MATRIX_STRIDE, &[stride]);
+        }
+        self.wrapper_cache.insert(key, (wid, laid.clone()));
+        Ok((wt, laid))
+    }
+
+    fn ensure_array_stride(&mut self, tid: u32, stride: u32) {
+        if self.decorated_arrays.insert(tid) {
+            self.decorate(tid, DEC_ARRAY_STRIDE, &[stride]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Function-level state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Local {
+    ptr: u32,
+    ty: Ty,
+}
+
+#[derive(Clone, Debug)]
+struct BufferRef {
+    ptr: u32,
+    elem: Ty,
+    is_array: bool,
+    sc: u32,
+}
+
+#[derive(Clone, Debug)]
+enum Val {
+    R(u32, Ty),
+    Buf(BufferRef),
+    Tex {
+        id: u32,
+        img: ImageTy,
+        is_ptr: bool,
+    },
+    Samp {
+        id: u32,
+        is_ptr: bool,
+    },
+    Void,
+}
+
+#[derive(Clone, Debug)]
+enum Place {
+    Ptr {
+        ptr: u32,
+        ty: Ty,
+        sc: u32,
+    },
+    Swizzle {
+        base: Box<Place>,
+        comps: Vec<u32>,
+        ty: Ty,
+    },
+    Buf(BufferRef),
+}
+
+#[derive(Clone, Debug)]
+struct OutputVar {
+    var_id: u32,
+    ty: Ty,
+    field: Option<usize>,
+}
+
+struct BlockData {
+    label: u32,
+    insts: Vec<u32>,
+    terminated: bool,
+}
+
+struct FnCtx {
+    ret_ty: Ty,
+    blocks: Vec<BlockData>,
+    cur: usize,
+    scopes: Vec<HashMap<String, Local>>,
+    names: HashMap<String, Val>,
+    var_decls: Vec<(u32, u32)>,
+    loops: Vec<(u32, u32)>,
+    is_entry: bool,
+    outputs: Vec<OutputVar>,
+}
+
+impl FnCtx {
+    fn new(ret_ty: Ty) -> Self {
+        FnCtx {
+            ret_ty,
+            blocks: Vec::new(),
+            cur: 0,
+            scopes: vec![HashMap::new()],
+            names: HashMap::new(),
+            var_decls: Vec::new(),
+            loops: Vec::new(),
+            is_entry: false,
+            outputs: Vec::new(),
+        }
+    }
+    fn terminated(&self) -> bool {
+        self.blocks[self.cur].terminated
+    }
+}
+
+impl Compiler {
+    fn new_block(&mut self, ctx: &mut FnCtx) -> usize {
+        let label = self.id();
+        ctx.blocks.push(BlockData {
+            label,
+            insts: Vec::new(),
+            terminated: false,
+        });
+        ctx.blocks.len() - 1
+    }
+
+    fn switch_block(&mut self, ctx: &mut FnCtx, idx: usize) {
+        ctx.cur = idx;
+    }
+
+    fn emit(&mut self, ctx: &mut FnCtx, op: u32, ops: &[u32]) {
+        if ctx.blocks[ctx.cur].terminated {
+            return;
+        }
+        let words = inst(op, ops);
+        ctx.blocks[ctx.cur].insts.extend(words);
+    }
+
+    fn emit_raw(&mut self, ctx: &mut FnCtx, words: &[u32]) {
+        if ctx.blocks[ctx.cur].terminated {
+            return;
+        }
+        ctx.blocks[ctx.cur].insts.extend_from_slice(words);
+    }
+
+    fn emit_branch(&mut self, ctx: &mut FnCtx, target: u32) {
+        if ctx.terminated() {
+            return;
+        }
+        self.emit(ctx, 249, &[target]);
+        ctx.blocks[ctx.cur].terminated = true;
+    }
+
+    fn emit_branch_cond(&mut self, ctx: &mut FnCtx, cond: u32, t: u32, f: u32) {
+        if ctx.terminated() {
+            return;
+        }
+        self.emit(ctx, 250, &[cond, t, f]);
+        ctx.blocks[ctx.cur].terminated = true;
+    }
+
+    fn ty_id_ptr(&mut self, ty: &Ty, sc: u32) -> Result<u32, String> {
+        self.ty_id(&Ty::Ptr(Box::new(ty.clone()), sc))
+    }
+
+    fn add_local(&mut self, ctx: &mut FnCtx, name: &str, ty: &Ty) -> Result<u32, String> {
+        let ptr_ty = self.ty_id_ptr(ty, SC_FUNCTION)?;
+        let id = self.id();
+        ctx.var_decls.push((ptr_ty, id));
+        ctx.scopes
+            .last_mut()
+            .expect("scope stack")
+            .insert(name.to_string(), Local { ptr: id, ty: ty.clone() });
+        Ok(id)
+    }
+
+    fn lookup_local(&self, ctx: &FnCtx, name: &str) -> Option<Local> {
+        for scope in ctx.scopes.iter().rev() {
+            if let Some(l) = scope.get(name) {
+                return Some(l.clone());
+            }
+        }
+        None
+    }
+
+    fn load(&mut self, ctx: &mut FnCtx, ptr: u32, ty: &Ty) -> Result<u32, String> {
+        let tid = self.ty_id(ty)?;
+        let id = self.id();
+        self.emit(ctx, 61, &[tid, id, ptr]);
+        Ok(id)
+    }
+
+    fn store(&mut self, ctx: &mut FnCtx, ptr: u32, value: u32) {
+        self.emit(ctx, 62, &[ptr, value]);
+    }
+
+    fn access_chain(
+        &mut self,
+        ctx: &mut FnCtx,
+        base: u32,
+        sc: u32,
+        ty: &Ty,
+        indices: &[u32],
+    ) -> Result<u32, String> {
+        let tid = self.ty_id_ptr(ty, sc)?;
+        let id = self.id();
+        let mut ops = Vec::with_capacity(3 + indices.len());
+        ops.push(tid);
+        ops.push(id);
+        ops.push(base);
+        ops.extend_from_slice(indices);
+        self.emit(ctx, 65, &ops);
+        Ok(id)
+    }
+
+    fn composite_extract(
+        &mut self,
+        ctx: &mut FnCtx,
+        value: u32,
+        ty: &Ty,
+        indices: &[u32],
+    ) -> Result<u32, String> {
+        let tid = self.ty_id(ty)?;
+        let id = self.id();
+        let mut ops = Vec::with_capacity(3 + indices.len());
+        ops.push(tid);
+        ops.push(id);
+        ops.push(value);
+        ops.extend_from_slice(indices);
+        self.emit(ctx, 81, &ops);
+        Ok(id)
+    }
+
+    fn composite_construct(
+        &mut self,
+        ctx: &mut FnCtx,
+        ty: &Ty,
+        elems: &[u32],
+    ) -> Result<u32, String> {
+        let tid = self.ty_id(ty)?;
+        let id = self.id();
+        let mut ops = Vec::with_capacity(2 + elems.len());
+        ops.push(tid);
+        ops.push(id);
+        ops.extend_from_slice(elems);
+        self.emit(ctx, 80, &ops);
+        Ok(id)
+    }
+
+    fn vector_shuffle(
+        &mut self,
+        ctx: &mut FnCtx,
+        ty: &Ty,
+        a: u32,
+        b: u32,
+        comps: &[u32],
+    ) -> Result<u32, String> {
+        let tid = self.ty_id(ty)?;
+        let id = self.id();
+        let mut ops = Vec::with_capacity(4 + comps.len());
+        ops.push(tid);
+        ops.push(id);
+        ops.push(a);
+        ops.push(b);
+        ops.extend_from_slice(comps);
+        self.emit(ctx, 79, &ops);
+        Ok(id)
+    }
+
+    fn buf_elem_ptr(
+        &mut self,
+        ctx: &mut FnCtx,
+        br: &BufferRef,
+        extra: &[u32],
+        target: &Ty,
+    ) -> Result<u32, String> {
+        let mut indices = Vec::with_capacity(2 + extra.len());
+        indices.push(self.const_u32(0)?);
+        if br.is_array && extra.is_empty() {
+            // Wrapper is { RuntimeArray<T> }; index element zero.
+            indices.push(self.const_u32(0)?);
+        }
+        indices.extend_from_slice(extra);
+        self.access_chain(ctx, br.ptr, br.sc, target, &indices)
+    }
+
+    fn load_place(&mut self, ctx: &mut FnCtx, p: &Place) -> Result<Val, String> {
+        match p {
+            Place::Ptr { ptr, ty, .. } => {
+                let id = self.load(ctx, *ptr, ty)?;
+                Ok(Val::R(id, ty.clone()))
+            }
+            Place::Swizzle { base, comps, ty } => {
+                let b = self.load_place(ctx, base)?;
+                let (bid, bty) = self.as_rvalue(ctx, b)?;
+                let elem = match &bty {
+                    Ty::Vector(e, _) => (**e).clone(),
+                    _ => return Err("swizzle base is not a vector".into()),
+                };
+                if comps.len() == 1 {
+                    let id = self.composite_extract(ctx, bid, ty, &[comps[0]])?;
+                    Ok(Val::R(id, ty.clone()))
+                } else {
+                    let vty = Ty::Vector(Box::new(elem), comps.len() as u32);
+                    let id = self.vector_shuffle(ctx, &vty, bid, bid, comps)?;
+                    Ok(Val::R(id, vty))
+                }
+            }
+            Place::Buf(br) => {
+                if br.is_array {
+                    return Err("a buffer pointer must be indexed before it can be read".into());
+                }
+                let elem = br.elem.clone();
+                let ptr = self.buf_elem_ptr(ctx, br, &[], &elem)?;
+                let id = self.load(ctx, ptr, &br.elem)?;
+                Ok(Val::R(id, br.elem.clone()))
+            }
+        }
+    }
+
+    fn store_place(&mut self, ctx: &mut FnCtx, p: &Place, value: u32, val_ty: &Ty) -> Result<(), String> {
+        match p {
+            Place::Ptr { ptr, ty, sc } => {
+                if *sc == SC_UNIFORM || *sc == SC_INPUT || *sc == SC_UNIFORM_CONSTANT {
+                    return Err("cannot write to a read-only buffer or input".into());
+                }
+                let v = self.coerce(ctx, value, val_ty, ty)?;
+                self.store(ctx, *ptr, v);
+                Ok(())
+            }
+            Place::Swizzle { base, comps, ty } => {
+                let b = self.load_place(ctx, base)?;
+                let (bid, bty) = self.as_rvalue(ctx, b)?;
+                let elem = match &bty {
+                    Ty::Vector(e, n) => {
+                        if comps.iter().any(|c| *c >= *n) {
+                            return Err("swizzle component is out of range".into());
+                        }
+                        (**e).clone()
+                    }
+                    _ => return Err("swizzle base is not a vector".into()),
+                };
+                let vec_len = match &bty {
+                    Ty::Vector(_, n) => *n,
+                    _ => unreachable!(),
+                };
+                let v = self.coerce(ctx, value, val_ty, ty)?;
+                if comps.len() as u32 == vec_len
+                    && comps.iter().enumerate().all(|(i, c)| *c == i as u32)
+                {
+                    let vv = self.coerce(ctx, v, ty, &bty)?;
+                    self.store_place(ctx, base, vv, &bty)?;
+                    return Ok(());
+                }
+                let mut cur = bid;
+                for (i, comp) in comps.iter().enumerate() {
+                    let comp_val = if comps.len() == 1 {
+                        v
+                    } else {
+                        let cty = elem.clone();
+                        self.composite_extract(ctx, v, &cty, &[i as u32])?
+                    };
+                    let tid = self.ty_id(&bty)?;
+                    let id = self.id();
+                    self.emit(ctx, 82, &[tid, id, comp_val, cur, *comp]);
+                    cur = id;
+                }
+                self.store_place(ctx, base, cur, &bty)?;
+                Ok(())
+            }
+            Place::Buf(br) => {
+                if br.is_array {
+                    return Err("a buffer pointer must be indexed before it can be written".into());
+                }
+                if br.sc == SC_UNIFORM {
+                    return Err("cannot write to a `constant` buffer".into());
+                }
+                let elem = br.elem.clone();
+                let ptr = self.buf_elem_ptr(ctx, br, &[], &elem)?;
+                let v = self.coerce(ctx, value, val_ty, &br.elem)?;
+                self.store(ctx, ptr, v);
+                Ok(())
+            }
+        }
+    }
+
+    fn as_rvalue(&mut self, ctx: &mut FnCtx, v: Val) -> Result<(u32, Ty), String> {
+        match v {
+            Val::R(id, ty) => Ok((id, ty)),
+            Val::Buf(br) => {
+                if br.is_array {
+                    return Err("a buffer pointer must be indexed before it can be used as a value".into());
+                }
+                let elem = br.elem.clone();
+                let ptr = self.buf_elem_ptr(ctx, &br, &[], &elem)?;
+                let id = self.load(ctx, ptr, &br.elem)?;
+                Ok((id, br.elem))
+            }
+            Val::Tex { .. } => Err("a texture object cannot be used as a value".into()),
+            Val::Samp { .. } => Err("a sampler object cannot be used as a value".into()),
+            Val::Void => Err("void expression used as a value".into()),
+        }
+    }
+}
+
+fn is_numeric_scalar(ty: &Ty) -> bool {
+    matches!(ty, Ty::Int(_, _) | Ty::Float(_))
+}
+
+fn scalar_elem(ty: &Ty) -> Option<&Ty> {
+    match ty {
+        Ty::Int(_, _) | Ty::Float(_) => Some(ty),
+        Ty::Vector(e, _) => Some(e),
+        Ty::Matrix(e, _, _) => Some(e),
+        _ => None,
+    }
+}
+
+fn rebuild_with_scalar(ty: &Ty, s: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Vector(_, n) => Some(Ty::Vector(Box::new(s.clone()), *n)),
+        Ty::Matrix(_, c, r) => Some(Ty::Matrix(Box::new(s.clone()), *c, *r)),
+        Ty::Int(..) | Ty::Float(_) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn promote_scalar(a: &Ty, b: &Ty) -> Result<Ty, String> {
+    match (a, b) {
+        (Ty::Float(_), Ty::Float(_)) => Ok(Ty::Float(32)),
+        (Ty::Float(_), Ty::Int(..)) | (Ty::Int(..), Ty::Float(_)) => Ok(Ty::Float(32)),
+        (Ty::Int(wa, sa), Ty::Int(wb, sb)) => {
+            let w = (*wa).max(*wb);
+            Ok(Ty::Int(w, *sa && *sb))
+        }
+        _ => Err(format!("cannot find a common type for {a:?} and {b:?}")),
+    }
+}
+
+impl Compiler {
+    fn common_type(&self, a: &Ty, b: &Ty) -> Result<Ty, String> {
+        if a == b {
+            return Ok(a.clone());
+        }
+        if is_numeric_scalar(a) {
+            if let Some(eb) = scalar_elem(b) {
+                if is_numeric_scalar(eb) {
+                    let s = promote_scalar(a, eb)?;
+                    if let Some(t) = rebuild_with_scalar(b, &s) {
+                        return Ok(t);
+                    }
+                }
+            }
+        }
+        if is_numeric_scalar(b) {
+            if let Some(ea) = scalar_elem(a) {
+                if is_numeric_scalar(ea) {
+                    let s = promote_scalar(ea, b)?;
+                    if let Some(t) = rebuild_with_scalar(a, &s) {
+                        return Ok(t);
+                    }
+                }
+            }
+        }
+        match (a, b) {
+            (Ty::Vector(ea, na), Ty::Vector(eb, nb)) if na == nb => {
+                let s = promote_scalar(ea, eb)?;
+                Ok(Ty::Vector(Box::new(s), *na))
+            }
+            (Ty::Matrix(ea, ca, ra), Ty::Matrix(eb, cb, rb)) if ca == cb && ra == rb => {
+                let s = promote_scalar(ea, eb)?;
+                Ok(Ty::Matrix(Box::new(s), *ca, *ra))
+            }
+            _ => Err(format!("incompatible operand types {a:?} and {b:?}")),
+        }
+    }
+
+    fn convert_scalar(
+        &mut self,
+        ctx: &mut FnCtx,
+        id: u32,
+        from: &Ty,
+        to: &Ty,
+    ) -> Result<u32, String> {
+        if from == to {
+            return Ok(id);
+        }
+        // Integer/float conversion instructions also operate componentwise on
+        // vectors, so handle a scalar-to-scalar or same-width vector-to-vector
+        // conversion uniformly.
+        let (fe, te): (&Ty, &Ty) = match (from, to) {
+            (Ty::Vector(a, n1), Ty::Vector(b, n2)) if n1 == n2 => (&**a, &**b),
+            (a, b) if is_numeric_scalar(a) && is_numeric_scalar(b) => (a, b),
+            _ => return Err(format!("cannot convert {from:?} to {to:?}")),
+        };
+        if !(is_numeric_scalar(fe) && is_numeric_scalar(te)) {
+            return Err(format!("cannot convert {from:?} to {to:?}"));
+        }
+        let tid = self.ty_id(to)?;
+        let out = self.id();
+        match (fe, te) {
+            (Ty::Float(_), Ty::Float(_)) => {
+                self.emit(ctx, 115, &[tid, out, id]);
+            }
+            (Ty::Float(_), Ty::Int(_, true)) => {
+                self.emit(ctx, 109, &[tid, out, id]);
+            }
+            (Ty::Float(_), Ty::Int(_, false)) => {
+                self.emit(ctx, 110, &[tid, out, id]);
+            }
+            (Ty::Int(_, true), Ty::Float(_)) => {
+                self.emit(ctx, 111, &[tid, out, id]);
+            }
+            (Ty::Int(_, false), Ty::Float(_)) => {
+                self.emit(ctx, 112, &[tid, out, id]);
+            }
+            (Ty::Int(w1, _), Ty::Int(w2, _)) => {
+                if w1 == w2 {
+                    self.emit(ctx, 124, &[tid, out, id]);
+                } else if *w1 > *w2 {
+                    if matches!(fe, Ty::Int(_, true)) {
+                        self.emit(ctx, 114, &[tid, out, id]);
+                    } else {
+                        self.emit(ctx, 113, &[tid, out, id]);
+                    }
+                } else if matches!(te, Ty::Int(_, true)) {
+                    self.emit(ctx, 114, &[tid, out, id]);
+                } else {
+                    self.emit(ctx, 113, &[tid, out, id]);
+                }
+            }
+            _ => {
+                return Err(format!("cannot convert {from:?} to {to:?}"));
+            }
+        }
+        Ok(out)
+    }
+
+    fn splat(&mut self, ctx: &mut FnCtx, id: u32, vec_ty: &Ty) -> Result<u32, String> {
+        let n = match vec_ty {
+            Ty::Vector(_, n) => *n,
+            _ => return Err("internal: splat target is not a vector".into()),
+        };
+        let tid = self.ty_id(vec_ty)?;
+        let out = self.id();
+        let mut ops = Vec::with_capacity(2 + n as usize);
+        ops.push(tid);
+        ops.push(out);
+        for _ in 0..n {
+            ops.push(id);
+        }
+        self.emit(ctx, 80, &ops);
+        Ok(out)
+    }
+
+    fn splat_matrix(&mut self, ctx: &mut FnCtx, id: u32, mat_ty: &Ty) -> Result<u32, String> {
+        let (elem, cols, rows) = match mat_ty {
+            Ty::Matrix(e, c, r) => ((**e).clone(), *c, *r),
+            _ => return Err("internal: splat target is not a matrix".into()),
+        };
+        let col_ty = Ty::Vector(Box::new(elem), rows);
+        let col = self.splat(ctx, id, &col_ty)?;
+        let tid = self.ty_id(mat_ty)?;
+        let out = self.id();
+        let mut ops = Vec::with_capacity(2 + cols as usize);
+        ops.push(tid);
+        ops.push(out);
+        for _ in 0..cols {
+            ops.push(col);
+        }
+        self.emit(ctx, 80, &ops);
+        Ok(out)
+    }
+
+    fn diagonal_matrix(
+        &mut self,
+        ctx: &mut FnCtx,
+        scalar: u32,
+        scalar_ty: &Ty,
+        mat_ty: &Ty,
+    ) -> Result<u32, String> {
+        let (elem, cols, rows) = match mat_ty {
+            Ty::Matrix(e, c, r) => ((**e).clone(), *c, *r),
+            _ => return Err("internal: diagonal target is not a matrix".into()),
+        };
+        let s = self.coerce(ctx, scalar, scalar_ty, &elem)?;
+        let zero = self.const_bits(&elem, 0)?;
+        let mut columns = Vec::new();
+        for c in 0..cols {
+            let mut comps = Vec::new();
+            for r in 0..rows {
+                comps.push(if c == r { s } else { zero });
+            }
+            let col_ty = Ty::Vector(Box::new(elem.clone()), rows);
+            columns.push(self.composite_construct(ctx, &col_ty, &comps)?);
+        }
+        self.composite_construct(ctx, mat_ty, &columns)
+    }
+
+    fn coerce(&mut self, ctx: &mut FnCtx, id: u32, from: &Ty, to: &Ty) -> Result<u32, String> {
+        if from == to {
+            return Ok(id);
+        }
+        match (from, to) {
+            (Ty::Bool, Ty::Float(_)) => {
+                let tid = self.ty_id(to)?;
+                let out = self.id();
+                let one = self.const_f32(1.0)?;
+                let zero = self.const_f32(0.0)?;
+                self.emit(ctx, 169, &[tid, out, id, one, zero]);
+                Ok(out)
+            }
+            (Ty::Bool, Ty::Int(_, _)) => {
+                let tid = self.ty_id(to)?;
+                let out = self.id();
+                let one = self.const_bits(to, 1)?;
+                let zero = self.const_bits(to, 0)?;
+                self.emit(ctx, 169, &[tid, out, id, one, zero]);
+                Ok(out)
+            }
+            (Ty::Float(_), Ty::Bool) => {
+                let tid = self.ty_id(to)?;
+                let out = self.id();
+                let zero = self.const_f32(0.0)?;
+                self.emit(ctx, 183, &[tid, out, id, zero]);
+                Ok(out)
+            }
+            (Ty::Int(_, _), Ty::Bool) => {
+                let tid = self.ty_id(to)?;
+                let out = self.id();
+                let zero = self.const_bits(from, 0)?;
+                self.emit(ctx, 171, &[tid, out, id, zero]);
+                Ok(out)
+            }
+            (f, t) if is_numeric_scalar(f) && is_numeric_scalar(t) => {
+                self.convert_scalar(ctx, id, f, t)
+            }
+            (Ty::Vector(fe, fn_), Ty::Vector(te, tn)) if fn_ == tn => {
+                if is_numeric_scalar(fe) && is_numeric_scalar(te) {
+                    self.convert_scalar(ctx, id, from, to)
+                } else if matches!(**fe, Ty::Bool) && is_numeric_scalar(te) {
+                    let one = self.const_bits(te, 1)?;
+                    let zero = self.const_bits(te, 0)?;
+                    let vec_ty = to.clone();
+                    let onev = self.splat(ctx, one, &vec_ty)?;
+                    let zerov = self.splat(ctx, zero, &vec_ty)?;
+                    let tid = self.ty_id(to)?;
+                    let out = self.id();
+                    self.emit(ctx, 169, &[tid, out, id, onev, zerov]);
+                    Ok(out)
+                } else if is_numeric_scalar(fe) && matches!(**te, Ty::Bool) {
+                    let zero = if matches!(**fe, Ty::Float(_)) {
+                        self.const_f32(0.0)?
+                    } else {
+                        self.const_bits(fe, 0)?
+                    };
+                    let zerov = self.splat(ctx, zero, from)?;
+                    let tid = self.ty_id(to)?;
+                    let out = self.id();
+                    let opcode = if matches!(**fe, Ty::Float(_)) { 183 } else { 171 };
+                    self.emit(ctx, opcode, &[tid, out, id, zerov]);
+                    Ok(out)
+                } else {
+                    Err(format!("cannot convert {from:?} to {to:?}"))
+                }
+            }
+            (Ty::Matrix(fe, fc, fr), Ty::Matrix(te, tc, tr)) if fc == tc && fr == tr => {
+                if is_numeric_scalar(fe) && is_numeric_scalar(te) {
+                    let fcol = Ty::Vector(fe.clone(), *fr);
+                    let tcol = Ty::Vector(te.clone(), *tr);
+                    let mut cols = Vec::new();
+                    for c in 0..*fc {
+                        let col = self.composite_extract(ctx, id, &fcol, &[c])?;
+                        cols.push(self.convert_scalar(ctx, col, &fcol, &tcol)?);
+                    }
+                    self.composite_construct(ctx, to, &cols)
+                } else {
+                    Err(format!("cannot convert {from:?} to {to:?}"))
+                }
+            }
+            (f, Ty::Vector(te, n)) if is_numeric_scalar(f) && is_numeric_scalar(te) => {
+                let s = self.convert_scalar(ctx, id, f, te)?;
+                let _ = n;
+                self.splat(ctx, s, to)
+            }
+            (f, Ty::Matrix(te, _, _)) if is_numeric_scalar(f) && is_numeric_scalar(te) => {
+                self.diagonal_matrix(ctx, id, f, to)
+            }
+            (Ty::Bool, Ty::Vector(_, _)) => {
+                Err("cannot broadcast a bool to a vector".into())
+            }
+            (Ty::Vector(fe, _), Ty::Bool) if matches!(**fe, Ty::Bool) => {
+                Err("cannot reduce a bool vector to a scalar".into())
+            }
+            _ => Err(format!("cannot convert {from:?} to {to:?}")),
+        }
+    }
+
+    fn bit_width(ty: &Ty) -> Option<u32> {
+        match ty {
+            Ty::Int(w, _) | Ty::Float(w) => Some(*w),
+            Ty::Vector(e, n) => Self::bit_width(e).map(|w| w * n),
+            _ => None,
+        }
+    }
+
+    fn is_place_expr(e: &Expr) -> bool {
+        match e {
+            Expr::Ident(_) => true,
+            Expr::Member(b, _, _) | Expr::Index(b, _) => Self::is_place_expr(b),
+            Expr::Unary(UnOp::Deref, _) => true,
+            _ => false,
+        }
+    }
+
+    fn struct_field(&self, sid: u32, name: &str) -> Result<(usize, Ty), String> {
+        let def = self
+            .structs
+            .get(sid as usize)
+            .ok_or_else(|| format!("internal: invalid struct id {sid}"))?;
+        for (i, f) in def.fields.iter().enumerate() {
+            if f.name == name {
+                return Ok((i, f.ty.clone()));
+            }
+        }
+        Err(format!(
+            "struct `{}` has no member named `{name}`",
+            def.name
+        ))
+    }
+
+    fn eval(&mut self, ctx: &mut FnCtx, e: &Expr) -> Result<Val, String> {
+        match e {
+            Expr::IntLit(v, suffix) => {
+                let unsigned = matches!(suffix, Some('u') | Some('U'));
+                if unsigned || *v > i32::MAX as u64 {
+                    let id = self.const_u32((*v & 0xffff_ffff) as u32)?;
+                    Ok(Val::R(id, Ty::Int(32, false)))
+                } else {
+                    let id = self.const_i32(*v as i32)?;
+                    Ok(Val::R(id, Ty::Int(32, true)))
+                }
+            }
+            Expr::FloatLit(v, _) => {
+                let id = self.const_f32(*v as f32)?;
+                Ok(Val::R(id, Ty::Float(32)))
+            }
+            Expr::BoolLit(b) => {
+                let id = self.const_bool(*b)?;
+                Ok(Val::R(id, Ty::Bool))
+            }
+            Expr::Ident(name) => {
+                if let Some(l) = self.lookup_local(ctx, name) {
+                    let id = self.load(ctx, l.ptr, &l.ty)?;
+                    return Ok(Val::R(id, l.ty));
+                }
+                if let Some(v) = ctx.names.get(name) {
+                    return Ok(v.clone());
+                }
+                if let Some(&gi) = self.global_const_map.get(name) {
+                    if self.compiling.contains(&usize::MAX) {
+                        return Err(format!("recursive constant `{name}`"));
+                    }
+                    let g = self.globals[gi].clone();
+                    self.compiling.insert(usize::MAX);
+                    let r = self.eval_init(ctx, &g.init, Some(&g.ty));
+                    self.compiling.remove(&usize::MAX);
+                    return r;
+                }
+                if let Some(v) = math_constant(name) {
+                    let id = self.const_f32(v)?;
+                    return Ok(Val::R(id, Ty::Float(32)));
+                }
+                Err(format!("unknown identifier `{name}`"))
+            }
+            Expr::Unary(op, inner) => self.eval_unary(ctx, *op, inner),
+            Expr::Binary(op, a, b) => {
+                let l = self.eval(ctx, a)?;
+                let r = self.eval(ctx, b)?;
+                self.binary(ctx, *op, l, r)
+            }
+            Expr::Assign(op, lhs, rhs) => {
+                let p = self.eval_place(ctx, lhs)?;
+                let pty = place_type(&p).clone();
+                let r = self.eval(ctx, rhs)?;
+                let (rid, rty) = self.as_rvalue(ctx, r)?;
+                let value = match op {
+                    AssignOp::Assign => self.coerce(ctx, rid, &rty, &pty)?,
+                    _ => {
+                        let old = self.load_place(ctx, &p)?;
+                        let (oid, oty) = self.as_rvalue(ctx, old)?;
+                        let bop = match op {
+                            AssignOp::Add => BinOp::Add,
+                            AssignOp::Sub => BinOp::Sub,
+                            AssignOp::Mul => BinOp::Mul,
+                            AssignOp::Div => BinOp::Div,
+                            AssignOp::Mod => BinOp::Mod,
+                            AssignOp::And => BinOp::BitAnd,
+                            AssignOp::Or => BinOp::BitOr,
+                            AssignOp::Xor => BinOp::BitXor,
+                            AssignOp::Shl => BinOp::Shl,
+                            AssignOp::Shr => BinOp::Shr,
+                            AssignOp::Assign => unreachable!(),
+                        };
+                        let rv = self.binary(ctx, bop, Val::R(oid, oty), Val::R(rid, rty))?;
+                        let (vid, vty) = self.as_rvalue(ctx, rv)?;
+                        self.coerce(ctx, vid, &vty, &pty)?
+                    }
+                };
+                self.store_place(ctx, &p, value, &pty)?;
+                Ok(Val::R(value, pty))
+            }
+            Expr::Ternary(c, a, b) => {
+                let cv = self.eval(ctx, c)?;
+                let (cid, cty) = self.as_rvalue(ctx, cv)?;
+                let cond_ty = match cty {
+                    Ty::Bool => Ty::Bool,
+                    Ty::Vector(ref e, n) if matches!(**e, Ty::Bool) => {
+                        Ty::Vector(e.clone(), n)
+                    }
+                    _ => return Err("ternary condition must be bool or bool vector".into()),
+                };
+                let av = self.eval(ctx, a)?;
+                let bv = self.eval(ctx, b)?;
+                let (aid, aty) = self.as_rvalue(ctx, av)?;
+                let (bid, bty) = self.as_rvalue(ctx, bv)?;
+                let ct = self.common_type(&aty, &bty)?;
+                let a2 = self.coerce_arith(ctx, aid, &aty, &ct)?;
+                let b2 = self.coerce_arith(ctx, bid, &bty, &ct)?;
+                match &cond_ty {
+                    Ty::Bool => {
+                        let tid = self.ty_id(&ct)?;
+                        let id = self.id();
+                        self.emit(ctx, 169, &[tid, id, cid, a2, b2]);
+                        Ok(Val::R(id, ct))
+                    }
+                    Ty::Vector(_, n) => {
+                        let matches_shape = matches!(&ct, Ty::Vector(_, m) if m == n);
+                        if !matches_shape {
+                            return Err(
+                                "bool-vector ternary requires vector operands of the same width"
+                                    .into(),
+                            );
+                        }
+                        let tid = self.ty_id(&ct)?;
+                        let id = self.id();
+                        self.emit(ctx, 169, &[tid, id, cid, a2, b2]);
+                        Ok(Val::R(id, ct))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Expr::Call(callee, args) => self.eval_call(ctx, callee, args),
+            Expr::Construct(ty, args) => self.construct(ctx, ty, args),
+            Expr::Cast(ty, inner, kind) => {
+                let v = self.eval(ctx, inner)?;
+                let (id, from) = self.as_rvalue(ctx, v)?;
+                match kind {
+                    CastKind::Convert => {
+                        let out = self.coerce(ctx, id, &from, ty)?;
+                        Ok(Val::R(out, ty.clone()))
+                    }
+                    CastKind::Bitcast => {
+                        let a = Self::bit_width(&from)
+                            .ok_or_else(|| format!("cannot bitcast {from:?}"))?;
+                        let b = Self::bit_width(ty)
+                            .ok_or_else(|| format!("cannot bitcast to {ty:?}"))?;
+                        if a != b {
+                            return Err(format!(
+                                "as_type requires equal bit widths ({from:?} -> {ty:?})"
+                            ));
+                        }
+                        let tid = self.ty_id(ty)?;
+                        let src = id;
+                        let out = self.id();
+                        self.emit(ctx, 124, &[tid, out, src]);
+                        Ok(Val::R(out, ty.clone()))
+                    }
+                }
+            }
+            Expr::Member(base, name, _) => {
+                if Self::is_place_expr(base) {
+                    let p = self.eval_place(ctx, base)?;
+                    let mp = self.member_place(ctx, p, name)?;
+                    self.load_place(ctx, &mp)
+                } else {
+                    let v = self.eval(ctx, base)?;
+                    let (id, ty) = self.as_rvalue(ctx, v)?;
+                    self.member_rvalue(ctx, id, &ty, name)
+                }
+            }
+            Expr::Index(base, idx) => {
+                if Self::is_place_expr(base) {
+                    let p = self.eval_place(ctx, base)?;
+                    let i = self.eval_index(ctx, idx)?;
+                    let ip = self.index_place(ctx, p, i)?;
+                    self.load_place(ctx, &ip)
+                } else {
+                    let v = self.eval(ctx, base)?;
+                    let (id, ty) = self.as_rvalue(ctx, v)?;
+                    let (lit, iid) = self.eval_index_parts(ctx, idx)?;
+                    self.index_rvalue(ctx, id, &ty, lit, iid)
+                }
+            }
+            Expr::InitList(_) => Err("initializer list requires a target type".into()),
+        }
+    }
+
+    fn eval_place(&mut self, ctx: &mut FnCtx, e: &Expr) -> Result<Place, String> {
+        match e {
+            Expr::Ident(name) => {
+                if let Some(l) = self.lookup_local(ctx, name) {
+                    return Ok(Place::Ptr {
+                        ptr: l.ptr,
+                        ty: l.ty,
+                        sc: SC_FUNCTION,
+                    });
+                }
+                if let Some(v) = ctx.names.get(name) {
+                    if let Val::Buf(br) = v {
+                        return Ok(Place::Buf(br.clone()));
+                    }
+                }
+                Err(format!("`{name}` is not a writable variable"))
+            }
+            Expr::Member(base, name, _) => {
+                let p = self.eval_place(ctx, base)?;
+                self.member_place(ctx, p, name)
+            }
+            Expr::Index(base, idx) => {
+                let p = self.eval_place(ctx, base)?;
+                let i = self.eval_index(ctx, idx)?;
+                self.index_place(ctx, p, i)
+            }
+            Expr::Unary(UnOp::Deref, inner) => {
+                let v = self.eval(ctx, inner)?;
+                match v {
+                    Val::Buf(br) if br.is_array => {
+                        let elem = br.elem.clone();
+                        let ptr = self.buf_elem_ptr(ctx, &br, &[], &elem)?;
+                        Ok(Place::Ptr {
+                            ptr,
+                            ty: elem,
+                            sc: br.sc,
+                        })
+                    }
+                    _ => {
+                        let (id, ty) = self.as_rvalue(ctx, v)?;
+                        if let Ty::Ptr(pointee, sc) = ty {
+                            Ok(Place::Ptr {
+                                ptr: id,
+                                ty: *pointee,
+                                sc,
+                            })
+                        } else {
+                            Err("dereference of a non-pointer value".into())
+                        }
+                    }
+                }
+            }
+            _ => Err("expression is not an lvalue".into()),
+        }
+    }
+
+    fn eval_index(&mut self, ctx: &mut FnCtx, idx: &Expr) -> Result<u32, String> {
+        let (_, id) = self.eval_index_parts(ctx, idx)?;
+        Ok(id)
+    }
+
+    fn eval_index_parts(
+        &mut self,
+        ctx: &mut FnCtx,
+        idx: &Expr,
+    ) -> Result<(Option<u32>, u32), String> {
+        if let Expr::IntLit(v, _) = idx {
+            let c = self.const_i32(*v as i32)?;
+            return Ok((Some(*v as u32), c));
+        }
+        let v = self.eval(ctx, idx)?;
+        let (id, ty) = self.as_rvalue(ctx, v)?;
+        match ty {
+            Ty::Int(_, _) => Ok((None, id)),
+            _ => Err(format!("index must be an integer, found {ty:?}")),
+        }
+    }
+
+    fn member_place(&mut self, ctx: &mut FnCtx, p: Place, name: &str) -> Result<Place, String> {
+        match p {
+            Place::Ptr { ptr, ty, sc } => match &ty {
+                Ty::Struct(sid) => {
+                    let (idx, fty) = self.struct_field(*sid, name)?;
+                    let i = self.const_u32(idx as u32)?;
+                    let np = self.access_chain(ctx, ptr, sc, &fty, &[i])?;
+                    Ok(Place::Ptr {
+                        ptr: np,
+                        ty: fty,
+                        sc,
+                    })
+                }
+                Ty::Vector(e, n) => {
+                    let comps = swizzle_comps(name, *n)?;
+                    let nty = if comps.len() == 1 {
+                        (**e).clone()
+                    } else {
+                        Ty::Vector(e.clone(), comps.len() as u32)
+                    };
+                    Ok(Place::Swizzle {
+                        base: Box::new(Place::Ptr { ptr, ty, sc }),
+                        comps,
+                        ty: nty,
+                    })
+                }
+                other => Err(format!("cannot access member `{name}` of {other:?}")),
+            },
+            Place::Buf(br) => {
+                let sid = match &br.elem {
+                    Ty::Struct(sid) => *sid,
+                    other => {
+                        return Err(format!(
+                            "cannot access member `{name}` of buffer element type {other:?}"
+                        ))
+                    }
+                };
+                let (idx, fty) = self.struct_field(sid, name)?;
+                let i = self.const_u32(idx as u32)?;
+                let mut extra = Vec::new();
+                if br.is_array {
+                    extra.push(self.const_u32(0)?);
+                }
+                extra.push(i);
+                let np = self.buf_elem_ptr(ctx, &br, &extra, &fty)?;
+                Ok(Place::Ptr {
+                    ptr: np,
+                    ty: fty,
+                    sc: br.sc,
+                })
+            }
+            Place::Swizzle { .. } => Err(format!("cannot access member `{name}` of a swizzle")),
+        }
+    }
+
+    fn index_place(&mut self, ctx: &mut FnCtx, p: Place, idx: u32) -> Result<Place, String> {
+        match p {
+            Place::Buf(br) => {
+                if br.is_array {
+                    let elem = br.elem.clone();
+                    let np = self.buf_elem_ptr(ctx, &br, &[idx], &elem)?;
+                    return Ok(Place::Ptr {
+                        ptr: np,
+                        ty: br.elem,
+                        sc: br.sc,
+                    });
+                }
+                match &br.elem {
+                    Ty::Array(e, _) | Ty::BufArray(e, _, _) => {
+                        let ety = (**e).clone();
+                        let np = self.buf_elem_ptr(ctx, &br, &[idx], &ety)?;
+                        Ok(Place::Ptr {
+                            ptr: np,
+                            ty: ety,
+                            sc: br.sc,
+                        })
+                    }
+                    other => Err(format!("cannot index buffer element of type {other:?}")),
+                }
+            }
+            Place::Ptr { ptr, ty, sc } => match &ty {
+                Ty::Array(e, _) | Ty::BufArray(e, _, _) | Ty::RuntimeArray(e)
+                | Ty::BufRuntimeArray(e, _) => {
+                    let ety = (**e).clone();
+                    let np = self.access_chain(ctx, ptr, sc, &ety, &[idx])?;
+                    Ok(Place::Ptr {
+                        ptr: np,
+                        ty: ety,
+                        sc,
+                    })
+                }
+                Ty::Vector(e, _) => {
+                    let ety = (**e).clone();
+                    let np = self.access_chain(ctx, ptr, sc, &ety, &[idx])?;
+                    Ok(Place::Ptr {
+                        ptr: np,
+                        ty: ety,
+                        sc,
+                    })
+                }
+                Ty::Matrix(e, _, rows) => {
+                    let cty = Ty::Vector(e.clone(), *rows);
+                    let np = self.access_chain(ctx, ptr, sc, &cty, &[idx])?;
+                    Ok(Place::Ptr {
+                        ptr: np,
+                        ty: cty,
+                        sc,
+                    })
+                }
+                other => Err(format!("cannot index a value of type {other:?}")),
+            },
+            Place::Swizzle { .. } => Err("cannot index a swizzle".into()),
+        }
+    }
+
+    fn member_rvalue(
+        &mut self,
+        ctx: &mut FnCtx,
+        id: u32,
+        ty: &Ty,
+        name: &str,
+    ) -> Result<Val, String> {
+        match ty {
+            Ty::Struct(sid) => {
+                let (idx, fty) = self.struct_field(*sid, name)?;
+                let v = self.composite_extract(ctx, id, &fty, &[idx as u32])?;
+                Ok(Val::R(v, fty))
+            }
+            Ty::Vector(e, n) => {
+                let comps = swizzle_comps(name, *n)?;
+                if comps.len() == 1 {
+                    let v = self.composite_extract(ctx, id, e, &[comps[0]])?;
+                    Ok(Val::R(v, (**e).clone()))
+                } else {
+                    let vty = Ty::Vector(e.clone(), comps.len() as u32);
+                    let v = self.vector_shuffle(ctx, &vty, id, id, &comps)?;
+                    Ok(Val::R(v, vty))
+                }
+            }
+            other => Err(format!("cannot access member `{name}` of {other:?}")),
+        }
+    }
+
+    fn index_rvalue(
+        &mut self,
+        ctx: &mut FnCtx,
+        id: u32,
+        ty: &Ty,
+        lit: Option<u32>,
+        idx: u32,
+    ) -> Result<Val, String> {
+        match ty {
+            Ty::Vector(e, _) => {
+                let tid = self.ty_id(e)?;
+                let out = self.id();
+                self.emit(ctx, 77, &[tid, out, id, idx]);
+                Ok(Val::R(out, (**e).clone()))
+            }
+            Ty::Array(e, _) | Ty::BufArray(e, _, _) => {
+                let l = lit.ok_or_else(|| {
+                    "dynamic indexing of an array value requires an lvalue".to_string()
+                })?;
+                let v = self.composite_extract(ctx, id, e, &[l])?;
+                Ok(Val::R(v, (**e).clone()))
+            }
+            Ty::Matrix(e, _, rows) => {
+                let l = lit.ok_or_else(|| {
+                    "dynamic indexing of a matrix value requires an lvalue".to_string()
+                })?;
+                let cty = Ty::Vector(e.clone(), *rows);
+                let v = self.composite_extract(ctx, id, &cty, &[l])?;
+                Ok(Val::R(v, cty))
+            }
+            other => Err(format!("cannot index a value of type {other:?}")),
+        }
+    }
+
+    fn eval_unary(&mut self, ctx: &mut FnCtx, op: UnOp, inner: &Expr) -> Result<Val, String> {
+        match op {
+            UnOp::Plus => self.eval(ctx, inner),
+            UnOp::Neg => {
+                let v = self.eval(ctx, inner)?;
+                let (id, ty) = self.as_rvalue(ctx, v)?;
+                let elem = scalar_elem(&ty)
+                    .ok_or_else(|| format!("cannot negate {ty:?}"))?
+                    .clone();
+                let tid = self.ty_id(&ty)?;
+                let out = self.id();
+                match elem {
+                    Ty::Float(_) => {
+                        self.emit(ctx, 127, &[tid, out, id]);
+                    }
+                    Ty::Int(_, true) => {
+                        self.emit(ctx, 126, &[tid, out, id]);
+                    }
+                    Ty::Int(_, false) => {
+                        let zero = self.const_bits(&elem, 0)?;
+                        let zero_v = if matches!(ty, Ty::Vector(..)) {
+                            self.splat(ctx, zero, &ty)?
+                        } else {
+                            zero
+                        };
+                        self.emit(ctx, 130, &[tid, out, zero_v, id]);
+                    }
+                    _ => return Err(format!("cannot negate {ty:?}")),
+                }
+                Ok(Val::R(out, ty))
+            }
+            UnOp::Not => {
+                let v = self.eval(ctx, inner)?;
+                let (id, ty) = self.as_rvalue(ctx, v)?;
+                if ty != Ty::Bool {
+                    return Err("logical not requires a bool operand".into());
+                }
+                let tid = self.ty_id(&Ty::Bool)?;
+                let out = self.id();
+                self.emit(ctx, 168, &[tid, out, id]);
+                Ok(Val::R(out, Ty::Bool))
+            }
+            UnOp::BitNot => {
+                let v = self.eval(ctx, inner)?;
+                let (id, ty) = self.as_rvalue(ctx, v)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Int(_, _))) {
+                    return Err("bitwise not requires an integer operand".into());
+                }
+                let tid = self.ty_id(&ty)?;
+                let out = self.id();
+                self.emit(ctx, 200, &[tid, out, id]);
+                Ok(Val::R(out, ty))
+            }
+            UnOp::Deref => {
+                let p = self.eval_place(ctx, inner)?;
+                self.load_place(ctx, &p)
+            }
+            UnOp::AddrOf => {
+                let p = self.eval_place(ctx, inner)?;
+                match p {
+                    Place::Ptr { ptr, ty, sc } => {
+                        let pt = Ty::Ptr(Box::new(ty), sc);
+                        Ok(Val::R(ptr, pt))
+                    }
+                    _ => Err("cannot take the address of this expression".into()),
+                }
+            }
+            UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec => {
+                let p = self.eval_place(ctx, inner)?;
+                let pty = place_type(&p).clone();
+                let old = self.load_place(ctx, &p)?;
+                let (oid, oty) = self.as_rvalue(ctx, old)?;
+                let elem = scalar_elem(&oty)
+                    .ok_or_else(|| format!("cannot increment {oty:?}"))?
+                    .clone();
+                if !matches!(elem, Ty::Int(_, _) | Ty::Float(_)) {
+                    return Err(format!("cannot increment {oty:?}"));
+                }
+                let one = self.one_of(&elem)?;
+                let one_v = if matches!(oty, Ty::Vector(..)) {
+                    self.splat(ctx, one, &oty)?
+                } else {
+                    one
+                };
+                let tid = self.ty_id(&oty)?;
+                let out = self.id();
+                let opcode = if matches!(elem, Ty::Float(_)) {
+                    if matches!(op, UnOp::PreInc | UnOp::PostInc) { 129 } else { 131 }
+                } else if matches!(op, UnOp::PreInc | UnOp::PostInc) {
+                    128
+                } else {
+                    130
+                };
+                self.emit(ctx, opcode, &[tid, out, oid, one_v]);
+                self.store_place(ctx, &p, out, &oty)?;
+                let _ = pty;
+                if matches!(op, UnOp::PostInc | UnOp::PostDec) {
+                    Ok(Val::R(oid, oty))
+                } else {
+                    Ok(Val::R(out, oty))
+                }
+            }
+        }
+    }
+
+    fn one_of(&mut self, ty: &Ty) -> Result<u32, String> {
+        match ty {
+            Ty::Float(_) => self.const_f32(1.0),
+            Ty::Int(_, _) => self.const_bits(ty, 1),
+            other => Err(format!("no literal one for {other:?}")),
+        }
+    }
+
+    fn coerce_arith(&mut self, ctx: &mut FnCtx, id: u32, from: &Ty, to: &Ty) -> Result<u32, String> {
+        if from == to {
+            return Ok(id);
+        }
+        if is_numeric_scalar(from) {
+            if let Some(te) = scalar_elem(to) {
+                if is_numeric_scalar(te) {
+                    let s = self.convert_scalar(ctx, id, from, te)?;
+                    if matches!(to, Ty::Matrix(..)) {
+                        return self.splat_matrix(ctx, s, to);
+                    }
+                    if matches!(to, Ty::Vector(..)) {
+                        return self.splat(ctx, s, to);
+                    }
+                    return Ok(s);
+                }
+            }
+        }
+        self.coerce(ctx, id, from, to)
+    }
+
+    fn arith(
+        &mut self,
+        ctx: &mut FnCtx,
+        op: BinOp,
+        a: u32,
+        b: u32,
+        ty: &Ty,
+    ) -> Result<u32, String> {
+        if let Ty::Matrix(e, cols, rows) = ty {
+            if matches!(op, BinOp::Mul) {
+                return Err("internal: matrix multiply should be handled separately".into());
+            }
+            if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Div) {
+                return Err(format!("operator {op:?} is not defined for matrices"));
+            }
+            let col_ty = Ty::Vector(e.clone(), *rows);
+            let mut cols_out = Vec::with_capacity(*cols as usize);
+            for c in 0..*cols {
+                let ca = self.composite_extract(ctx, a, &col_ty, &[c])?;
+                let cb = self.composite_extract(ctx, b, &col_ty, &[c])?;
+                cols_out.push(self.arith(ctx, op, ca, cb, &col_ty)?);
+            }
+            return self.composite_construct(ctx, ty, &cols_out);
+        }
+        let elem = scalar_elem(ty)
+            .ok_or_else(|| format!("arithmetic is not defined for {ty:?}"))?
+            .clone();
+        let opcode = match (op, &elem) {
+            (BinOp::Add, Ty::Float(_)) => 129,
+            (BinOp::Add, Ty::Int(..)) => 128,
+            (BinOp::Sub, Ty::Float(_)) => 131,
+            (BinOp::Sub, Ty::Int(..)) => 130,
+            (BinOp::Mul, Ty::Float(_)) => 133,
+            (BinOp::Mul, Ty::Int(..)) => 132,
+            (BinOp::Div, Ty::Float(_)) => 136,
+            (BinOp::Div, Ty::Int(_, true)) => 135,
+            (BinOp::Div, Ty::Int(_, false)) => 134,
+            (BinOp::Mod, Ty::Int(_, true)) => 138,
+            (BinOp::Mod, Ty::Int(_, false)) => 137,
+            (BinOp::Mod, Ty::Float(_)) => 140,
+            (BinOp::BitAnd, Ty::Int(..)) => 199,
+            (BinOp::BitOr, Ty::Int(..)) => 197,
+            (BinOp::BitXor, Ty::Int(..)) => 198,
+            _ => return Err(format!("operator {op:?} is not defined for {ty:?}")),
+        };
+        let tid = self.ty_id(ty)?;
+        let out = self.id();
+        self.emit(ctx, opcode, &[tid, out, a, b]);
+        Ok(out)
+    }
+
+    fn compare(
+        &mut self,
+        ctx: &mut FnCtx,
+        op: BinOp,
+        a: u32,
+        b: u32,
+        ty: &Ty,
+    ) -> Result<(u32, Ty), String> {
+        if matches!(ty, Ty::Matrix(..)) {
+            return Err("matrix comparison is not supported".into());
+        }
+        let elem = scalar_elem(ty)
+            .ok_or_else(|| format!("comparison is not defined for {ty:?}"))?
+            .clone();
+        let bool_ty = match ty {
+            Ty::Vector(_, n) => Ty::Vector(Box::new(Ty::Bool), *n),
+            _ => Ty::Bool,
+        };
+        if matches!(elem, Ty::Bool) {
+            let opcode = match op {
+                BinOp::Eq => 164,
+                BinOp::Ne => 165,
+                _ => return Err("only == and != are defined for bool operands".into()),
+            };
+            let tid = self.ty_id(&bool_ty)?;
+            let out = self.id();
+            self.emit(ctx, opcode, &[tid, out, a, b]);
+            return Ok((out, bool_ty));
+        }
+        let opcode = match (&elem, op) {
+            (Ty::Float(_), BinOp::Eq) => 180,
+            (Ty::Float(_), BinOp::Ne) => 182,
+            (Ty::Float(_), BinOp::Lt) => 184,
+            (Ty::Float(_), BinOp::Gt) => 186,
+            (Ty::Float(_), BinOp::Le) => 188,
+            (Ty::Float(_), BinOp::Ge) => 190,
+            (Ty::Int(_, _), BinOp::Eq) => 170,
+            (Ty::Int(_, _), BinOp::Ne) => 171,
+            (Ty::Int(_, true), BinOp::Lt) => 177,
+            (Ty::Int(_, true), BinOp::Gt) => 173,
+            (Ty::Int(_, true), BinOp::Le) => 179,
+            (Ty::Int(_, true), BinOp::Ge) => 175,
+            (Ty::Int(_, false), BinOp::Lt) => 176,
+            (Ty::Int(_, false), BinOp::Gt) => 172,
+            (Ty::Int(_, false), BinOp::Le) => 178,
+            (Ty::Int(_, false), BinOp::Ge) => 174,
+            _ => return Err(format!("comparison {op:?} is not defined for {ty:?}")),
+        };
+        let tid = self.ty_id(&bool_ty)?;
+        let out = self.id();
+        self.emit(ctx, opcode, &[tid, out, a, b]);
+        Ok((out, bool_ty))
+    }
+
+    fn binary(&mut self, ctx: &mut FnCtx, op: BinOp, l: Val, r: Val) -> Result<Val, String> {
+        let (li, lt) = self.as_rvalue(ctx, l)?;
+        let (ri, rt) = self.as_rvalue(ctx, r)?;
+        match op {
+            BinOp::And | BinOp::Or => {
+                if lt != Ty::Bool || rt != Ty::Bool {
+                    return Err("logical operators require bool operands".into());
+                }
+                let tid = self.ty_id(&Ty::Bool)?;
+                let out = self.id();
+                let opcode = if matches!(op, BinOp::And) { 167 } else { 166 };
+                self.emit(ctx, opcode, &[tid, out, li, ri]);
+                return Ok(Val::R(out, Ty::Bool));
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let ct = self.common_type(&lt, &rt)?;
+                let a = self.coerce_arith(ctx, li, &lt, &ct)?;
+                let b = self.coerce_arith(ctx, ri, &rt, &ct)?;
+                let (id, bty) = self.compare(ctx, op, a, b, &ct)?;
+                return Ok(Val::R(id, bty));
+            }
+            BinOp::Shl | BinOp::Shr => {
+                if !matches!(scalar_elem(&lt), Some(Ty::Int(_, _))) {
+                    return Err("shift operators require integer operands".into());
+                }
+                let (a, aty, b) = if matches!(rt, Ty::Int(_, _)) {
+                    let a = self.coerce_arith(ctx, li, &lt, &lt)?;
+                    (a, lt.clone(), ri)
+                } else if let (Ty::Vector(_, n1), Ty::Vector(_, n2)) = (&lt, &rt) {
+                    if n1 != n2 {
+                        return Err("shift operands must have matching widths".into());
+                    }
+                    let a = self.coerce_arith(ctx, li, &lt, &lt)?;
+                    let b = self.coerce_arith(ctx, ri, &rt, &rt)?;
+                    (a, lt.clone(), b)
+                } else {
+                    return Err("unsupported shift operand types".into());
+                };
+                let signed = matches!(scalar_elem(&aty), Some(Ty::Int(_, true)));
+                let opcode = if matches!(op, BinOp::Shl) {
+                    196
+                } else if signed {
+                    195
+                } else {
+                    194
+                };
+                let tid = self.ty_id(&aty)?;
+                let out = self.id();
+                self.emit(ctx, opcode, &[tid, out, a, b]);
+                return Ok(Val::R(out, aty));
+            }
+            BinOp::Mul => {
+                if let Some(v) = self.mul_special(ctx, li, &lt, ri, &rt)? {
+                    return Ok(v);
+                }
+            }
+            _ => {}
+        }
+        let ct = self.common_type(&lt, &rt)?;
+        let a = self.coerce_arith(ctx, li, &lt, &ct)?;
+        let b = self.coerce_arith(ctx, ri, &rt, &ct)?;
+        let out = self.arith(ctx, op, a, b, &ct)?;
+        Ok(Val::R(out, ct))
+    }
+
+    fn mul_special(
+        &mut self,
+        ctx: &mut FnCtx,
+        li: u32,
+        lt: &Ty,
+        ri: u32,
+        rt: &Ty,
+    ) -> Result<Option<Val>, String> {
+        match (lt, rt) {
+            (Ty::Matrix(ea, ca, ra), Ty::Matrix(eb, cb, rb)) => {
+                if ea != eb {
+                    return Err("matrix multiplication requires matching element types".into());
+                }
+                if ca != rb {
+                    return Err(format!(
+                        "matrix dimensions do not match for multiply: {ca}x{ra} * {cb}x{rb}"
+                    ));
+                }
+                let out_ty = Ty::Matrix(ea.clone(), *cb, *ra);
+                let tid = self.ty_id(&out_ty)?;
+                let id = self.id();
+                self.emit(ctx, 146, &[tid, id, li, ri]);
+                Ok(Some(Val::R(id, out_ty)))
+            }
+            (Ty::Matrix(e, c, r), Ty::Vector(ve, n)) => {
+                if e != ve {
+                    return Err("matrix/vector multiplication requires matching element types".into());
+                }
+                if n != c {
+                    return Err(format!(
+                        "matrix/vector dimensions do not match: {c}x{r} * vec{n}"
+                    ));
+                }
+                let out_ty = Ty::Vector(e.clone(), *r);
+                let tid = self.ty_id(&out_ty)?;
+                let id = self.id();
+                self.emit(ctx, 145, &[tid, id, li, ri]);
+                Ok(Some(Val::R(id, out_ty)))
+            }
+            (Ty::Vector(ve, n), Ty::Matrix(e, c, r)) => {
+                if e != ve {
+                    return Err("vector/matrix multiplication requires matching element types".into());
+                }
+                if n != r {
+                    return Err(format!(
+                        "vector/matrix dimensions do not match: vec{n} * {c}x{r}"
+                    ));
+                }
+                let out_ty = Ty::Vector(e.clone(), *c);
+                let tid = self.ty_id(&out_ty)?;
+                let id = self.id();
+                self.emit(ctx, 144, &[tid, id, li, ri]);
+                Ok(Some(Val::R(id, out_ty)))
+            }
+            (Ty::Matrix(e, _, _), s) if is_numeric_scalar(s) => {
+                let sc = self.convert_scalar(ctx, ri, s, e)?;
+                let tid = self.ty_id(lt)?;
+                let id = self.id();
+                self.emit(ctx, 143, &[tid, id, li, sc]);
+                Ok(Some(Val::R(id, lt.clone())))
+            }
+            (s, Ty::Matrix(e, _, _)) if is_numeric_scalar(s) => {
+                let sc = self.convert_scalar(ctx, li, s, e)?;
+                let tid = self.ty_id(rt)?;
+                let id = self.id();
+                self.emit(ctx, 143, &[tid, id, ri, sc]);
+                Ok(Some(Val::R(id, rt.clone())))
+            }
+            (Ty::Vector(e, _), s)
+                if is_numeric_scalar(s) && matches!(**e, Ty::Float(_)) =>
+            {
+                let sc = self.convert_scalar(ctx, ri, s, e)?;
+                let tid = self.ty_id(lt)?;
+                let id = self.id();
+                self.emit(ctx, 142, &[tid, id, li, sc]);
+                Ok(Some(Val::R(id, lt.clone())))
+            }
+            (s, Ty::Vector(e, _))
+                if is_numeric_scalar(s) && matches!(**e, Ty::Float(_)) =>
+            {
+                let sc = self.convert_scalar(ctx, li, s, e)?;
+                let tid = self.ty_id(rt)?;
+                let id = self.id();
+                self.emit(ctx, 142, &[tid, id, ri, sc]);
+                Ok(Some(Val::R(id, rt.clone())))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+fn place_type(p: &Place) -> &Ty {
+    match p {
+        Place::Ptr { ty, .. } => ty,
+        Place::Swizzle { ty, .. } => ty,
+        Place::Buf(br) => &br.elem,
+    }
+}
+
+fn swizzle_comps(name: &str, n: u32) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    for ch in name.chars() {
+        let idx = match ch {
+            'x' | 'r' | 's' => 0u32,
+            'y' | 'g' | 't' => 1,
+            'z' | 'b' | 'p' => 2,
+            'w' | 'a' | 'q' => 3,
+            _ => return Err(format!("invalid swizzle `.{}`", name)),
+        };
+        if idx >= n {
+            return Err(format!("swizzle `.{}` is out of range for a {n}-component vector", name));
+        }
+        out.push(idx);
+    }
+    if out.is_empty() || out.len() > 4 {
+        return Err(format!("invalid swizzle `.{}`", name));
+    }
+    Ok(out)
+}
+
+fn math_constant(name: &str) -> Option<f32> {
+    let v = match name {
+        "M_PI_F" | "M_PI" => std::f32::consts::PI,
+        "M_PI_2_F" | "M_PI_2" => std::f32::consts::FRAC_PI_2,
+        "M_PI_4_F" | "M_PI_4" => std::f32::consts::FRAC_PI_4,
+        "M_1_PI_F" | "M_1_PI" => std::f32::consts::FRAC_1_PI,
+        "M_2_PI_F" | "M_2_PI" => std::f32::consts::FRAC_2_PI,
+        "M_E_F" | "M_E" => std::f32::consts::E,
+        "M_SQRT2_F" | "M_SQRT2" => std::f32::consts::SQRT_2,
+        "M_SQRT1_2_F" | "M_SQRT1_2" => std::f32::consts::FRAC_1_SQRT_2,
+        "M_LN2_F" | "M_LN2" => std::f32::consts::LN_2,
+        "M_LN10_F" | "M_LN10" => std::f32::consts::LN_10,
+        "M_LOG2E_F" | "M_LOG2E" => std::f32::consts::LOG2_E,
+        "M_LOG10E_F" | "M_LOG10E" => std::f32::consts::LOG10_E,
+        _ => return None,
+    };
+    Some(v)
+}
+
+fn flatten_exprs<'a>(items: &'a [Expr], out: &mut Vec<&'a Expr>) {
+    for it in items {
+        if let Expr::InitList(inner) = it {
+            flatten_exprs(inner, out);
+        } else {
+            out.push(it);
+        }
+    }
+}
+
+impl Compiler {
+    fn eval_arg_r(
+        &mut self,
+        ctx: &mut FnCtx,
+        args: &[Expr],
+        i: usize,
+    ) -> Result<(u32, Ty), String> {
+        let a = args
+            .get(i)
+            .ok_or_else(|| format!("missing argument {}", i + 1))?;
+        let v = self.eval(ctx, a)?;
+        self.as_rvalue(ctx, v)
+    }
+
+    fn common_args(
+        &mut self,
+        ctx: &mut FnCtx,
+        args: &[Expr],
+        n: usize,
+    ) -> Result<(Vec<u32>, Ty), String> {
+        if args.len() < n {
+            return Err(format!("expected {n} arguments, found {}", args.len()));
+        }
+        let mut vals = Vec::with_capacity(n);
+        let mut ct: Option<Ty> = None;
+        for i in 0..n {
+            let (id, ty) = self.eval_arg_r(ctx, args, i)?;
+            ct = Some(match ct {
+                None => ty.clone(),
+                Some(prev) => self.common_type(&prev, &ty)?,
+            });
+            vals.push((id, ty));
+        }
+        let ct = ct.ok_or_else(|| "expected at least one argument".to_string())?;
+        let mut ids = Vec::with_capacity(n);
+        for (id, ty) in vals {
+            ids.push(self.coerce_arith(ctx, id, &ty, &ct)?);
+        }
+        Ok((ids, ct))
+    }
+
+    fn glsl_inst(
+        &mut self,
+        ctx: &mut FnCtx,
+        number: u32,
+        ty: &Ty,
+        args: &[u32],
+    ) -> Result<u32, String> {
+        let tid = self.ty_id(ty)?;
+        let id = self.id();
+        let mut ops = Vec::with_capacity(4 + args.len());
+        ops.push(tid);
+        ops.push(id);
+        ops.push(self.ext_glsl);
+        ops.push(number);
+        ops.extend_from_slice(args);
+        self.emit(ctx, 12, &ops);
+        Ok(id)
+    }
+
+    fn eval_init(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &Expr,
+        target: Option<&Ty>,
+    ) -> Result<Val, String> {
+        let target = match target {
+            None => {
+                let v = self.eval(ctx, e)?;
+                let (id, ty) = self.as_rvalue(ctx, v)?;
+                return Ok(Val::R(id, ty));
+            }
+            Some(t) => t,
+        };
+        match e {
+            Expr::InitList(items) => match target {
+                Ty::Vector(elem, n) => {
+                    let mut flat = Vec::new();
+                    flatten_exprs(items, &mut flat);
+                    if flat.len() != *n as usize {
+                        return Err(format!(
+                            "vector initializer has {} elements, expected {n}",
+                            flat.len()
+                        ));
+                    }
+                    let mut ids = Vec::new();
+                    for it in flat {
+                        let v = self.eval(ctx, it)?;
+                        let (id, ty) = self.as_rvalue(ctx, v)?;
+                        ids.push(self.coerce(ctx, id, &ty, elem)?);
+                    }
+                    let id = self.composite_construct(ctx, target, &ids)?;
+                    Ok(Val::R(id, target.clone()))
+                }
+                Ty::Matrix(elem, cols, rows) => {
+                    let mut flat = Vec::new();
+                    flatten_exprs(items, &mut flat);
+                    if flat.len() != (*cols * *rows) as usize {
+                        return Err(format!(
+                            "matrix initializer has {} elements, expected {}",
+                            flat.len(),
+                            cols * rows
+                        ));
+                    }
+                    let mut scalars = Vec::new();
+                    for it in flat {
+                        let v = self.eval(ctx, it)?;
+                        let (id, ty) = self.as_rvalue(ctx, v)?;
+                        scalars.push(self.coerce(ctx, id, &ty, elem)?);
+                    }
+                    let col_ty = Ty::Vector(elem.clone(), *rows);
+                    let mut columns = Vec::new();
+                    for c in 0..*cols {
+                        let start = (c * *rows) as usize;
+                        let end = start + *rows as usize;
+                        columns.push(self.composite_construct(ctx, &col_ty, &scalars[start..end])?);
+                    }
+                    let id = self.composite_construct(ctx, target, &columns)?;
+                    Ok(Val::R(id, target.clone()))
+                }
+                Ty::Struct(sid) => {
+                    let fields: Vec<Ty> = self.structs[*sid as usize]
+                        .fields
+                        .iter()
+                        .map(|f| f.ty.clone())
+                        .collect();
+                    if items.len() != fields.len() {
+                        return Err(format!(
+                            "struct initializer has {} elements, expected {}",
+                            items.len(),
+                            fields.len()
+                        ));
+                    }
+                    let mut ids = Vec::new();
+                    for (it, ft) in items.iter().zip(fields.iter()) {
+                        let v = self.eval_init(ctx, it, Some(ft))?;
+                        let (id, _) = self.as_rvalue(ctx, v)?;
+                        ids.push(id);
+                    }
+                    let id = self.composite_construct(ctx, target, &ids)?;
+                    Ok(Val::R(id, target.clone()))
+                }
+                Ty::Array(elem, n) | Ty::BufArray(elem, n, _) => {
+                    if items.len() != *n as usize {
+                        return Err(format!(
+                            "array initializer has {} elements, expected {n}",
+                            items.len()
+                        ));
+                    }
+                    let mut ids = Vec::new();
+                    for it in items {
+                        let v = self.eval_init(ctx, it, Some(elem))?;
+                        let (id, _) = self.as_rvalue(ctx, v)?;
+                        ids.push(id);
+                    }
+                    let id = self.composite_construct(ctx, target, &ids)?;
+                    Ok(Val::R(id, target.clone()))
+                }
+                other => Err(format!("initializer list is not valid for type {other:?}")),
+            },
+            _ => {
+                let v = self.eval(ctx, e)?;
+                let (id, ty) = self.as_rvalue(ctx, v)?;
+                let out = self.coerce(ctx, id, &ty, target)?;
+                Ok(Val::R(out, target.clone()))
+            }
+        }
+    }
+
+    fn construct(&mut self, ctx: &mut FnCtx, ty: &Ty, args: &[Expr]) -> Result<Val, String> {
+        match ty {
+            Ty::Void | Ty::Ptr(..) | Ty::Image(_) | Ty::SampledImage(_) | Ty::Sampler
+            | Ty::RuntimeArray(_) | Ty::BufRuntimeArray(..) | Ty::Function(..) => {
+                Err(format!("type {ty:?} cannot be constructed"))
+            }
+            Ty::Bool | Ty::Int(..) | Ty::Float(_) => {
+                if args.len() != 1 {
+                    return Err(format!("scalar constructor {ty:?} expects one argument"));
+                }
+                let v = self.eval(ctx, &args[0])?;
+                let (id, from) = self.as_rvalue(ctx, v)?;
+                let out = self.coerce(ctx, id, &from, ty)?;
+                Ok(Val::R(out, ty.clone()))
+            }
+            Ty::Vector(elem, n) => {
+                if args.len() == 1 {
+                    let v = self.eval(ctx, &args[0])?;
+                    let (id, from) = self.as_rvalue(ctx, v)?;
+                    if &from == ty {
+                        return Ok(Val::R(id, ty.clone()));
+                    }
+                    if is_numeric_scalar(&from) {
+                        let s = self.coerce(ctx, id, &from, elem)?;
+                        let out = self.splat(ctx, s, ty)?;
+                        return Ok(Val::R(out, ty.clone()));
+                    }
+                }
+                let mut parts: Vec<(u32, Ty)> = Vec::new();
+                for a in args {
+                    let v = self.eval(ctx, a)?;
+                    let (id, from) = self.as_rvalue(ctx, v)?;
+                    if is_numeric_scalar(&from) {
+                        let s = self.coerce(ctx, id, &from, elem)?;
+                        parts.push((s, (**elem).clone()));
+                    } else if let Ty::Vector(fe, fn_) = &from {
+                        if is_numeric_scalar(fe) {
+                            let t = Ty::Vector(elem.clone(), *fn_);
+                            let id2 = self.coerce(ctx, id, &from, &t)?;
+                            parts.push((id2, t));
+                        } else {
+                            return Err(format!("cannot use {from:?} in a vector constructor"));
+                        }
+                    } else {
+                        return Err(format!("cannot use {from:?} in a vector constructor"));
+                    }
+                }
+                let total: u32 = parts
+                    .iter()
+                    .map(|(_, t)| match t {
+                        Ty::Vector(_, k) => *k,
+                        _ => 1,
+                    })
+                    .sum();
+                if total != *n {
+                    return Err(format!(
+                        "vector constructor has {total} components, expected {n}"
+                    ));
+                }
+                let ids: Vec<u32> = parts.into_iter().map(|(id, _)| id).collect();
+                let out = self.composite_construct(ctx, ty, &ids)?;
+                Ok(Val::R(out, ty.clone()))
+            }
+            Ty::Matrix(elem, cols, rows) => {
+                let mut parts: Vec<(u32, Ty)> = Vec::new();
+                for a in args {
+                    let v = self.eval(ctx, a)?;
+                    let (id, from) = self.as_rvalue(ctx, v)?;
+                    parts.push((id, from));
+                }
+                if parts.len() == 1 {
+                    let (id, from) = parts[0].clone();
+                    if &from == ty {
+                        return Ok(Val::R(id, ty.clone()));
+                    }
+                    if is_numeric_scalar(&from) {
+                        let out = self.diagonal_matrix(ctx, id, &from, ty)?;
+                        return Ok(Val::R(out, ty.clone()));
+                    }
+                }
+                let col_ty = Ty::Vector(elem.clone(), *rows);
+                if parts.len() == *cols as usize
+                    && parts
+                        .iter()
+                        .all(|(_, t)| matches!(t, Ty::Vector(_, k) if *k == *rows))
+                {
+                    let mut columns = Vec::new();
+                    for (id, t) in &parts {
+                        columns.push(self.coerce(ctx, *id, t, &col_ty)?);
+                    }
+                    let out = self.composite_construct(ctx, ty, &columns)?;
+                    return Ok(Val::R(out, ty.clone()));
+                }
+                // Flatten scalars/vectors into columns of `rows` scalars.
+                let mut scalars = Vec::new();
+                for (id, t) in &parts {
+                    if is_numeric_scalar(t) {
+                        scalars.push(self.coerce(ctx, *id, t, elem)?);
+                    } else if let Ty::Vector(fe, k) = t {
+                        if !is_numeric_scalar(fe) {
+                            return Err(format!("cannot use {t:?} in a matrix constructor"));
+                        }
+                        for c in 0..*k {
+                            let e = self.composite_extract(ctx, *id, fe, &[c])?;
+                            scalars.push(self.coerce(ctx, e, fe, elem)?);
+                        }
+                    } else {
+                        return Err(format!("cannot use {t:?} in a matrix constructor"));
+                    }
+                }
+                if scalars.len() != (*cols * *rows) as usize {
+                    return Err(format!(
+                        "matrix constructor has {} components, expected {}",
+                        scalars.len(),
+                        cols * rows
+                    ));
+                }
+                let mut columns = Vec::new();
+                for c in 0..*cols {
+                    let start = (c * *rows) as usize;
+                    let end = start + *rows as usize;
+                    columns.push(self.composite_construct(ctx, &col_ty, &scalars[start..end])?);
+                }
+                let out = self.composite_construct(ctx, ty, &columns)?;
+                Ok(Val::R(out, ty.clone()))
+            }
+            Ty::Struct(sid) => {
+                let fields: Vec<Ty> = self.structs[*sid as usize]
+                    .fields
+                    .iter()
+                    .map(|f| f.ty.clone())
+                    .collect();
+                if args.len() != fields.len() {
+                    return Err(format!(
+                        "struct constructor expects {} arguments, found {}",
+                        fields.len(),
+                        args.len()
+                    ));
+                }
+                let mut ids = Vec::new();
+                for (a, ft) in args.iter().zip(fields.iter()) {
+                    let v = self.eval_init(ctx, a, Some(ft))?;
+                    let (id, _) = self.as_rvalue(ctx, v)?;
+                    ids.push(id);
+                }
+                let out = self.composite_construct(ctx, ty, &ids)?;
+                Ok(Val::R(out, ty.clone()))
+            }
+            Ty::Array(elem, n) | Ty::BufArray(elem, n, _) => {
+                if args.len() != *n as usize {
+                    return Err(format!(
+                        "array constructor expects {n} arguments, found {}",
+                        args.len()
+                    ));
+                }
+                let mut ids = Vec::new();
+                for a in args {
+                    let v = self.eval_init(ctx, a, Some(elem))?;
+                    let (id, _) = self.as_rvalue(ctx, v)?;
+                    ids.push(id);
+                }
+                let out = self.composite_construct(ctx, ty, &ids)?;
+                Ok(Val::R(out, ty.clone()))
+            }
+        }
+    }
+
+    fn eval_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        callee: &Expr,
+        args: &[Expr],
+    ) -> Result<Val, String> {
+        match callee {
+            Expr::Ident(name) => {
+                if let Some(idx) = self.funcs.iter().rposition(|f| &f.name == name) {
+                    if self.funcs[idx].stage.is_some() {
+                        return Err(format!("entry point `{name}` cannot be called"));
+                    }
+                    return self.call_user(ctx, idx, args);
+                }
+                self.intrinsic(ctx, name, args)
+            }
+            Expr::Member(base, name, _) => self.texture_call(ctx, base, name, args),
+            _ => Err("unsupported call target".into()),
+        }
+    }
+
+    fn call_user(&mut self, ctx: &mut FnCtx, idx: usize, args: &[Expr]) -> Result<Val, String> {
+        let f = self.funcs[idx].clone();
+        if args.len() != f.params.len() {
+            return Err(format!(
+                "function `{}` expects {} arguments, found {}",
+                f.name,
+                f.params.len(),
+                args.len()
+            ));
+        }
+        self.compile_function(idx)?;
+        let mut ids = Vec::new();
+        for (a, p) in args.iter().zip(f.params.iter()) {
+            let v = self.eval(ctx, a)?;
+            match (&p.ty, &v) {
+                (Ty::Image(img), Val::Tex { id, img: ai, is_ptr }) => {
+                    if ai != &**img {
+                        return Err(format!(
+                            "texture argument for `{}` has a different texture type",
+                            p.name
+                        ));
+                    }
+                    let iid = if *is_ptr {
+                        let t = Ty::Image(img.clone());
+                        self.load(ctx, *id, &t)?
+                    } else {
+                        *id
+                    };
+                    ids.push(iid);
+                }
+                (Ty::Sampler, Val::Samp { id, is_ptr }) => {
+                    let sid = if *is_ptr {
+                        self.load(ctx, *id, &Ty::Sampler)?
+                    } else {
+                        *id
+                    };
+                    ids.push(sid);
+                }
+                (Ty::Ptr(..), _) => {
+                    let (id, ty) = self.as_rvalue(ctx, v)?;
+                    if &ty != &p.ty {
+                        return Err(format!(
+                            "pointer argument for `{}` has type {ty:?}, expected {:?}",
+                            p.name, p.ty
+                        ));
+                    }
+                    ids.push(id);
+                }
+                (_, _) => {
+                    let (id, ty) = self.as_rvalue(ctx, v)?;
+                    let out = self.coerce(ctx, id, &ty, &p.ty)?;
+                    ids.push(out);
+                }
+            }
+        }
+        let ret = f.ret.clone();
+        let rtid = self.ty_id(&ret)?;
+        let call_id = self.id();
+        let mut ops = Vec::with_capacity(3 + ids.len());
+        ops.push(rtid);
+        ops.push(call_id);
+        ops.push(self.func_ids[idx]);
+        ops.extend_from_slice(&ids);
+        self.emit(ctx, 57, &ops);
+        if ret == Ty::Void {
+            Ok(Val::Void)
+        } else {
+            Ok(Val::R(call_id, ret))
+        }
+    }
+
+    fn arity(name: &str, args: &[Expr], n: usize) -> Result<(), String> {
+        if args.len() != n {
+            return Err(format!(
+                "`{name}` expects {n} argument{}, found {}",
+                if n == 1 { "" } else { "s" },
+                args.len()
+            ));
+        }
+        Ok(())
+    }
+
+    fn zero_of(&mut self, ty: &Ty) -> Result<u32, String> {
+        match ty {
+            Ty::Float(_) => self.const_f32(0.0),
+            Ty::Int(_, _) => self.const_bits(ty, 0),
+            other => Err(format!("no zero literal for {other:?}")),
+        }
+    }
+
+    fn ext_unary_float(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        args: &[Expr],
+        number: u32,
+    ) -> Result<Val, String> {
+        Self::arity(name, args, 1)?;
+        let (ids, ty) = self.common_args(ctx, args, 1)?;
+        if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
+            return Err(format!("`{name}` requires a floating-point argument"));
+        }
+        let id = self.glsl_inst(ctx, number, &ty, &[ids[0]])?;
+        Ok(Val::R(id, ty))
+    }
+
+    fn ext_binary_float(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        args: &[Expr],
+        number: u32,
+    ) -> Result<Val, String> {
+        Self::arity(name, args, 2)?;
+        let (ids, ty) = self.common_args(ctx, args, 2)?;
+        if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
+            return Err(format!("`{name}` requires floating-point arguments"));
+        }
+        let id = self.glsl_inst(ctx, number, &ty, &[ids[0], ids[1]])?;
+        Ok(Val::R(id, ty))
+    }
+
+    fn ext_ternary_float(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        args: &[Expr],
+        number: u32,
+    ) -> Result<Val, String> {
+        Self::arity(name, args, 3)?;
+        let (ids, ty) = self.common_args(ctx, args, 3)?;
+        if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
+            return Err(format!("`{name}` requires floating-point arguments"));
+        }
+        let id = self.glsl_inst(ctx, number, &ty, &[ids[0], ids[1], ids[2]])?;
+        Ok(Val::R(id, ty))
+    }
+
+    fn intrinsic(&mut self, ctx: &mut FnCtx, name: &str, args: &[Expr]) -> Result<Val, String> {
+        match name {
+            "discard_fragment" => {
+                Self::arity(name, args, 0)?;
+                self.emit(ctx, 252, &[]);
+                ctx.blocks[ctx.cur].terminated = true;
+                Ok(Val::Void)
+            }
+            "abs" | "fabs" => {
+                Self::arity(name, args, 1)?;
+                let (ids, ty) = self.common_args(ctx, args, 1)?;
+                let elem = scalar_elem(&ty)
+                    .ok_or_else(|| format!("`{name}` requires a numeric argument"))?
+                    .clone();
+                match elem {
+                    Ty::Float(_) => {
+                        let id = self.glsl_inst(ctx, GLSL_FABS, &ty, &[ids[0]])?;
+                        Ok(Val::R(id, ty))
+                    }
+                    Ty::Int(_, true) => {
+                        let id = self.glsl_inst(ctx, GLSL_SABS, &ty, &[ids[0]])?;
+                        Ok(Val::R(id, ty))
+                    }
+                    Ty::Int(_, false) => Ok(Val::R(ids[0], ty)),
+                    _ => Err(format!("`{name}` requires a numeric argument")),
+                }
+            }
+            "min" | "max" => {
+                Self::arity(name, args, 2)?;
+                let (ids, ty) = self.common_args(ctx, args, 2)?;
+                let elem = scalar_elem(&ty)
+                    .ok_or_else(|| format!("`{name}` requires numeric arguments"))?;
+                let number = match (name, elem) {
+                    ("min", Ty::Float(_)) => GLSL_FMIN,
+                    ("max", Ty::Float(_)) => GLSL_FMAX,
+                    ("min", Ty::Int(_, true)) => GLSL_SMIN,
+                    ("max", Ty::Int(_, true)) => GLSL_SMAX,
+                    ("min", Ty::Int(_, false)) => GLSL_UMIN,
+                    ("max", Ty::Int(_, false)) => GLSL_UMAX,
+                    _ => return Err(format!("`{name}` requires numeric arguments")),
+                };
+                let id = self.glsl_inst(ctx, number, &ty, &[ids[0], ids[1]])?;
+                Ok(Val::R(id, ty))
+            }
+            "clamp" => {
+                Self::arity(name, args, 3)?;
+                let (ids, ty) = self.common_args(ctx, args, 3)?;
+                let elem = scalar_elem(&ty)
+                    .ok_or_else(|| "`clamp` requires numeric arguments".to_string())?;
+                let number = match elem {
+                    Ty::Float(_) => GLSL_FCLAMP,
+                    Ty::Int(_, true) => GLSL_SCLAMP,
+                    Ty::Int(_, false) => GLSL_UCLAMP,
+                    _ => return Err("`clamp` requires numeric arguments".into()),
+                };
+                let id = self.glsl_inst(ctx, number, &ty, &[ids[0], ids[1], ids[2]])?;
+                Ok(Val::R(id, ty))
+            }
+            "saturate" => {
+                Self::arity(name, args, 1)?;
+                let (ids, ty) = self.common_args(ctx, args, 1)?;
+                let elem = scalar_elem(&ty)
+                    .ok_or_else(|| "`saturate` requires a floating-point argument".to_string())?
+                    .clone();
+                if !matches!(elem, Ty::Float(_)) {
+                    return Err("`saturate` requires a floating-point argument".into());
+                }
+                let zero = self.zero_of(&elem)?;
+                let one = self.one_of(&elem)?;
+                let zero_v = self.coerce_arith(ctx, zero, &elem, &ty)?;
+                let one_v = self.coerce_arith(ctx, one, &elem, &ty)?;
+                let id = self.glsl_inst(ctx, GLSL_FCLAMP, &ty, &[ids[0], zero_v, one_v])?;
+                Ok(Val::R(id, ty))
+            }
+            "mix" => {
+                Self::arity(name, args, 3)?;
+                let (ids, ty) = self.common_args(ctx, args, 3)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
+                    return Err("`mix` requires floating-point arguments".into());
+                }
+                let id = self.glsl_inst(ctx, GLSL_FMIX, &ty, &[ids[0], ids[1], ids[2]])?;
+                Ok(Val::R(id, ty))
+            }
+            "step" => {
+                Self::arity(name, args, 2)?;
+                let (ids, ty) = self.common_args(ctx, args, 2)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
+                    return Err("`step` requires floating-point arguments".into());
+                }
+                let id = self.glsl_inst(ctx, GLSL_STEP, &ty, &[ids[0], ids[1]])?;
+                Ok(Val::R(id, ty))
+            }
+            "smoothstep" => {
+                Self::arity(name, args, 3)?;
+                let (ids, ty) = self.common_args(ctx, args, 3)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
+                    return Err("`smoothstep` requires floating-point arguments".into());
+                }
+                let id = self.glsl_inst(ctx, GLSL_SMOOTH_STEP, &ty, &[ids[0], ids[1], ids[2]])?;
+                Ok(Val::R(id, ty))
+            }
+            "floor" => self.ext_unary_float(ctx, name, args, GLSL_FLOOR),
+            "ceil" => self.ext_unary_float(ctx, name, args, GLSL_CEIL),
+            "fract" => self.ext_unary_float(ctx, name, args, GLSL_FRACT),
+            "round" => self.ext_unary_float(ctx, name, args, GLSL_ROUND),
+            "trunc" => self.ext_unary_float(ctx, name, args, 3),
+            "sqrt" => self.ext_unary_float(ctx, name, args, GLSL_SQRT),
+            "rsqrt" | "inverseSqrt" => {
+                self.ext_unary_float(ctx, name, args, GLSL_INVERSE_SQRT)
+            }
+            "sin" => self.ext_unary_float(ctx, name, args, GLSL_SIN),
+            "cos" => self.ext_unary_float(ctx, name, args, GLSL_COS),
+            "tan" => self.ext_unary_float(ctx, name, args, GLSL_TAN),
+            "asin" => self.ext_unary_float(ctx, name, args, GLSL_ASIN),
+            "acos" => self.ext_unary_float(ctx, name, args, GLSL_ACOS),
+            "atan" => self.ext_unary_float(ctx, name, args, GLSL_ATAN),
+            "sinh" => self.ext_unary_float(ctx, name, args, 19),
+            "cosh" => self.ext_unary_float(ctx, name, args, 20),
+            "tanh" => self.ext_unary_float(ctx, name, args, 21),
+            "asinh" => self.ext_unary_float(ctx, name, args, 22),
+            "acosh" => self.ext_unary_float(ctx, name, args, 23),
+            "atanh" => self.ext_unary_float(ctx, name, args, 24),
+            "exp" => self.ext_unary_float(ctx, name, args, GLSL_EXP),
+            "exp2" => self.ext_unary_float(ctx, name, args, GLSL_EXP2),
+            "log" => self.ext_unary_float(ctx, name, args, GLSL_LOG),
+            "log2" => self.ext_unary_float(ctx, name, args, GLSL_LOG2),
+            "radians" => self.ext_unary_float(ctx, name, args, GLSL_RADIANS),
+            "degrees" => self.ext_unary_float(ctx, name, args, GLSL_DEGREES),
+            "pow" => self.ext_binary_float(ctx, name, args, GLSL_POW),
+            "atan2" => self.ext_binary_float(ctx, name, args, GLSL_ATAN2),
+            "fmod" => {
+                Self::arity(name, args, 2)?;
+                let (ids, ty) = self.common_args(ctx, args, 2)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
+                    return Err("`fmod` requires floating-point arguments".into());
+                }
+                let tid = self.ty_id(&ty)?;
+                let id = self.id();
+                self.emit(ctx, 140, &[tid, id, ids[0], ids[1]]);
+                Ok(Val::R(id, ty))
+            }
+            "fma" => self.ext_ternary_float(ctx, name, args, GLSL_FMA),
+            "length" => {
+                Self::arity(name, args, 1)?;
+                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
+                    return Err("`length` requires a floating-point argument".into());
+                }
+                let out = self.glsl_inst(ctx, GLSL_LENGTH, &Ty::Float(32), &[id])?;
+                Ok(Val::R(out, Ty::Float(32)))
+            }
+            "distance" => {
+                Self::arity(name, args, 2)?;
+                let (ids, ty) = self.common_args(ctx, args, 2)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
+                    return Err("`distance` requires floating-point arguments".into());
+                }
+                let out = self.glsl_inst(ctx, GLSL_DISTANCE, &Ty::Float(32), &[ids[0], ids[1]])?;
+                Ok(Val::R(out, Ty::Float(32)))
+            }
+            "dot" => {
+                Self::arity(name, args, 2)?;
+                let (ids, ty) = self.common_args(ctx, args, 2)?;
+                if !matches!(ty, Ty::Vector(..)) {
+                    return Err("`dot` requires vector arguments".into());
+                }
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
+                    return Err("`dot` requires floating-point vectors".into());
+                }
+                let tid = self.ty_id(&Ty::Float(32))?;
+                let id = self.id();
+                self.emit(ctx, 148, &[tid, id, ids[0], ids[1]]);
+                Ok(Val::R(id, Ty::Float(32)))
+            }
+            "cross" => {
+                Self::arity(name, args, 2)?;
+                let (ids, ty) = self.common_args(ctx, args, 2)?;
+                if !matches!(&ty, Ty::Vector(_, 3)) || !matches!(scalar_elem(&ty), Some(Ty::Float(_)))
+                {
+                    return Err("`cross` requires 3-component floating-point vectors".into());
+                }
+                let id = self.glsl_inst(ctx, GLSL_CROSS, &ty, &[ids[0], ids[1]])?;
+                Ok(Val::R(id, ty))
+            }
+            "normalize" => {
+                Self::arity(name, args, 1)?;
+                let (ids, ty) = self.common_args(ctx, args, 1)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
+                    return Err("`normalize` requires a floating-point argument".into());
+                }
+                let id = self.glsl_inst(ctx, GLSL_NORMALIZE, &ty, &[ids[0]])?;
+                Ok(Val::R(id, ty))
+            }
+            "reflect" => {
+                Self::arity(name, args, 2)?;
+                let (ids, ty) = self.common_args(ctx, args, 2)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
+                    return Err("`reflect` requires floating-point arguments".into());
+                }
+                let id = self.glsl_inst(ctx, GLSL_REFLECT, &ty, &[ids[0], ids[1]])?;
+                Ok(Val::R(id, ty))
+            }
+            "refract" => {
+                Self::arity(name, args, 3)?;
+                let (ids, ty) = self.common_args(ctx, args, 2)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
+                    return Err("`refract` requires floating-point arguments".into());
+                }
+                let (eta, ety) = self.eval_arg_r(ctx, args, 2)?;
+                let eta = self.coerce(ctx, eta, &ety, &Ty::Float(32))?;
+                let id = self.glsl_inst(ctx, GLSL_REFRACT, &ty, &[ids[0], ids[1], eta])?;
+                Ok(Val::R(id, ty))
+            }
+            "sign" => {
+                Self::arity(name, args, 1)?;
+                let (ids, ty) = self.common_args(ctx, args, 1)?;
+                let elem = scalar_elem(&ty)
+                    .ok_or_else(|| "`sign` requires a numeric argument".to_string())?
+                    .clone();
+                match elem {
+                    Ty::Float(_) => {
+                        let id = self.glsl_inst(ctx, GLSL_FSIGN, &ty, &[ids[0]])?;
+                        Ok(Val::R(id, ty))
+                    }
+                    Ty::Int(_, true) => {
+                        let id = self.glsl_inst(ctx, GLSL_SSIGN, &ty, &[ids[0]])?;
+                        Ok(Val::R(id, ty))
+                    }
+                    Ty::Int(_, false) => {
+                        let zero = self.zero_of(&elem)?;
+                        let one = self.one_of(&elem)?;
+                        let zero_v = self.coerce_arith(ctx, zero, &elem, &ty)?;
+                        let one_v = self.coerce_arith(ctx, one, &elem, &ty)?;
+                        let bt = match &ty {
+                            Ty::Vector(_, n) => Ty::Vector(Box::new(Ty::Bool), *n),
+                            _ => Ty::Bool,
+                        };
+                        let btid = self.ty_id(&bt)?;
+                        let cmp = self.id();
+                        self.emit(ctx, 171, &[btid, cmp, ids[0], zero_v]);
+                        let tid = self.ty_id(&ty)?;
+                        let id = self.id();
+                        self.emit(ctx, 169, &[tid, id, cmp, one_v, zero_v]);
+                        Ok(Val::R(id, ty))
+                    }
+                    _ => Err("`sign` requires a numeric argument".into()),
+                }
+            }
+            "select" => {
+                Self::arity(name, args, 3)?;
+                let a = self.eval_arg_r(ctx, args, 0)?;
+                let b = self.eval_arg_r(ctx, args, 1)?;
+                let c = self.eval_arg_r(ctx, args, 2)?;
+                let ct = self.common_type(&a.1, &b.1)?;
+                let av = self.coerce(ctx, a.0, &a.1, &ct)?;
+                let bv = self.coerce(ctx, b.0, &b.1, &ct)?;
+                let ok_cond = match &c.1 {
+                    Ty::Bool => true,
+                    Ty::Vector(e, n) => {
+                        matches!(**e, Ty::Bool)
+                            && matches!(&ct, Ty::Vector(_, m) if m == n)
+                    }
+                    _ => false,
+                };
+                if !ok_cond {
+                    return Err("`select` condition must be bool or a matching bool vector".into());
+                }
+                let tid = self.ty_id(&ct)?;
+                let id = self.id();
+                self.emit(ctx, 169, &[tid, id, c.0, bv, av]);
+                Ok(Val::R(id, ct))
+            }
+            "all" | "any" => {
+                Self::arity(name, args, 1)?;
+                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if !matches!(&ty, Ty::Vector(e, _) if matches!(**e, Ty::Bool)) {
+                    return Err(format!("`{name}` requires a bool vector"));
+                }
+                let tid = self.ty_id(&Ty::Bool)?;
+                let out = self.id();
+                self.emit(ctx, if name == "all" { 155 } else { 154 }, &[tid, out, id]);
+                Ok(Val::R(out, Ty::Bool))
+            }
+            "isnan" | "isinf" => {
+                Err(format!("`{name}` is not supported by the MSL frontend"))
+            }
+            other => Err(format!("unsupported intrinsic or function `{other}`")),
+        }
+    }
+
+    fn texture_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        base: &Expr,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Val, String> {
+        let b = self.eval(ctx, base)?;
+        let (id, img, is_ptr) = match b {
+            Val::Tex { id, img, is_ptr } => (id, img, is_ptr),
+            _ => return Err(format!("`{name}` called on a non-texture value")),
+        };
+        match name {
+            "sample" => {
+                if img.sampled_flag != 1 {
+                    return Err("`sample` requires a texture with access::sample".into());
+                }
+                if args.len() != 2 && args.len() != 3 {
+                    return Err(format!(
+                        "texture.sample expects 2 or 3 arguments, found {}",
+                        args.len()
+                    ));
+                }
+                let sv = self.eval(ctx, &args[0])?;
+                let sampler = match sv {
+                    Val::Samp { id, is_ptr } => {
+                        if is_ptr {
+                            self.load(ctx, id, &Ty::Sampler)?
+                        } else {
+                            id
+                        }
+                    }
+                    _ => return Err("texture.sample requires a sampler argument".into()),
+                };
+                let (coord, cty) = self.eval_arg_r(ctx, args, 1)?;
+                let target = sample_coord_ty(&img)?;
+                let coord = self.coerce(ctx, coord, &cty, &target)?;
+                let image = if is_ptr {
+                    let t = Ty::Image(Box::new(img.clone()));
+                    self.load(ctx, id, &t)?
+                } else {
+                    id
+                };
+                let sampled_ty = Ty::SampledImage(Box::new(Ty::Image(Box::new(img.clone()))));
+                let stid = self.ty_id(&sampled_ty)?;
+                let sampled_id = self.id();
+                self.emit(ctx, 86, &[stid, sampled_id, image, sampler]);
+                let res_ty = Ty::Vector(img.sampled.clone(), 4);
+                let rtid = self.ty_id(&res_ty)?;
+                let out = self.id();
+                let mut ops = vec![rtid, out, sampled_id, coord];
+                let mut opcode = 87u32;
+                if let Some(extra) = args.get(2) {
+                    match sample_mode(extra)? {
+                        SampleMode::Bias(e) => {
+                            let (bid, bty) = self.eval_arg_r(ctx, std::slice::from_ref(e), 0)?;
+                            let b = self.coerce(ctx, bid, &bty, &Ty::Float(32))?;
+                            ops.push(0x1);
+                            ops.push(b);
+                        }
+                        SampleMode::Lod(e) => {
+                            let (lid, lty) = self.eval_arg_r(ctx, std::slice::from_ref(e), 0)?;
+                            let l = self.coerce(ctx, lid, &lty, &Ty::Float(32))?;
+                            opcode = 88;
+                            ops.push(0x2);
+                            ops.push(l);
+                        }
+                        SampleMode::Grad(dx, dy) => {
+                            let (dxid, dxty) = self.eval_arg_r(ctx, std::slice::from_ref(dx), 0)?;
+                            let (dyid, dyty) = self.eval_arg_r(ctx, std::slice::from_ref(dy), 0)?;
+                            let dx = self.coerce(ctx, dxid, &dxty, &target)?;
+                            let dy = self.coerce(ctx, dyid, &dyty, &target)?;
+                            opcode = 88;
+                            ops.push(0x4);
+                            ops.push(dx);
+                            ops.push(dy);
+                        }
+                    }
+                }
+                self.emit(ctx, opcode, &ops);
+                Ok(Val::R(out, res_ty))
+            }
+            "read" => {
+                if img.sampled_flag != 2 {
+                    return Err(
+                        "`read` requires a texture declared with access::read or access::read_write"
+                            .into(),
+                    );
+                }
+                if args.is_empty() || args.len() > 2 {
+                    return Err(format!(
+                        "texture.read expects 1 or 2 arguments, found {}",
+                        args.len()
+                    ));
+                }
+                let (coord, cty) = self.eval_arg_r(ctx, args, 0)?;
+                let target = read_coord_ty(&img)?;
+                let coord = self.coerce(ctx, coord, &cty, &target)?;
+                let image = if is_ptr {
+                    let t = Ty::Image(Box::new(img.clone()));
+                    self.load(ctx, id, &t)?
+                } else {
+                    id
+                };
+                let res_ty = Ty::Vector(img.sampled.clone(), 4);
+                let rtid = self.ty_id(&res_ty)?;
+                let out = self.id();
+                let mut ops = vec![rtid, out, image, coord];
+                if args.len() == 2 {
+                    let (lid, lty) = self.eval_arg_r(ctx, args, 1)?;
+                    let l = self.coerce(ctx, lid, &lty, &Ty::Int(32, false))?;
+                    ops.push(0x2);
+                    ops.push(l);
+                }
+                self.emit(ctx, 98, &ops);
+                Ok(Val::R(out, res_ty))
+            }
+            "get_width" | "get_height" => {
+                Self::arity(name, args, 0)?;
+                self.capability(50); // ImageQuery
+                let (count, scalar_ty) = match img.dim {
+                    0 => (1u32, Ty::Int(32, true)),
+                    1 | 3 => (2, Ty::Int(32, true)),
+                    2 => (3, Ty::Int(32, true)),
+                    _ => return Err("unsupported texture dimensionality".into()),
+                };
+                if name == "get_height" && count < 2 {
+                    return Err("1D textures do not have a height".into());
+                }
+                let size_ty = if count == 1 {
+                    scalar_ty.clone()
+                } else {
+                    Ty::Vector(Box::new(scalar_ty.clone()), count)
+                };
+                let image = if is_ptr {
+                    let t = Ty::Image(Box::new(img.clone()));
+                    self.load(ctx, id, &t)?
+                } else {
+                    id
+                };
+                let stid = self.ty_id(&size_ty)?;
+                let size_id = self.id();
+                if img.sampled_flag == 1 {
+                    let lod = self.const_i32(0)?;
+                    self.emit(ctx, 103, &[stid, size_id, image, lod]);
+                } else {
+                    self.emit(ctx, 104, &[stid, size_id, image]);
+                }
+                if count == 1 {
+                    return Ok(Val::R(size_id, size_ty));
+                }
+                let comp = if name == "get_width" { 0u32 } else { 1 };
+                let out = self.composite_extract(ctx, size_id, &scalar_ty, &[comp])?;
+                Ok(Val::R(out, scalar_ty))
+            }
+            other => Err(format!("unsupported texture method `{other}`")),
+        }
+    }
+}
+
+enum SampleMode<'a> {
+    Bias(&'a Expr),
+    Lod(&'a Expr),
+    Grad(&'a Expr, &'a Expr),
+}
+
+fn sample_mode(e: &Expr) -> Result<SampleMode<'_>, String> {
+    if let Expr::Call(callee, args) = e {
+        if let Expr::Ident(n) = &**callee {
+            match n.as_str() {
+                "bias" if args.len() == 1 => return Ok(SampleMode::Bias(&args[0])),
+                "level" if args.len() == 1 => return Ok(SampleMode::Lod(&args[0])),
+                "gradient2d" if args.len() == 2 => {
+                    return Ok(SampleMode::Grad(&args[0], &args[1]))
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(SampleMode::Bias(e))
+}
+
+fn sample_coord_ty(img: &ImageTy) -> Result<Ty, String> {
+    if img.arrayed {
+        return Err("array textures are not supported".into());
+    }
+    Ok(match img.dim {
+        0 => Ty::Float(32),
+        1 => Ty::Vector(Box::new(Ty::Float(32)), 2),
+        2 | 3 => Ty::Vector(Box::new(Ty::Float(32)), 3),
+        _ => return Err("unsupported texture dimensionality".into()),
+    })
+}
+
+fn read_coord_ty(img: &ImageTy) -> Result<Ty, String> {
+    if img.arrayed {
+        return Err("array textures are not supported".into());
+    }
+    Ok(match img.dim {
+        0 => Ty::Int(32, false),
+        1 => Ty::Vector(Box::new(Ty::Int(32, false)), 2),
+        2 => Ty::Vector(Box::new(Ty::Int(32, false)), 3),
+        _ => return Err("unsupported storage texture dimensionality".into()),
+    })
+}
+
+fn has_attr(attrs: &[Attr], name: &str) -> bool {
+    attrs.iter().any(|a| a.name == name)
+}
+
+fn attr_num(attrs: &[Attr], name: &str) -> Option<u32> {
+    attrs.iter().find(|a| a.name == name).and_then(|a| {
+        a.args.iter().find_map(|x| match x {
+            AttrArg::Num(n) => Some(*n),
+            _ => None,
+        })
+    })
+}
+
+fn user_location(attrs: &[Attr]) -> Option<u32> {
+    attr_num(attrs, "user").or_else(|| attr_num(attrs, "location"))
+}
+
+fn builtin_name(attrs: &[Attr]) -> Option<&str> {
+    const NAMES: &[&str] = &[
+        "vertex_id",
+        "instance_id",
+        "position",
+        "front_facing",
+        "point_coord",
+        "sample_id",
+        "thread_position_in_grid",
+        "threadgroup_position_in_grid",
+        "thread_position_in_threadgroup",
+        "thread_index_in_threadgroup",
+        "threads_per_threadgroup",
+        "threadgroups_per_grid",
+        "threads_per_grid",
+    ];
+    attrs
+        .iter()
+        .find(|a| NAMES.contains(&a.name.as_str()))
+        .map(|a| a.name.as_str())
+}
+
+impl Compiler {
+    fn struct_field_at(&self, sid: u32, idx: usize) -> Result<Ty, String> {
+        self.structs
+            .get(sid as usize)
+            .and_then(|s| s.fields.get(idx))
+            .map(|f| f.ty.clone())
+            .ok_or_else(|| format!("internal: bad struct field {sid}[{idx}]"))
+    }
+
+    fn emit_stmt(&mut self, ctx: &mut FnCtx, s: &Stmt) -> Result<(), String> {
+        if ctx.terminated() {
+            return Ok(());
+        }
+        match s {
+            Stmt::Block(stmts) => {
+                ctx.scopes.push(HashMap::new());
+                for st in stmts {
+                    self.emit_stmt(ctx, st)?;
+                }
+                ctx.scopes.pop();
+                Ok(())
+            }
+            Stmt::Decl(ty, name, init) => {
+                let var = self.add_local(ctx, name, ty)?;
+                let value = if let Some(e) = init {
+                    let v = self.eval_init(ctx, e, Some(ty))?;
+                    let (id, _) = self.as_rvalue(ctx, v)?;
+                    id
+                } else {
+                    self.const_null(ty)?
+                };
+                self.store(ctx, var, value);
+                Ok(())
+            }
+            Stmt::Expr(e) => {
+                let _ = self.eval(ctx, e)?;
+                Ok(())
+            }
+            Stmt::If(cond, then, els) => {
+                let cv = self.eval(ctx, cond)?;
+                let (cid, cty) = self.as_rvalue(ctx, cv)?;
+                if cty != Ty::Bool {
+                    return Err("if condition must be a scalar bool".into());
+                }
+                let then_b = self.new_block(ctx);
+                let else_b = self.new_block(ctx);
+                let merge_b = self.new_block(ctx);
+                let merge_label = ctx.blocks[merge_b].label;
+                self.emit(ctx, 247, &[merge_label, 0]); // OpSelectionMerge
+                let then_label = ctx.blocks[then_b].label;
+                let else_label = ctx.blocks[else_b].label;
+                self.emit_branch_cond(ctx, cid, then_label, else_label);
+                self.switch_block(ctx, then_b);
+                ctx.scopes.push(HashMap::new());
+                self.emit_stmt(ctx, then)?;
+                ctx.scopes.pop();
+                self.emit_branch(ctx, merge_label);
+                self.switch_block(ctx, else_b);
+                ctx.scopes.push(HashMap::new());
+                if let Some(e) = els {
+                    self.emit_stmt(ctx, e)?;
+                }
+                ctx.scopes.pop();
+                self.emit_branch(ctx, merge_label);
+                self.switch_block(ctx, merge_b);
+                Ok(())
+            }
+            Stmt::For(init, cond, step, body) => {
+                ctx.scopes.push(HashMap::new());
+                if let Some(init) = init {
+                    self.emit_stmt(ctx, init)?;
+                }
+                let header = self.new_block(ctx);
+                let body_b = self.new_block(ctx);
+                let cont = self.new_block(ctx);
+                let merge = self.new_block(ctx);
+                let header_label = ctx.blocks[header].label;
+                let body_label = ctx.blocks[body_b].label;
+                let cont_label = ctx.blocks[cont].label;
+                let merge_label = ctx.blocks[merge].label;
+                self.emit_branch(ctx, header_label);
+                self.switch_block(ctx, header);
+                self.emit(ctx, 246, &[merge_label, cont_label, 0]); // OpLoopMerge
+                if let Some(c) = cond {
+                    let cv = self.eval(ctx, c)?;
+                    let (cid, cty) = self.as_rvalue(ctx, cv)?;
+                    if cty != Ty::Bool {
+                        return Err("for-loop condition must be a scalar bool".into());
+                    }
+                    self.emit_branch_cond(ctx, cid, body_label, merge_label);
+                } else {
+                    self.emit_branch(ctx, body_label);
+                }
+                self.switch_block(ctx, body_b);
+                ctx.scopes.push(HashMap::new());
+                ctx.loops.push((merge_label, cont_label));
+                self.emit_stmt(ctx, body)?;
+                ctx.loops.pop();
+                ctx.scopes.pop();
+                self.emit_branch(ctx, cont_label);
+                self.switch_block(ctx, cont);
+                if let Some(st) = step {
+                    let _ = self.eval(ctx, st)?;
+                }
+                self.emit_branch(ctx, header_label);
+                self.switch_block(ctx, merge);
+                ctx.scopes.pop();
+                Ok(())
+            }
+            Stmt::While(cond, body) => {
+                let header = self.new_block(ctx);
+                let body_b = self.new_block(ctx);
+                let cont = self.new_block(ctx);
+                let merge = self.new_block(ctx);
+                let header_label = ctx.blocks[header].label;
+                let body_label = ctx.blocks[body_b].label;
+                let cont_label = ctx.blocks[cont].label;
+                let merge_label = ctx.blocks[merge].label;
+                self.emit_branch(ctx, header_label);
+                self.switch_block(ctx, header);
+                self.emit(ctx, 246, &[merge_label, cont_label, 0]);
+                let cv = self.eval(ctx, cond)?;
+                let (cid, cty) = self.as_rvalue(ctx, cv)?;
+                if cty != Ty::Bool {
+                    return Err("while-loop condition must be a scalar bool".into());
+                }
+                self.emit_branch_cond(ctx, cid, body_label, merge_label);
+                self.switch_block(ctx, body_b);
+                ctx.scopes.push(HashMap::new());
+                ctx.loops.push((merge_label, cont_label));
+                self.emit_stmt(ctx, body)?;
+                ctx.loops.pop();
+                ctx.scopes.pop();
+                self.emit_branch(ctx, cont_label);
+                self.switch_block(ctx, cont);
+                self.emit_branch(ctx, header_label);
+                self.switch_block(ctx, merge);
+                Ok(())
+            }
+            Stmt::DoWhile(body, cond) => {
+                let header = self.new_block(ctx);
+                let body_b = self.new_block(ctx);
+                let cont = self.new_block(ctx);
+                let merge = self.new_block(ctx);
+                let header_label = ctx.blocks[header].label;
+                let body_label = ctx.blocks[body_b].label;
+                let cont_label = ctx.blocks[cont].label;
+                let merge_label = ctx.blocks[merge].label;
+                self.emit_branch(ctx, header_label);
+                self.switch_block(ctx, header);
+                self.emit(ctx, 246, &[merge_label, cont_label, 0]);
+                self.emit_branch(ctx, body_label);
+                self.switch_block(ctx, body_b);
+                ctx.scopes.push(HashMap::new());
+                ctx.loops.push((merge_label, cont_label));
+                self.emit_stmt(ctx, body)?;
+                ctx.loops.pop();
+                ctx.scopes.pop();
+                self.emit_branch(ctx, cont_label);
+                self.switch_block(ctx, cont);
+                let cv = self.eval(ctx, cond)?;
+                let (cid, cty) = self.as_rvalue(ctx, cv)?;
+                if cty != Ty::Bool {
+                    return Err("do-while condition must be a scalar bool".into());
+                }
+                self.emit_branch_cond(ctx, cid, body_label, merge_label);
+                self.switch_block(ctx, merge);
+                Ok(())
+            }
+            Stmt::Break => {
+                let (merge, _) = *ctx
+                    .loops
+                    .last()
+                    .ok_or_else(|| "`break` outside of a loop".to_string())?;
+                self.emit_branch(ctx, merge);
+                Ok(())
+            }
+            Stmt::Continue => {
+                let (_, cont) = *ctx
+                    .loops
+                    .last()
+                    .ok_or_else(|| "`continue` outside of a loop".to_string())?;
+                self.emit_branch(ctx, cont);
+                Ok(())
+            }
+            Stmt::Return(value) => {
+                if ctx.is_entry {
+                    let ret_ty = ctx.ret_ty.clone();
+                    let val = if let Some(e) = value {
+                        let v = self.eval_init(ctx, e, Some(&ret_ty))?;
+                        let (id, ty) = self.as_rvalue(ctx, v)?;
+                        Some((id, ty))
+                    } else {
+                        None
+                    };
+                    self.store_entry_outputs(ctx, val)?;
+                    self.emit(ctx, 253, &[]);
+                    ctx.blocks[ctx.cur].terminated = true;
+                } else {
+                    let ret_ty = ctx.ret_ty.clone();
+                    if ret_ty == Ty::Void {
+                        if value.is_some() {
+                            return Err("void function cannot return a value".into());
+                        }
+                        self.emit(ctx, 253, &[]);
+                    } else {
+                        let e = value
+                            .as_ref()
+                            .ok_or_else(|| "non-void function must return a value".to_string())?;
+                        let v = self.eval_init(ctx, e, Some(&ret_ty))?;
+                        let (id, ty) = self.as_rvalue(ctx, v)?;
+                        let out = self.coerce(ctx, id, &ty, &ret_ty)?;
+                        self.emit(ctx, 254, &[out]);
+                    }
+                    ctx.blocks[ctx.cur].terminated = true;
+                }
+                Ok(())
+            }
+            Stmt::Discard => {
+                self.emit(ctx, 252, &[]);
+                ctx.blocks[ctx.cur].terminated = true;
+                Ok(())
+            }
+            Stmt::Empty => Ok(()),
+        }
+    }
+
+    fn add_global_var(
+        &mut self,
+        ty: &Ty,
+        sc: u32,
+        set: u32,
+        binding: u32,
+    ) -> Result<u32, String> {
+        let tid = self.ty_id_ptr(ty, sc)?;
+        let id = self.id();
+        self.globals_code.extend([hdr(59, 4), tid, id, sc]);
+        self.interface.push(id);
+        self.decorate(id, DEC_DESCRIPTOR_SET, &[set]);
+        self.decorate(id, DEC_BINDING, &[binding]);
+        Ok(id)
+    }
+
+    fn add_io_var(&mut self, ty: &Ty, sc: u32) -> Result<u32, String> {
+        let tid = self.ty_id_ptr(ty, sc)?;
+        let id = self.id();
+        self.globals_code.extend([hdr(59, 4), tid, id, sc]);
+        self.interface.push(id);
+        Ok(id)
+    }
+
+    fn binding_set(&self) -> u32 {
+        if self.stage == Stage::Fragment {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn setup_entry(&mut self, ctx: &mut FnCtx, idx: usize) -> Result<(), String> {
+        let f = self.funcs[idx].clone();
+        self.stage = f.stage.ok_or("internal: entry has no stage")?;
+        self.workgroup_size = workgroup_size_of(&f.attrs)?;
+        let set = self.binding_set();
+        for p in &f.params {
+            if let Some(n) = attr_num(&p.attrs, "buffer") {
+                self.setup_buffer_param(ctx, p, n, set)?;
+            } else if let Some(n) = attr_num(&p.attrs, "texture") {
+                self.setup_texture_param(ctx, p, n, set)?;
+            } else if let Some(n) = attr_num(&p.attrs, "sampler") {
+                self.setup_sampler_param(ctx, p, n, set)?;
+            } else if has_attr(&p.attrs, "stage_in") {
+                self.setup_stage_in(ctx, p)?;
+            } else if let Some(bi) = builtin_name(&p.attrs) {
+                self.setup_builtin_param(ctx, p, bi)?;
+            } else if has_attr(&p.attrs, "attribute") || user_location(&p.attrs).is_some() {
+                self.setup_direct_io_param(ctx, p)?;
+            } else {
+                return Err(format!(
+                    "entry parameter `{}` has no binding or builtin attribute",
+                    p.name
+                ));
+            }
+        }
+        self.setup_outputs(ctx, &f.ret)?;
+        Ok(())
+    }
+
+    fn setup_buffer_param(
+        &mut self,
+        ctx: &mut FnCtx,
+        p: &Param,
+        n: u32,
+        set: u32,
+    ) -> Result<(), String> {
+        let (elem, is_ptr, sc) = match &p.ty {
+            Ty::Ptr(e, sc) => ((**e).clone(), !p.is_ref, *sc),
+            other => (other.clone(), false, p.space_or_default()),
+        };
+        if sc != SC_UNIFORM && sc != SC_STORAGE_BUFFER {
+            return Err(format!(
+                "buffer parameter `{}` must use `device` or `constant` address space",
+                p.name
+            ));
+        }
+        if matches!(elem, Ty::Void) {
+            return Err(format!("buffer parameter `{}` cannot point to void", p.name));
+        }
+        let layout = if sc == SC_UNIFORM {
+            Layout::Std140
+        } else {
+            Layout::Std430
+        };
+        let (wrapper, laid) = self.buffer_wrapper(&elem, layout, is_ptr)?;
+        let var_id = self.add_global_var(&wrapper, sc, set, n)?;
+        let kind = if sc == SC_UNIFORM {
+            BindingKind::UniformBuffer
+        } else {
+            BindingKind::StorageBuffer
+        };
+        self.bindings.push(BindingInfo {
+            set,
+            binding: n,
+            msl_index: n,
+            kind,
+            stage: self.stage,
+        });
+        ctx.names.insert(
+            p.name.clone(),
+            Val::Buf(BufferRef {
+                ptr: var_id,
+                elem: laid,
+                is_array: is_ptr,
+                sc,
+            }),
+        );
+        Ok(())
+    }
+
+    fn setup_texture_param(
+        &mut self,
+        ctx: &mut FnCtx,
+        p: &Param,
+        n: u32,
+        set: u32,
+    ) -> Result<(), String> {
+        let img = match &p.ty {
+            Ty::Image(img) => (**img).clone(),
+            _ => {
+                return Err(format!(
+                    "texture parameter `{}` must have a texture type",
+                    p.name
+                ))
+            }
+        };
+        let var_ty = Ty::Image(Box::new(img.clone()));
+        let var_id = self.add_global_var(&var_ty, SC_UNIFORM_CONSTANT, set, 64 + n)?;
+        self.bindings.push(BindingInfo {
+            set,
+            binding: 64 + n,
+            msl_index: n,
+            kind: BindingKind::SampledImage,
+            stage: self.stage,
+        });
+        ctx.names.insert(
+            p.name.clone(),
+            Val::Tex {
+                id: var_id,
+                img,
+                is_ptr: true,
+            },
+        );
+        Ok(())
+    }
+
+    fn setup_sampler_param(
+        &mut self,
+        ctx: &mut FnCtx,
+        p: &Param,
+        n: u32,
+        set: u32,
+    ) -> Result<(), String> {
+        if p.ty != Ty::Sampler {
+            return Err(format!("sampler parameter `{}` must have type sampler", p.name));
+        }
+        let var_id = self.add_global_var(&Ty::Sampler, SC_UNIFORM_CONSTANT, set, 96 + n)?;
+        self.bindings.push(BindingInfo {
+            set,
+            binding: 96 + n,
+            msl_index: n,
+            kind: BindingKind::Sampler,
+            stage: self.stage,
+        });
+        ctx.names
+            .insert(p.name.clone(), Val::Samp { id: var_id, is_ptr: true });
+        Ok(())
+    }
+
+    fn slice_vec3_builtin(
+        &mut self,
+        ctx: &mut FnCtx,
+        val: u32,
+        canonical: &Ty,
+        wanted: &Ty,
+        name: &str,
+    ) -> Result<u32, String> {
+        if wanted == canonical {
+            return Ok(val);
+        }
+        let uint = Ty::Int(32, false);
+        if let Ty::Vector(e, 3) = canonical {
+            if !matches!(**e, Ty::Int(32, false)) {
+                return Err(format!(
+                    "builtin `{name}` parameter has type {wanted:?}, expected {canonical:?}"
+                ));
+            }
+            if wanted == &uint {
+                return self.composite_extract(ctx, val, &uint, &[0]);
+            }
+            if let Ty::Vector(we, 2) = wanted {
+                if matches!(**we, Ty::Int(32, false)) {
+                    let vty = Ty::Vector(Box::new(uint), 2);
+                    return self.vector_shuffle(ctx, &vty, val, val, &[0, 1]);
+                }
+            }
+        }
+        Err(format!(
+            "builtin `{name}` parameter has type {wanted:?}, expected {canonical:?}"
+        ))
+    }
+
+    fn setup_builtin_param(
+        &mut self,
+        ctx: &mut FnCtx,
+        p: &Param,
+        name: &str,
+    ) -> Result<(), String> {
+        let vec3u = Ty::Vector(Box::new(Ty::Int(32, false)), 3);
+        let vec4f = Ty::Vector(Box::new(Ty::Float(32)), 4);
+        let vec2f = Ty::Vector(Box::new(Ty::Float(32)), 2);
+        let uint = Ty::Int(32, false);
+        if name == "threads_per_threadgroup" {
+            if self.stage != Stage::Kernel {
+                return Err("`threads_per_threadgroup` is only valid in a kernel".into());
+            }
+            let x = self.const_u32(self.workgroup_size[0])?;
+            let y = self.const_u32(self.workgroup_size[1])?;
+            let z = self.const_u32(self.workgroup_size[2])?;
+            let canonical = self.const_composite(&vec3u, &[x, y, z])?;
+            let value = self.slice_vec3_builtin(ctx, canonical, &vec3u, &p.ty, name)?;
+            ctx.names.insert(p.name.clone(), Val::R(value, p.ty.clone()));
+            return Ok(());
+        }
+        let (ty, bi, want) = match name {
+            "vertex_id" => (uint, BI_VERTEX_INDEX, Stage::Vertex),
+            "instance_id" => (uint, BI_INSTANCE_INDEX, Stage::Vertex),
+            "position" => (vec4f, BI_FRAG_COORD, Stage::Fragment),
+            "front_facing" => (Ty::Bool, BI_FRONT_FACING, Stage::Fragment),
+            "point_coord" => (vec2f, BI_POINT_COORD, Stage::Fragment),
+            "thread_position_in_grid" => (vec3u, BI_GLOBAL_INVOCATION_ID, Stage::Kernel),
+            "threadgroup_position_in_grid" => (vec3u, BI_WORKGROUP_ID, Stage::Kernel),
+            "thread_position_in_threadgroup" => {
+                (vec3u, BI_LOCAL_INVOCATION_ID, Stage::Kernel)
+            }
+            "thread_index_in_threadgroup" => {
+                (uint, BI_LOCAL_INVOCATION_INDEX, Stage::Kernel)
+            }
+            "threadgroups_per_grid" => (vec3u, BI_NUM_WORKGROUPS, Stage::Kernel),
+            "threads_per_grid" | "sample_id" => {
+                return Err(format!("builtin `{name}` is not supported"));
+            }
+            _ => return Err(format!("unsupported builtin `{name}`")),
+        };
+        if self.stage != want {
+            return Err(format!(
+                "builtin `{name}` is not valid in the {} stage",
+                self.stage.as_str()
+            ));
+        }
+        if matches!(p.ty, Ty::Image(_) | Ty::Sampler | Ty::Void) {
+            return Err(format!(
+                "builtin `{name}` parameter has invalid type {:?}",
+                p.ty
+            ));
+        }
+        let var_id = self.add_io_var(&ty, SC_INPUT)?;
+        self.decorate(var_id, DEC_BUILTIN, &[bi]);
+        let raw = self.load(ctx, var_id, &ty)?;
+        let val = if matches!(ty, Ty::Vector(_, 3)) {
+            self.slice_vec3_builtin(ctx, raw, &ty, &p.ty, name)?
+        } else {
+            if p.ty != ty {
+                return Err(format!(
+                    "builtin `{name}` parameter has type {:?}, expected {ty:?}",
+                    p.ty
+                ));
+            }
+            raw
+        };
+        let local = self.add_local(ctx, &p.name, &p.ty)?;
+        self.store(ctx, local, val);
+        Ok(())
+    }
+
+    fn setup_direct_io_param(&mut self, ctx: &mut FnCtx, p: &Param) -> Result<(), String> {
+        let ty = p.ty.clone();
+        if matches!(ty, Ty::Void | Ty::Ptr(..) | Ty::Image(_) | Ty::Sampler) {
+            return Err(format!(
+                "input parameter `{}` has unsupported type {ty:?}",
+                p.name
+            ));
+        }
+        if let Some(n) = attr_num(&p.attrs, "attribute") {
+            if self.stage != Stage::Vertex {
+                return Err("`[[attribute(n)]]` parameter requires a vertex entry".into());
+            }
+            let id = self.add_io_var(&ty, SC_INPUT)?;
+            self.decorate(id, DEC_LOCATION, &[n]);
+            let (comps, scalar) = vertex_scalar_info(&ty)?;
+            self.vertex_inputs.push(VertexInputInfo {
+                location: n,
+                components: comps,
+                scalar,
+            });
+            let val = self.load(ctx, id, &ty)?;
+            let local = self.add_local(ctx, &p.name, &ty)?;
+            self.store(ctx, local, val);
+            return Ok(());
+        }
+        let n = user_location(&p.attrs).ok_or_else(|| {
+            format!("entry parameter `{}` has no binding or builtin attribute", p.name)
+        })?;
+        let id = self.add_io_var(&ty, SC_INPUT)?;
+        self.decorate(id, DEC_LOCATION, &[n]);
+        if matches!(scalar_elem(&ty), Some(Ty::Int(_, _))) {
+            self.decorate(id, DEC_FLAT, &[]);
+        }
+        let val = self.load(ctx, id, &ty)?;
+        let local = self.add_local(ctx, &p.name, &ty)?;
+        self.store(ctx, local, val);
+        Ok(())
+    }
+
+    fn setup_stage_in(&mut self, ctx: &mut FnCtx, p: &Param) -> Result<(), String> {
+        let sid = match &p.ty {
+            Ty::Struct(sid) => *sid,
+            _ => return Err(format!("stage_in parameter `{}` must be a struct", p.name)),
+        };
+        let fields = self.structs[sid as usize].fields.clone();
+        let mut vals = Vec::new();
+        let mut next_loc = 0u32;
+        for f in &fields {
+            let fty = f.ty.clone();
+            let (var_id, var_ty) = if let Some(n) = attr_num(&f.attrs, "attribute") {
+                if self.stage != Stage::Vertex {
+                    return Err("`[[attribute(n)]]` is only valid in a vertex stage_in".into());
+                }
+                let id = self.add_io_var(&fty, SC_INPUT)?;
+                self.decorate(id, DEC_LOCATION, &[n]);
+                let (comps, scalar) = vertex_scalar_info(&fty)?;
+                self.vertex_inputs.push(VertexInputInfo {
+                    location: n,
+                    components: comps,
+                    scalar,
+                });
+                next_loc = next_loc.max(n + 1);
+                (id, fty.clone())
+            } else if let Some(n) = user_location(&f.attrs) {
+                let id = self.add_io_var(&fty, SC_INPUT)?;
+                self.decorate(id, DEC_LOCATION, &[n]);
+                if matches!(scalar_elem(&fty), Some(Ty::Int(_, _))) {
+                    self.decorate(id, DEC_FLAT, &[]);
+                }
+                next_loc = next_loc.max(n + 1);
+                (id, fty.clone())
+            } else if has_attr(&f.attrs, "position") {
+                let vt = Ty::Vector(Box::new(Ty::Float(32)), 4);
+                let id = self.add_io_var(&vt, SC_INPUT)?;
+                self.decorate(id, DEC_BUILTIN, &[BI_FRAG_COORD]);
+                (id, vt)
+            } else if has_attr(&f.attrs, "front_facing") {
+                let id = self.add_io_var(&Ty::Bool, SC_INPUT)?;
+                self.decorate(id, DEC_BUILTIN, &[BI_FRONT_FACING]);
+                (id, Ty::Bool)
+            } else if has_attr(&f.attrs, "point_coord") {
+                let vt = Ty::Vector(Box::new(Ty::Float(32)), 2);
+                let id = self.add_io_var(&vt, SC_INPUT)?;
+                self.decorate(id, DEC_BUILTIN, &[BI_POINT_COORD]);
+                (id, vt)
+            } else {
+                let n = next_loc;
+                next_loc += 1;
+                let id = self.add_io_var(&fty, SC_INPUT)?;
+                self.decorate(id, DEC_LOCATION, &[n]);
+                if matches!(scalar_elem(&fty), Some(Ty::Int(_, _))) {
+                    self.decorate(id, DEC_FLAT, &[]);
+                }
+                (id, fty.clone())
+            };
+            let loaded = self.load(ctx, var_id, &var_ty)?;
+            let v = self.coerce(ctx, loaded, &var_ty, &fty)?;
+            vals.push(v);
+        }
+        let sty = Ty::Struct(sid);
+        let composite = self.composite_construct(ctx, &sty, &vals)?;
+        let local = self.add_local(ctx, &p.name, &sty)?;
+        self.store(ctx, local, composite);
+        Ok(())
+    }
+
+    fn setup_outputs(&mut self, ctx: &mut FnCtx, ret: &Ty) -> Result<(), String> {
+        match self.stage {
+            Stage::Vertex => match ret {
+                Ty::Struct(sid) => {
+                    let fields = self.structs[*sid as usize].fields.clone();
+                    let mut next_loc = 0u32;
+                    let mut has_position = false;
+                    for (i, f) in fields.iter().enumerate() {
+                        if has_attr(&f.attrs, "position") {
+                            let vt = Ty::Vector(Box::new(Ty::Float(32)), 4);
+                            if f.ty != vt {
+                                return Err("vertex [[position]] output must be float4".into());
+                            }
+                            let id = self.add_io_var(&vt, SC_OUTPUT)?;
+                            self.decorate(id, DEC_BUILTIN, &[BI_POSITION]);
+                            ctx.outputs.push(OutputVar {
+                                var_id: id,
+                                ty: vt,
+                                field: Some(i),
+                            });
+                            has_position = true;
+                        } else if has_attr(&f.attrs, "point_size") {
+                            let id = self.add_io_var(&Ty::Float(32), SC_OUTPUT)?;
+                            self.decorate(id, DEC_BUILTIN, &[BI_POINT_SIZE]);
+                            ctx.outputs.push(OutputVar {
+                                var_id: id,
+                                ty: Ty::Float(32),
+                                field: Some(i),
+                            });
+                        } else {
+                            let loc = user_location(&f.attrs).unwrap_or(next_loc);
+                            next_loc = next_loc.max(loc + 1);
+                            let id = self.add_io_var(&f.ty, SC_OUTPUT)?;
+                            self.decorate(id, DEC_LOCATION, &[loc]);
+                            ctx.outputs.push(OutputVar {
+                                var_id: id,
+                                ty: f.ty.clone(),
+                                field: Some(i),
+                            });
+                        }
+                    }
+                    if !has_position {
+                        return Err("vertex output struct must contain a [[position]] member".into());
+                    }
+                }
+                Ty::Vector(e, 4) if matches!(**e, Ty::Float(_)) => {
+                    let id = self.add_io_var(ret, SC_OUTPUT)?;
+                    self.decorate(id, DEC_BUILTIN, &[BI_POSITION]);
+                    ctx.outputs.push(OutputVar {
+                        var_id: id,
+                        ty: ret.clone(),
+                        field: None,
+                    });
+                }
+                _ => {
+                    return Err(
+                        "vertex entry must return a struct with [[position]] or a float4".into(),
+                    )
+                }
+            },
+            Stage::Fragment => match ret {
+                Ty::Struct(sid) => {
+                    let fields = self.structs[*sid as usize].fields.clone();
+                    let mut next_loc = 0u32;
+                    for (i, f) in fields.iter().enumerate() {
+                        if has_attr(&f.attrs, "depth") {
+                            if f.ty != Ty::Float(32) {
+                                return Err("fragment [[depth]] output must be float".into());
+                            }
+                            let id = self.add_io_var(&Ty::Float(32), SC_OUTPUT)?;
+                            self.decorate(id, DEC_BUILTIN, &[BI_FRAG_DEPTH]);
+                            ctx.outputs.push(OutputVar {
+                                var_id: id,
+                                ty: Ty::Float(32),
+                                field: Some(i),
+                            });
+                        } else {
+                            let loc = attr_num(&f.attrs, "color")
+                                .or_else(|| user_location(&f.attrs))
+                                .unwrap_or(next_loc);
+                            next_loc = next_loc.max(loc + 1);
+                            let id = self.add_io_var(&f.ty, SC_OUTPUT)?;
+                            self.decorate(id, DEC_LOCATION, &[loc]);
+                            ctx.outputs.push(OutputVar {
+                                var_id: id,
+                                ty: f.ty.clone(),
+                                field: Some(i),
+                            });
+                        }
+                    }
+                }
+                Ty::Float(_) | Ty::Int(..) | Ty::Vector(..) => {
+                    let id = self.add_io_var(ret, SC_OUTPUT)?;
+                    self.decorate(id, DEC_LOCATION, &[0]);
+                    ctx.outputs.push(OutputVar {
+                        var_id: id,
+                        ty: ret.clone(),
+                        field: None,
+                    });
+                }
+                _ => return Err("fragment entry has an unsupported return type".into()),
+            },
+            Stage::Kernel => {
+                if *ret != Ty::Void {
+                    return Err("kernel entry must return void".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn store_entry_outputs(
+        &mut self,
+        ctx: &mut FnCtx,
+        value: Option<(u32, Ty)>,
+    ) -> Result<(), String> {
+        if ctx.outputs.is_empty() {
+            if value.is_some() && self.stage == Stage::Kernel {
+                return Err("kernel entry cannot return a value".into());
+            }
+            return Ok(());
+        }
+        let (vid, vty) = value.ok_or_else(|| "entry point must return a value".to_string())?;
+        if ctx.outputs.len() == 1 && ctx.outputs[0].field.is_none() {
+            let out = ctx.outputs[0].clone();
+            let v = self.coerce(ctx, vid, &vty, &out.ty)?;
+            self.store(ctx, out.var_id, v);
+            return Ok(());
+        }
+        let sid = match vty {
+            Ty::Struct(sid) => sid,
+            _ => return Err("entry point must return a struct to fill multiple outputs".into()),
+        };
+        let outputs = ctx.outputs.clone();
+        for out in &outputs {
+            let fi = out.field.ok_or_else(|| "internal: output field missing".to_string())?;
+            let fty = self.struct_field_at(sid, fi)?;
+            let fv = self.composite_extract(ctx, vid, &fty, &[fi as u32])?;
+            let v = self.coerce(ctx, fv, &fty, &out.ty)?;
+            self.store(ctx, out.var_id, v);
+        }
+        Ok(())
+    }
+
+    fn compile_function(&mut self, idx: usize) -> Result<(), String> {
+        if self.compiled.contains(&idx) {
+            return Ok(());
+        }
+        if !self.compiling.insert(idx) {
+            return Err(format!(
+                "recursive call involving function `{}` is not supported",
+                self.funcs[idx].name
+            ));
+        }
+        let r = self.compile_function_inner(idx);
+        self.compiling.remove(&idx);
+        if r.is_ok() {
+            self.compiled.insert(idx);
+        }
+        r
+    }
+
+    fn compile_function_inner(&mut self, idx: usize) -> Result<(), String> {
+        let f = self.funcs[idx].clone();
+        let body = f
+            .body
+            .clone()
+            .ok_or_else(|| format!("function `{}` has no body", f.name))?;
+        let is_entry = f.stage.is_some();
+        let mut ctx = FnCtx::new(f.ret.clone());
+        ctx.is_entry = is_entry;
+        let ret_ty = if is_entry { Ty::Void } else { f.ret.clone() };
+        let param_tys: Vec<Ty> = if is_entry {
+            Vec::new()
+        } else {
+            f.params.iter().map(|p| p.ty.clone()).collect()
+        };
+        let fn_ty = Ty::Function(Box::new(ret_ty.clone()), param_tys.clone());
+        let fn_ty_id = self.ty_id(&fn_ty)?;
+        let ret_id = self.ty_id(&ret_ty)?;
+        let fid = self.func_ids[idx];
+        let mut words = vec![hdr(54, 5), ret_id, fid, 0, fn_ty_id];
+        let entry_block = self.new_block(&mut ctx);
+        ctx.cur = entry_block;
+        if !is_entry {
+            for (p, pty) in f.params.iter().zip(param_tys.iter()) {
+                let ptid = self.ty_id(pty)?;
+                let pid = self.id();
+                words.extend([hdr(55, 3), ptid, pid]);
+                match pty {
+                    Ty::Image(img) => {
+                        ctx.names.insert(
+                            p.name.clone(),
+                            Val::Tex {
+                                id: pid,
+                                img: (**img).clone(),
+                                is_ptr: false,
+                            },
+                        );
+                    }
+                    Ty::Sampler => {
+                        ctx.names.insert(
+                            p.name.clone(),
+                            Val::Samp {
+                                id: pid,
+                                is_ptr: false,
+                            },
+                        );
+                    }
+                    Ty::Ptr(..) => {
+                        ctx.names.insert(p.name.clone(), Val::R(pid, pty.clone()));
+                    }
+                    _ => {
+                        let var = self.add_local(&mut ctx, &p.name, pty)?;
+                        self.store(&mut ctx, var, pid);
+                    }
+                }
+            }
+        } else {
+            self.setup_entry(&mut ctx, idx)?;
+        }
+        self.emit_stmt(&mut ctx, &body)?;
+        for bi in 0..ctx.blocks.len() {
+            words.push(hdr(248, 2));
+            words.push(ctx.blocks[bi].label);
+            if bi == 0 {
+                for (pt, id) in &ctx.var_decls {
+                    words.extend([hdr(59, 4), *pt, *id, SC_FUNCTION]);
+                }
+            }
+            words.extend_from_slice(&ctx.blocks[bi].insts);
+            if !ctx.blocks[bi].terminated {
+                if ret_ty == Ty::Void {
+                    words.push(hdr(253, 1));
+                } else {
+                    words.push(hdr(255, 1));
+                }
+            }
+        }
+        words.push(hdr(56, 1));
+        self.funcs_code.extend(words);
+        Ok(())
+    }
+}
+
+fn vertex_scalar_info(ty: &Ty) -> Result<(u32, ScalarKind), String> {
+    let (elem, n) = match ty {
+        Ty::Vector(e, n) => ((**e).clone(), *n),
+        Ty::Float(_) | Ty::Int(..) => (ty.clone(), 1),
+        other => return Err(format!("vertex attribute type {other:?} is not supported")),
+    };
+    let scalar = match elem {
+        Ty::Float(_) => ScalarKind::Float,
+        Ty::Int(_, true) => ScalarKind::Int,
+        Ty::Int(_, false) => ScalarKind::Uint,
+        _ => return Err("vertex attribute must be numeric".into()),
+    };
+    Ok((n, scalar))
+}
+
+fn workgroup_size_of(attrs: &[Attr]) -> Result<[u32; 3], String> {
+    for a in attrs {
+        if a.name == "threads_per_threadgroup" || a.name == "numthreads" {
+            let nums: Vec<u32> = a
+                .args
+                .iter()
+                .filter_map(|x| match x {
+                    AttrArg::Num(n) => Some(*n),
+                    _ => None,
+                })
+                .collect();
+            if nums.len() != 3 {
+                return Err(format!(
+                    "`{}` requires three integer arguments",
+                    a.name
+                ));
+            }
+            if nums.iter().any(|n| *n == 0) {
+                return Err("workgroup dimensions must be non-zero".into());
+            }
+            return Ok([nums[0], nums[1], nums[2]]);
+        }
+    }
+    Ok([1, 1, 1])
+}
+
+impl Param {
+    fn space_or_default(&self) -> u32 {
+        self.space.unwrap_or(SC_UNIFORM)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Module assembly and validation
+// ---------------------------------------------------------------------------
+
+fn validate_words(words: &[u32], bound: u32) -> Result<(), String> {
+    if words.len() < 5 {
+        return Err("internal: SPIR-V module is truncated".into());
+    }
+    if words[0] != 0x0723_0203 {
+        return Err("internal: bad SPIR-V magic number".into());
+    }
+    if words[1] != 0x0001_0300 {
+        return Err("internal: bad SPIR-V version word".into());
+    }
+    if words[3] != bound || bound < 2 || bound > i32::MAX as u32 {
+        return Err("internal: bad SPIR-V id bound".into());
+    }
+    let mut i = 5usize;
+    let mut func_depth: i32 = 0;
+    while i < words.len() {
+        let w = words[i];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xffff;
+        if wc == 0 {
+            return Err(format!("internal: zero word count at word {i} context {:?}", &words[i.saturating_sub(6)..(i+6).min(words.len())]));
+        }
+        if i + wc > words.len() {
+            return Err(format!(
+                "internal: instruction (opcode {op}) at word {i} overruns the module"
+            ));
+        }
+        if op == 54 {
+            func_depth += 1;
+            if wc != 5 {
+                return Err("internal: malformed OpFunction".into());
+            }
+        } else if op == 56 {
+            func_depth -= 1;
+            if func_depth < 0 {
+                return Err("internal: unbalanced OpFunctionEnd".into());
+            }
+        }
+        i += wc;
+    }
+    if i != words.len() {
+        return Err("internal: SPIR-V instruction stream has trailing words".into());
+    }
+    if func_depth != 0 {
+        return Err("internal: unbalanced OpFunction/OpFunctionEnd".into());
+    }
+    Ok(())
+}
+
+fn compile_module(module: Module, idx: usize) -> Result<CompiledMsl, String> {
+    let f = module
+        .funcs
+        .get(idx)
+        .ok_or_else(|| "internal: bad function index".to_string())?;
+    if f.stage.is_none() {
+        return Err(format!("`{}` is not a vertex, fragment or kernel entry point", f.name));
+    }
+    if f.body.is_none() {
+        return Err(format!("entry point `{}` has no function body", f.name));
+    }
+    if f.ret != Ty::Void && f.stage == Some(Stage::Kernel) {
+        return Err(format!("kernel entry `{}` must return void", f.name));
+    }
+    let name = f.name.clone();
+    let mut c = Compiler::new(module)?;
+    c.compile_function(idx)?;
+    let stage = c.stage;
+    let fid = c.func_ids[idx];
+
+    let enc = encode_str(&name);
+    let mut entry = Vec::new();
+    entry.push(hdr(
+        15,
+        3 + enc.len() as u32 + c.interface.len() as u32,
+    ));
+    entry.push(match stage {
+        Stage::Vertex => 0u32,
+        Stage::Fragment => 4,
+        Stage::Kernel => 5,
+    });
+    entry.push(fid);
+    entry.extend(enc);
+    entry.extend_from_slice(&c.interface);
+
+    let mut modes = Vec::new();
+    match stage {
+        Stage::Fragment => {
+            modes.extend_from_slice(&[hdr(16, 3), fid, 7]); // OriginUpperLeft
+        }
+        Stage::Kernel => {
+            modes.extend_from_slice(&[
+                hdr(16, 6),
+                fid,
+                17, // LocalSize
+                c.workgroup_size[0],
+                c.workgroup_size[1],
+                c.workgroup_size[2],
+            ]);
+        }
+        Stage::Vertex => {}
+    }
+
+    let mut words = Vec::with_capacity(
+        5 + c.caps.len()
+            + c.ext_imports.len()
+            + 3
+            + entry.len()
+            + modes.len()
+            + c.annotations.len()
+            + c.decls.len()
+            + c.globals_code.len()
+            + c.funcs_code.len(),
+    );
+    words.push(0x0723_0203);
+    words.push(0x0001_0300);
+    words.push(0);
+    words.push(c.next_id);
+    words.push(0);
+    words.extend_from_slice(&c.caps);
+    words.extend_from_slice(&c.ext_imports);
+    words.extend_from_slice(&[hdr(14, 3), 0, 1]); // Logical, GLSL450
+    words.extend_from_slice(&entry);
+    words.extend_from_slice(&modes);
+    words.extend_from_slice(&c.annotations);
+    words.extend_from_slice(&c.decls);
+    words.extend_from_slice(&c.globals_code);
+    words.extend_from_slice(&c.funcs_code);
+    validate_words(&words, c.next_id)?;
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for w in &words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Ok(CompiledMsl {
+        spirv: bytes,
+        stage,
+        entry_point: name,
+        workgroup_size: c.workgroup_size,
+        bindings: c.bindings,
+        vertex_inputs: c.vertex_inputs,
+    })
+}
