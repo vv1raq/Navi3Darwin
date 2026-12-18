@@ -523,6 +523,12 @@ enum Expr {
 }
 
 #[derive(Clone, Debug)]
+struct SwitchCase {
+    values: Vec<Expr>, // empty means default
+    body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
 enum Stmt {
     Block(Vec<Stmt>),
     Decl(Ty, String, Option<Expr>),
@@ -531,6 +537,7 @@ enum Stmt {
     For(Option<Box<Stmt>>, Option<Expr>, Option<Expr>, Box<Stmt>),
     While(Expr, Box<Stmt>),
     DoWhile(Box<Stmt>, Expr),
+    Switch(Expr, Vec<SwitchCase>),
     Break,
     Continue,
     Return(Option<Expr>),
@@ -1416,7 +1423,39 @@ impl Parser {
             return Ok(Stmt::Return(Some(e)));
         }
         if self.at_ident("switch") {
-            return Err("`switch` statements are not supported".into());
+            self.pos += 1;
+            self.expect_op("(")?;
+            let sel = self.parse_expr()?;
+            self.expect_op(")")?;
+            self.expect_op("{")?;
+            let mut cases: Vec<SwitchCase> = Vec::new();
+            while !self.eat_op("}") {
+                if self.eat_ident_kw("case") {
+                    let mut values = Vec::new();
+                    loop {
+                        values.push(self.parse_expr()?);
+                        self.expect_op(":")?;
+                        if !self.eat_ident_kw("case") {
+                            break;
+                        }
+                    }
+                    let mut body = Vec::new();
+                    while !self.at_ident("case") && !self.at_ident("default") && !self.at_op("}") {
+                        body.push(self.parse_stmt()?);
+                    }
+                    cases.push(SwitchCase { values, body });
+                } else if self.eat_ident_kw("default") {
+                    self.expect_op(":")?;
+                    let mut body = Vec::new();
+                    while !self.at_ident("case") && !self.at_ident("default") && !self.at_op("}") {
+                        body.push(self.parse_stmt()?);
+                    }
+                    cases.push(SwitchCase { values: Vec::new(), body });
+                } else {
+                    return Err("expected `case`, `default`, or `}` in switch".into());
+                }
+            }
+            return Ok(Stmt::Switch(sel, cases));
         }
         if self.starts_decl() {
             return self.parse_decl();
@@ -2507,7 +2546,8 @@ struct FnCtx {
     scopes: Vec<HashMap<String, Local>>,
     names: HashMap<String, Val>,
     var_decls: Vec<(u32, u32)>,
-    loops: Vec<(u32, u32)>,
+    loops: Vec<(u32, u32)>,       // (merge, continue) for continue targets
+    break_targets: Vec<u32>,      // innermost break target (loop merge or switch merge)
     is_entry: bool,
     outputs: Vec<OutputVar>,
 }
@@ -2522,6 +2562,7 @@ impl FnCtx {
             names: HashMap::new(),
             var_decls: Vec::new(),
             loops: Vec::new(),
+            break_targets: Vec::new(),
             is_entry: false,
             outputs: Vec::new(),
         }
@@ -5071,6 +5112,63 @@ impl Compiler {
             .ok_or_else(|| format!("internal: bad struct field {sid}[{idx}]"))
     }
 
+    fn add_anon_local(&mut self, ctx: &mut FnCtx, ty: &Ty) -> Result<u32, String> {
+        let ptr_ty = self.ty_id_ptr(ty, SC_FUNCTION)?;
+        let id = self.id();
+        ctx.var_decls.push((ptr_ty, id));
+        Ok(id)
+    }
+
+    fn const_case_i32(&mut self, e: &Expr) -> Result<i64, String> {
+        match e {
+            Expr::IntLit(v, _) => Ok(*v as i64),
+            Expr::BoolLit(v) => Ok(if *v { 1 } else { 0 }),
+            Expr::Unary(UnOp::Neg, inner) => Ok(-self.const_case_i32(inner)?),
+            _ => Err("switch case value must be a constant integer literal".into()),
+        }
+    }
+
+    fn emit_switch_cases(
+        &mut self,
+        ctx: &mut FnCtx,
+        selector_ptr: u32,
+        selector_ty: &Ty,
+        cases: &[SwitchCase],
+        _idx: usize,
+        merge_label: u32,
+    ) -> Result<(), String> {
+        let sel_id = self.load(ctx, selector_ptr, selector_ty)?;
+        let mut case_blocks: Vec<usize> = Vec::with_capacity(cases.len());
+        for _ in cases {
+            case_blocks.push(self.new_block(ctx));
+        }
+        let mut default_label = merge_label;
+        for (i, case) in cases.iter().enumerate() {
+            if case.values.is_empty() { default_label = ctx.blocks[case_blocks[i]].label; break; }
+        }
+        self.emit(ctx, 247, &[merge_label, 0]); // OpSelectionMerge
+        let mut ops: Vec<u32> = vec![sel_id, default_label];
+        for (i, case) in cases.iter().enumerate() {
+            let label = ctx.blocks[case_blocks[i]].label;
+            for vexpr in &case.values {
+                let lit = self.const_case_i32(vexpr)? as u32;
+                ops.push(lit);
+                ops.push(label);
+            }
+        }
+        self.emit(ctx, 248, &ops); // OpSwitch
+        for (i, case) in cases.iter().enumerate() {
+            self.switch_block(ctx, case_blocks[i]);
+            ctx.scopes.push(HashMap::new());
+            for st in &case.body { self.emit_stmt(ctx, st)?; }
+            ctx.scopes.pop();
+            if !ctx.terminated() {
+                let next = if i + 1 < cases.len() { ctx.blocks[case_blocks[i + 1]].label } else { merge_label };
+                self.emit_branch(ctx, next);
+            }
+        }
+        Ok(())
+    }
     fn emit_stmt(&mut self, ctx: &mut FnCtx, s: &Stmt) -> Result<(), String> {
         if ctx.terminated() {
             return Ok(());
@@ -5158,7 +5256,9 @@ impl Compiler {
                 self.switch_block(ctx, body_b);
                 ctx.scopes.push(HashMap::new());
                 ctx.loops.push((merge_label, cont_label));
+                ctx.break_targets.push(merge_label);
                 self.emit_stmt(ctx, body)?;
+                ctx.break_targets.pop();
                 ctx.loops.pop();
                 ctx.scopes.pop();
                 self.emit_branch(ctx, cont_label);
@@ -5192,7 +5292,9 @@ impl Compiler {
                 self.switch_block(ctx, body_b);
                 ctx.scopes.push(HashMap::new());
                 ctx.loops.push((merge_label, cont_label));
+                ctx.break_targets.push(merge_label);
                 self.emit_stmt(ctx, body)?;
+                ctx.break_targets.pop();
                 ctx.loops.pop();
                 ctx.scopes.pop();
                 self.emit_branch(ctx, cont_label);
@@ -5217,7 +5319,9 @@ impl Compiler {
                 self.switch_block(ctx, body_b);
                 ctx.scopes.push(HashMap::new());
                 ctx.loops.push((merge_label, cont_label));
+                ctx.break_targets.push(merge_label);
                 self.emit_stmt(ctx, body)?;
+                ctx.break_targets.pop();
                 ctx.loops.pop();
                 ctx.scopes.pop();
                 self.emit_branch(ctx, cont_label);
@@ -5231,11 +5335,30 @@ impl Compiler {
                 self.switch_block(ctx, merge);
                 Ok(())
             }
+            Stmt::Switch(sel, cases) => {
+                let sv = self.eval(ctx, sel)?;
+                let (sid, sty) = self.as_rvalue(ctx, sv)?;
+                if !matches!(sty, Ty::Int(_, _)) {
+                    return Err("switch selector must be an integer".into());
+                }
+                let tmp = self.add_anon_local(ctx, &sty)?;
+                self.store(ctx, tmp, sid);
+                let merge = self.new_block(ctx);
+                let merge_label = ctx.blocks[merge].label;
+                ctx.break_targets.push(merge_label);
+                self.emit_switch_cases(ctx, tmp, &sty, cases, 0, merge_label)?;
+                ctx.break_targets.pop();
+                if !ctx.terminated() {
+                    self.emit_branch(ctx, merge_label);
+                }
+                self.switch_block(ctx, merge);
+                Ok(())
+            }
             Stmt::Break => {
-                let (merge, _) = *ctx
-                    .loops
+                let merge = *ctx
+                    .break_targets
                     .last()
-                    .ok_or_else(|| "`break` outside of a loop".to_string())?;
+                    .ok_or_else(|| "`break` outside of a loop or switch".to_string())?;
                 self.emit_branch(ctx, merge);
                 Ok(())
             }
@@ -6108,4 +6231,54 @@ fn compile_module(module: Module, idx: usize) -> Result<CompiledMsl, String> {
         bindings: c.bindings,
         vertex_inputs: c.vertex_inputs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiles_switch_kernel() {
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main0(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    uint v = gid;
+    switch (gid) {
+        case 0: v = 10; break;
+        case 1: v = 20; break;
+        default: v = 30; break;
+    }
+    out[gid] = v;
+}
+"#;
+        let r = compile_source(src).expect("compile");
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].stage, Stage::Kernel);
+        assert_eq!(r[0].entry_point, "main0");
+        assert!(r[0].spirv.len() > 20);
+        assert_eq!(u32::from_le_bytes([r[0].spirv[0], r[0].spirv[1], r[0].spirv[2], r[0].spirv[3]]), 0x07230203);
+    }
+
+    #[test]
+    fn compiles_vertex_fragment() {
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct VOut { float4 pos [[position]]; float2 uv; };
+vertex VOut vs_main(uint vid [[vertex_id]]) {
+    VOut o;
+    o.pos = float4(float(vid), 0.0, 0.0, 1.0);
+    o.uv = float2(0.0, 1.0);
+    return o;
+}
+fragment float4 fs_main(VOut in [[stage_in]]) {
+    return float4(in.uv, 0.0, 1.0);
+}
+"#;
+        let r = compile_source(src).expect("compile");
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].stage, Stage::Vertex);
+        assert_eq!(r[1].stage, Stage::Fragment);
+    }
 }

@@ -15,8 +15,9 @@ static inline void *samplerHandle(id<MTLSamplerState> s) { return [s isKindOfCla
     Navi3MetalCommandBuffer *_cb;
     Navi3MetalComputePipeline *_pipeline;
     BOOL _ended;
+    NSMutableArray<Navi3MetalBuffer *> *_transientBuffers;
 }
-- (instancetype)initWithCommandBuffer:(Navi3MetalCommandBuffer *)cb { if((self=[super init])) { _cb=cb; } return self; }
+- (instancetype)initWithCommandBuffer:(Navi3MetalCommandBuffer *)cb { if((self=[super init])) { _cb=cb; _transientBuffers=[NSMutableArray array]; } return self; }
 - (id<MTLDevice>)device { return (id)_cb.device; }
 - (NSString *)label { return nil; }
 - (void)setLabel:(NSString *)label { (void)label; }
@@ -30,7 +31,13 @@ static inline void *samplerHandle(id<MTLSamplerState> s) { return [s isKindOfCla
         navi3_cmd_set_compute_pipeline(_cb.handle, _pipeline.handle);
     }
 }
-- (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index { (void)bytes;(void)length;(void)index; }
+- (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (!bytes || length == 0) { navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_COMPUTE, (uint32_t)index, NULL, 0); return; }
+    Navi3MetalBuffer *b = [[Navi3MetalBuffer alloc] initWithDevice:_cb.device length:length options:MTLResourceStorageModeShared contents:bytes];
+    if (!b) return;
+    [_transientBuffers addObject:b];
+    navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_COMPUTE, (uint32_t)index, b.handle, 0);
+}
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index { navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_COMPUTE, (uint32_t)index, bufHandle(buffer), (uint64_t)offset); }
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { (void)offset;(void)index; }
 - (void)setBuffers:(const id<MTLBuffer> __nullable *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range { for(NSUInteger i=0;i<range.length;i++) [self setBuffer:buffers?buffers[i]:nil offset:offsets?offsets[i]:0 atIndex:range.location+i]; }

@@ -16,10 +16,12 @@ static inline void *dsHandle(id<MTLDepthStencilState> s) { return [s isKindOfCla
 @implementation Navi3MetalRenderEncoder {
     Navi3MetalCommandBuffer *_cb;
     BOOL _ended;
+    NSMutableArray<Navi3MetalBuffer *> *_transientBuffers;
 }
 - (instancetype)initWithCommandBuffer:(Navi3MetalCommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)desc {
     if ((self=[super init])) {
         _cb = cb;
+        _transientBuffers = [NSMutableArray array];
         Navi3RenderPassDesc d; memset(&d,0,sizeof(d));
         d.layers = 1;
         for (NSUInteger i=0;i<8;i++) {
@@ -71,7 +73,13 @@ static inline void *dsHandle(id<MTLDepthStencilState> s) { return [s isKindOfCla
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState {
     navi3_cmd_set_depth_stencil(_cb.handle, depthStencilState && [depthStencilState isKindOfClass:[Navi3MetalDepthStencil class]] ? ((Navi3MetalDepthStencil*)depthStencilState).handle : NULL);
 }
-- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index { (void)bytes;(void)length;(void)index; /* TODO: transient upload buffer */ }
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (!bytes || length == 0) { navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_VERTEX, (uint32_t)index, NULL, 0); return; }
+    Navi3MetalBuffer *b = [[Navi3MetalBuffer alloc] initWithDevice:_cb.device length:length options:MTLResourceStorageModeShared contents:bytes];
+    if (!b) return;
+    [_transientBuffers addObject:b];
+    navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_VERTEX, (uint32_t)index, b.handle, 0);
+}
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_VERTEX, (uint32_t)index, bufHandle(buffer), (uint64_t)offset);
 }
@@ -94,7 +102,13 @@ static inline void *dsHandle(id<MTLDepthStencilState> s) { return [s isKindOfCla
 - (void)setScissorRect:(MTLScissorRect)rect { navi3_cmd_set_scissor(_cb.handle, (int32_t)rect.x, (int32_t)rect.y, (uint32_t)rect.width, (uint32_t)rect.height); }
 - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count { if(count>0) [self setScissorRect:scissorRects[0]]; }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode { navi3_cmd_set_triangle_fill_mode(_cb.handle, (uint32_t)fillMode); }
-- (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index { (void)bytes;(void)length;(void)index; }
+- (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (!bytes || length == 0) { navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_FRAGMENT, (uint32_t)index, NULL, 0); return; }
+    Navi3MetalBuffer *b = [[Navi3MetalBuffer alloc] initWithDevice:_cb.device length:length options:MTLResourceStorageModeShared contents:bytes];
+    if (!b) return;
+    [_transientBuffers addObject:b];
+    navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_FRAGMENT, (uint32_t)index, b.handle, 0);
+}
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index { navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_FRAGMENT, (uint32_t)index, bufHandle(buffer), (uint64_t)offset); }
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { (void)offset;(void)index; }
 - (void)setFragmentBuffers:(const id<MTLBuffer> __nullable *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range { for(NSUInteger i=0;i<range.length;i++) [self setFragmentBuffer:buffers?buffers[i]:nil offset:offsets?offsets[i]:0 atIndex:range.location+i]; }
