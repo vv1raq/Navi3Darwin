@@ -482,6 +482,9 @@ bool RDNA3Driver::InitIH()
     // 2. Ring memory, dummy page, default handlers.
     int rc = rdna3_ih_init(&ivars->core, &ivars->ih, RDNA3_IH_RING_SIZE, 0);
     if (rc) { LOG("IH: init failed: %d", rc); StopIH(); return false; }
+    // Ring 1: retry page faults. Best-effort; failure is not fatal for ring 0.
+    int rc1 = rdna3_ih_init_ring1(&ivars->core, &ivars->ih, RDNA3_IH_RING_SIZE, 0);
+    if (rc1) LOG("IH: ring1 init skipped: %d", rc1);
     rc = rdna3_ih_install_default_handlers(&ivars->ih);
     if (rc) { LOG("IH: handler setup failed: %d", rc); StopIH(); return false; }
 
@@ -500,6 +503,18 @@ bool RDNA3Driver::InitIH()
         }
         if (rc) { LOG("IH: GART mapping failed: %d", rc); StopIH(); return false; }
         ivars->ih.ring_gpu = gpu;
+
+        if (ivars->ih.ring1_valid) {
+            uint32_t np1 = (uint32_t)(RDNA3_IH_TOTAL_SIZE(ivars->ih.ring1_size) / RDNA3_GPU_PAGE_SIZE);
+            uint64_t gpu1 = 0;
+            if (np1 <= sizeof(pages) / sizeof(pages[0])) {
+                for (uint32_t i = 0; i < np1; i++)
+                    pages[i] = ivars->ih.ring1_iova + (uint64_t)i * RDNA3_GPU_PAGE_SIZE;
+                rc = rdna3_gart_map(&ivars->core, &ivars->gmc, pages, np1, &gpu1);
+                if (rc == RDNA3_OK) ivars->ih.ring1_gpu = gpu1;
+                else LOG("IH: ring1 GART mapping failed: %d (ring1 disabled)", rc);
+            }
+        }
     }
 
     // 4. Attach the interrupt source to the workloop.
@@ -514,9 +529,11 @@ bool RDNA3Driver::InitIH()
     rc = rdna3_ih_enable(&ivars->core, &ivars->ih);
     if (rc) { LOG("IH: enable failed: %d", rc); StopIH(); return false; }
     ivars->ihReady = true;
-    LOG("IH: ring %u KB at %s 0x%llx, interrupt index %d",
+    LOG("IH: ring %u KB at %s 0x%llx, ring1 %s, interrupt index %d",
         ivars->ih.ring_size >> 10, ivars->ih.ring_gpu ? "GART" : "bus",
-        rdna3_ih_ring_addr(&ivars->ih), index);
+        rdna3_ih_ring_addr(&ivars->ih),
+        (ivars->ih.ring1_valid && ivars->ih.ring1_enabled) ? "on" : "off",
+        index);
     return true;
 }
 
@@ -542,11 +559,18 @@ void RDNA3Driver::StopIH()
         if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ih->ring_gpu, npages))
             LOG("IH: GART unmap failed");
     }
+    if (ih->ring1_valid && ih->ring1_gpu && ivars->gmc.ready) {
+        uint32_t np1 = (uint32_t)(RDNA3_IH_TOTAL_SIZE(ih->ring1_size) / RDNA3_GPU_PAGE_SIZE);
+        if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ih->ring1_gpu, np1))
+            LOG("IH: ring1 GART unmap failed");
+    }
     ih->ring_gpu = 0;
+    ih->ring1_gpu = 0;
     if (!ih->valid) return;                     // read-only mode: the IH was never set up
-    LOG("IH: %llu vectors, %llu unhandled, %llu overflows, %llu EOP, %llu CP faults, %llu page faults",
+    LOG("IH: %llu vectors, %llu unhandled, %llu overflows, %llu EOP, %llu CP faults, %llu page faults, %llu SDMA, %llu MES, %llu retry, %llu storms",
         ih->stats.entries, ih->stats.unhandled, ih->stats.overflows,
-        ih->stats.cp_eop, ih->stats.cp_faults, ih->stats.vm_faults);
+        ih->stats.cp_eop, ih->stats.cp_faults, ih->stats.vm_faults,
+        ih->stats.sdma_irqs, ih->stats.mes_irqs, ih->stats.vm_fault_retries, ih->stats.storms);
     if (rdna3_ih_stop(&ivars->core, ih)) LOG("IH: stop failed; memory kept");
 }
 
@@ -564,14 +588,33 @@ void RDNA3Driver::InterruptOccurred(OSObject* owner, IOInterruptEventSource* /*s
     }
     if (n < 0) { LOG("IH: process failed: %d", n); return; }
 
-    // Report what matters, rate limited: a faulting shader can raise thousands of these.
     const rdna3_ih_stats_t& s = self->ivars->ih.stats;
+    /* Storm/flood throttling: if we drained at the batch limit repeatedly, back off by
+     * disabling the interrupt source briefly. The ring RPTR has already been published. */
+    if (s.storms != before.storms && self->ivars->irqSource) {
+        self->ivars->irqSource->disable();
+        /* Re-enable immediately after drain; hardware will re-signal if pending. */
+        self->ivars->irqSource->enable();
+        if (self->ivars->ihLogBudget) {
+            self->ivars->ihLogBudget--;
+            LOG("IH: interrupt storm throttled (%llu storms)", s.storms);
+        }
+    }
+
+    /* EOP wakeup: notify user clients that work completed. */
+    if (s.cp_eop != before.cp_eop) {
+        self->messageClients(kRDNA3MessageEop, (void*)(uintptr_t)s.cp_eop);
+    }
+
+    // Report what matters, rate limited: a faulting shader can raise thousands of these.
     if (!self->ivars->ihLogBudget) return;
     if (s.vm_faults != before.vm_faults) {
         self->ivars->ihLogBudget--;
-        LOG("IH: %s page fault at 0x%llx (vmid %u, pasid %u), %llu so far",
+        LOG("IH: %s page fault at 0x%llx (vmid %u, pasid %u) status=0x%08x%s, %llu so far",
             s.last_vm_fault_hub ? "mmhub" : "gfxhub", s.last_vm_fault_addr,
-            s.last_vm_fault_vmid, s.last_vm_fault_pasid, s.vm_faults);
+            s.last_vm_fault_vmid, s.last_vm_fault_pasid, s.last_vm_fault_status,
+            (s.vm_fault_retries != before.vm_fault_retries) ? " retry" : "",
+            s.vm_faults);
     }
     if (s.cp_faults != before.cp_faults) {
         self->ivars->ihLogBudget--;

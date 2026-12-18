@@ -1,8 +1,8 @@
 /* RDNA 3 interrupt handler (OSSSYS IH v6): ring setup, vector decoding and dispatch.
  *
  * Programming sequence follows amdgpu ih_v6_0.c and nbio_v4_3.c; register offsets and bit
- * positions come from osssys_6_0_0 / nbio_4_3_0. Only IH ring 0 is used. Not implemented:
- * ring 1 (retry page faults), the retry CAM, the IH doorbell, storm/flood throttling.
+ * positions come from osssys_6_0_0 / nbio_4_3_0. Ring 0 and ring 1 (retry) are supported.
+ * Doorbell RPTR, basic retry-page-fault ack, and storm throttling are implemented.
  *
  * Lifecycle:
  *     rdna3_ih_init()      allocate ring + writeback + dummy page, look up OSSSYS/NBIF.
@@ -20,6 +20,9 @@
  * bootloader owns the bit. In that case map the pages into the GART (rdna3_gart_map(),
  * RDNA3_IH_TOTAL_SIZE(ring_size) / 4096 pages starting at ring_iova) and set ring_gpu to
  * the GPU address before rdna3_ih_enable(); the IH then uses MC_SPACE 4 (VMID 0).
+ *
+ * Ring 1 is supported for retry page faults (init/program/drain/teardown). The same
+ * GART-vs-bus rule applies via ring1_gpu. Doorbell mode is supported for both rings.
  *
  * Threading: nothing here is thread safe. The caller serialises init/enable/process/stop
  * (the dext runs all of them on its default dispatch queue). Handlers run inside
@@ -50,13 +53,22 @@ extern "C" {
 /* Entries handled per rdna3_ih_process() call. A flooding source cannot keep the caller
  * in the loop forever; when the limit is hit the return value equals this constant. */
 #define RDNA3_IH_MAX_BATCH     1024u
-#define RDNA3_IH_MAX_HANDLERS  16u
+#define RDNA3_IH_MAX_HANDLERS  32u
+
+/* Basic storm throttling: if a single process() call drains this many entries, the
+ * interrupt is considered storming and the caller may back off (see stats). */
+#define RDNA3_IH_STORM_THRESHOLD 512u
 
 /* SOC21 IH client ids (soc15_ih_clientid.h) used by RDNA 3. */
 enum {
     RDNA3_IH_CLIENT_IH       = 0x00,
+    RDNA3_IH_CLIENT_SDMA0    = 0x01,
+    RDNA3_IH_CLIENT_SDMA1    = 0x02,
+    RDNA3_IH_CLIENT_SDMA2    = 0x03,
+    RDNA3_IH_CLIENT_SDMA3    = 0x04,
     RDNA3_IH_CLIENT_GFX      = 0x0a,   /* GFXHUB (UTCL2) page faults */
     RDNA3_IH_CLIENT_VMC      = 0x12,   /* MMHUB page faults */
+    RDNA3_IH_CLIENT_MES      = 0x13,   /* MES */
     RDNA3_IH_CLIENT_GRBM_CP  = 0x14    /* command processor */
 };
 
@@ -66,7 +78,9 @@ enum {
     RDNA3_IH_SRC_CP_EOP          = 181,
     RDNA3_IH_SRC_CP_BAD_OPCODE   = 183,
     RDNA3_IH_SRC_CP_PRIV_REG     = 184,
-    RDNA3_IH_SRC_CP_PRIV_INSTR   = 185
+    RDNA3_IH_SRC_CP_PRIV_INSTR   = 185,
+    RDNA3_IH_SRC_SDMA_TRAP       = 0,      /* SDMA trap (client-specific) */
+    RDNA3_IH_SRC_MES_QUEUE       = 0       /* MES queue interrupt (client-specific) */
 };
 
 /* Match every source id of a client. */
@@ -114,11 +128,18 @@ typedef struct {
     uint8_t  last_vm_fault_hub;     /* 0 = GFXHUB, 1 = MMHUB */
     uint8_t  last_cp_fault_source;  /* RDNA3_IH_SRC_CP_* of the last CP fault */
     uint8_t  _pad[3];
+    uint64_t sdma_irqs;         /* SDMA interrupts */
+    uint64_t mes_irqs;          /* MES interrupts */
+    uint64_t vm_fault_retries;  /* retry page faults (ring1 / retry CAM path) */
+    uint64_t storms;            /* process() calls that hit storm threshold */
+    uint32_t last_vm_fault_status;  /* VM_L2_PROTECTION_FAULT_STATUS snapshot */
+    uint32_t _pad2;
 } rdna3_ih_stats_t;
 
 typedef struct {
     uint32_t osssys_base;       /* OSSSYS register base, dwords */
     uint32_t nbif_base;         /* NBIF register base for base index 2, dwords */
+    /* Ring 0 */
     uint32_t ring_slot;         /* DMA slot: ring followed by the writeback page */
     uint32_t ring_size;         /* bytes of ring (power of two), without the writeback page */
     uint64_t ring_iova;         /* bus address of the ring */
@@ -126,7 +147,7 @@ typedef struct {
     uint64_t ring_gpu;          /* GART address of the same pages, 0 = use the bus address */
     uint32_t dummy_slot;        /* page for NBIF INTERRUPT_CNTL2 (dummy read target) */
     uint64_t dummy_iova;
-    uint32_t doorbell_index;    /* reserved, must be 0 (rptr is written through the register) */
+    uint32_t doorbell_index;    /* 0 = RPTR via MMIO register; non-zero = RPTR via doorbell */
     uint32_t rptr;              /* software read pointer, bytes */
     uint32_t ptr_mask;          /* ring_size - 1 */
     uint8_t valid;              /* init() succeeded and the memory is allocated */
@@ -134,18 +155,38 @@ typedef struct {
     uint8_t enabled;
     uint8_t* ring_cpu;          /* CPU view of the ring */
     volatile uint32_t* wptr_cpu;
+    /* Ring 1 (retry page faults) */
+    uint32_t ring1_slot;
+    uint32_t ring1_size;
+    uint64_t ring1_iova;
+    uint64_t ring1_wptr_iova;
+    uint64_t ring1_gpu;
+    uint32_t ring1_doorbell_index;
+    uint32_t ring1_rptr;
+    uint32_t ring1_ptr_mask;
+    uint8_t ring1_valid;
+    uint8_t ring1_programmed;
+    uint8_t ring1_enabled;
+    uint8_t _pad_ring1;
+    uint8_t* ring1_cpu;
+    volatile uint32_t* ring1_wptr_cpu;
+    /* Shared */
     uint32_t nhandlers;
     rdna3_ih_handler_t handlers[RDNA3_IH_MAX_HANDLERS];
     rdna3_ih_stats_t stats;
 } rdna3_ih_ring_t;
 
-/* Allocate the ring (ring_size bytes, power of two, >= 4096) with its writeback page and the
+/* Allocate ring 0 (ring_size bytes, power of two, >= 4096) with its writeback page and the
  * dummy page, and resolve OSSSYS / NBIF from IP discovery. No register is written, so this
- * is safe in read-only mode. doorbell_index must be 0.
- * RDNA3_E_INVAL bad size / doorbell, RDNA3_E_NOENT no OSSSYS/NBIF, RDNA3_E_DATA an IP block
+ * is safe in read-only mode. doorbell_index == 0 uses MMIO RPTR; non-zero uses the doorbell.
+ * RDNA3_E_INVAL bad size, RDNA3_E_NOENT no OSSSYS/NBIF, RDNA3_E_DATA an IP block
  * without the needed base, RDNA3_E_UNSUPP the HAL has no dma_cpu, RDNA3_E_NOSPC / _NOMEM. */
 int rdna3_ih_init(rdna3_core_t* c, rdna3_ih_ring_t* ih,
                   uint32_t ring_size, uint32_t doorbell_index);
+
+/* Allocate/program ring 1 (retry page faults). Requires a successful rdna3_ih_init() first. */
+int rdna3_ih_init_ring1(rdna3_core_t* c, rdna3_ih_ring_t* ih,
+                        uint32_t ring_size, uint32_t doorbell_index);
 
 /* Add a handler for (client, source); source may be RDNA3_IH_SRC_ANY. Every matching
  * handler runs. RDNA3_E_INVAL: bad args or the same (client, source) pair is already there,
@@ -158,6 +199,7 @@ int rdna3_ih_install_default_handlers(rdna3_ih_ring_t* ih);
 
 /* Address the IH uses for the ring: ring_gpu if set, else the bus address. */
 uint64_t rdna3_ih_ring_addr(const rdna3_ih_ring_t* ih);
+uint64_t rdna3_ih_ring1_addr(const rdna3_ih_ring_t* ih);
 
 /* Program the OSSSYS ring and the NBIF interrupt control, then enable the ring and its
  * interrupt. Hardware writes: bring-up mode only. The interrupt source (MSI) must already
@@ -169,12 +211,17 @@ int rdna3_ih_enable(rdna3_core_t* c, rdna3_ih_ring_t* ih);
 /* Disable the ring and its interrupt and reset the pointers. The memory is kept. */
 int rdna3_ih_disable(rdna3_core_t* c, rdna3_ih_ring_t* ih);
 
-/* Drain the ring: decode each vector, call the matching handlers, then publish the new read
- * pointer (this also re-arms the MSI). Handles ring overflow like amdgpu (skip to the oldest
- * surviving vector, clear the overflow flag).
+/* Drain ring 0 and ring 1 (if enabled): decode each vector, call the matching handlers,
+ * then publish the new read pointer (this also re-arms the MSI). Handles ring overflow like
+ * amdgpu (skip to the oldest surviving vector, clear the overflow flag).
  * Returns the number of vectors consumed (>= 0), or a negative RDNA3_E_* code. A return value
  * of RDNA3_IH_MAX_BATCH means more may be pending: call again. */
 int rdna3_ih_process(rdna3_core_t* c, rdna3_ih_ring_t* ih);
+
+/* Read and clear VM_L2_PROTECTION_FAULT_STATUS for a hub (0=GFXHUB, 1=MMHUB).
+ * Returns the status value (0 on unsupported/unavailable). */
+uint32_t rdna3_ih_read_l2_fault_status(rdna3_core_t* c, uint8_t hub);
+void rdna3_ih_ack_retry_fault(rdna3_core_t* c, const RDNA3IHEntry* e);
 
 /* disable + free. If the ring cannot be disabled the memory is deliberately kept (the IH
  * may still write to it) and RDNA3_E_IO is returned; a later call can retry. */

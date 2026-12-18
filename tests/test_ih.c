@@ -194,7 +194,7 @@ int main(void)
     assert(rdna3_ih_init(&core, &ih, 0, 0) == RDNA3_E_INVAL);
     assert(rdna3_ih_init(&core, &ih, 4096 + 32, 0) == RDNA3_E_INVAL);     /* not a power of two */
     assert(rdna3_ih_init(&core, &ih, 2048, 0) == RDNA3_E_INVAL);          /* too small */
-    assert(rdna3_ih_init(&core, &ih, 4096, 0x178) == RDNA3_E_INVAL);      /* doorbell: unsupported */
+    /* doorbell index is now accepted (IH doorbell support). */
     assert(g_live_dma == 0);
 
     core.ip[0].hwID = 0;                                                  /* no OSSSYS */
@@ -398,6 +398,76 @@ int main(void)
     assert(rdna3_ih_process(&core, &ih) == 2);
     assert(ih.stats.vm_faults == 2 && ih.stats.last_vm_fault_hub == 1 &&
            ih.stats.last_vm_fault_addr == 0x1000 && ih.stats.unhandled == 1);
+
+    /* ---- doorbell mode (ring0) ---- */
+    {
+        rdna3_ih_ring_t db;
+        memset(&db, 0, sizeof(db));
+        assert(rdna3_ih_init(&core, &db, 4096, 0x10) == RDNA3_OK);
+        assert(db.doorbell_index == 0x10);
+        assert(rdna3_ih_enable(&core, &db) == RDNA3_OK);
+        assert((g_regs[R(0x87)] & (1u << 28)) != 0);
+        assert((g_regs[R(0x87)] & 0x03FFFFFFu) == 0x10u);
+        g_seen_n = 0;
+        assert(rdna3_ih_register(&db, 0x55, 0x10, record, &db) == RDNA3_OK);
+        /* emit on db ring */
+        uint8_t* e = db.ring_cpu;
+        memset(e, 0, RDNA3_IH_ENTRY_SIZE);
+        put32(e + 0, (0u<<24) | (0u<<16) | (0x10u<<8) | 0x55u);
+        put32(e + 16, 77);
+        __atomic_store_n(db.wptr_cpu, 32u, __ATOMIC_RELEASE);
+        assert(rdna3_ih_process(&core, &db) == 1);
+        assert(g_seen_n == 1 && g_seen[0].context[0] == 77);
+        assert(rdna3_ih_stop(&core, &db) == RDNA3_OK);
+    }
+
+    /* ---- ring1 (retry) init/enable/process/teardown ---- */
+    {
+        rdna3_ih_ring_t r1;
+        memset(&r1, 0, sizeof(r1));
+        assert(rdna3_ih_init(&core, &r1, 4096, 0) == RDNA3_OK);
+        assert(rdna3_ih_init_ring1(&core, &r1, 4096, 0) == RDNA3_OK);
+        assert(r1.ring1_valid && r1.ring1_size == 4096);
+        assert(rdna3_ih_enable(&core, &r1) == RDNA3_OK);
+        assert(r1.enabled && r1.ring1_enabled);
+        g_seen_n = 0;
+        assert(rdna3_ih_install_default_handlers(&r1) == RDNA3_OK);
+        uint8_t* e = r1.ring1_cpu;
+        memset(e, 0, RDNA3_IH_ENTRY_SIZE);
+        put32(e + 0, (1u<<24) /*vmid*/ | (1u<<16) /*ring_id*/ | (0u<<8) | 0x0Au /*client*/);
+        put32(e + 12, 0x55); /* pasid */
+        put32(e + 16, 0x11223344u);
+        put32(e + 20, 0x1u);
+        __atomic_store_n(r1.ring1_wptr_cpu, 32u, __ATOMIC_RELEASE);
+        assert(rdna3_ih_process(&core, &r1) == 1);
+        assert(r1.stats.vm_faults == 1);
+        assert(r1.stats.vm_fault_retries >= 1);
+        assert(r1.stats.last_vm_fault_vmid == 1);
+        assert(rdna3_ih_stop(&core, &r1) == RDNA3_OK);
+        assert(!r1.valid && !r1.ring1_valid);
+    }
+
+    /* ---- SDMA / MES handlers ---- */
+    {
+        rdna3_ih_ring_t h;
+        memset(&h, 0, sizeof(h));
+        assert(rdna3_ih_init(&core, &h, 4096, 0) == RDNA3_OK);
+        assert(rdna3_ih_install_default_handlers(&h) == RDNA3_OK);
+        assert(rdna3_ih_enable(&core, &h) == RDNA3_OK);
+        g_hw_wptr = 0;
+        /* manually emit into ring0 of h */
+        uint8_t* e0 = h.ring_cpu;
+        memset(e0, 0, RDNA3_IH_ENTRY_SIZE);
+        put32(e0 + 0, 0x01u); /* SDMA0 client, source 0 */
+        uint8_t* e1 = h.ring_cpu + RDNA3_IH_ENTRY_SIZE;
+        memset(e1, 0, RDNA3_IH_ENTRY_SIZE);
+        put32(e1 + 0, 0x13u); /* MES client */
+        __atomic_store_n(h.wptr_cpu, 64u, __ATOMIC_RELEASE);
+        assert(rdna3_ih_process(&core, &h) == 2);
+        assert(h.stats.sdma_irqs == 1);
+        assert(h.stats.mes_irqs == 1);
+        assert(rdna3_ih_stop(&core, &h) == RDNA3_OK);
+    }
 
     /* ---- ring flag helper ---- */
     assert(rdna3_ring_flag_hw(&core, RDNA3_RING_HW_GC, 0) == 1);

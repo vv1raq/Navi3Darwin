@@ -6,6 +6,13 @@
 #define RDNA3_MAX_DMA  16
 #define RDNA3_MAX_RINGS 16
 
+/* IOKit message sent to interested clients when a CP EOP interrupt is observed.
+ * argument = eop count (uintptr_t). Use with IOServiceAddInterestNotification(). */
+#ifndef iokit_vendor_specific_msg
+#define iokit_vendor_specific_msg(message) (0xe0000000u | (message))
+#endif
+#define kRDNA3MessageEop  iokit_vendor_specific_msg(0x52444e33u) /* 'RDN3' */
+
 #define RDNA3_MAX_IP        256   // IP blocks kept from the IP discovery table
 #define RDNA3_IP_MAX_BASES  16    // base addresses kept per IP block
 

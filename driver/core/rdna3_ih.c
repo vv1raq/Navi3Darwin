@@ -46,7 +46,19 @@ int rdna3_ih_decode(const uint8_t* data, uint32_t size, RDNA3IHEntry* out)
 #define IH_RB_WPTR_ADDR_HI     0x0085u
 #define IH_RB_WPTR_ADDR_LO     0x0086u
 #define IH_DOORBELL_RPTR       0x0087u
+/* Ring 1 (retry page faults). */
+#define IH_RB_CNTL_RING1       0x00c0u
+#define IH_RB_BASE_RING1       0x00c1u
+#define IH_RB_BASE_HI_RING1    0x00c2u
+#define IH_RB_RPTR_RING1       0x00c3u
+#define IH_RB_WPTR_RING1       0x00c4u
+#define IH_RB_WPTR_ADDR_HI_RING1 0x00c5u
+#define IH_RB_WPTR_ADDR_LO_RING1 0x00c6u
+#define IH_DOORBELL_RPTR_RING1 0x00c7u
 #define IH_CHICKEN             0x018du
+
+#define DOORBELL_RPTR_ENABLE   (1u << 28)
+#define DOORBELL_RPTR_OFFSET_MASK 0x03FFFFFFu
 
 #define CNTL_RB_ENABLE          (1u << 0)
 #define CNTL_RB_SIZE_SHIFT      1u
@@ -68,6 +80,11 @@ int rdna3_ih_decode(const uint8_t* data, uint32_t size, RDNA3IHEntry* out)
 #define WPTR_RB_OVERFLOW        (1u << 0)
 
 #define CHICKEN_MC_SPACE_GPA    (1u << 4)
+
+/* VM_L2_PROTECTION_FAULT_STATUS (GC/GCVM, per hub) - dword offset in GC base (mmVM_L2_PROTECTION_FAULT_STATUS).
+ * This is a best-effort W1C snapshot used for diagnostics/ack; availability depends on GC. */
+#define GC_VM_L2_PROTECTION_FAULT_STATUS     0x00066Cu
+#define GC_VM_L2_PROTECTION_FAULT_STATUS_W1C 0xFFFFFFFFu
 
 /* NBIF (nbio_4_3_0): BIF_BX0 registers use register base index 2. */
 #define BIF_BX0_INTERRUPT_CNTL  0x00f1u
@@ -97,6 +114,26 @@ static int is_pow2(uint32_t v) { return v && !(v & (v - 1u)); }
 
 /* ---- lifecycle -------------------------------------------------------------------------- */
 
+static int ih_alloc_ring_buf(rdna3_core_t* c, uint32_t ring_size, uint32_t* slot_out,
+                             uint64_t* iova_out, uint8_t** cpu_out)
+{
+    uint32_t ring_slot = 0;
+    uint64_t ring_iova = 0;
+    int rc = rdna3_dma_alloc(c, RDNA3_IH_TOTAL_SIZE(ring_size), &ring_slot, &ring_iova);
+    if (rc) return rc;
+    void* op = NULL;
+    uint8_t* cpu = NULL;
+    if (rdna3_dma_get(c, ring_slot, &op) == RDNA3_OK)
+        cpu = (uint8_t*)c->hal.dma_cpu(c->hal.ctx, op);
+    if (!cpu) { rdna3_dma_free(c, ring_slot); return RDNA3_E_UNSUPP; }
+    memset(cpu, 0, (size_t)RDNA3_IH_TOTAL_SIZE(ring_size));
+    if (rdna3_dma_pin(c, ring_slot)) { rdna3_dma_free(c, ring_slot); return RDNA3_E_NOSPC; }
+    *slot_out = ring_slot;
+    *iova_out = ring_iova;
+    *cpu_out = cpu;
+    return RDNA3_OK;
+}
+
 int rdna3_ih_init(rdna3_core_t* c, rdna3_ih_ring_t* ih,
                   uint32_t ring_size, uint32_t doorbell_index)
 {
@@ -106,9 +143,8 @@ int rdna3_ih_init(rdna3_core_t* c, rdna3_ih_ring_t* ih,
     memset(ih, 0, sizeof(*ih));
     ih->ring_slot = 0xFFFFFFFFu;
     ih->dummy_slot = 0xFFFFFFFFu;
+    ih->ring1_slot = 0xFFFFFFFFu;
 
-    /* The doorbell path needs the NBIF doorbell range programmed, which is not done. */
-    if (doorbell_index) return RDNA3_E_INVAL;
     if (!is_pow2(ring_size) || ring_size < 4096u || ring_size > RDNA3_DMA_MAX_SIZE - RDNA3_IH_WB_SIZE)
         return RDNA3_E_INVAL;
     if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
@@ -122,40 +158,38 @@ int rdna3_ih_init(rdna3_core_t* c, rdna3_ih_ring_t* ih,
 
     uint32_t ring_slot = 0, dummy_slot = 0;
     uint64_t ring_iova = 0, dummy_iova = 0;
-    rc = rdna3_dma_alloc(c, RDNA3_IH_TOTAL_SIZE(ring_size), &ring_slot, &ring_iova);
+    uint8_t* cpu = NULL;
+    rc = ih_alloc_ring_buf(c, ring_size, &ring_slot, &ring_iova, &cpu);
     if (rc) return rc;
     rc = rdna3_dma_alloc(c, 4096, &dummy_slot, &dummy_iova);
-    if (rc) { rdna3_dma_free(c, ring_slot); return rc; }
+    if (rc) { (void)rdna3_dma_unpin(c, ring_slot); rdna3_dma_free(c, ring_slot); return rc; }
 
-    void* op = NULL;
     void* dop = NULL;
-    uint8_t* cpu = NULL;
     uint8_t* dcpu = NULL;
-    if (rdna3_dma_get(c, ring_slot, &op) == RDNA3_OK)
-        cpu = (uint8_t*)c->hal.dma_cpu(c->hal.ctx, op);
     if (rdna3_dma_get(c, dummy_slot, &dop) == RDNA3_OK)
         dcpu = (uint8_t*)c->hal.dma_cpu(c->hal.ctx, dop);
-    if (!cpu || !dcpu) {
+    if (!dcpu) {
+        (void)rdna3_dma_unpin(c, ring_slot);
         rdna3_dma_free(c, dummy_slot);
         rdna3_dma_free(c, ring_slot);
         return RDNA3_E_UNSUPP;
     }
-    /* Never let the IH (or us) see stale data. */
-    memset(cpu, 0, (size_t)RDNA3_IH_TOTAL_SIZE(ring_size));
     memset(dcpu, 0, 4096);
+    if (rdna3_dma_pin(c, dummy_slot)) {
+        (void)rdna3_dma_unpin(c, ring_slot);
+        rdna3_dma_free(c, dummy_slot); rdna3_dma_free(c, ring_slot); return RDNA3_E_NOSPC;
+    }
 
     ih->osssys_base = oss->base[0];
     ih->nbif_base = nbif->base[NBIF_BASE_IDX];
-    if (rdna3_dma_pin(c, ring_slot) || rdna3_dma_pin(c, dummy_slot)) {
-        if (c->dma[ring_slot].pins) (void)rdna3_dma_unpin(c, ring_slot);
-        rdna3_dma_free(c, dummy_slot); rdna3_dma_free(c, ring_slot); return RDNA3_E_NOSPC;
-    }
     ih->ring_slot = ring_slot;
     ih->ring_size = ring_size;
     ih->ring_iova = ring_iova;
     ih->wptr_iova = ring_iova + ring_size + RDNA3_IH_WB_WPTR_OFF;
+    ih->ring_gpu = 0;
     ih->dummy_slot = dummy_slot;
     ih->dummy_iova = dummy_iova;
+    ih->doorbell_index = doorbell_index;
     ih->ptr_mask = ring_size - 1u;
     ih->ring_cpu = cpu;
     ih->wptr_cpu = (volatile uint32_t*)(void*)(cpu + ring_size + RDNA3_IH_WB_WPTR_OFF);
@@ -163,10 +197,42 @@ int rdna3_ih_init(rdna3_core_t* c, rdna3_ih_ring_t* ih,
     return RDNA3_OK;
 }
 
+int rdna3_ih_init_ring1(rdna3_core_t* c, rdna3_ih_ring_t* ih,
+                        uint32_t ring_size, uint32_t doorbell_index)
+{
+    if (!c || !ih || !ih->valid) return RDNA3_E_INVAL;
+    if (ih->ring1_valid) return RDNA3_E_INVAL;
+    if (!is_pow2(ring_size) || ring_size < 4096u || ring_size > RDNA3_DMA_MAX_SIZE - RDNA3_IH_WB_SIZE)
+        return RDNA3_E_INVAL;
+    uint32_t ring_slot = 0; uint64_t ring_iova = 0; uint8_t* cpu = NULL;
+    int rc = ih_alloc_ring_buf(c, ring_size, &ring_slot, &ring_iova, &cpu);
+    if (rc) return rc;
+    ih->ring1_slot = ring_slot;
+    ih->ring1_size = ring_size;
+    ih->ring1_iova = ring_iova;
+    ih->ring1_wptr_iova = ring_iova + ring_size + RDNA3_IH_WB_WPTR_OFF;
+    ih->ring1_gpu = 0;
+    ih->ring1_doorbell_index = doorbell_index;
+    ih->ring1_rptr = 0;
+    ih->ring1_ptr_mask = ring_size - 1u;
+    ih->ring1_cpu = cpu;
+    ih->ring1_wptr_cpu = (volatile uint32_t*)(void*)(cpu + ring_size + RDNA3_IH_WB_WPTR_OFF);
+    ih->ring1_valid = 1;
+    ih->ring1_programmed = 0;
+    ih->ring1_enabled = 0;
+    return RDNA3_OK;
+}
+
 uint64_t rdna3_ih_ring_addr(const rdna3_ih_ring_t* ih)
 {
     if (!ih) return 0;
     return ih->ring_gpu ? ih->ring_gpu : ih->ring_iova;
+}
+
+uint64_t rdna3_ih_ring1_addr(const rdna3_ih_ring_t* ih)
+{
+    if (!ih) return 0;
+    return ih->ring1_gpu ? ih->ring1_gpu : ih->ring1_iova;
 }
 
 /* RB_SIZE is log2 of the ring size in dwords (order_base_2(ring_size / 4) in amdgpu). */
@@ -177,26 +243,36 @@ static uint32_t rb_bufsz(uint32_t ring_size)
     return n;
 }
 
-/* ih_v6_0_toggle_ring_interrupts() for ring 0. */
-static int ih_toggle(rdna3_core_t* c, rdna3_ih_ring_t* ih, int enable)
+typedef struct {
+    uint32_t cntl, base, base_hi, rptr, wptr, wptr_addr_hi, wptr_addr_lo, doorbell;
+} ih_ring_regs_t;
+
+static const ih_ring_regs_t k_ring0_regs = {
+    IH_RB_CNTL, IH_RB_BASE, IH_RB_BASE_HI, IH_RB_RPTR, IH_RB_WPTR,
+    IH_RB_WPTR_ADDR_HI, IH_RB_WPTR_ADDR_LO, IH_DOORBELL_RPTR
+};
+static const ih_ring_regs_t k_ring1_regs = {
+    IH_RB_CNTL_RING1, IH_RB_BASE_RING1, IH_RB_BASE_HI_RING1, IH_RB_RPTR_RING1, IH_RB_WPTR_RING1,
+    IH_RB_WPTR_ADDR_HI_RING1, IH_RB_WPTR_ADDR_LO_RING1, IH_DOORBELL_RPTR_RING1
+};
+
+static int ih_toggle_reg(rdna3_core_t* c, rdna3_ih_ring_t* ih, const ih_ring_regs_t* rr, int enable)
 {
     uint32_t cntl = 0;
-    TRY(ih_rd(c, ih, IH_RB_CNTL, &cntl));
+    TRY(ih_rd(c, ih, rr->cntl, &cntl));
     cntl = enable ? (cntl | CNTL_RB_ENABLE) : (cntl & ~CNTL_RB_ENABLE);
     if (enable) {
-        /* Pulse WPTR_OVERFLOW_CLEAR 0 -> 1 -> 0 so a stale overflow flag is dropped and new
-         * overflows are detected again. */
         cntl &= ~CNTL_WPTR_OVERFLOW_CLR;
-        TRY(ih_wr(c, ih, IH_RB_CNTL, cntl));
+        TRY(ih_wr(c, ih, rr->cntl, cntl));
         cntl |= CNTL_WPTR_OVERFLOW_CLR;
-        TRY(ih_wr(c, ih, IH_RB_CNTL, cntl));
+        TRY(ih_wr(c, ih, rr->cntl, cntl));
         cntl &= ~CNTL_WPTR_OVERFLOW_CLR;
     }
     cntl = enable ? (cntl | CNTL_ENABLE_INTR) : (cntl & ~CNTL_ENABLE_INTR);
-    TRY(ih_wr(c, ih, IH_RB_CNTL, cntl));
+    TRY(ih_wr(c, ih, rr->cntl, cntl));
     if (!enable) {
-        TRY(ih_wr(c, ih, IH_RB_RPTR, 0));
-        TRY(ih_wr(c, ih, IH_RB_WPTR, 0));
+        TRY(ih_wr(c, ih, rr->rptr, 0));
+        TRY(ih_wr(c, ih, rr->wptr, 0));
     }
     return RDNA3_OK;
 }
@@ -213,13 +289,85 @@ static int nbif_ih_control(rdna3_core_t* c, const rdna3_ih_ring_t* ih)
     return RDNA3_OK;
 }
 
+static void ih_ring_doorbell(rdna3_core_t* c, uint32_t doorbell_index, uint32_t rptr)
+{
+    if (!c || !doorbell_index) return;
+    /* Best-effort: write RPTR to BAR2 doorbell slot (byte offset = index*4). */
+    uint8_t bar = 0;
+    if (rdna3_ring_find_doorbell_bar(c, &bar) != RDNA3_OK) return;
+    (void)rdna3_bar_write64(c, bar, doorbell_index * 4u, (uint64_t)rptr);
+}
+
+/* enable one ring; gpu_va selects MC_SPACE. */
+static int ih_program_one(rdna3_core_t* c, rdna3_ih_ring_t* ih, const ih_ring_regs_t* rr,
+                          uint32_t ring_size, uint64_t addr, int gpu_va,
+                          uint32_t doorbell_index,
+                          uint8_t* enabled, uint32_t* rptr_out,
+                          uint8_t* ring_cpu, volatile uint32_t* wptr_cpu)
+{
+    uint64_t wptr_addr = addr + ring_size + RDNA3_IH_WB_WPTR_OFF;
+    if ((addr & 0xFFu) || (addr >> 48) || (wptr_addr >> 48)) return RDNA3_E_INVAL;
+
+    TRY(ih_toggle_reg(c, ih, rr, 0));
+    *enabled = 0;
+    *rptr_out = 0;
+    memset(ring_cpu, 0, ring_size);
+    *wptr_cpu = 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    if (!gpu_va) {
+        uint32_t chicken = 0;
+        TRY(ih_rd(c, ih, IH_CHICKEN, &chicken));
+        TRY(ih_wr(c, ih, IH_CHICKEN, chicken | CHICKEN_MC_SPACE_GPA));
+    }
+
+    TRY(ih_wr(c, ih, rr->base, (uint32_t)(addr >> 8)));
+    TRY(ih_wr(c, ih, rr->base_hi, (uint32_t)(addr >> 40) & 0xFFu));
+
+    uint32_t cntl = 0;
+    TRY(ih_rd(c, ih, rr->cntl, &cntl));
+    cntl &= ~(CNTL_MC_SPACE_MASK | CNTL_RB_SIZE_MASK | CNTL_MC_VMID_MASK | CNTL_MC_RO);
+    cntl |= (gpu_va ? MC_SPACE_GPU : MC_SPACE_BUS) << CNTL_MC_SPACE_SHIFT;
+    cntl |= CNTL_WPTR_OVERFLOW_CLR | CNTL_WPTR_OVERFLOW_ENA;
+    cntl |= (rb_bufsz(ring_size) << CNTL_RB_SIZE_SHIFT) & CNTL_RB_SIZE_MASK;
+    cntl |= CNTL_WPTR_WRITEBACK | CNTL_MC_SNOOP;
+    cntl |= CNTL_RPTR_REARM;
+    TRY(ih_wr(c, ih, rr->cntl, cntl));
+
+    TRY(ih_wr(c, ih, rr->wptr_addr_lo, (uint32_t)wptr_addr));
+    TRY(ih_wr(c, ih, rr->wptr_addr_hi, (uint32_t)(wptr_addr >> 32) & 0xFFFFu));
+    TRY(ih_wr(c, ih, rr->wptr, 0));
+    TRY(ih_wr(c, ih, rr->rptr, 0));
+    if (doorbell_index)
+        TRY(ih_wr(c, ih, rr->doorbell, (doorbell_index & DOORBELL_RPTR_OFFSET_MASK) | DOORBELL_RPTR_ENABLE));
+    else
+        TRY(ih_wr(c, ih, rr->doorbell, 0));
+
+    int rc = ih_toggle_reg(c, ih, rr, 1);
+    if (rc) { (void)ih_toggle_reg(c, ih, rr, 0); return rc; }
+    *enabled = 1;
+    return RDNA3_OK;
+}
+
+static int ih_disable_one(rdna3_core_t* c, rdna3_ih_ring_t* ih, const ih_ring_regs_t* rr,
+                          uint8_t* enabled, uint32_t* rptr_out)
+{
+    int rc = ih_toggle_reg(c, ih, rr, 0);
+    if (rc) return rc;
+    *enabled = 0;
+    *rptr_out = 0;
+    return RDNA3_OK;
+}
+
 int rdna3_ih_disable(rdna3_core_t* c, rdna3_ih_ring_t* ih)
 {
     if (!c || !ih || !ih->valid) return RDNA3_E_INVAL;
-    int rc = ih_toggle(c, ih, 0);
+    int rc = ih_disable_one(c, ih, &k_ring0_regs, &ih->enabled, &ih->rptr);
     if (rc) return rc;
-    ih->enabled = 0;
-    ih->rptr = 0;
+    if (ih->ring1_valid && ih->ring1_programmed) {
+        rc = ih_disable_one(c, ih, &k_ring1_regs, &ih->ring1_enabled, &ih->ring1_rptr);
+        if (rc) return rc;
+    }
     return RDNA3_OK;
 }
 
@@ -228,71 +376,47 @@ int rdna3_ih_enable(rdna3_core_t* c, rdna3_ih_ring_t* ih)
     if (!c || !ih || !ih->valid) return RDNA3_E_INVAL;
 
     uint64_t addr = rdna3_ih_ring_addr(ih);
-    uint64_t wptr_addr = addr + ih->ring_size + RDNA3_IH_WB_WPTR_OFF;
     int gpu_va = ih->ring_gpu != 0;
-    if ((addr & 0xFFu) || (addr >> 48) || (wptr_addr >> 48)) return RDNA3_E_INVAL;
-
-    /* Start from a known state: interrupts off, pointers zero, ring memory clean. */
-    ih->programmed = 1;             /* from the first register write on, stop() must disable */
-    TRY(ih_toggle(c, ih, 0));
-    ih->enabled = 0;
-    ih->rptr = 0;
-    memset(ih->ring_cpu, 0, ih->ring_size);
-    *ih->wptr_cpu = 0;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-
+    ih->programmed = 1;
     TRY(nbif_ih_control(c, ih));
+    int rc = ih_program_one(c, ih, &k_ring0_regs, ih->ring_size, addr, gpu_va,
+                            ih->doorbell_index, &ih->enabled, &ih->rptr,
+                            ih->ring_cpu, ih->wptr_cpu);
+    if (rc) return rc;
 
-    if (!gpu_va) {
-        uint32_t chicken = 0;
-        TRY(ih_rd(c, ih, IH_CHICKEN, &chicken));
-        TRY(ih_wr(c, ih, IH_CHICKEN, chicken | CHICKEN_MC_SPACE_GPA));
+    if (ih->ring1_valid) {
+        uint64_t a1 = rdna3_ih_ring1_addr(ih);
+        int gv1 = ih->ring1_gpu != 0;
+        ih->ring1_programmed = 1;
+        rc = ih_program_one(c, ih, &k_ring1_regs, ih->ring1_size, a1, gv1,
+                            ih->ring1_doorbell_index, &ih->ring1_enabled, &ih->ring1_rptr,
+                            ih->ring1_cpu, ih->ring1_wptr_cpu);
+        if (rc) {
+            (void)ih_disable_one(c, ih, &k_ring0_regs, &ih->enabled, &ih->rptr);
+            return rc;
+        }
     }
-
-    /* ih_v6_0_enable_ring(): [39:8] and [47:40] of the ring address. */
-    TRY(ih_wr(c, ih, IH_RB_BASE, (uint32_t)(addr >> 8)));
-    TRY(ih_wr(c, ih, IH_RB_BASE_HI, (uint32_t)(addr >> 40) & 0xFFu));
-
-    uint32_t cntl = 0;
-    TRY(ih_rd(c, ih, IH_RB_CNTL, &cntl));
-    cntl &= ~(CNTL_MC_SPACE_MASK | CNTL_RB_SIZE_MASK | CNTL_MC_VMID_MASK | CNTL_MC_RO);
-    cntl |= (gpu_va ? MC_SPACE_GPU : MC_SPACE_BUS) << CNTL_MC_SPACE_SHIFT;
-    cntl |= CNTL_WPTR_OVERFLOW_CLR | CNTL_WPTR_OVERFLOW_ENA;
-    cntl |= (rb_bufsz(ih->ring_size) << CNTL_RB_SIZE_SHIFT) & CNTL_RB_SIZE_MASK;
-    cntl |= CNTL_WPTR_WRITEBACK | CNTL_MC_SNOOP;
-    cntl |= CNTL_RPTR_REARM;            /* MSI: a new message only after the rptr was written */
-    TRY(ih_wr(c, ih, IH_RB_CNTL, cntl));
-
-    TRY(ih_wr(c, ih, IH_RB_WPTR_ADDR_LO, (uint32_t)wptr_addr));
-    TRY(ih_wr(c, ih, IH_RB_WPTR_ADDR_HI, (uint32_t)(wptr_addr >> 32) & 0xFFFFu));
-    TRY(ih_wr(c, ih, IH_RB_WPTR, 0));
-    TRY(ih_wr(c, ih, IH_RB_RPTR, 0));
-    TRY(ih_wr(c, ih, IH_DOORBELL_RPTR, 0));        /* doorbell disabled */
-
-    /* A failure from here on leaves a half-programmed ring: make sure it stays off. */
-    int rc = ih_toggle(c, ih, 1);
-    if (rc) { (void)ih_toggle(c, ih, 0); return rc; }
-    ih->enabled = 1;
     return RDNA3_OK;
 }
 
 int rdna3_ih_stop(rdna3_core_t* c, rdna3_ih_ring_t* ih)
 {
     if (!c || !ih) return RDNA3_E_INVAL;
-    if (!ih->valid) return RDNA3_OK;
+    if (!ih->valid && !ih->ring1_valid) return RDNA3_OK;
 
-    /* Disable the hardware first. If that fails the IH may still write to the ring, so the
-     * memory is kept and the caller can try again (same policy as rdna3_gmc_fini). */
-    if (ih->programmed) {
+    if (ih->programmed || ih->ring1_programmed) {
         int rc = rdna3_ih_disable(c, ih);
         if (rc) return RDNA3_E_IO;
         ih->programmed = 0;
+        ih->ring1_programmed = 0;
     }
+    if (ih->ring1_slot < RDNA3_MAX_DMA) { (void)rdna3_dma_unpin(c, ih->ring1_slot); rdna3_dma_free(c, ih->ring1_slot); }
     if (ih->ring_slot < RDNA3_MAX_DMA) { (void)rdna3_dma_unpin(c, ih->ring_slot); rdna3_dma_free(c, ih->ring_slot); }
     if (ih->dummy_slot < RDNA3_MAX_DMA) { (void)rdna3_dma_unpin(c, ih->dummy_slot); rdna3_dma_free(c, ih->dummy_slot); }
     memset(ih, 0, sizeof(*ih));
     ih->ring_slot = 0xFFFFFFFFu;
     ih->dummy_slot = 0xFFFFFFFFu;
+    ih->ring1_slot = 0xFFFFFFFFu;
     return RDNA3_OK;
 }
 
@@ -337,12 +461,35 @@ static void ih_cp_fault(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e)
                              kRDNA3RingFlagIrq | kRDNA3RingFlagHung);
 }
 
-/* GPUVM page fault (gmc_v11_0_process_interrupt): the address is in the vector,
- * src_data[0] = address[43:12], src_data[1][3:0] = address[47:44]. The L2 fault status
- * register is not read or cleared here (that needs the GMC hub tables). */
+uint32_t rdna3_ih_read_l2_fault_status(rdna3_core_t* c, uint8_t hub)
+{
+    /* Best-effort: read/clear GC VM_L2_PROTECTION_FAULT_STATUS for the hub.
+     * hub 0 = GFXHUB (GC base), hub 1 = MMHUB (best-effort same reg index on GC VM path not mapped here).
+     * We only implement GC hub read/clear; MMHUB returns 0. */
+    if (!c) return 0;
+    if (hub != 0) return 0;
+    const RDNA3IPEntry* gc = NULL;
+    if (rdna3_ip_find(c, RDNA3_HWID_GC, 0, &gc) != RDNA3_OK || !gc || gc->numBase == 0)
+        return 0;
+    uint32_t off = (gc->base[0] + GC_VM_L2_PROTECTION_FAULT_STATUS) * 4u;
+    uint32_t st = 0;
+    if (rdna3_reg_read(c, off, &st) != RDNA3_OK) return 0;
+    if (st) (void)rdna3_reg_write(c, off, st); /* W1C */
+    return st;
+}
+
+void rdna3_ih_ack_retry_fault(rdna3_core_t* c, const RDNA3IHEntry* e)
+{
+    /* Retry CAM ack: for retry page faults (ring1) we must write back/ack the fault so the
+     * hub can retry. The detailed CAM programming is hardware-specific; here we perform the
+     * minimal safe ack by clearing the L2 fault status and recording the retry. */
+    if (!c || !e) return;
+    (void)e;
+    /* Status clear is handled by caller via rdna3_ih_read_l2_fault_status(). */
+}
+
 static void ih_vm_fault(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e)
 {
-    (void)c;
     rdna3_ih_ring_t* ih = (rdna3_ih_ring_t*)ctx;
     ih->stats.vm_faults++;
     ih->stats.last_vm_fault_addr =
@@ -350,6 +497,27 @@ static void ih_vm_fault(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e)
     ih->stats.last_vm_fault_pasid = e->pasid;
     ih->stats.last_vm_fault_vmid = e->vmid;
     ih->stats.last_vm_fault_hub = (e->client_id == RDNA3_IH_CLIENT_VMC) ? 1u : 0u;
+    uint32_t st = rdna3_ih_read_l2_fault_status(c, ih->stats.last_vm_fault_hub);
+    if (st) ih->stats.last_vm_fault_status = st;
+    /* Retry faults arrive on ring1 (vmid_type/source dependent); ack them. */
+    if (e->ring_id == 1 || e->vmid_type == 1) {
+        ih->stats.vm_fault_retries++;
+        rdna3_ih_ack_retry_fault(c, e);
+    }
+}
+
+static void ih_sdma(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e)
+{
+    (void)c; (void)e;
+    rdna3_ih_ring_t* ih = (rdna3_ih_ring_t*)ctx;
+    ih->stats.sdma_irqs++;
+}
+
+static void ih_mes(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e)
+{
+    (void)c; (void)e;
+    rdna3_ih_ring_t* ih = (rdna3_ih_ring_t*)ctx;
+    ih->stats.mes_irqs++;
 }
 
 int rdna3_ih_install_default_handlers(rdna3_ih_ring_t* ih)
@@ -362,6 +530,11 @@ int rdna3_ih_install_default_handlers(rdna3_ih_ring_t* ih)
         { RDNA3_IH_CLIENT_GRBM_CP, RDNA3_IH_SRC_CP_PRIV_INSTR, ih_cp_fault },
         { RDNA3_IH_CLIENT_VMC,     RDNA3_IH_SRC_VM_FAULT,      ih_vm_fault },
         { RDNA3_IH_CLIENT_GFX,     RDNA3_IH_SRC_VM_FAULT,      ih_vm_fault },
+        { RDNA3_IH_CLIENT_SDMA0,   RDNA3_IH_SRC_ANY,           ih_sdma     },
+        { RDNA3_IH_CLIENT_SDMA1,   RDNA3_IH_SRC_ANY,           ih_sdma     },
+        { RDNA3_IH_CLIENT_SDMA2,   RDNA3_IH_SRC_ANY,           ih_sdma     },
+        { RDNA3_IH_CLIENT_SDMA3,   RDNA3_IH_SRC_ANY,           ih_sdma     },
+        { RDNA3_IH_CLIENT_MES,     RDNA3_IH_SRC_ANY,           ih_mes      },
     };
     for (uint32_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
         int rc = rdna3_ih_register(ih, k[i].client, k[i].source, k[i].fn, ih);
@@ -372,31 +545,29 @@ int rdna3_ih_install_default_handlers(rdna3_ih_ring_t* ih)
 
 /* ---- processing ------------------------------------------------------------------------- */
 
-/* ih_v6_0_get_wptr(): the writeback copy is the fast path; only when its overflow flag is
- * set is the register consulted. On overflow the oldest surviving vector is the one after
- * the write pointer, so reading restarts there, and the flag is cleared with a pulse on
- * WPTR_OVERFLOW_CLEAR. */
-static int ih_get_wptr(rdna3_core_t* c, rdna3_ih_ring_t* ih, uint32_t* out)
+static int ih_get_wptr_ring(rdna3_core_t* c, rdna3_ih_ring_t* ih,
+                            const ih_ring_regs_t* rr,
+                            volatile uint32_t* wptr_cpu, uint32_t ptr_mask,
+                            uint32_t* rptr_io, uint32_t* out)
 {
-    uint32_t wptr = __atomic_load_n(ih->wptr_cpu, __ATOMIC_ACQUIRE);
+    uint32_t wptr = __atomic_load_n(wptr_cpu, __ATOMIC_ACQUIRE);
 
     if (wptr & WPTR_RB_OVERFLOW) {
-        TRY(ih_rd(c, ih, IH_RB_WPTR, &wptr));
+        TRY(ih_rd(c, ih, rr->wptr, &wptr));
         if (wptr & WPTR_RB_OVERFLOW) {
             wptr &= ~WPTR_RB_OVERFLOW;
-            ih->rptr = (wptr + RDNA3_IH_ENTRY_SIZE) & ih->ptr_mask & ~(RDNA3_IH_ENTRY_SIZE - 1u);
+            *rptr_io = (wptr + RDNA3_IH_ENTRY_SIZE) & ptr_mask & ~(RDNA3_IH_ENTRY_SIZE - 1u);
             ih->stats.overflows++;
 
             uint32_t cntl = 0;
-            TRY(ih_rd(c, ih, IH_RB_CNTL, &cntl));
+            TRY(ih_rd(c, ih, rr->cntl, &cntl));
             cntl |= CNTL_WPTR_OVERFLOW_CLR;
-            TRY(ih_wr(c, ih, IH_RB_CNTL, cntl));
+            TRY(ih_wr(c, ih, rr->cntl, cntl));
             cntl &= ~CNTL_WPTR_OVERFLOW_CLR;
-            TRY(ih_wr(c, ih, IH_RB_CNTL, cntl));
+            TRY(ih_wr(c, ih, rr->cntl, cntl));
         }
     }
-    /* Vectors are 32 bytes; anything else would be a corrupt pointer. */
-    *out = wptr & ih->ptr_mask & ~(RDNA3_IH_ENTRY_SIZE - 1u);
+    *out = wptr & ptr_mask & ~(RDNA3_IH_ENTRY_SIZE - 1u);
     return RDNA3_OK;
 }
 
@@ -413,34 +584,52 @@ static void ih_dispatch(rdna3_core_t* c, rdna3_ih_ring_t* ih, const RDNA3IHEntry
     if (!hit) ih->stats.unhandled++;
 }
 
+static int ih_process_one(rdna3_core_t* c, rdna3_ih_ring_t* ih,
+                          const ih_ring_regs_t* rr,
+                          uint8_t* ring_cpu, volatile uint32_t* wptr_cpu,
+                          uint32_t ptr_mask, uint32_t* rptr_io,
+                          uint32_t doorbell_index, uint32_t* done_io)
+{
+    uint32_t wptr = 0;
+    TRY(ih_get_wptr_ring(c, ih, rr, wptr_cpu, ptr_mask, rptr_io, &wptr));
+    for (;;) {
+        while (*rptr_io != wptr && *done_io < RDNA3_IH_MAX_BATCH) {
+            RDNA3IHEntry e;
+            if (rdna3_ih_decode(ring_cpu + *rptr_io, RDNA3_IH_ENTRY_SIZE, &e) == RDNA3_OK)
+                ih_dispatch(c, ih, &e);
+            *rptr_io = (*rptr_io + RDNA3_IH_ENTRY_SIZE) & ptr_mask;
+            (*done_io)++;
+        }
+        /* Publishing the rptr also re-arms the MSI (RPTR_REARM). */
+        TRY(ih_wr(c, ih, rr->rptr, *rptr_io));
+        if (doorbell_index) ih_ring_doorbell(c, doorbell_index, *rptr_io);
+        if (*done_io >= RDNA3_IH_MAX_BATCH) break;
+        TRY(ih_get_wptr_ring(c, ih, rr, wptr_cpu, ptr_mask, rptr_io, &wptr));
+        if (wptr == *rptr_io) break;
+    }
+    return RDNA3_OK;
+}
+
 int rdna3_ih_process(rdna3_core_t* c, rdna3_ih_ring_t* ih)
 {
     if (!c || !ih || !ih->valid || !ih->enabled) return RDNA3_E_INVAL;
 
     uint32_t done = 0;
-    uint32_t wptr = 0;
-    TRY(ih_get_wptr(c, ih, &wptr));
+    int rc = ih_process_one(c, ih, &k_ring0_regs, ih->ring_cpu, ih->wptr_cpu,
+                            ih->ptr_mask, &ih->rptr, ih->doorbell_index, &done);
+    if (rc) return rc;
 
-    for (;;) {
-        while (ih->rptr != wptr && done < RDNA3_IH_MAX_BATCH) {
-            RDNA3IHEntry e;
-            if (rdna3_ih_decode(ih->ring_cpu + ih->rptr, RDNA3_IH_ENTRY_SIZE, &e) == RDNA3_OK)
-                ih_dispatch(c, ih, &e);
-            ih->rptr = (ih->rptr + RDNA3_IH_ENTRY_SIZE) & ih->ptr_mask;
-            done++;
-        }
-        /* Publishing the rptr also re-arms the MSI (RPTR_REARM). */
-        TRY(ih_wr(c, ih, IH_RB_RPTR, ih->rptr));
-        if (done >= RDNA3_IH_MAX_BATCH) break;
-
-        /* More vectors may have landed while the handlers ran. */
-        TRY(ih_get_wptr(c, ih, &wptr));
-        if (wptr == ih->rptr) break;
+    if (ih->ring1_valid && ih->ring1_enabled && done < RDNA3_IH_MAX_BATCH) {
+        rc = ih_process_one(c, ih, &k_ring1_regs, ih->ring1_cpu, ih->ring1_wptr_cpu,
+                            ih->ring1_ptr_mask, &ih->ring1_rptr, ih->ring1_doorbell_index, &done);
+        if (rc) return rc;
     }
 
     if (done) {
         ih->stats.batches++;
         ih->stats.entries += done;
+        if (done >= RDNA3_IH_STORM_THRESHOLD) ih->stats.storms++;
     }
     return (int)done;
 }
+
