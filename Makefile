@@ -16,11 +16,11 @@ SRCS_vm        := driver/gmc/rdna3_vm.c
 SRCS_vram      := driver/gmc/rdna3_vram.c
 SRCS_gmc       := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c
 SRCS_psp := $(CORE) $(DISC) driver/gmc/rdna3_vram.c driver/core/rdna3_psp.c driver/core/rdna3_fw.c
-SRCS_fw  := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c
+SRCS_fw  := $(CORE) $(DISC) driver/gmc/rdna3_vram.c driver/core/rdna3_psp.c driver/core/rdna3_fw.c
 SRCS_ring := $(CORE)
 SRCS_ih := $(CORE) $(DISC) driver/core/rdna3_ih.c
 SRCS_gfx := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c
-SRCS_mes := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_mes.c
+SRCS_mes := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/core/rdna3_mes.c
 SRCS_dcn := $(CORE) $(DISC) driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c
 SRCS_n48n := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/native/rdna3_n48n.c
 

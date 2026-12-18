@@ -91,7 +91,11 @@ static void mmio_set(uint32_t off_dw, uint32_t v)
         if ((off_dw == 0x1000 + 0x2a09 || off_dw == 0x1000 + 0x290c || off_dw == 0x1000 + 0x297a) &&
             (v & 0x1u)) v |= 0x2u;
     }
-    if (off_dw == 0x1000 + 0x5870) { assert(g_mdbase_n < 8); g_mdbase_sel[g_mdbase_n++] = g_mmio[0x1000 + 0x0900]; }
+    if (off_dw == 0x1000 + 0x5870) {
+        /* Always count (tests assert the exact count after resetting it); only record the first 8. */
+        if (g_mdbase_n < 8) g_mdbase_sel[g_mdbase_n] = g_mmio[0x1000 + 0x0900];
+        g_mdbase_n++;
+    }
     rlc_trace(off_dw, v);
     g_mmio[off_dw] = v;
 }
@@ -294,6 +298,11 @@ static void test_rs64(rdna3_core_t* c)
     assert(rdna3_dma_get(c, slot, &op) == RDNA3_OK);
     memcpy(op, img, RS64_LEN);
     const int base_slots = used_slots(c);
+    /* map/unmap counters are global; earlier tests leave maps behind, so compare deltas. */
+    const int maps0 = g_maps, unmaps0 = g_unmaps;
+
+    /* CP_STAT must read idle for halt to complete; earlier tests may leave it busy. */
+    g_mmio[B0 + 0x0f40] = 0;
 
     /* no mapper: refused before the engine is touched */
     g_mmio[B1 + 0x0803] = 0;
@@ -350,7 +359,7 @@ static void test_rs64(rdna3_core_t* c)
     g_stuck = 0;
 
     assert(rdna3_gfx_stop(c, &gfx) == RDNA3_OK);
-    assert(g_maps == g_unmaps && used_slots(c) == base_slots);
+    assert(g_maps - maps0 == g_unmaps - unmaps0 && used_slots(c) == base_slots);
     assert(!gfx.pfp_loaded && !gfx.me_loaded && !gfx.mec_loaded);
     rdna3_dma_free(c, slot);
 }
@@ -612,7 +621,11 @@ static void test_start_order_and_errors(void)
     {
         int i_cntl = wr_find(B0 + 0x1de1, 0);
         int i_base = wr_find(B0 + 0x1de0, 0);
-        int i_active = wr_find(B0 + 0x1f40, 0);
+        /* start() first writes RB_ACTIVE=0 (disable while reprogramming); look for the enabling write. */
+        int i_active = -1;
+        for (int i = wr_find(B0 + 0x1f40, 0); i >= 0 && i_active < 0;
+             i = wr_find(B0 + 0x1f40, (uint32_t)i + 1))
+            if (g_wr_val[i] == 1u) i_active = i;
         int i_db = wr_find(B0 + 0x1e8d, 0);
         int i_unhalt = wr_find(B1 + 0x0803, 0);
         assert(i_cntl >= 0 && i_base > i_cntl && i_active > i_base);

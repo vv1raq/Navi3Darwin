@@ -243,7 +243,9 @@ int rdna3_mes_init_ring(rdna3_core_t* c, rdna3_mes_t* mes,
 
 int rdna3_mes_set_doorbell(rdna3_mes_t* mes, uint8_t bar, uint32_t byte_offset)
 {
-    if (!mes || (byte_offset & 7u)) return RDNA3_E_INVAL;
+    /* 64-bit slot, 8-byte aligned. Offset 0 means "not configured" (same convention as the
+     * GFX ring's doorbell_index) and is never a valid MES ring doorbell. */
+    if (!mes || !byte_offset || (byte_offset & 7u)) return RDNA3_E_INVAL;
     mes->doorbell_bar = bar;
     mes->doorbell_offset = byte_offset;
     mes->doorbell_configured = 1;
@@ -691,9 +693,11 @@ static int mes_validate_queue(rdna3_core_t* c, const rdna3_mes_t* mes,
         if (mes->queues[i].used && mes->queues[i].doorbell_offset == q->doorbell_index)
             return RDNA3_E_REJECT;
 
+    /* MQD and wptr are user DMA objects. The page-table root is NOT: it belongs to the GMC VM
+     * context (allocated by rdna3_vm_pt_init, not a user-visible DMA slot), so it is authenticated
+     * above by matching the VMID's registered root instead. */
     if (mes_user_dma_slot(c, mes, q->mqd_iova, RDNA3_MES_MQD_SIZE) < 0 ||
-        mes_user_dma_slot(c, mes, q->wptr_iova, 8u) < 0 ||
-        mes_user_dma_slot(c, mes, q->page_table_iova, RDNA3_MES_PT_SIZE) < 0)
+        mes_user_dma_slot(c, mes, q->wptr_iova, 8u) < 0)
         return RDNA3_E_INVAL;
     if (mes_ranges_overlap(q->mqd_iova, RDNA3_MES_MQD_SIZE, q->wptr_iova, 8u) ||
         mes_ranges_overlap(q->mqd_iova, RDNA3_MES_MQD_SIZE, q->page_table_iova, RDNA3_MES_PT_SIZE) ||
@@ -720,21 +724,15 @@ int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
 
     int mqd_slot = mes_user_dma_slot(c, mes, q->mqd_iova, RDNA3_MES_MQD_SIZE);
     int wptr_slot = mes_user_dma_slot(c, mes, q->wptr_iova, 8u);
-    int pt_slot = mes_user_dma_slot(c, mes, q->page_table_iova, RDNA3_MES_PT_SIZE);
     /* Pin before MES sees the addresses, so FreeDMA cannot race the hardware map. */
     if ((rc = rdna3_dma_pin(c, (uint32_t)mqd_slot))) return rc;
     if ((rc = rdna3_dma_pin(c, (uint32_t)wptr_slot))) {
-        (void)rdna3_dma_unpin(c, (uint32_t)mqd_slot); return rc;
-    }
-    if ((rc = rdna3_dma_pin(c, (uint32_t)pt_slot))) {
-        (void)rdna3_dma_unpin(c, (uint32_t)wptr_slot);
         (void)rdna3_dma_unpin(c, (uint32_t)mqd_slot); return rc;
     }
     uint32_t packet[RDNA3_MES_API_FRAME_DWORDS];
     rc = rdna3_mes_build_add_queue(mes, q, packet);
     if (!rc) rc = mes_submit_wait(c, mes, packet, 37u); /* api_status starts at dword 37 */
     if (rc) {
-        (void)rdna3_dma_unpin(c, (uint32_t)pt_slot);
         (void)rdna3_dma_unpin(c, (uint32_t)wptr_slot);
         (void)rdna3_dma_unpin(c, (uint32_t)mqd_slot);
         return rc;
@@ -742,7 +740,6 @@ int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
     mes->queues[free_slot].used = 1;
     mes->queues[free_slot].mqd_slot = (uint32_t)mqd_slot;
     mes->queues[free_slot].wptr_slot = (uint32_t)wptr_slot;
-    mes->queues[free_slot].page_table_slot = (uint32_t)pt_slot;
     mes->queues[free_slot].type = q->queue_type;
     mes->queues[free_slot].pipe = q->pipe_id;
     mes->queues[free_slot].queue = q->queue_id;
@@ -776,7 +773,6 @@ int rdna3_mes_remove_queue(rdna3_core_t* c, rdna3_mes_t* mes,
     if (rc) return rc;
     (void)rdna3_dma_unpin(c, mes->queues[idx].mqd_slot);
     (void)rdna3_dma_unpin(c, mes->queues[idx].wptr_slot);
-    (void)rdna3_dma_unpin(c, mes->queues[idx].page_table_slot);
     memset(&mes->queues[idx], 0, sizeof(mes->queues[idx]));
     if (type == RDNA3_MES_QUEUE_GFX) mes->gfx_mapped--;
     else if (type == RDNA3_MES_QUEUE_COMPUTE) mes->compute_mapped--;
@@ -792,7 +788,6 @@ int rdna3_mes_stop(rdna3_core_t* c, rdna3_mes_t* mes)
     for (uint32_t i = 0; i < RDNA3_MES_MAX_QUEUES; i++) if (mes->queues[i].used) {
         (void)rdna3_dma_unpin(c, mes->queues[i].mqd_slot);
         (void)rdna3_dma_unpin(c, mes->queues[i].wptr_slot);
-        (void)rdna3_dma_unpin(c, mes->queues[i].page_table_slot);
     }
     mes->running = 0;
     mes->booted = 0;

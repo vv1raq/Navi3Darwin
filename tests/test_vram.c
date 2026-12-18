@@ -26,7 +26,8 @@ static void test_fragmentation(void)
 {
     rdna3_vram_t v;
     uint64_t a=0,b=0,c=0,d=0;
-    assert(rdna3_vram_init(&v, 1ull << 20, 1ull << 20) == RDNA3_OK);
+    /* Pool is exactly four 64KB blocks so that no free tail hides the fragmentation. */
+    assert(rdna3_vram_init(&v, 256ull << 10, 256ull << 10) == RDNA3_OK);
     /* four 64KB blocks */
     assert(rdna3_vram_alloc(&v, 64ull << 10, 64ull << 10, &a) == RDNA3_OK);
     assert(rdna3_vram_alloc(&v, 64ull << 10, 64ull << 10, &b) == RDNA3_OK);
@@ -101,7 +102,7 @@ static void test_layout_boundaries_nested_and_alignment(void)
     rdna3_vram_layout_t l;
     rdna3_vram_region_t c;
 
-    rdna3_vram_layout_init(&l, 16ull << 20, 8ull << 20, 0x800000000ull, 0x100000000ull, 0x1001fffffull);
+    rdna3_vram_layout_init(&l, 16ull << 20, 12ull << 20, 0x800000000ull, 0x100000000ull, 0x1001fffffull);
     assert(rdna3_vram_layout_add(&l, 0, 1ull << 20, RDNA3_VRAM_REGION_FIRMWARE, 0) == RDNA3_OK);
     assert(rdna3_vram_layout_add(&l, 4ull << 20, 1ull << 20, RDNA3_VRAM_REGION_SCANOUT, 0) == RDNA3_OK);
     assert(rdna3_vram_layout_add(&l, 8ull << 20, 0x1000, RDNA3_VRAM_REGION_SCRATCH, 0) == RDNA3_OK);

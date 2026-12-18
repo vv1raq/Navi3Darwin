@@ -178,7 +178,8 @@ int rdna3_vram_free(rdna3_vram_t* v, uint64_t offset, uint64_t size)
     for (uint32_t i = 0; i < v->nblocks; i++) {
         rdna3_vram_block_t* b = &v->block[i];
         if (b->offset == offset && b->size == asize) {
-            if (!b->used || b->reserved) return RDNA3_E_INVAL;
+            if (!b->used) return RDNA3_E_NOENT; /* nothing allocated here (double free) */
+            if (b->reserved) return RDNA3_E_INVAL;
             b->used = 0;
             b->reserved = 0;
             v->used_bytes -= asize;

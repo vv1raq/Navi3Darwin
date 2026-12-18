@@ -189,7 +189,7 @@ int main(void)
     assert(mes.mes_ring_slot == 0xFFFFFFFFu && mes.mes_ring_iova == 0 && mes.mes_ring_size == 0);
     assert(mes.mes_sch_ctx_iova == 0 && mes.hw_resources_set == 0);
     assert(rdna3_mes_init_ring(&c, &mes, 4096) == RDNA3_OK);
-    assert(rdna3_mes_add_queue(&c, &mes, &q) == RDNA3_E_NOTREADY);
+    assert(rdna3_mes_add_queue(&c, &mes, NULL, &q) == RDNA3_E_NOTREADY);
     assert(rdna3_mes_start(&c, &mes) == RDNA3_E_NOTREADY);
     assert(rdna3_mes_set_doorbell(&mes, 2, RDNA3_MES_DOORBELL_OFFSET + 4u) == RDNA3_E_INVAL);
     assert(rdna3_mes_set_doorbell(&mes, 2, RDNA3_MES_DOORBELL_OFFSET) == RDNA3_OK);
@@ -317,14 +317,8 @@ int main(void)
     assert(rdna3_mes_add_queue(&c, &mes, &gmc, &uq) == RDNA3_OK);
     assert(rdna3_dma_free(&c, mqd_slot) == RDNA3_E_REJECT);
     assert(rdna3_dma_free(&c, wptr_slot) == RDNA3_E_REJECT);
-    /* The root table slot is pinned by the mapped queue (its DMA slot backs pt_iova). */
-    {
-        int pt_slot_idx = -1;
-        for (uint32_t i = 0; i < RDNA3_MAX_DMA; i++)
-            if (c.dma[i].used && c.dma[i].iova == pt_iova) { pt_slot_idx = (int)i; break; }
-        assert(pt_slot_idx >= 0);
-        assert(rdna3_dma_free(&c, (uint32_t)pt_slot_idx) == RDNA3_E_REJECT);
-    }
+    /* The page-table root is owned by the GMC VM context, not a user DMA slot: it is never
+     * reachable through FreeDMA and is authenticated by identity (vm->tables[0].iova). */
     assert(g_db_bar == 2 && g_db_off == RDNA3_MES_DOORBELL_OFFSET);
     assert(mes.compute_mapped == 1);
     assert(mes.queues[0].vmid == 4);
@@ -337,13 +331,6 @@ int main(void)
     assert(mes.compute_mapped == 0);
     assert(rdna3_dma_free(&c, mqd_slot) == RDNA3_OK);
     assert(rdna3_dma_free(&c, wptr_slot) == RDNA3_OK);
-    {
-        int pt_slot_idx = -1;
-        for (uint32_t i = 0; i < RDNA3_MAX_DMA; i++)
-            if (c.dma[i].used && c.dma[i].iova == pt_iova) { pt_slot_idx = (int)i; break; }
-        assert(pt_slot_idx >= 0);
-        assert(rdna3_dma_free(&c, (uint32_t)pt_slot_idx) == RDNA3_OK);
-    }
 
     /* GFX queue uses the same registered VM context (type-specific packet field). */
     {
