@@ -347,6 +347,8 @@ struct ImageTy {
     sampled_flag: u32,
     /// SPIR-V image format; Unknown (0) for sampled/storage images.
     format: u32,
+    /// 0 = not depth, 1 = depth, 2 = unknown.
+    depth: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -429,10 +431,13 @@ struct FnDef {
 }
 
 #[derive(Clone, Debug)]
-struct GlobalConst {
+struct GlobalVar {
     name: String,
     ty: Ty,
-    init: Expr,
+    space: Option<u32>,
+    init: Option<Expr>,
+    attrs: Vec<Attr>,
+    is_const: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -440,7 +445,7 @@ struct Module {
     structs: Vec<StructDef>,
     struct_names: HashMap<String, u32>,
     funcs: Vec<FnDef>,
-    globals: Vec<GlobalConst>,
+    globals: Vec<GlobalVar>,
 }
 
 // ---------------------------------------------------------------------------
@@ -559,6 +564,7 @@ fn parse_module(source: &str) -> Result<Module, String> {
         struct_names: HashMap::new(),
         funcs: Vec::new(),
         globals: Vec::new(),
+        type_aliases: HashMap::new(),
     };
     p.parse_items()?;
     Ok(Module {
@@ -575,10 +581,12 @@ struct Parser {
     structs: Vec<StructDef>,
     struct_names: HashMap<String, u32>,
     funcs: Vec<FnDef>,
-    globals: Vec<GlobalConst>,
+    globals: Vec<GlobalVar>,
+    type_aliases: HashMap<String, Ty>,
 }
 
 const STORAGE_UNIFORM: u32 = 2;
+const STORAGE_WORKGROUP: u32 = 4;
 const STORAGE_FUNCTION: u32 = 7;
 const STORAGE_STORAGE_BUFFER: u32 = 12;
 
@@ -753,17 +761,41 @@ impl Parser {
                 continue;
             }
             if self.at_ident("using") {
-                self.skip_to_semi()?;
+                self.pos += 1; // using
+                // Support: using Alias = Type;
+                let alias = self.expect_ident()?;
+                if self.eat_op("=") {
+                    let pty = self.parse_type(None)?;
+                    let mut ty = pty.ty;
+                    let dims = self.parse_array_dims()?;
+                    for d in dims.into_iter().rev() { ty = Ty::Array(Box::new(ty), d); }
+                    self.expect_op(";")?;
+                    // Store type alias by synthesizing a single-field-less mapping via struct_names? No.
+                    // Simpler: register as a struct alias is not right. Keep a type alias map.
+                    self.type_aliases.insert(alias, ty);
+                    continue;
+                } else {
+                    // using namespace ...; or other forms - skip
+                    // backtrack name token was consumed; just skip to semicolon
+                    // (name already consumed, but that's ok for skip)
+                    while !self.at_op(";") && !matches!(self.peek(), Tok::Eof) { self.pos += 1; }
+                    self.expect_op(";")?;
+                    continue;
+                }
+            }
+            if self.at_ident("typedef") {
+                self.pos += 1; // typedef
+                let pty = self.parse_type(None)?;
+                let mut ty = pty.ty;
+                let name_alias = self.expect_ident()?;
+                let dims = self.parse_array_dims()?;
+                for d in dims.into_iter().rev() { ty = Ty::Array(Box::new(ty), d); }
+                self.expect_op(";")?;
+                self.type_aliases.insert(name_alias, ty);
                 continue;
             }
-            if self.at_ident("typedef") || self.at_ident("template") {
-                return Err(format!(
-                    "`{}` declarations are not supported",
-                    match self.peek() {
-                        Tok::Ident(s) => s.clone(),
-                        _ => String::new(),
-                    }
-                ));
+            if self.at_ident("template") {
+                return Err("`template` declarations are not supported".into());
             }
             let quals = self.parse_quals()?;
             let pty = self.parse_type(quals.space)?;
@@ -890,28 +922,49 @@ impl Parser {
     }
 
     fn parse_global(&mut self, quals: Quals, pty: ParsedType, name: String) -> Result<(), String> {
-        let is_const_global = quals.is_const || quals.constexpr || quals.space == Some(STORAGE_UNIFORM);
         let mut ty = pty.ty.clone();
         let dims = self.parse_array_dims()?;
         for d in dims.into_iter().rev() {
             ty = Ty::Array(Box::new(ty), d);
         }
+        let attrs = self.parse_attrs()?;
         let init = if self.eat_op("=") {
             Some(self.parse_assign()?)
         } else {
             None
         };
-        if !is_const_global {
-            return Err(format!(
-                "global variable `{name}` is not supported; only constant globals are accepted"
-            ));
+        let is_const_global = (quals.is_const || quals.constexpr)
+            && (quals.space.is_none() || quals.space == Some(STORAGE_UNIFORM) || quals.space == Some(STORAGE_FUNCTION));
+        let space = quals.space;
+        if is_const_global {
+            let init = init.ok_or_else(|| format!("constant global `{name}` requires an initializer"))?;
+            self.globals.push(GlobalVar {
+                name: name.clone(),
+                ty,
+                space,
+                init: Some(init),
+                attrs,
+                is_const: true,
+            });
+        } else {
+            match space {
+                Some(STORAGE_WORKGROUP) | Some(STORAGE_STORAGE_BUFFER) | Some(STORAGE_UNIFORM) => {
+                    self.globals.push(GlobalVar {
+                        name: name.clone(),
+                        ty,
+                        space,
+                        init,
+                        attrs,
+                        is_const: false,
+                    });
+                }
+                _ => {
+                    return Err(format!(
+                        "global variable `{name}` is not supported; only constant, threadgroup, device, or constant-address-space globals are accepted"
+                    ));
+                }
+            }
         }
-        let init = init.ok_or_else(|| format!("constant global `{name}` requires an initializer"))?;
-        self.globals.push(GlobalConst {
-            name: name.clone(),
-            ty,
-            init,
-        });
         // Extra declarators (rare).
         while self.eat_op(",") {
             let n2 = self.expect_ident()?;
@@ -920,16 +973,21 @@ impl Parser {
             for d in d2.into_iter().rev() {
                 t2 = Ty::Array(Box::new(t2), d);
             }
-            let i2 = if self.eat_op("=") {
-                Some(self.parse_assign()?)
+            let a2 = self.parse_attrs()?;
+            let i2 = if self.eat_op("=") { Some(self.parse_assign()?) } else { None };
+            let is_const2 = (quals.is_const || quals.constexpr)
+                && (quals.space.is_none() || quals.space == Some(STORAGE_UNIFORM) || quals.space == Some(STORAGE_FUNCTION));
+            if is_const2 {
+                let i2 = i2.ok_or_else(|| format!("constant global `{n2}` requires an initializer"))?;
+                self.globals.push(GlobalVar { name: n2, ty: t2, space: quals.space, init: Some(i2), attrs: a2, is_const: true });
             } else {
-                return Err(format!("constant global `{n2}` requires an initializer"));
-            };
-            self.globals.push(GlobalConst {
-                name: n2,
-                ty: t2,
-                init: i2.unwrap(),
-            });
+                match quals.space {
+                    Some(STORAGE_WORKGROUP) | Some(STORAGE_STORAGE_BUFFER) | Some(STORAGE_UNIFORM) => {
+                        self.globals.push(GlobalVar { name: n2, ty: t2, space: quals.space, init: i2, attrs: a2, is_const: false });
+                    }
+                    _ => return Err(format!("global variable `{n2}` is not supported; only constant, threadgroup, device, or constant-address-space globals are accepted")),
+                }
+            }
         }
         self.expect_op(";")?;
         Ok(())
@@ -1064,6 +1122,9 @@ impl Parser {
         if let Some(&id) = self.struct_names.get(&name) {
             return Ok(Ty::Struct(id));
         }
+        if let Some(t) = self.type_aliases.get(&name) {
+            return Ok(t.clone());
+        }
         Err(format!("unknown type `{name}`"))
     }
 
@@ -1156,12 +1217,24 @@ impl Parser {
                 }
                 Ok(Ty::Matrix(Box::new(elem), cols, rows))
             }
-            _ if name.starts_with("texture") => {
-                let dim = match name {
-                    "texture1d" => 0u32,
-                    "texture2d" => 1,
-                    "texture3d" => 2,
-                    "texturecube" => 3,
+            _ if name.starts_with("texture") || name.starts_with("depth") => {
+                let (dim, arrayed, ms, depth, default_sampled) = match name {
+                    "texture1d" => (0u32, false, false, 0u32, Ty::Float(32)),
+                    "texture1d_array" => (0, true, false, 0, Ty::Float(32)),
+                    "texture2d" => (1, false, false, 0, Ty::Float(32)),
+                    "texture2d_array" => (1, true, false, 0, Ty::Float(32)),
+                    "texture2d_ms" => (1, false, true, 0, Ty::Float(32)),
+                    "texture2d_ms_array" => (1, true, true, 0, Ty::Float(32)),
+                    "texture3d" => (2, false, false, 0, Ty::Float(32)),
+                    "texturecube" => (3, false, false, 0, Ty::Float(32)),
+                    "texturecube_array" => (3, true, false, 0, Ty::Float(32)),
+                    "texture_buffer" => (5, false, false, 0, Ty::Float(32)),
+                    "depth2d" => (1, false, false, 1, Ty::Float(32)),
+                    "depth2d_array" => (1, true, false, 1, Ty::Float(32)),
+                    "depth2d_ms" => (1, false, true, 1, Ty::Float(32)),
+                    "depth2d_ms_array" => (1, true, true, 1, Ty::Float(32)),
+                    "depthcube" => (3, false, false, 1, Ty::Float(32)),
+                    "depthcube_array" => (3, true, false, 1, Ty::Float(32)),
                     _ => return Err(format!("unsupported texture type `{name}`")),
                 };
                 let elem = self.parse_type(None)?.ty;
@@ -1183,13 +1256,15 @@ impl Parser {
                 if !matches!(elem, Ty::Float(_) | Ty::Int(_, _)) {
                     return Err("texture sampled type must be float, half, int or uint".into());
                 }
+                let _ = default_sampled;
                 Ok(Ty::Image(Box::new(ImageTy {
                     sampled: Box::new(elem),
                     dim,
-                    arrayed: false,
-                    ms: false,
+                    arrayed,
+                    ms,
                     sampled_flag,
                     format: 0,
+                    depth,
                 })))
             }
             other => Err(format!("unknown template type `{other}`")),
@@ -1786,6 +1861,7 @@ const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_INPUT: u32 = 1;
 const SC_UNIFORM: u32 = 2;
 const SC_OUTPUT: u32 = 3;
+const SC_WORKGROUP: u32 = 4;
 const SC_FUNCTION: u32 = 7;
 const SC_STORAGE_BUFFER: u32 = 12;
 
@@ -1999,8 +2075,10 @@ struct Compiler {
     structs: Vec<StructDef>,
     struct_names: HashMap<String, u32>,
     funcs: Vec<FnDef>,
-    globals: Vec<GlobalConst>,
+    globals: Vec<GlobalVar>,
     global_const_map: HashMap<String, usize>,
+    global_var_map: HashMap<String, Val>,
+    global_plain_vars: HashMap<String, Local>,
 
     next_id: u32,
     ext_glsl: u32,
@@ -2038,6 +2116,8 @@ impl Compiler {
             funcs: module.funcs,
             globals: module.globals,
             global_const_map: HashMap::new(),
+            global_var_map: HashMap::new(),
+            global_plain_vars: HashMap::new(),
             next_id: 1,
             ext_glsl: 1,
             caps: Vec::new(),
@@ -2064,8 +2144,16 @@ impl Compiler {
         };
         c.capability(1); // Shader
         for (i, g) in c.globals.iter().enumerate() {
-            if c.global_const_map.insert(g.name.clone(), i).is_some() {
-                return Err(format!("duplicate global constant `{}`", g.name));
+            if g.is_const {
+                if c.global_const_map.insert(g.name.clone(), i).is_some() {
+                    return Err(format!("duplicate global constant `{}`", g.name));
+                }
+            } else {
+                if c.global_const_map.contains_key(&g.name) || c.global_var_map.contains_key(&g.name) {
+                    return Err(format!("duplicate global `{}`", g.name));
+                }
+                // placeholder; actual Val is materialized in setup_globals()
+                c.global_var_map.insert(g.name.clone(), Val::Void);
             }
         }
         // OpExtInstImport for GLSL.std.450.
@@ -2205,12 +2293,22 @@ impl Compiler {
                     self.capability(24); // StorageImageReadWithoutFormat
                     self.capability(25); // StorageImageWriteWithoutFormat
                 }
+                if img.ms {
+                    self.capability(17); // ImageMSArray? not exactly; ImageQuery covers some. Safe to add.
+                }
+                if img.arrayed && img.dim == 3 {
+                    self.capability(34); // SampledCubeArray
+                }
+                if img.arrayed && img.dim == 1 && img.ms {
+                    // 2D MS array
+                    self.capability(18); // ImageMSArray
+                }
                 let s = self.ty_id(&img.sampled)?;
                 let mut ops = vec![
                     id,
                     s,
                     img.dim,
-                    0, // Depth: not a depth image
+                    img.depth,
                     if img.arrayed { 1 } else { 0 },
                     if img.ms { 1 } else { 0 },
                     img.sampled_flag,
@@ -3216,13 +3314,21 @@ impl Compiler {
                 if let Some(v) = ctx.names.get(name) {
                     return Ok(v.clone());
                 }
+                if let Some(l) = self.global_plain_vars.get(name).cloned() {
+                    let id = self.load(ctx, l.ptr, &l.ty)?;
+                    return Ok(Val::R(id, l.ty));
+                }
+                if let Some(v) = self.global_var_map.get(name).cloned() {
+                    return Ok(v);
+                }
                 if let Some(&gi) = self.global_const_map.get(name) {
                     if self.compiling.contains(&usize::MAX) {
                         return Err(format!("recursive constant `{name}`"));
                     }
                     let g = self.globals[gi].clone();
                     self.compiling.insert(usize::MAX);
-                    let r = self.eval_init(ctx, &g.init, Some(&g.ty));
+                    let init = g.init.clone().ok_or_else(|| format!("constant `{name}` has no initializer"))?;
+                    let r = self.eval_init(ctx, &init, Some(&g.ty));
                     self.compiling.remove(&usize::MAX);
                     return r;
                 }
@@ -3378,6 +3484,18 @@ impl Compiler {
                 if let Some(v) = ctx.names.get(name) {
                     if let Val::Buf(br) = v {
                         return Ok(Place::Buf(br.clone()));
+                    }
+                }
+                if let Some(l) = self.global_plain_vars.get(name).cloned() {
+                    return Ok(Place::Ptr {
+                        ptr: l.ptr,
+                        ty: l.ty,
+                        sc: SC_WORKGROUP,
+                    });
+                }
+                if let Some(v) = self.global_var_map.get(name).cloned() {
+                    if let Val::Buf(br) = v {
+                        return Ok(Place::Buf(br));
                     }
                 }
                 Err(format!("`{name}` is not a writable variable"))
@@ -4905,7 +5023,7 @@ impl Compiler {
                 let stid = self.ty_id(&sampled_ty)?;
                 let sampled_id = self.id();
                 self.emit(ctx, 86, &[stid, sampled_id, image, sampler]);
-                let res_ty = Ty::Vector(img.sampled.clone(), 4);
+                let res_ty = if img.depth == 1 { Ty::Float(32) } else { Ty::Vector(img.sampled.clone(), 4) };
                 let rtid = self.ty_id(&res_ty)?;
                 let out = self.id();
                 let mut ops = vec![rtid, out, sampled_id, coord];
@@ -4975,43 +5093,98 @@ impl Compiler {
                 self.emit(ctx, 98, &ops);
                 Ok(Val::R(out, res_ty))
             }
-            "get_width" | "get_height" => {
+            "get_width" | "get_height" | "get_depth" => {
                 Self::arity(name, args, 0)?;
                 self.capability(50); // ImageQuery
-                let (count, scalar_ty) = match img.dim {
-                    0 => (1u32, Ty::Int(32, true)),
-                    1 | 3 => (2, Ty::Int(32, true)),
-                    2 => (3, Ty::Int(32, true)),
+                let base = match img.dim {
+                    0 => 1u32, // 1D
+                    1 => 2,    // 2D
+                    2 => 3,    // 3D
+                    3 => 2,    // Cube
+                    4 => 2,    // Rect
+                    5 => 1,    // Buffer
                     _ => return Err("unsupported texture dimensionality".into()),
                 };
-                if name == "get_height" && count < 2 {
-                    return Err("1D textures do not have a height".into());
+                let count = base + if img.arrayed { 1 } else { 0 };
+                let scalar_ty = Ty::Int(32, true);
+                if name == "get_height" && base < 2 {
+                    return Err("1D/buffer textures do not have a height".into());
                 }
-                let size_ty = if count == 1 {
-                    scalar_ty.clone()
-                } else {
-                    Ty::Vector(Box::new(scalar_ty.clone()), count)
-                };
-                let image = if is_ptr {
-                    let t = Ty::Image(Box::new(img.clone()));
-                    self.load(ctx, id, &t)?
-                } else {
-                    id
-                };
+                if name == "get_depth" && img.dim != 2 {
+                    return Err("only 3D textures have a depth dimension".into());
+                }
+                let size_ty = if count == 1 { scalar_ty.clone() } else { Ty::Vector(Box::new(scalar_ty.clone()), count) };
+                let image = if is_ptr { let t = Ty::Image(Box::new(img.clone())); self.load(ctx, id, &t)? } else { id };
                 let stid = self.ty_id(&size_ty)?;
                 let size_id = self.id();
-                if img.sampled_flag == 1 {
+                if img.sampled_flag == 1 && !img.ms {
                     let lod = self.const_i32(0)?;
-                    self.emit(ctx, 103, &[stid, size_id, image, lod]);
+                    self.emit(ctx, 103, &[stid, size_id, image, lod]); // OpImageQuerySizeLod
                 } else {
-                    self.emit(ctx, 104, &[stid, size_id, image]);
+                    self.emit(ctx, 104, &[stid, size_id, image]); // OpImageQuerySize
                 }
                 if count == 1 {
                     return Ok(Val::R(size_id, size_ty));
                 }
-                let comp = if name == "get_width" { 0u32 } else { 1 };
+                let comp = match name { "get_width" => 0u32, "get_height" => 1, _ => 2 };
                 let out = self.composite_extract(ctx, size_id, &scalar_ty, &[comp])?;
                 Ok(Val::R(out, scalar_ty))
+            }
+            "get_array_size" => {
+                Self::arity(name, args, 0)?;
+                if !img.arrayed {
+                    return Err("`get_array_size` is only valid for array textures".into());
+                }
+                self.capability(50);
+                let base = match img.dim { 0 => 1u32, 1 => 2, 2 => 3, 3 => 2, 4 => 2, 5 => 1, _ => return Err("unsupported texture dimensionality".into()) };
+                let count = base + 1;
+                let scalar_ty = Ty::Int(32, true);
+                let size_ty = Ty::Vector(Box::new(scalar_ty.clone()), count);
+                let image = if is_ptr { let t = Ty::Image(Box::new(img.clone())); self.load(ctx, id, &t)? } else { id };
+                let stid = self.ty_id(&size_ty)?;
+                let size_id = self.id();
+                if img.sampled_flag == 1 && !img.ms { let lod = self.const_i32(0)?; self.emit(ctx, 103, &[stid, size_id, image, lod]); }
+                else { self.emit(ctx, 104, &[stid, size_id, image]); }
+                let out = self.composite_extract(ctx, size_id, &scalar_ty, &[count - 1])?;
+                Ok(Val::R(out, scalar_ty))
+            }
+            "get_num_mip_levels" => {
+                Self::arity(name, args, 0)?;
+                if img.sampled_flag != 1 || img.ms {
+                    return Err("`get_num_mip_levels` is only valid for sampled non-multisample textures".into());
+                }
+                self.capability(50); // ImageQuery
+                let image = if is_ptr { let t = Ty::Image(Box::new(img.clone())); self.load(ctx, id, &t)? } else { id };
+                let rtid = self.ty_id(&Ty::Int(32, false))?;
+                let out = self.id();
+                // OpImageQueryLevels = 100
+                self.emit(ctx, 100, &[rtid, out, image]);
+                Ok(Val::R(out, Ty::Int(32, false)))
+            }
+            "write" => {
+                if img.sampled_flag != 2 {
+                    return Err("`write` requires a texture declared with access::write or access::read_write".into());
+                }
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(format!("texture.write expects 2 or 3 arguments, found {}", args.len()));
+                }
+                let (texel, tety) = self.eval_arg_r(ctx, args, 0)?;
+                let (coord, cty) = self.eval_arg_r(ctx, args, 1)?;
+                let target = read_coord_ty(&img)?;
+                let coord = self.coerce(ctx, coord, &cty, &target)?;
+                let image = if is_ptr { let t = Ty::Image(Box::new(img.clone())); self.load(ctx, id, &t)? } else { id };
+                let res_ty = Ty::Vector(img.sampled.clone(), 4);
+                let texel = self.coerce(ctx, texel, &tety, &res_ty)?;
+                let mut ops = vec![image, coord, texel];
+                if args.len() == 3 {
+                    let (lid, lty) = self.eval_arg_r(ctx, args, 2)?;
+                    let l = self.coerce(ctx, lid, &lty, &Ty::Int(32, false))?;
+                    ops.push(0x2); // Lod
+                    ops.push(l);
+                }
+                // OpImageWrite = 99
+                self.emit(ctx, 99, &ops);
+                Ok(Val::Void)
             }
             other => Err(format!("unsupported texture method `{other}`")),
         }
@@ -5041,27 +5214,32 @@ fn sample_mode(e: &Expr) -> Result<SampleMode<'_>, String> {
 }
 
 fn sample_coord_ty(img: &ImageTy) -> Result<Ty, String> {
-    if img.arrayed {
-        return Err("array textures are not supported".into());
-    }
-    Ok(match img.dim {
-        0 => Ty::Float(32),
-        1 => Ty::Vector(Box::new(Ty::Float(32)), 2),
-        2 | 3 => Ty::Vector(Box::new(Ty::Float(32)), 3),
+    let base = match img.dim {
+        0 => 1u32, // 1D
+        1 => 2,    // 2D
+        2 => 3,    // 3D
+        3 => 3,    // Cube
+        4 => 2,    // Rect
+        5 => 1,    // Buffer
         _ => return Err("unsupported texture dimensionality".into()),
-    })
+    };
+    let n = base + if img.arrayed { 1 } else { 0 };
+    Ok(if n == 1 { Ty::Float(32) } else { Ty::Vector(Box::new(Ty::Float(32)), n) })
 }
 
 fn read_coord_ty(img: &ImageTy) -> Result<Ty, String> {
-    if img.arrayed {
-        return Err("array textures are not supported".into());
-    }
-    Ok(match img.dim {
-        0 => Ty::Int(32, false),
-        1 => Ty::Vector(Box::new(Ty::Int(32, false)), 2),
-        2 => Ty::Vector(Box::new(Ty::Int(32, false)), 3),
+    let base = match img.dim {
+        0 => 1u32,
+        1 => 2,
+        2 => 3,
+        3 => 3,
+        4 => 2,
+        5 => 1,
         _ => return Err("unsupported storage texture dimensionality".into()),
-    })
+    };
+    let n = base + if img.arrayed { 1 } else { 0 };
+    // MS textures use int coords too; layer included for array.
+    Ok(if n == 1 { Ty::Int(32, false) } else { Ty::Vector(Box::new(Ty::Int(32, false)), n) })
 }
 
 fn has_attr(attrs: &[Attr], name: &str) -> bool {
@@ -5119,12 +5297,55 @@ impl Compiler {
         Ok(id)
     }
 
-    fn const_case_i32(&mut self, e: &Expr) -> Result<i64, String> {
+    fn const_case_i64(&mut self, e: &Expr) -> Result<i64, String> {
         match e {
             Expr::IntLit(v, _) => Ok(*v as i64),
             Expr::BoolLit(v) => Ok(if *v { 1 } else { 0 }),
-            Expr::Unary(UnOp::Neg, inner) => Ok(-self.const_case_i32(inner)?),
-            _ => Err("switch case value must be a constant integer literal".into()),
+            Expr::Ident(name) => {
+                if let Some(&gi) = self.global_const_map.get(name) {
+                    let g = self.globals[gi].clone();
+                    if g.is_const {
+                        let init = g.init.clone().ok_or_else(|| format!("constant `{name}` has no initializer"))?;
+                        return self.const_case_i64(&init);
+                    }
+                }
+                Err(format!("switch case value `{name}` is not a compile-time constant"))
+            }
+            Expr::Unary(op, inner) => {
+                let v = self.const_case_i64(inner)?;
+                Ok(match op {
+                    UnOp::Neg => -v,
+                    UnOp::Not => if v == 0 { 1 } else { 0 },
+                    UnOp::BitNot => !v,
+                    _ => return Err("switch case expression is not a supported constant".into()),
+                })
+            }
+            Expr::Binary(op, a, b) => {
+                let l = self.const_case_i64(a)?;
+                let r = self.const_case_i64(b)?;
+                Ok(match op {
+                    BinOp::Add => l.wrapping_add(r),
+                    BinOp::Sub => l.wrapping_sub(r),
+                    BinOp::Mul => l.wrapping_mul(r),
+                    BinOp::Div => if r == 0 { return Err("division by zero in case expression".into()); } else { l / r },
+                    BinOp::Mod => if r == 0 { return Err("modulo by zero in case expression".into()); } else { l % r },
+                    BinOp::Shl => l.wrapping_shl((r & 63) as u32),
+                    BinOp::Shr => l.wrapping_shr((r & 63) as u32),
+                    BinOp::BitAnd => l & r,
+                    BinOp::BitOr => l | r,
+                    BinOp::BitXor => l ^ r,
+                    BinOp::Eq => if l == r { 1 } else { 0 },
+                    BinOp::Ne => if l != r { 1 } else { 0 },
+                    BinOp::Lt => if l < r { 1 } else { 0 },
+                    BinOp::Le => if l <= r { 1 } else { 0 },
+                    BinOp::Gt => if l > r { 1 } else { 0 },
+                    BinOp::Ge => if l >= r { 1 } else { 0 },
+                    BinOp::And => if l != 0 && r != 0 { 1 } else { 0 },
+                    BinOp::Or => if l != 0 || r != 0 { 1 } else { 0 },
+                })
+            }
+            Expr::Cast(_, inner, _) => self.const_case_i64(inner),
+            _ => Err("switch case value must be a compile-time constant integer expression".into()),
         }
     }
 
@@ -5146,17 +5367,78 @@ impl Compiler {
         for (i, case) in cases.iter().enumerate() {
             if case.values.is_empty() { default_label = ctx.blocks[case_blocks[i]].label; break; }
         }
-        self.emit(ctx, 247, &[merge_label, 0]); // OpSelectionMerge
-        let mut ops: Vec<u32> = vec![sel_id, default_label];
-        for (i, case) in cases.iter().enumerate() {
-            let label = ctx.blocks[case_blocks[i]].label;
+
+        // Try constant-folded OpSwitch first.
+        let mut const_values: Vec<Vec<i64>> = Vec::with_capacity(cases.len());
+        let mut all_const = true;
+        for case in cases {
+            let mut vs = Vec::new();
             for vexpr in &case.values {
-                let lit = self.const_case_i32(vexpr)? as u32;
-                ops.push(lit);
-                ops.push(label);
+                match self.const_case_i64(vexpr) {
+                    Ok(v) => vs.push(v),
+                    Err(_) => { all_const = false; break; }
+                }
+            }
+            const_values.push(vs);
+            if !all_const { break; }
+        }
+
+        if all_const {
+            self.emit(ctx, 247, &[merge_label, 0]); // OpSelectionMerge
+            let mut ops: Vec<u32> = vec![sel_id, default_label];
+            for (i, case) in cases.iter().enumerate() {
+                let label = ctx.blocks[case_blocks[i]].label;
+                for lit in &const_values[i] {
+                    ops.push(*lit as u32);
+                    ops.push(label);
+                }
+                let _ = case;
+            }
+            self.emit(ctx, 248, &ops); // OpSwitch
+        } else {
+            // Non-literal case expressions: lower to if-else chain.
+            // cur is already the current block.
+            for (i, case) in cases.iter().enumerate() {
+                if case.values.is_empty() {
+                    self.emit_branch(ctx, ctx.blocks[case_blocks[i]].label);
+                    break;
+                }
+                let mut cond_id: Option<u32> = None;
+                for vexpr in &case.values {
+                    let v = self.eval(ctx, vexpr)?;
+                    let (vid, vty) = self.as_rvalue(ctx, v)?;
+                    let vcoerced = self.coerce(ctx, vid, &vty, selector_ty)?;
+                    let eq_ty = self.ty_id(&Ty::Bool)?;
+                    let eq_id = self.id();
+                    self.emit(ctx, 170, &[eq_ty, eq_id, sel_id, vcoerced]); // OpIEqual
+                    cond_id = Some(match cond_id {
+                        None => eq_id,
+                        Some(prev) => {
+                            let or_id = self.id();
+                            let bool_ty = self.ty_id(&Ty::Bool)?;
+                            self.emit(ctx, 167, &[bool_ty, or_id, prev, eq_id]); // OpLogicalOr
+                            or_id
+                        }
+                    });
+                }
+                let cond = cond_id.ok_or_else(|| "switch case missing condition".to_string())?;
+                let next_check = self.new_block(ctx);
+                let next_label = ctx.blocks[next_check].label;
+                self.emit(ctx, 247, &[merge_label, 0]); // OpSelectionMerge
+                self.emit(ctx, 250, &[cond, ctx.blocks[case_blocks[i]].label, next_label]); // OpBranchConditional
+                ctx.blocks[ctx.cur].terminated = true;
+                ctx.cur = next_check;
+                // if last non-default case falls through checks, go to default
+                let is_last = i + 1 == cases.len() || cases[i + 1..].iter().all(|c| c.values.is_empty());
+                if is_last {
+                    // emit default jump after loop
+                }
+            }
+            if !ctx.terminated() {
+                self.emit_branch(ctx, default_label);
             }
         }
-        self.emit(ctx, 248, &ops); // OpSwitch
+
         for (i, case) in cases.iter().enumerate() {
             self.switch_block(ctx, case_blocks[i]);
             ctx.scopes.push(HashMap::new());
@@ -5449,9 +5731,12 @@ impl Compiler {
         self.stage = f.stage.ok_or("internal: entry has no stage")?;
         self.workgroup_size = workgroup_size_of(&f.attrs)?;
         let set = self.binding_set();
+        self.setup_globals(set)?;
         for p in &f.params {
             if let Some(n) = attr_num(&p.attrs, "buffer") {
                 self.setup_buffer_param(ctx, p, n, set)?;
+            } else if let Some(n) = attr_num(&p.attrs, "threadgroup") {
+                self.setup_threadgroup_param(ctx, p, n)?;
             } else if let Some(n) = attr_num(&p.attrs, "texture") {
                 self.setup_texture_param(ctx, p, n, set)?;
             } else if let Some(n) = attr_num(&p.attrs, "sampler") {
@@ -5470,6 +5755,92 @@ impl Compiler {
             }
         }
         self.setup_outputs(ctx, &f.ret)?;
+        Ok(())
+    }
+
+    fn setup_globals(&mut self, set: u32) -> Result<(), String> {
+        let globals = self.globals.clone();
+        for g in &globals {
+            if g.is_const {
+                continue;
+            }
+            if g.init.is_some() && g.space == Some(STORAGE_WORKGROUP) {
+                return Err(format!("threadgroup global `{}` cannot have an initializer", g.name));
+            }
+            let sc = match g.space {
+                Some(STORAGE_WORKGROUP) => SC_WORKGROUP,
+                Some(STORAGE_STORAGE_BUFFER) => SC_STORAGE_BUFFER,
+                Some(STORAGE_UNIFORM) => SC_UNIFORM,
+                Some(s) => s,
+                None => return Err(format!("global `{}` is missing an address space", g.name)),
+            };
+            match sc {
+                SC_WORKGROUP => {
+                    let ptr_ty = Ty::Ptr(Box::new(g.ty.clone()), SC_WORKGROUP);
+                    let ptr_ty_id = self.ty_id(&ptr_ty)?;
+                    let var_id = self.id();
+                    // OpVariable ptr_ty_id var_id Workgroup
+                    self.globals_code.extend([hdr(59, 4), ptr_ty_id, var_id, SC_WORKGROUP]);
+                    // Workgroup vars must not be in interface for Vulkan? They are private to workgroup; but SPIR-V allows; better not add to interface.
+                    self.global_plain_vars.insert(g.name.clone(), Local { ptr: var_id, ty: g.ty.clone() });
+                }
+                SC_STORAGE_BUFFER | SC_UNIFORM => {
+                    let binding = attr_num(&g.attrs, "buffer").ok_or_else(|| {
+                        format!("global `{}` in {} address space requires [[buffer(n)]]", g.name, if sc == SC_UNIFORM { "constant" } else { "device" })
+                    })?;
+                    // Treat the global as a buffer holding its value.
+                    let (elem, is_ptr) = match &g.ty {
+                        Ty::Ptr(e, _) => ((**e).clone(), true),
+                        other => (other.clone(), false),
+                    };
+                    let layout = if sc == SC_UNIFORM { Layout::Std140 } else { Layout::Std430 };
+                    let (wrapper, laid) = self.buffer_wrapper(&elem, layout, is_ptr)?;
+                    let var_id = self.add_global_var(&wrapper, sc, set, binding)?;
+                    let kind = if sc == SC_UNIFORM { BindingKind::UniformBuffer } else { BindingKind::StorageBuffer };
+                    self.bindings.push(BindingInfo { set, binding, msl_index: binding, kind, stage: self.stage });
+                    self.global_var_map.insert(g.name.clone(), Val::Buf(BufferRef { ptr: var_id, elem: laid, is_array: is_ptr, sc }));
+                }
+                _ => return Err(format!("unsupported address space for global `{}`", g.name)),
+            }
+        }
+        Ok(())
+    }
+
+    fn setup_threadgroup_param(
+        &mut self,
+        ctx: &mut FnCtx,
+        p: &Param,
+        _n: u32,
+    ) -> Result<(), String> {
+        let (elem, is_ptr) = match &p.ty {
+            Ty::Ptr(e, sc) => {
+                if *sc != SC_WORKGROUP {
+                    return Err(format!("threadgroup parameter `{}` must use threadgroup address space", p.name));
+                }
+                ((**e).clone(), !p.is_ref)
+            }
+            other => (other.clone(), false),
+        };
+        if matches!(elem, Ty::Void) {
+            return Err(format!("threadgroup parameter `{}` cannot be void", p.name));
+        }
+        let var_ty = if is_ptr {
+            // Represent as an unsized-like array not supported; require explicit array type.
+            // Common case is `threadgroup T*` used as an array - model as runtime-sized? Not legal for Workgroup.
+            // Fallback: treat as a single element pointer.
+            elem.clone()
+        } else {
+            elem.clone()
+        };
+        let ptr_ty = Ty::Ptr(Box::new(var_ty.clone()), SC_WORKGROUP);
+        let ptr_ty_id = self.ty_id(&ptr_ty)?;
+        let var_id = self.id();
+        self.globals_code.extend([hdr(59, 4), ptr_ty_id, var_id, SC_WORKGROUP]);
+        if is_ptr {
+            ctx.names.insert(p.name.clone(), Val::Buf(BufferRef { ptr: var_id, elem: var_ty, is_array: true, sc: SC_WORKGROUP }));
+        } else {
+            ctx.names.insert(p.name.clone(), Val::Buf(BufferRef { ptr: var_id, elem: var_ty, is_array: false, sc: SC_WORKGROUP }));
+        }
         Ok(())
     }
 

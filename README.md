@@ -73,9 +73,12 @@ The checked-in project builds unsigned (`CODE_SIGNING_ALLOWED = NO`), so no Appl
   available for end-to-end validation in this environment.
 - **WindowServer/compositor presentation is not integrated.** There is no CAMetalLayer/IOSurface/
   scanout/WSI presentation path; `presentDrawable:` is a no-op.
-- The MSL compiler covers a practical subset for graphics/compute bring-up; it is not a full
-  Metal shader compiler. The old AIR/LLVM textual IR translator remains available for tests but is
-  not a full Metal AIR frontend.
+- The MSL compiler covers a broader practical subset for graphics/compute bring-up (global
+  threadgroup/device/constant-buffer variables, array/depth/MS/cube-array texture forms,
+  texture write/size/array/mip queries, non-literal switch case expressions via const-fold/if-else
+  lowering, and `typedef`/`using` aliases), but it is still not a full Metal shader compiler
+  (no templates/metaprogramming and not complete Metal stdlib coverage). The old AIR/LLVM textual IR
+  translator remains available for tests but is not a full Metal AIR frontend.
 - Display output limited to firmware framebuffer level (if any)
 - Nothing has been run on real RDNA 3 hardware; all driver code is tested against mocks only
 - No signed binary or installer is shipped; build and sign the `.kext` yourself

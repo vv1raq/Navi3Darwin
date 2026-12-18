@@ -294,9 +294,12 @@ Not implemented / limitations:
   covers host-side translation/validation/refusal paths only.
 - No display/WindowServer presentation path: `presentDrawable:` is still a no-op
   and there is no CAMetalLayer/IOSurface/scanout/WSI integration.
-- MSL compiler supports a practical subset (scalar/vector/matrix types,
-  buffer/texture/sampler bindings, entry-point attributes, control flow,
-  common math/builtins). It is not a full Metal compiler.
+- MSL compiler supports a broader practical subset (scalar/vector/matrix types,
+  buffer/texture/sampler bindings including global threadgroup/device/constant-buffer variables,
+  entry-point attributes, control flow including const-folded/non-literal switch cases,
+  common math/builtins, array/depth/MS/cube-array texture forms, texture write/size queries,
+  and `typedef`/`using` aliases). It is still not a full Metal compiler (no templates/metaprogramming
+  and incomplete Metal stdlib coverage).
 - No Metal binary archive/metallib loading, no argument buffers, no indirect
   command buffers, no ray tracing/mesh/tile shaders, no residency/heap
   management, no IOSurface import.

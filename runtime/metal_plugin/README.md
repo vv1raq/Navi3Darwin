@@ -65,7 +65,7 @@ Objective-C Metal plugin wired to the Rust Vulkan/Metal bridge.
   RADV ICD + supported AMD RDNA 3 GPU.
 - No CAMetalLayer/drawable presentation, IOSurface import, WindowServer
   compositing integration.
-- MSL compiler supports a practical subset, not full Metal shading language.
+- MSL compiler supports a broader practical subset (threadgroup/device globals, array/depth/MS texture forms, non-literal switch cases, typedef/using aliases), but still not full Metal shading language (no templates/full stdlib).
 - Native Apple metallib binary parsing is not implemented.
 - Argument buffers are Tier 1 CPU-encoded slots; no Tier 2 resource descriptors.
 - Indirect command buffers are CPU-recorded/replayed; not GPU-written.
