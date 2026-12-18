@@ -4,6 +4,7 @@
 #import "Navi3MetalComputeEncoder.h"
 #import "Navi3MetalBlitEncoder.h"
 #import "Navi3MetalFFI.h"
+#import "Navi3MetalRayTracing.h"
 
 @implementation Navi3MetalCommandBuffer {
     MTLCommandBufferStatus _status;
@@ -83,7 +84,9 @@
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor { (void)renderPassDescriptor; return nil; }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder { return nil; }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)resourceStatePassDescriptor { (void)resourceStatePassDescriptor; return nil; }
-- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder { return nil; }
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
+    return [[Navi3MetalAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:self];
+}
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup { }
 @end

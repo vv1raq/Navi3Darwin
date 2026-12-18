@@ -1,6 +1,6 @@
 # Navi3MetalPlugin
 
-Objective-C Metal plugin skeleton wired to the Rust Vulkan/Metal bridge.
+Objective-C Metal plugin wired to the Rust Vulkan/Metal bridge.
 
 ## Implemented
 
@@ -20,15 +20,54 @@ Objective-C Metal plugin skeleton wired to the Rust Vulkan/Metal bridge.
   - `Navi3MetalComputeEncoder` records bindings/dispatch.
   - `Navi3MetalBlitEncoder` records copy/fill/mipmap commands.
   - `commit` translates recorded commands to Vulkan and submits them.
+- **Binary archives / metallib loading**:
+  - `MTLBinaryArchive` (`Navi3MetalBinaryArchive`) can collect pipeline/function
+    descriptors and serialize an archive manifest to URL/data.
+  - `newLibraryWithData:` / `newLibraryWithURL:` / `newLibraryWithFile:` load
+    either a UTF-8 MSL source payload or an `N3MSL` source container
+    (`"N3MSL" + uint32_le source length + UTF-8 MSL source`).
+  - Native Apple `.metallib` binaries are not parsed (format is proprietary).
+- **Argument buffers**:
+  - `Navi3MetalArgumentEncoder` (Tier 1 layout) encodes buffer/texture/sampler
+    arguments into a `MTLBuffer` as 32-byte slots (kind/value/offset/length).
+  - Argument buffers can be bound through normal buffer binding points.
+- **Indirect command buffers**:
+  - `Navi3MetalIndirectCommandBuffer` stores CPU-recorded indirect commands.
+  - Render/compute encoders execute indirect command buffers by replaying
+    recorded draw/dispatch commands.
+  - GPU-indirect range buffers fall back to executing the full command range.
+- **Residency / heaps**:
+  - `Navi3MetalHeap` tracks allocations and creates buffers/textures from heap
+    descriptors.
+  - `Navi3MetalResidencySet` tracks allocations; commit/request/end are explicit
+    no-ops because Vulkan allocations in this backend are already resident.
+- **Ray tracing / mesh / tile (API surface)**:
+  - Acceleration structure objects and acceleration-structure command encoder are
+    exposed as API stubs; build/refit/copy operations are no-ops because the
+    Vulkan backend does not wire `VK_KHR_acceleration_structure`.
+  - Mesh/tile pipeline creation selectors are implemented and return clear
+    "not supported" errors (no mesh/tile shader backend path).
+  - `supportsRaytracing*` / mesh/tile capability queries report unsupported.
+- **Synchronization**:
+  - Fence/event/shared-event objects are provided for API compatibility.
 
-## Not implemented / limitations
+## Packaging
+
+- Xcode bundle target: `runtime/metal_plugin/Navi3MetalPlugin.xcodeproj`
+  (product: `Navi3MetalPlugin.metalplugin`).
+- Makefile target: `make metal-plugin-bundle` (builds
+  `build/Navi3MetalPlugin.metalplugin` and links `runtime/target/release/librdn3_runtime.a`).
+- Syntax check: `make test-metal-plugin`.
+
+## Limitations
 
 - No hardware validation in this environment. Requires macOS + Vulkan loader +
   RADV ICD + supported AMD RDNA 3 GPU.
 - No CAMetalLayer/drawable presentation, IOSurface import, WindowServer
   compositing integration.
 - MSL compiler supports a practical subset, not full Metal shading language.
-- No precompiled metallib/archive loading, argument buffers, indirect command
-  buffers, ray tracing, mesh/tile shaders, heaps/residency.
-- The plugin is syntax-checked by `make test-metal-plugin`; it is not packaged
-  as a loadable `.metalplugin` by the Xcode project.
+- Native Apple metallib binary parsing is not implemented.
+- Argument buffers are Tier 1 CPU-encoded slots; no Tier 2 resource descriptors.
+- Indirect command buffers are CPU-recorded/replayed; not GPU-written.
+- Ray tracing/mesh/tile are API-surface stubs; no Vulkan RT/mesh/tile execution.
+- Residency set is a tracking/no-op wrapper (no explicit Vulkan residency management).

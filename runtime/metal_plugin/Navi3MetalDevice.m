@@ -7,6 +7,13 @@
 #import "Navi3MetalLibrary.h"
 #import "Navi3MetalPipeline.h"
 #import "Navi3MetalFFI.h"
+#import "Navi3MetalHeap.h"
+#import "Navi3MetalArgumentEncoder.h"
+#import "Navi3MetalIndirectCommandBuffer.h"
+#import "Navi3MetalBinaryArchive.h"
+#import "Navi3MetalResidencySet.h"
+#import "Navi3MetalSync.h"
+#import "Navi3MetalRayTracing.h"
 
 static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; }
 
@@ -168,11 +175,65 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
     return [[Navi3MetalDepthStencil alloc] initWithHandle:h device:self];
 }
 
-- (id<MTLLibrary>)newDefaultLibrary { return nil; }
-- (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error { (void)bundle; if(error)*error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"No default metallib bundled"}]; return nil; }
-- (id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)error { (void)filepath; if(error)*error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Metallib file loading not implemented"}]; return nil; }
-- (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error { (void)url; if(error)*error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Metallib URL loading not implemented"}]; return nil; }
-- (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error { (void)data; if(error)*error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Precompiled metallib not implemented"}]; return nil; }
+- (id<MTLLibrary>)newDefaultLibrary {
+    NSBundle *b = [NSBundle mainBundle];
+    NSError *err = nil;
+    NSURL *url = [b URLForResource:@"default" withExtension:@"metallib"];
+    if (url) return [self newLibraryWithURL:url error:&err];
+    return nil;
+}
+- (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
+    NSURL *url = [bundle URLForResource:@"default" withExtension:@"metallib"];
+    if (!url) { if(error)*error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"No default.metallib in bundle"}]; return nil; }
+    return [self newLibraryWithURL:url error:error];
+}
+- (id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)error {
+    if (!filepath) { if(error)*error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Nil metallib path"}]; return nil; }
+    NSData *data = [NSData dataWithContentsOfFile:filepath options:0 error:error];
+    if (!data) return nil;
+    return [self newLibraryWithDataInternal:data error:error name:filepath.lastPathComponent];
+}
+- (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
+    if (!url) { if(error)*error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Nil metallib URL"}]; return nil; }
+    NSData *data = [NSData dataWithContentsOfURL:url options:0 error:error];
+    if (!data) return nil;
+    return [self newLibraryWithDataInternal:data error:error name:url.lastPathComponent];
+}
+- (id<MTLLibrary>)newLibraryWithDataInternal:(NSData *)data error:(NSError **)error name:(NSString *)name {
+    (void)name;
+    if (!_vulkanHandle || !data || data.length == 0) {
+        if (error) *error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"No Vulkan device or empty metallib data"}];
+        return nil;
+    }
+    // Navi3 serialized archive format: bplist/dict produced by Navi3MetalBinaryArchive, or raw "N3MSL" source container.
+    // For "N3MSL" container: magic(5) + uint32 source_len + source bytes (UTF-8 MSL).
+    const unsigned char *bytes = (const unsigned char *)data.bytes;
+    if (data.length > 9 && memcmp(bytes, "N3MSL", 5) == 0) {
+        uint32_t slen = 0; memcpy(&slen, bytes + 5, sizeof(slen));
+        if ((uint64_t)9 + slen <= data.length) {
+            NSString *src = [[NSString alloc] initWithBytes:bytes+9 length:slen encoding:NSUTF8StringEncoding];
+            if (src) return [self newLibraryWithSource:src options:nil error:error];
+        }
+    }
+    // Try to interpret as UTF-8 MSL source (useful for tests/dev).
+    NSString *asText = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (asText && [asText containsString:@"vertex "] || [asText containsString:@"fragment "] || [asText containsString:@"kernel "]) {
+        return [self newLibraryWithSource:asText options:nil error:error];
+    }
+    if (error) *error=[NSError errorWithDomain:@"Navi3Metal" code:-2 userInfo:@{NSLocalizedDescriptionKey:@"Unsupported metallib format. Supported: N3MSL source container or UTF-8 MSL source. Native Apple metallib binaries are not parsed by this backend."}];
+    return nil;
+}
+- (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+    if (!data) { if(error)*error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Nil data"}]; return nil; }
+    // Copy dispatch_data_t into NSData.
+    NSMutableData *m = [NSMutableData data];
+    dispatch_data_apply(data, ^bool(dispatch_data_t region, size_t offset, const void *buffer, size_t size) {
+        (void)region; (void)offset;
+        [m appendBytes:buffer length:size];
+        return true;
+    });
+    return [self newLibraryWithDataInternal:m error:error name:@"data.metallib"];
+}
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error {
     (void)options;
     if (!_vulkanHandle || !source) { if(error)*error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"No Vulkan device or source"}]; return nil; }
@@ -287,29 +348,124 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
     NSError *err=nil; id<MTLComputePipelineState> p=[self newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err]; if(completionHandler) completionHandler(p,nil,err);
 }
 
-// Many protocol selectors exist; provide minimal stubs for common ones.
-- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc { (void)desc; MTLSizeAndAlign r={0,1}; return r; }
-- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options { (void)options; MTLSizeAndAlign r={length,256}; return r; }
-- (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor { (void)descriptor; return nil; }
+// ---- Heaps / residency / argument buffers / indirect commands / archives ----
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc {
+    // Conservative size estimate: width*height*depth*samples*bpp*mips/layers.
+    NSUInteger bpp = 4;
+    switch (desc.pixelFormat) {
+        case MTLPixelFormatRGBA16Float: case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Snorm: bpp = 8; break;
+        case MTLPixelFormatRGBA32Float: case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: bpp = 16; break;
+        case MTLPixelFormatRG32Float: case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: bpp = 8; break;
+        case MTLPixelFormatR32Float: case MTLPixelFormatR32Uint: case MTLPixelFormatR32Sint: case MTLPixelFormatDepth32Float: bpp = 4; break;
+        case MTLPixelFormatDepth32Float_Stencil8: bpp = 5; break;
+        default: bpp = 4; break;
+    }
+    NSUInteger w = MAX(1, desc.width), h = MAX(1, desc.height), d = MAX(1, desc.depth);
+    NSUInteger samples = MAX(1, desc.sampleCount);
+    NSUInteger layers = MAX(1, desc.arrayLength);
+    NSUInteger mips = MAX(1, desc.mipmapLevelCount);
+    NSUInteger total = 0;
+    for (NSUInteger m = 0; m < mips; m++) {
+        NSUInteger mw = MAX(1, w >> m), mh = MAX(1, h >> m), md = MAX(1, d >> m);
+        total += mw * mh * md * bpp * samples * layers;
+    }
+    MTLSizeAndAlign r = {total, 256};
+    return r;
+}
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+    (void)options; MTLSizeAndAlign r = {((length + 255) / 256) * 256, 256}; return r;
+}
+- (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor {
+    if (!descriptor) return nil;
+    return [[Navi3MetalHeap alloc] initWithDevice:self descriptor:descriptor];
+}
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 256; }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 256; }
-- (id<MTLFence>)newFence { return nil; }
-- (id<MTLEvent>)newEvent { return nil; }
-- (id<MTLSharedEvent>)newSharedEvent { return nil; }
-- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)sharedEventHandle { (void)sharedEventHandle; return nil; }
-- (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor maxCommandCount:(NSUInteger)maxCount options:(MTLResourceOptions)options { (void)descriptor; (void)maxCount; (void)options; return nil; }
-- (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments { (void)arguments; return nil; }
+
+- (id<MTLFence>)newFence { return [[Navi3MetalFence alloc] initWithDevice:self]; }
+- (id<MTLEvent>)newEvent { return [[Navi3MetalEvent alloc] initWithDevice:self]; }
+- (id<MTLSharedEvent>)newSharedEvent { return [[Navi3MetalSharedEvent alloc] initWithDevice:self]; }
+- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)sharedEventHandle { (void)sharedEventHandle; return [[Navi3MetalSharedEvent alloc] initWithDevice:self]; }
+
+- (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor maxCommandCount:(NSUInteger)maxCount options:(MTLResourceOptions)options {
+    if (!descriptor) return nil;
+    return [[Navi3MetalIndirectCommandBuffer alloc] initWithDevice:self descriptor:descriptor maxCommandCount:maxCount options:options];
+}
+
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
+    if (!arguments) return nil;
+    return [[Navi3MetalArgumentEncoder alloc] initWithDevice:self arguments:arguments];
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id)bufferBinding {
+    // Compatibility shim for SDKs exposing MTLBufferBinding. We don't rely on its
+    // internals; callers should prefer newArgumentEncoderWithArguments:.
+    (void)bufferBinding;
+    MTLArgumentDescriptor *d = [MTLArgumentDescriptor argumentDescriptor];
+    d.dataType = MTLDataTypePointer;
+    d.index = 0;
+    d.access = MTLBindingAccessReadWrite;
+    d.arrayLength = 1;
+    return [self newArgumentEncoderWithArguments:@[d]];
+}
+
+- (id<MTLResidencySet>)newResidencySetWithDescriptor:(MTLResidencySetDescriptor *)descriptor error:(NSError **)error {
+    if (!descriptor) { if(error) *error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Nil residency set descriptor"}]; return nil; }
+    return (id)[[Navi3MetalResidencySet alloc] initWithDevice:self descriptor:descriptor];
+}
+
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint { (void)samplingPoint; return NO; }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count==1; }
 - (BOOL)supportsDynamicLibraries { return NO; }
 - (BOOL)supportsRenderDynamicLibraries { return NO; }
 - (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error { (void)library; if(error)*error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Dynamic libraries unsupported"}]; return nil; }
 - (id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error { (void)url; if(error)*error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Dynamic libraries unsupported"}]; return nil; }
-- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor error:(NSError **)error { (void)descriptor; if(error)*error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Binary archives unsupported"}]; return nil; }
+- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor error:(NSError **)error {
+    (void)descriptor; // descriptor is consulted by callers; archive storage is internal.
+    return [[Navi3MetalBinaryArchive alloc] initWithDevice:self];
+}
+
 - (BOOL)supportsRaytracing { return NO; }
 - (BOOL)supportsFunctionPointers { return NO; }
 - (BOOL)supportsFunctionPointersFromRender { return NO; }
 - (BOOL)supportsRaytracingFromRender { return NO; }
 - (BOOL)supportsPrimitiveMotionBlur { return NO; }
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    (void)descriptor; MTLAccelerationStructureSizes s = {0,0,0}; return s;
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
+    if (size == 0) return nil;
+    return [[Navi3MetalAccelerationStructure alloc] initWithDevice:self size:size];
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    (void)descriptor;
+    // Without VK_KHR_acceleration_structure we cannot build; return a sized placeholder for API compatibility.
+    return [[Navi3MetalAccelerationStructure alloc] initWithDevice:self size:4096];
+}
+
+// Mesh/tile shader pipeline creation (API surface). Not supported by current Vulkan backend.
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error {
+    (void)descriptor; (void)options; if(reflection)*reflection=nil;
+    if (error) *error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Mesh shaders are not supported by this backend"}];
+    return nil;
+}
+- (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options completionHandler:(void (^)(id<MTLRenderPipelineState> _Nullable, MTLRenderPipelineReflection * _Nullable, NSError * _Nullable))completionHandler {
+    NSError *err=nil; id p=[self newRenderPipelineStateWithMeshDescriptor:descriptor options:options reflection:nil error:&err];
+    if (completionHandler) completionHandler(p,nil,err);
+}
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error {
+    (void)descriptor; (void)options; if(reflection)*reflection=nil;
+    if (error) *error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Tile shaders are not supported by this backend"}];
+    return nil;
+}
+- (void)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options completionHandler:(void (^)(id<MTLRenderPipelineState> _Nullable, MTLRenderPipelineReflection * _Nullable, NSError * _Nullable))completionHandler {
+    NSError *err=nil; id p=[self newRenderPipelineStateWithTileDescriptor:descriptor options:options reflection:nil error:&err];
+    if (completionHandler) completionHandler(p,nil,err);
+}
+
+- (MTLSizeAndAlign)sparseTileSizeWithTextureType:(MTLTextureType)textureType pixelFormat:(MTLPixelFormat)pixelFormat sampleCount:(NSUInteger)sampleCount {
+    (void)textureType; (void)pixelFormat; (void)sampleCount; MTLSizeAndAlign r={0,1}; return r;
+}
+- (BOOL)supportsSparseTextures { return NO; }
+
 - (void)getDefaultSamplePositions:(MTLSamplePosition *)positions count:(NSUInteger)count { if(positions && count>0){ positions[0].x=0.5; positions[0].y=0.5; } }
 @end

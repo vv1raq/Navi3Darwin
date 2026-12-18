@@ -66,3 +66,30 @@ test-mesa: | $(BUILD)
 	$(BUILD)/mesa_loopback
 
 
+
+# Build a loadable .metalplugin bundle (macOS).
+# Requires: Xcode/clang, Rust staticlib built for the host.
+#   cd runtime && cargo build --release --features accel
+#   make metal-plugin-bundle
+METAL_PLUGIN_NAME := Navi3MetalPlugin
+METAL_PLUGIN_DIR  := $(BUILD)/$(METAL_PLUGIN_NAME).metalplugin
+METAL_PLUGIN_SRC  := $(wildcard runtime/metal_plugin/*.m)
+METAL_PLUGIN_SDK  := $(shell xcrun --show-sdk-path 2>/dev/null || echo /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk)
+METAL_PLUGIN_RUSTLIB := runtime/target/release/librdn3_runtime.a
+
+.PHONY: metal-plugin-bundle
+metal-plugin-bundle: $(BUILD)
+	@mkdir -p "$(METAL_PLUGIN_DIR)/Contents/MacOS" "$(METAL_PLUGIN_DIR)/Contents/Resources"
+	cp runtime/metal_plugin/Info.plist "$(METAL_PLUGIN_DIR)/Contents/Info.plist"
+	clang -bundle -fobjc-arc -fmodules -O2 \
+		-isysroot "$(METAL_PLUGIN_SDK)" \
+		-Iruntime/include -Iruntime/metal_plugin \
+		-framework Foundation -framework Metal -framework IOSurface \
+		$(METAL_PLUGIN_SRC) \
+		$(METAL_PLUGIN_RUSTLIB) \
+		-o "$(METAL_PLUGIN_DIR)/Contents/MacOS/$(METAL_PLUGIN_NAME)"
+	@echo "Built $(METAL_PLUGIN_DIR)"
+
+# Convenience alias.
+.PHONY: build-metal-plugin
+build-metal-plugin: metal-plugin-bundle

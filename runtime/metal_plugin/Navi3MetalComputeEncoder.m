@@ -5,6 +5,7 @@
 #import "Navi3MetalSampler.h"
 #import "Navi3MetalPipeline.h"
 #import "Navi3MetalFFI.h"
+#import "Navi3MetalIndirectCommandBuffer.h"
 
 static inline void *bufHandle(id<MTLBuffer> b) { return [b isKindOfClass:[Navi3MetalBuffer class]] ? ((Navi3MetalBuffer *)b).handle : NULL; }
 static inline void *texHandle(id<MTLTexture> t) { return [t isKindOfClass:[Navi3MetalTexture class]] ? ((Navi3MetalTexture *)t).handle : NULL; }
@@ -58,8 +59,41 @@ static inline void *samplerHandle(id<MTLSamplerState> s) { return [s isKindOfCla
 - (void)useResources:(const id<MTLResource> __nonnull *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage { (void)resources;(void)count;(void)usage; }
 - (void)useHeap:(id<MTLHeap>)heap { (void)heap; }
 - (void)useHeaps:(const id<MTLHeap> __nonnull *)heaps count:(NSUInteger)count { (void)heaps;(void)count; }
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange { (void)indirectCommandBuffer;(void)executionRange; }
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuffer indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset { (void)indirectCommandbuffer;(void)indirectRangeBuffer;(void)indirectBufferOffset; }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange {
+    if (![indirectCommandBuffer isKindOfClass:[Navi3MetalIndirectCommandBuffer class]]) return;
+    Navi3MetalIndirectCommandBuffer *icb = (Navi3MetalIndirectCommandBuffer *)indirectCommandBuffer;
+    NSUInteger end = MIN(executionRange.location + executionRange.length, [icb maxCommandCount]);
+    for (NSUInteger i = executionRange.location; i < end; i++) {
+        const Navi3ICBCommand *c = [icb commandAtIndex:i];
+        if (!c) continue;
+        if (c->type == Navi3ICBCommandDispatchThreadgroups) {
+            for (uint32_t b = 0; b < c->kernelBufferCount && b < 31; b++) {
+                if (c->kernelBufferHandle[b])
+                    navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_COMPUTE, b, (void *)(uintptr_t)c->kernelBufferHandle[b], c->kernelBufferOffset[b]);
+            }
+            if (c->computePipelineHandle) navi3_cmd_set_compute_pipeline(_cb.handle, (void *)(uintptr_t)c->computePipelineHandle);
+            navi3_cmd_dispatch(_cb.handle, c->threadgroupsPerGrid[0], c->threadgroupsPerGrid[1], c->threadgroupsPerGrid[2],
+                               c->threadsPerThreadgroup[0], c->threadsPerThreadgroup[1], c->threadsPerThreadgroup[2]);
+        } else if (c->type == Navi3ICBCommandDispatchThreads) {
+            for (uint32_t b = 0; b < c->kernelBufferCount && b < 31; b++) {
+                if (c->kernelBufferHandle[b])
+                    navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_COMPUTE, b, (void *)(uintptr_t)c->kernelBufferHandle[b], c->kernelBufferOffset[b]);
+            }
+            if (c->computePipelineHandle) navi3_cmd_set_compute_pipeline(_cb.handle, (void *)(uintptr_t)c->computePipelineHandle);
+            MTLSize tg = {c->threadsPerThreadgroup[0], c->threadsPerThreadgroup[1], c->threadsPerThreadgroup[2]};
+            MTLSize grid = {c->threadgroupsPerGrid[0], c->threadgroupsPerGrid[1], c->threadgroupsPerGrid[2]};
+            MTLSize groups = { (grid.width + tg.width - 1)/tg.width, (grid.height + tg.height - 1)/tg.height, (grid.depth + tg.depth - 1)/tg.depth };
+            navi3_cmd_dispatch(_cb.handle, (uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth,
+                               (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth);
+        }
+    }
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuffer indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (![indirectCommandbuffer isKindOfClass:[Navi3MetalIndirectCommandBuffer class]]) return;
+    Navi3MetalIndirectCommandBuffer *icb = (Navi3MetalIndirectCommandBuffer *)indirectCommandbuffer;
+    (void)indirectRangeBuffer; (void)indirectBufferOffset;
+    [self executeCommandsInBuffer:indirectCommandbuffer withRange:NSMakeRange(0, [icb maxCommandCount])];
+}
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope { (void)scope; }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __nonnull *)resources count:(NSUInteger)count { (void)resources;(void)count; }
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier { (void)sampleBuffer;(void)sampleIndex;(void)barrier; }

@@ -6,6 +6,7 @@
 #import "Navi3MetalDepthStencil.h"
 #import "Navi3MetalPipeline.h"
 #import "Navi3MetalFFI.h"
+#import "Navi3MetalIndirectCommandBuffer.h"
 
 static inline void *bufHandle(id<MTLBuffer> b) { return [b isKindOfClass:[Navi3MetalBuffer class]] ? ((Navi3MetalBuffer *)b).handle : NULL; }
 static inline void *texHandle(id<MTLTexture> t) { return [t isKindOfClass:[Navi3MetalTexture class]] ? ((Navi3MetalTexture *)t).handle : NULL; }
@@ -142,8 +143,38 @@ static inline void *dsHandle(id<MTLDepthStencilState> s) { return [s isKindOfCla
 - (void)useHeaps:(const id<MTLHeap> __nonnull *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
 - (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages { (void)heap; (void)stages; }
 - (void)useHeaps:(const id<MTLHeap> __nonnull *)heaps count:(NSUInteger)count stages:(MTLRenderStages)stages { (void)heaps; (void)count; (void)stages; }
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange { (void)indirectCommandBuffer; (void)executionRange; }
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuffer indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset { (void)indirectCommandbuffer; (void)indirectRangeBuffer; (void)indirectBufferOffset; }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange {
+    if (![indirectCommandBuffer isKindOfClass:[Navi3MetalIndirectCommandBuffer class]]) return;
+    Navi3MetalIndirectCommandBuffer *icb = (Navi3MetalIndirectCommandBuffer *)indirectCommandBuffer;
+    NSUInteger end = MIN(executionRange.location + executionRange.length, [icb maxCommandCount]);
+    for (NSUInteger i = executionRange.location; i < end; i++) {
+        const Navi3ICBCommand *c = [icb commandAtIndex:i];
+        if (!c) continue;
+        if (c->type == Navi3ICBCommandDraw) {
+            for (uint32_t b = 0; b < c->vertexBufferCount && b < 31; b++) {
+                if (c->vertexBufferHandle[b])
+                    navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_VERTEX, b, (void *)(uintptr_t)c->vertexBufferHandle[b], c->vertexBufferOffset[b]);
+            }
+            navi3_cmd_draw(_cb.handle, c->primitive, c->vertexStart, c->indexCount, c->instanceCount, c->baseInstance);
+        } else if (c->type == Navi3ICBCommandDrawIndexed) {
+            for (uint32_t b = 0; b < c->vertexBufferCount && b < 31; b++) {
+                if (c->vertexBufferHandle[b])
+                    navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_VERTEX, b, (void *)(uintptr_t)c->vertexBufferHandle[b], c->vertexBufferOffset[b]);
+            }
+            navi3_cmd_draw_indexed(_cb.handle, c->primitive, c->indexCount, c->indexType,
+                (void *)(uintptr_t)c->indexBufferHandle, c->indexBufferOffset,
+                c->baseVertex, c->instanceCount, c->baseInstance);
+        }
+        /* DrawPatches: tessellation not supported by backend; command is recorded as no-op. */
+    }
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuffer indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    /* Indirect range buffer execution requires GPU-side count readback; fall back to executing all commands. */
+    if (![indirectCommandbuffer isKindOfClass:[Navi3MetalIndirectCommandBuffer class]]) return;
+    Navi3MetalIndirectCommandBuffer *icb = (Navi3MetalIndirectCommandBuffer *)indirectCommandbuffer;
+    (void)indirectRangeBuffer; (void)indirectBufferOffset;
+    [self executeCommandsInBuffer:indirectCommandbuffer withRange:NSMakeRange(0, [icb maxCommandCount])];
+}
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)afterStages beforeStages:(MTLRenderStages)beforeStages { (void)scope; (void)afterStages; (void)beforeStages; }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __nonnull *)resources count:(NSUInteger)count afterStages:(MTLRenderStages)afterStages beforeStages:(MTLRenderStages)beforeStages { (void)resources; (void)count; (void)afterStages; (void)beforeStages; }
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier { (void)sampleBuffer; (void)sampleIndex; (void)barrier; }

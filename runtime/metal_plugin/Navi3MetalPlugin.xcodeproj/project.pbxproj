@@ -1,0 +1,319 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10000010000000000000001 /* Navi3MetalDevice.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000001 /* Navi3MetalDevice.m */; };
+		A10000010000000000000002 /* Navi3MetalCommandQueue.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000002 /* Navi3MetalCommandQueue.m */; };
+		A10000010000000000000003 /* Navi3MetalCommandBuffer.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000003 /* Navi3MetalCommandBuffer.m */; };
+		A10000010000000000000004 /* Navi3MetalRenderEncoder.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000004 /* Navi3MetalRenderEncoder.m */; };
+		A10000010000000000000005 /* Navi3MetalComputeEncoder.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000005 /* Navi3MetalComputeEncoder.m */; };
+		A10000010000000000000006 /* Navi3MetalBlitEncoder.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000006 /* Navi3MetalBlitEncoder.m */; };
+		A10000010000000000000007 /* Navi3MetalBuffer.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000007 /* Navi3MetalBuffer.m */; };
+		A10000010000000000000008 /* Navi3MetalTexture.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000008 /* Navi3MetalTexture.m */; };
+		A10000010000000000000009 /* Navi3MetalSampler.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000009 /* Navi3MetalSampler.m */; };
+		A1000001000000000000000A /* Navi3MetalDepthStencil.m in Sources */ = {isa = PBXBuildFile; fileRef = A2000001000000000000000A /* Navi3MetalDepthStencil.m */; };
+		A1000001000000000000000B /* Navi3MetalLibrary.m in Sources */ = {isa = PBXBuildFile; fileRef = A2000001000000000000000B /* Navi3MetalLibrary.m */; };
+		A1000001000000000000000C /* Navi3MetalPipeline.m in Sources */ = {isa = PBXBuildFile; fileRef = A2000001000000000000000C /* Navi3MetalPipeline.m */; };
+		A1000001000000000000000D /* Navi3MetalHeap.m in Sources */ = {isa = PBXBuildFile; fileRef = A2000001000000000000000D /* Navi3MetalHeap.m */; };
+		A1000001000000000000000E /* Navi3MetalArgumentEncoder.m in Sources */ = {isa = PBXBuildFile; fileRef = A2000001000000000000000E /* Navi3MetalArgumentEncoder.m */; };
+		A1000001000000000000000F /* Navi3MetalIndirectCommandBuffer.m in Sources */ = {isa = PBXBuildFile; fileRef = A2000001000000000000000F /* Navi3MetalIndirectCommandBuffer.m */; };
+		A10000010000000000000010 /* Navi3MetalBinaryArchive.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000010 /* Navi3MetalBinaryArchive.m */; };
+		A10000010000000000000011 /* Navi3MetalResidencySet.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000011 /* Navi3MetalResidencySet.m */; };
+		A10000010000000000000012 /* Navi3MetalSync.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000012 /* Navi3MetalSync.m */; };
+		A10000010000000000000013 /* Navi3MetalRayTracing.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000013 /* Navi3MetalRayTracing.m */; };
+		A10000010000000000000020 /* Info.plist in Resources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000020 /* Info.plist */; };
+		A10000010000000000000030 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000010000000000000030 /* Foundation.framework */; };
+		A10000010000000000000031 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000010000000000000031 /* Metal.framework */; };
+		A10000010000000000000032 /* IOSurface.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000010000000000000032 /* IOSurface.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A20000010000000000000001 /* Navi3MetalDevice.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalDevice.m; sourceTree = "<group>"; };
+		A20000010000000000000002 /* Navi3MetalCommandQueue.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalCommandQueue.m; sourceTree = "<group>"; };
+		A20000010000000000000003 /* Navi3MetalCommandBuffer.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalCommandBuffer.m; sourceTree = "<group>"; };
+		A20000010000000000000004 /* Navi3MetalRenderEncoder.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalRenderEncoder.m; sourceTree = "<group>"; };
+		A20000010000000000000005 /* Navi3MetalComputeEncoder.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalComputeEncoder.m; sourceTree = "<group>"; };
+		A20000010000000000000006 /* Navi3MetalBlitEncoder.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalBlitEncoder.m; sourceTree = "<group>"; };
+		A20000010000000000000007 /* Navi3MetalBuffer.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalBuffer.m; sourceTree = "<group>"; };
+		A20000010000000000000008 /* Navi3MetalTexture.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalTexture.m; sourceTree = "<group>"; };
+		A20000010000000000000009 /* Navi3MetalSampler.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalSampler.m; sourceTree = "<group>"; };
+		A2000001000000000000000A /* Navi3MetalDepthStencil.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalDepthStencil.m; sourceTree = "<group>"; };
+		A2000001000000000000000B /* Navi3MetalLibrary.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalLibrary.m; sourceTree = "<group>"; };
+		A2000001000000000000000C /* Navi3MetalPipeline.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalPipeline.m; sourceTree = "<group>"; };
+		A2000001000000000000000D /* Navi3MetalHeap.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalHeap.m; sourceTree = "<group>"; };
+		A2000001000000000000000E /* Navi3MetalArgumentEncoder.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalArgumentEncoder.m; sourceTree = "<group>"; };
+		A2000001000000000000000F /* Navi3MetalIndirectCommandBuffer.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalIndirectCommandBuffer.m; sourceTree = "<group>"; };
+		A20000010000000000000010 /* Navi3MetalBinaryArchive.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalBinaryArchive.m; sourceTree = "<group>"; };
+		A20000010000000000000011 /* Navi3MetalResidencySet.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalResidencySet.m; sourceTree = "<group>"; };
+		A20000010000000000000012 /* Navi3MetalSync.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalSync.m; sourceTree = "<group>"; };
+		A20000010000000000000013 /* Navi3MetalRayTracing.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Navi3MetalRayTracing.m; sourceTree = "<group>"; };
+		A20000010000000000000020 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A20000010000000000000030 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
+		A20000010000000000000031 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
+		A20000010000000000000032 /* IOSurface.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOSurface.framework; path = System/Library/Frameworks/IOSurface.framework; sourceTree = SDKROOT; };
+		A30000010000000000000001 /* Navi3MetalPlugin.metalplugin */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = Navi3MetalPlugin.metalplugin; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A40000010000000000000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000010000000000000030 /* Foundation.framework in Frameworks */,
+				A10000010000000000000031 /* Metal.framework in Frameworks */,
+				A10000010000000000000032 /* IOSurface.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A50000010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				A50000010000000000000002 /* MetalPlugin */,
+				A50000010000000000000003 /* Frameworks */,
+				A50000010000000000000004 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A50000010000000000000002 /* MetalPlugin */ = {
+			isa = PBXGroup;
+			children = (
+				A20000010000000000000001 /* Navi3MetalDevice.m */,
+				A20000010000000000000002 /* Navi3MetalCommandQueue.m */,
+				A20000010000000000000003 /* Navi3MetalCommandBuffer.m */,
+				A20000010000000000000004 /* Navi3MetalRenderEncoder.m */,
+				A20000010000000000000005 /* Navi3MetalComputeEncoder.m */,
+				A20000010000000000000006 /* Navi3MetalBlitEncoder.m */,
+				A20000010000000000000007 /* Navi3MetalBuffer.m */,
+				A20000010000000000000008 /* Navi3MetalTexture.m */,
+				A20000010000000000000009 /* Navi3MetalSampler.m */,
+				A2000001000000000000000A /* Navi3MetalDepthStencil.m */,
+				A2000001000000000000000B /* Navi3MetalLibrary.m */,
+				A2000001000000000000000C /* Navi3MetalPipeline.m */,
+				A2000001000000000000000D /* Navi3MetalHeap.m */,
+				A2000001000000000000000E /* Navi3MetalArgumentEncoder.m */,
+				A2000001000000000000000F /* Navi3MetalIndirectCommandBuffer.m */,
+				A20000010000000000000010 /* Navi3MetalBinaryArchive.m */,
+				A20000010000000000000011 /* Navi3MetalResidencySet.m */,
+				A20000010000000000000012 /* Navi3MetalSync.m */,
+				A20000010000000000000013 /* Navi3MetalRayTracing.m */,
+				A20000010000000000000020 /* Info.plist */,
+			);
+			name = MetalPlugin;
+			sourceTree = "<group>";
+		};
+		A50000010000000000000003 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				A20000010000000000000030 /* Foundation.framework */,
+				A20000010000000000000031 /* Metal.framework */,
+				A20000010000000000000032 /* IOSurface.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		A50000010000000000000004 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A30000010000000000000001 /* Navi3MetalPlugin.metalplugin */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A60000010000000000000001 /* Navi3MetalPlugin */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A80000010000000000000003 /* Build configuration list for PBXNativeTarget "Navi3MetalPlugin" */;
+			buildPhases = (
+				A40000010000000000000001 /* Sources */,
+				A40000010000000000000002 /* Frameworks */,
+				A40000010000000000000003 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = Navi3MetalPlugin;
+			productName = Navi3MetalPlugin;
+			productReference = A30000010000000000000001 /* Navi3MetalPlugin.metalplugin */;
+			productType = "com.apple.product-type.bundle";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A70000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = A80000010000000000000001 /* Build configuration list for PBXProject "Navi3MetalPlugin" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base);
+			mainGroup = A50000010000000000000001;
+			productRefGroup = A50000010000000000000004 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A60000010000000000000001 /* Navi3MetalPlugin */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A40000010000000000000003 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000010000000000000020 /* Info.plist in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A40000010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000010000000000000001 /* Navi3MetalDevice.m in Sources */,
+				A10000010000000000000002 /* Navi3MetalCommandQueue.m in Sources */,
+				A10000010000000000000003 /* Navi3MetalCommandBuffer.m in Sources */,
+				A10000010000000000000004 /* Navi3MetalRenderEncoder.m in Sources */,
+				A10000010000000000000005 /* Navi3MetalComputeEncoder.m in Sources */,
+				A10000010000000000000006 /* Navi3MetalBlitEncoder.m in Sources */,
+				A10000010000000000000007 /* Navi3MetalBuffer.m in Sources */,
+				A10000010000000000000008 /* Navi3MetalTexture.m in Sources */,
+				A10000010000000000000009 /* Navi3MetalSampler.m in Sources */,
+				A1000001000000000000000A /* Navi3MetalDepthStencil.m in Sources */,
+				A1000001000000000000000B /* Navi3MetalLibrary.m in Sources */,
+				A1000001000000000000000C /* Navi3MetalPipeline.m in Sources */,
+				A1000001000000000000000D /* Navi3MetalHeap.m in Sources */,
+				A1000001000000000000000E /* Navi3MetalArgumentEncoder.m in Sources */,
+				A1000001000000000000000F /* Navi3MetalIndirectCommandBuffer.m in Sources */,
+				A10000010000000000000010 /* Navi3MetalBinaryArchive.m in Sources */,
+				A10000010000000000000011 /* Navi3MetalResidencySet.m in Sources */,
+				A10000010000000000000012 /* Navi3MetalSync.m in Sources */,
+				A10000010000000000000013 /* Navi3MetalRayTracing.m in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		A90000010000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		A90000010000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		A90000010000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/../include",
+					"$(PROJECT_DIR)",
+				);
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/MetalPlugins";
+				LIBRARY_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/../../target/release",
+				);
+				MARKETING_VERSION = 0.0.1;
+				OTHER_LDFLAGS = (
+					"-lrdn3_runtime",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.navi3darwin.metalplugin;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				WRAPPER_EXTENSION = metalplugin;
+			};
+			name = Debug;
+		};
+		A90000010000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/../include",
+					"$(PROJECT_DIR)",
+				);
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/MetalPlugins";
+				LIBRARY_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/../../target/release",
+				);
+				MARKETING_VERSION = 0.0.1;
+				OTHER_LDFLAGS = (
+					"-lrdn3_runtime",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.navi3darwin.metalplugin;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				WRAPPER_EXTENSION = metalplugin;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A80000010000000000000001 /* Build configuration list for PBXProject "Navi3MetalPlugin" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A90000010000000000000001 /* Debug */,
+				A90000010000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A80000010000000000000003 /* Build configuration list for PBXNativeTarget "Navi3MetalPlugin" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A90000010000000000000003 /* Debug */,
+				A90000010000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = A70000010000000000000001 /* Project object */;
+}
