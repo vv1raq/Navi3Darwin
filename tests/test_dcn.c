@@ -237,12 +237,148 @@ static void test_set_scanout(void)
     assert(rdna3_dcn_set_scanout(&g_core, 0, nb, NULL) == RDNA3_E_NODEV && g_writes == 0);
 }
 
+static void test_tiling_dcc(void)
+{
+    rdna3_dcn_info_t i;
+    rdna3_vram_layout_t layout;
+    uint64_t nb = FB_START + 0x04000000ull;
+    setup(1, 3, 2, 3);
+    g_regs[BYTE(RDNA3_DCN_HUBP_DCSURF_TILING_CONFIG(0)) / 4] = 5u;
+    g_regs[BYTE(RDNA3_DCN_HUBP_DCSURF_ADDR_CONFIG(0)) / 4] = (2u << 0) | (1u << 6);
+    g_regs[BYTE(RDNA3_DCN_HUBPREQ_DCSURF_SURFACE_CONTROL(0)) / 4] = RDNA3_DCN_M_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN;
+    g_regs[BYTE(RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_META_SURFACE_ADDRESS(0)) / 4] = 0x00200000u;
+    g_regs[BYTE(RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_META_SURFACE_ADDRESS_HIGH(0)) / 4] = 0x80u;
+    assert(rdna3_dcn_probe(&g_core, &i) == RDNA3_OK);
+    assert(i.pipe[0].sw_mode == 5);
+    assert(i.pipe[0].dcc_enable == 1);
+    assert(i.pipe[0].num_pipes == 2);
+    assert(i.pipe[0].pipe_interleave == 1);
+    assert(i.pipe[0].meta_surface_mc == (FB_START + 0x00200000ull));
+    assert(i.pipe[0].in_vram == 1);
+    assert(i.pipe[0].cpu_visible == 0);
+    assert(rdna3_dcn_surface_span_bytes(&i.pipe[0]) == 0);
+
+    assert(rdna3_dcn_set_scanout(&g_core, 0, FB_START + FB_VRAM_OFF, NULL) == RDNA3_OK);
+
+    rdna3_vram_layout_init(&layout, 16ull << 30, g_core.vram_visible, g_core.vram_fb_start, 0, 0);
+    assert(rdna3_vram_layout_add(&layout, 0x04000000ull, 0x00100000ull, RDNA3_VRAM_REGION_PSP_STAGING, 0) == RDNA3_OK);
+    g_core.vram_layout = &layout;
+    assert(rdna3_dcn_set_scanout(&g_core, 0, nb, NULL) == RDNA3_E_NOSPC);
+    g_core.vram_layout = NULL;
+}
+
+static void test_set_mode(void)
+{
+    rdna3_dcn_timing_t tm;
+    uint64_t nb = FB_START + 0x05000000ull;
+    uint32_t fc = BYTE(RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(0));
+    memset(&tm, 0, sizeof(tm));
+    tm.h_active = 1920; tm.v_active = 1080; tm.h_total = 2200; tm.v_total = 1125;
+    tm.h_sync_start = 2008; tm.h_sync_end = 2052;
+    tm.v_sync_start = 1084; tm.v_sync_end = 1089;
+    tm.pixel_format = RDNA3_DCN_FMT_ARGB8888;
+    tm.pitch_pixels = 2048;
+
+    setup(1, 3, 2, 3);
+    assert(rdna3_dcn_set_mode(&g_core, 0, &tm, nb, 0, NULL) == RDNA3_E_INVAL);
+    assert(g_writes == 0);
+
+    assert(rdna3_dcn_set_mode(&g_core, 0, &tm, nb, RDNA3_DCN_BRINGUP_MODESET, NULL) == RDNA3_OK);
+    assert(g_writes > 0);
+    assert(g_regs[BYTE(RDNA3_DCN_OTG_OTG_H_TOTAL(0)) / 4] == (2200 - 1));
+    assert(g_regs[BYTE(RDNA3_DCN_OTG_OTG_V_TOTAL(0)) / 4] == (1125 - 1));
+    assert(g_regs[BYTE(RDNA3_DCN_HUBP_DCSURF_PRI_VIEWPORT_DIMENSION(0)) / 4] == (1920u | (1080u << 16)));
+    assert(g_regs[BYTE(RDNA3_DCN_HUBPREQ_DCSURF_SURFACE_PITCH(0)) / 4] == (2048 - 1));
+    assert((g_regs[BYTE(RDNA3_DCN_HUBP_DCSURF_SURFACE_CONFIG(0)) / 4] & 0x7Fu) == RDNA3_DCN_FMT_ARGB8888);
+    assert(g_regs[BYTE(RDNA3_DCN_HUBP_DCSURF_TILING_CONFIG(0)) / 4] == 0);
+    assert(g_regs[BYTE(RDNA3_DCN_HUBPREQ_DCSURF_SURFACE_CONTROL(0)) / 4] == 0);
+    assert(g_regs[BYTE(RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS(0)) / 4] == (uint32_t)nb);
+    assert(!(g_regs[fc / 4] & 1u));
+    assert(g_regs[BYTE(RDNA3_DCN_OTG_OTG_CONTROL(0)) / 4] & RDNA3_DCN_M_OTG_CONTROL__OTG_MASTER_EN);
+    assert((g_regs[BYTE(RDNA3_DCN_HUBP_DCHUBP_CNTL(0)) / 4] & RDNA3_DCN_M_DCHUBP_CNTL__HUBP_BLANK_EN) == 0);
+}
+
+static void make_ucode(uint8_t* buf, uint32_t len)
+{
+    memset(buf, 0, len);
+    buf[0] = (uint8_t)(len & 0xFF); buf[1] = (uint8_t)((len >> 8) & 0xFF);
+    buf[2] = (uint8_t)((len >> 16) & 0xFF); buf[3] = (uint8_t)((len >> 24) & 0xFF);
+    buf[4] = 32;
+    buf[8] = 1;
+    buf[20] = 64;
+    buf[24] = 32;
+}
+
+static void test_dmub_boot(void)
+{
+    uint8_t fw[96];
+    uint64_t fb_off = 0x01000000ull;
+    make_ucode(fw, sizeof(fw));
+    setup(1, 3, 2, 3);
+    assert(rdna3_dcn_dmub_boot(&g_core, fw, sizeof(fw), fb_off, 0) == RDNA3_E_INVAL);
+    assert(g_writes == 0);
+    assert(rdna3_dcn_dmub_boot(&g_core, fw, sizeof(fw), fb_off, RDNA3_DCN_BRINGUP_DMUB) == RDNA3_OK);
+    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_REGION0_OFFSET) / 4] == (uint32_t)(FB_START + fb_off));
+    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_REGION0_OFFSET_HIGH) / 4] == (uint32_t)((FB_START + fb_off) >> 32));
+    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_REGION3_CW0_OFFSET) / 4] == (uint32_t)(FB_START + fb_off));
+    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_CNTL) / 4] & RDNA3_DCN_M_DMCUB_CNTL__DMCUB_ENABLE);
+    assert((g_regs[BYTE(RDNA3_DCN_DMCUB_SEC_CNTL) / 4] & RDNA3_DCN_M_DMCUB_SEC_CNTL__DMCUB_SEC_RESET) == 0);
+}
+
+static void test_aux_dpcd_edid(void)
+{
+    uint8_t dpcd[4] = {0};
+    uint8_t edid[128];
+    rdna3_dcn_aux_reply_t r;
+    setup(1, 3, 2, 3);
+    g_regs[BYTE(RDNA3_DCN_AUX_SW_STATUS(0)) / 4] = RDNA3_DCN_M_AUX_SW_STATUS__AUX_SW_DONE | (1u << RDNA3_DCN_S_AUX_SW_STATUS__AUX_SW_REPLY_BYTE_COUNT);
+    g_regs[BYTE(RDNA3_DCN_AUX_SW_DATA(0)) / 4] = 0x00000000u;
+
+    assert(rdna3_dcn_aux_transfer(&g_core, 0, 0x9, 0x0000, NULL, 1, &r, 0) == RDNA3_E_INVAL);
+    assert(rdna3_dcn_dpcd_read(&g_core, 0, 0x0000, dpcd, 4, 0) == RDNA3_E_INVAL);
+    assert(rdna3_dcn_edid_read(&g_core, 0, edid, 0) == RDNA3_E_INVAL);
+
+    g_writes = 0;
+    assert(rdna3_dcn_aux_transfer(&g_core, 0, 0x9, 0x0100, NULL, 1, &r, RDNA3_DCN_BRINGUP_LINK) == RDNA3_OK);
+    assert(g_writes > 0);
+    assert(g_regs[BYTE(RDNA3_DCN_AUX_CONTROL(0)) / 4] & RDNA3_DCN_M_AUX_CONTROL__AUX_EN);
+    assert(g_regs[BYTE(RDNA3_DCN_AUX_SW_CONTROL(0)) / 4] & RDNA3_DCN_M_AUX_SW_CONTROL__AUX_SW_GO);
+
+    memset(edid, 0xAA, sizeof(edid));
+    assert(rdna3_dcn_dpcd_read(&g_core, 0, 0x0000, dpcd, sizeof(dpcd), RDNA3_DCN_BRINGUP_LINK) == RDNA3_OK);
+    assert(rdna3_dcn_edid_read(&g_core, 0, edid, RDNA3_DCN_BRINGUP_LINK) == RDNA3_OK);
+}
+
+static void test_link_train(void)
+{
+    setup(1, 3, 2, 3);
+    g_regs[BYTE(RDNA3_DCN_AUX_SW_STATUS(0)) / 4] = RDNA3_DCN_M_AUX_SW_STATUS__AUX_SW_DONE | (1u << RDNA3_DCN_S_AUX_SW_STATUS__AUX_SW_REPLY_BYTE_COUNT);
+    g_regs[BYTE(RDNA3_DCN_AUX_SW_DATA(0)) / 4] = 0;
+    assert(rdna3_dcn_link_train_dp(&g_core, 0, 4, 0x14, 0) == RDNA3_E_INVAL);
+    g_writes = 0;
+    assert(rdna3_dcn_link_train_dp(&g_core, 0, 4, 0x14, RDNA3_DCN_BRINGUP_LINK) == RDNA3_OK);
+    assert(g_writes > 0);
+    assert(g_regs[BYTE(RDNA3_DCN_AUX_SW_CONTROL(0)) / 4] & RDNA3_DCN_M_AUX_SW_CONTROL__AUX_SW_GO);
+}
+
+static void test_dccg_init(void)
+{
+    setup(1, 3, 2, 3);
+    g_regs[BYTE(RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2) / 4] = RDNA3_DCN_M_DCCG_GATE_DISABLE_CNTL2__DISPCLK_DCCG_GATE_DISABLE | 0x2;
+    assert(rdna3_dcn_dccg_init(&g_core, 0) == RDNA3_E_INVAL);
+    assert(rdna3_dcn_dccg_init(&g_core, RDNA3_DCN_BRINGUP_DCCG) == RDNA3_OK);
+    assert((g_regs[BYTE(RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2) / 4] & RDNA3_DCN_M_DCCG_GATE_DISABLE_CNTL2__DISPCLK_DCCG_GATE_DISABLE) == 0);
+    assert(g_regs[BYTE(RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2) / 4] & 0x2);
+}
+
 int main(void)
 {
     /* Shared ABI structs must match the core DCN structs exactly. */
     assert(sizeof(RDNA3DCNPipe) == sizeof(rdna3_dcn_pipe_t));
     assert(offsetof(RDNA3DCNPipe, surfaceMc) == offsetof(rdna3_dcn_pipe_t, surface_mc));
     assert(offsetof(RDNA3DCNPipe, vramOffset) == offsetof(rdna3_dcn_pipe_t, vram_offset));
+    assert(offsetof(RDNA3DCNPipe, swMode) == offsetof(rdna3_dcn_pipe_t, sw_mode));
+    assert(offsetof(RDNA3DCNPipe, metaSurfaceMc) == offsetof(rdna3_dcn_pipe_t, meta_surface_mc));
     assert(sizeof(RDNA3DCNInfo) == sizeof(rdna3_dcn_info_t));
     assert(offsetof(RDNA3DCNInfo, base) == offsetof(rdna3_dcn_info_t, base));
     assert(offsetof(RDNA3DCNInfo, pipe) == offsetof(rdna3_dcn_info_t, pipe));
@@ -255,6 +391,12 @@ int main(void)
     test_errors();
     test_set_scanout();
     test_set_scanout_conflicts();
+    test_tiling_dcc();
+    test_set_mode();
+    test_dmub_boot();
+    test_aux_dpcd_edid();
+    test_link_train();
+    test_dccg_init();
     puts("dcn: OK");
     return 0;
 }

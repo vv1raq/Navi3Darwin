@@ -182,6 +182,14 @@ typedef struct {
     uint64_t vramOffset;
     uint8_t  inVram;
     uint8_t  cpuVisible;
+    uint8_t  swMode;
+    uint8_t  pipeAligned;
+    uint8_t  numPipes;
+    uint8_t  pipeInterleave;
+    uint8_t  dccEnable;
+    uint8_t  dccIndBlk;
+    uint16_t _padLayout;
+    uint64_t metaSurfaceMc;
 } RDNA3DCNPipe;
 
 typedef struct {

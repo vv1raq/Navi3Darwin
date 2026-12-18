@@ -38,10 +38,35 @@ uint32_t rdna3_dcn_format_bpp(uint32_t fmt)
     }
 }
 
+uint64_t rdna3_dcn_surface_span_bytes(const rdna3_dcn_pipe_t* p)
+{
+    uint64_t rows, cols, bpp;
+    if (!p) return 0;
+    /* Tiled/DCC surfaces are not linear pitch*rows; do not guess. */
+    if (p->sw_mode != 0 || p->dcc_enable) return 0;
+    rows = p->v_active ? p->v_active : p->viewport_h;
+    cols = p->pitch_pixels;
+    bpp = p->bpp / 8u;
+    if (!rows || !cols || !bpp || cols > UINT64_MAX / bpp) return 0;
+    if (rows > UINT64_MAX / (cols * bpp)) return 0;
+    return rows * cols * bpp;
+}
+
+static int surface_span_checked(const rdna3_dcn_pipe_t* p, uint64_t* out)
+{
+    uint64_t rows = p->v_active ? p->v_active : p->viewport_h;
+    uint64_t cols = p->pitch_pixels;
+    uint64_t bpp = p->bpp / 8u;
+    if (!bpp || !rows || !cols || cols > UINT64_MAX / bpp) return RDNA3_E_INVAL;
+    if (rows > UINT64_MAX / (cols * bpp)) return RDNA3_E_INVAL;
+    *out = rows * cols * bpp;
+    return RDNA3_OK;
+}
+
 /* Reads one pipe. *gone is set when the first register reads all ones. */
 static int read_pipe(rdna3_core_t* c, uint32_t base, uint32_t p, rdna3_dcn_pipe_t* o, int* gone)
 {
-    uint32_t ctl, v, hbs, vbs, cfg, vp, cntl, pitch, lo, hi;
+    uint32_t ctl, v, hbs, vbs, cfg, addr_cfg, til_cfg, surf_ctl, vp, cntl, pitch, lo, hi, mlo, mhi;
     int rc;
 
     memset(o, 0, sizeof(*o));
@@ -70,10 +95,15 @@ static int read_pipe(rdna3_core_t* c, uint32_t base, uint32_t p, rdna3_dcn_pipe_
 
     if ((rc = rd(c, base, RDNA3_DCN_HUBP_DCHUBP_CNTL(p), &cntl))) return rc;
     if ((rc = rd(c, base, RDNA3_DCN_HUBP_DCSURF_SURFACE_CONFIG(p), &cfg))) return rc;
+    if ((rc = rd(c, base, RDNA3_DCN_HUBP_DCSURF_ADDR_CONFIG(p), &addr_cfg))) return rc;
+    if ((rc = rd(c, base, RDNA3_DCN_HUBP_DCSURF_TILING_CONFIG(p), &til_cfg))) return rc;
     if ((rc = rd(c, base, RDNA3_DCN_HUBP_DCSURF_PRI_VIEWPORT_DIMENSION(p), &vp))) return rc;
     if ((rc = rd(c, base, RDNA3_DCN_HUBPREQ_DCSURF_SURFACE_PITCH(p), &pitch))) return rc;
     if ((rc = rd(c, base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS(p), &lo))) return rc;
     if ((rc = rd(c, base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH(p), &hi))) return rc;
+    if ((rc = rd(c, base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_META_SURFACE_ADDRESS(p), &mlo))) return rc;
+    if ((rc = rd(c, base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_META_SURFACE_ADDRESS_HIGH(p), &mhi))) return rc;
+    if ((rc = rd(c, base, RDNA3_DCN_HUBPREQ_DCSURF_SURFACE_CONTROL(p), &surf_ctl))) return rc;
 
     o->pixel_format = FLD(cfg, DCSURF_SURFACE_CONFIG__SURFACE_PIXEL_FORMAT);
     o->bpp = (uint8_t)rdna3_dcn_format_bpp(o->pixel_format);
@@ -81,17 +111,25 @@ static int read_pipe(rdna3_core_t* c, uint32_t base, uint32_t p, rdna3_dcn_pipe_
     o->viewport_h = FLD(vp, DCSURF_PRI_VIEWPORT_DIMENSION__PRI_VIEWPORT_HEIGHT);
     o->pitch_pixels = FLD(pitch, DCSURF_SURFACE_PITCH__PITCH) + 1;      /* register holds pitch - 1 */
     o->surface_mc = ((uint64_t)FLD(hi, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH__PRIMARY_SURFACE_ADDRESS_HIGH) << 32) | lo;
+    o->meta_surface_mc = ((uint64_t)FLD(mhi, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH__PRIMARY_SURFACE_ADDRESS_HIGH) << 32) | mlo;
+    o->sw_mode = (uint8_t)FLD(til_cfg, DCSURF_TILING_CONFIG__SW_MODE);
+    o->pipe_aligned = (uint8_t)((til_cfg & RDNA3_DCN_M_DCSURF_TILING_CONFIG__PIPE_ALIGNED) != 0);
+    o->num_pipes = (uint8_t)FLD(addr_cfg, DCSURF_ADDR_CONFIG__NUM_PIPES);
+    o->pipe_interleave = (uint8_t)FLD(addr_cfg, DCSURF_ADDR_CONFIG__PIPE_INTERLEAVE);
+    o->dcc_enable = (uint8_t)((surf_ctl & RDNA3_DCN_M_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN) != 0);
+    o->dcc_ind_blk = (uint8_t)FLD(surf_ctl, DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_IND_BLK);
 
     o->hubp_active = !(cntl & RDNA3_DCN_M_DCHUBP_CNTL__HUBP_BLANK_EN) && o->surface_mc != 0;
 
     if (o->hubp_active && c->vram_aperture_valid && o->surface_mc >= c->vram_fb_start) {
         uint64_t vram_bytes = (uint64_t)c->ip_info.vramSizeMB << 20;
         uint64_t off = o->surface_mc - c->vram_fb_start;
-        uint64_t size = (uint64_t)o->pitch_pixels * (o->bpp / 8u) * (o->v_active ? o->v_active : o->viewport_h);
+        uint64_t size = rdna3_dcn_surface_span_bytes(o); /* 0 for tiled/DCC: unknown linear span */
         if (off < vram_bytes) {
             o->in_vram = 1;
             o->vram_offset = off;
-            o->cpu_visible = o->bpp && size && off + size <= c->vram_visible;
+            /* CPU visibility is only claimed for linear layouts with a known span. */
+            o->cpu_visible = (size && off + size <= c->vram_visible) ? 1 : 0;
         }
     }
     return RDNA3_OK;
@@ -121,6 +159,67 @@ int rdna3_dcn_probe(rdna3_core_t* c, rdna3_dcn_info_t* out)
     return RDNA3_OK;
 }
 
+static int validate_scanout_target(rdna3_core_t* c, const rdna3_dcn_pipe_t* cur, uint64_t mc_addr)
+{
+    uint64_t span;
+    int in_vram, in_gart, same_surface;
+    if (!cur->bpp) return RDNA3_E_INVAL;
+
+    if (cur->sw_mode != 0 || cur->dcc_enable) {
+        /* Tiled/DCC layout: linear span is unknown. Only allow same-surface no-op or
+         * an address whose start is inside a known aperture; callers must handle layout. */
+        span = 0;
+    } else {
+        int rc = surface_span_checked(cur, &span);
+        if (rc) return rc;
+    }
+
+    same_surface = (mc_addr == cur->surface_mc);
+    in_vram = c->vram_aperture_valid && c->vram_visible &&
+              mc_addr >= c->vram_fb_start &&
+              mc_addr - c->vram_fb_start < c->vram_visible &&
+              (span == 0 || (span <= c->vram_visible - (mc_addr - c->vram_fb_start)));
+    in_gart = c->gart_aperture_valid && mc_addr >= c->gart_start &&
+              mc_addr <= c->gart_end &&
+              (span == 0 || (span - 1u <= c->gart_end - mc_addr));
+    if (!in_vram && !in_gart) return RDNA3_E_INVAL;
+
+    if (in_vram && !same_surface) {
+        uint64_t off = mc_addr - c->vram_fb_start;
+        if (c->vram_layout) {
+            const rdna3_vram_layout_t* l = c->vram_layout;
+            for (uint32_t i = 0; i < l->count; i++) {
+                const rdna3_vram_region_t* r = &l->region[i];
+                uint64_t r_end;
+                if (r->kind == (uint8_t)RDNA3_VRAM_REGION_GART || !r->size) continue;
+                if (r->kind == (uint8_t)RDNA3_VRAM_REGION_SCANOUT && r->id == (uint8_t)cur->pipe)
+                    continue;
+                r_end = r->offset + r->size;
+                if (span == 0) {
+                    /* Unknown size: reject if start falls inside a reserved region. */
+                    if (off >= r->offset && off < r_end) return RDNA3_E_NOSPC;
+                } else if (off < r_end && r->offset < off + span) {
+                    return RDNA3_E_NOSPC;
+                }
+            }
+        } else {
+            /* Legacy fallback: scanout reservations from core. */
+            for (uint32_t i = 0; i < c->vram_reserved_count && i < 4u; i++) {
+                uint64_t rstart = c->vram_reserved[i].offset;
+                uint64_t rsize = c->vram_reserved[i].size;
+                if (!rsize || rstart > UINT64_MAX - rsize) continue;
+                if (i == cur->pipe) continue;
+                if (span == 0) {
+                    if (off >= rstart && off < rstart + rsize) return RDNA3_E_NOSPC;
+                } else if (off < rstart + rsize && rstart < off + span) {
+                    return RDNA3_E_NOSPC;
+                }
+            }
+        }
+    }
+    return RDNA3_OK;
+}
+
 int rdna3_dcn_set_scanout(rdna3_core_t* c, uint32_t pipe, uint64_t mc_addr, rdna3_dcn_pipe_t* out_pipe)
 {
     dcn_loc_t l;
@@ -135,70 +234,16 @@ int rdna3_dcn_set_scanout(rdna3_core_t* c, uint32_t pipe, uint64_t mc_addr, rdna
     if (gone) return RDNA3_E_NODEV;
     if (!cur.hubp_active) return RDNA3_E_NOTREADY;
 
-    /* The MC address is consumed directly by HUBP. Accept only the BAR0-visible
-     * VRAM aperture whose base/extent were discovered by the GMC probe. This
-     * implementation has no authoritative GART MC-range registry, so unknown
-     * addresses (including arbitrary system-memory/GART addresses) are rejected.
-     * Validate the complete current scanout footprint, not just its first byte. */
-    uint64_t rows = cur.v_active ? cur.v_active : cur.viewport_h;
-    uint64_t cols = cur.pitch_pixels;
-    uint64_t bytes_per_pixel = cur.bpp / 8u;
-    if (!bytes_per_pixel || !rows || !cols || cols > UINT64_MAX / bytes_per_pixel)
-        return RDNA3_E_INVAL;
-    uint64_t row_bytes = cols * bytes_per_pixel;
-    if (rows > UINT64_MAX / row_bytes) return RDNA3_E_INVAL;
-    uint64_t span = rows * row_bytes;
-    int in_vram = c->vram_aperture_valid && c->vram_visible &&
-                  mc_addr >= c->vram_fb_start &&
-                  mc_addr - c->vram_fb_start < c->vram_visible &&
-                  span <= c->vram_visible - (mc_addr - c->vram_fb_start);
-    int in_gart = c->gart_aperture_valid && mc_addr >= c->gart_start &&
-                  mc_addr <= c->gart_end && span - 1u <= c->gart_end - mc_addr;
-    if (!in_vram && !in_gart) return RDNA3_E_INVAL;
-
-    /* Re-pointing a pipe at the surface it already scans out is a no-op: allow it
-     * even if the layout has an overlapping reservation (e.g. a scratch page that
-     * was carved inside the firmware's framebuffer range). */
-    const int same_surface = (mc_addr == cur.surface_mc);
-
-    /* Single source of truth: reject moves into reserved VRAM regions. */
-    if (in_vram && !same_surface) {
-        uint64_t off = mc_addr - c->vram_fb_start;
-        if (c->vram_layout) {
-            const rdna3_vram_layout_t* l = c->vram_layout;
-            for (uint32_t i = 0; i < l->count; i++) {
-                const rdna3_vram_region_t* r = &l->region[i];
-                uint64_t r_end;
-                if (r->kind == (uint8_t)RDNA3_VRAM_REGION_GART || !r->size) continue;
-                /* Allow overlap with this pipe's own current scanout reservation. */
-                if (r->kind == (uint8_t)RDNA3_VRAM_REGION_SCANOUT && r->id == (uint8_t)pipe)
-                    continue;
-                r_end = r->offset + r->size;
-                if (off < r_end && r->offset < off + span)
-                    return RDNA3_E_NOSPC;
-            }
-        } else {
-            /* Legacy fallback: scanout reservations from core. */
-            for (uint32_t i = 0; i < c->vram_reserved_count && i < 4u; i++) {
-                uint64_t rstart = c->vram_reserved[i].offset;
-                uint64_t rsize = c->vram_reserved[i].size;
-                if (!rsize || rstart > UINT64_MAX - rsize) continue;
-                if (i == pipe) continue;
-                if (off < rstart + rsize && rstart < off + span)
-                    return RDNA3_E_NOSPC;
-            }
-        }
-    }
-
-    uint32_t reg_fc = RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe);
-    if ((rc = rd(c, l.base, reg_fc, &fc))) return rc;
-    if (fc & RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK) return RDNA3_E_NOTREADY; /* someone else holds it */
+    rc = validate_scanout_target(c, &cur, mc_addr);
+    if (rc) return rc;
 
     /* Lock, write HIGH then LOW (LOW arms the update), unlock. The lock is dropped on failure too. */
-    if ((rc = wr(c, l.base, reg_fc, fc | RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK))) return rc;
+    if ((rc = rd(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe), &fc))) return rc;
+    if (fc & RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK) return RDNA3_E_NOTREADY;
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe), fc | RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK))) return rc;
     rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH(pipe), (uint32_t)(mc_addr >> 32));
     if (!rc) rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS(pipe), (uint32_t)mc_addr);
-    rc2 = wr(c, l.base, reg_fc, fc & ~RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK);
+    rc2 = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe), fc & ~RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK);
     if (rc) return rc;
     if (rc2) return rc2;
 
@@ -206,4 +251,323 @@ int rdna3_dcn_set_scanout(rdna3_core_t* c, uint32_t pipe, uint64_t mc_addr, rdna
     return RDNA3_OK;
 }
 
+static int check_bringup(uint32_t flags, uint32_t need)
+{
+    return (flags & need) == need ? RDNA3_OK : RDNA3_E_INVAL;
+}
 
+int rdna3_dcn_dccg_init(rdna3_core_t* c, uint32_t bringup_flags)
+{
+    dcn_loc_t l;
+    uint32_t v;
+    int rc;
+    if ((rc = check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_DCCG))) return rc;
+    if ((rc = dcn_locate(c, &l))) return rc;
+    /* Minimal: ungate DISPCLK DCCG gate (clear disable bit). Real init is board/clk dependent. */
+    if ((rc = rd(c, l.base, RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2, &v))) return rc;
+    v &= ~RDNA3_DCN_M_DCCG_GATE_DISABLE_CNTL2__DISPCLK_DCCG_GATE_DISABLE;
+    return wr(c, l.base, RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2, v);
+}
+
+int rdna3_dcn_dmub_boot(rdna3_core_t* c, const uint8_t* fw, uint32_t fw_len,
+                        uint64_t fb_offset, uint32_t bringup_flags)
+{
+    dcn_loc_t l;
+    rdna3_fw_info_t info;
+    uint32_t sec, cntl;
+    int rc;
+    if ((rc = check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_DMUB))) return rc;
+    if (!c || !fw) return RDNA3_E_INVAL;
+    if ((rc = rdna3_fw_parse_ucode(fw, fw_len, &info))) return rc;
+    if ((rc = dcn_locate(c, &l))) return rc;
+    if (!c->vram_aperture_valid) return RDNA3_E_NOTREADY;
+    if (fb_offset & 0xFFu) return RDNA3_E_INVAL; /* 256-byte alignment */
+
+    /* Program DMCUB region0/3 window to point at firmware in VRAM (minimal static mapping).
+     * Region0 is used for instruction fetch window; Region3 CW0 is used for data/stack in
+     * amdgpu. We program a conservative window covering the ucode. */
+    {
+        uint64_t base_mc = c->vram_fb_start + fb_offset;
+        uint32_t top = (uint32_t)(fb_offset + info.ucode_size + 0xFFFFu) & ~0xFFFFu;
+        if ((rc = wr(c, l.base, RDNA3_DCN_DMCUB_REGION0_OFFSET, (uint32_t)base_mc))) return rc;
+        if ((rc = wr(c, l.base, RDNA3_DCN_DMCUB_REGION0_OFFSET_HIGH, (uint32_t)(base_mc >> 32)))) return rc;
+        if ((rc = wr(c, l.base, RDNA3_DCN_DMCUB_REGION0_TOP_ADDRESS, top))) return rc;
+        if ((rc = wr(c, l.base, RDNA3_DCN_DMCUB_REGION3_CW0_OFFSET, (uint32_t)base_mc))) return rc;
+        if ((rc = wr(c, l.base, RDNA3_DCN_DMCUB_REGION3_CW0_OFFSET_HIGH, (uint32_t)(base_mc >> 32)))) return rc;
+        if ((rc = wr(c, l.base, RDNA3_DCN_DMCUB_REGION3_CW0_BASE_ADDRESS, (uint32_t)fb_offset))) return rc;
+        if ((rc = wr(c, l.base, RDNA3_DCN_DMCUB_REGION3_CW0_TOP_ADDRESS, top))) return rc;
+    }
+
+    /* Reset DMCUB, then enable. */
+    if ((rc = rd(c, l.base, RDNA3_DCN_DMCUB_SEC_CNTL, &sec))) return rc;
+    sec |= RDNA3_DCN_M_DMCUB_SEC_CNTL__DMCUB_SEC_RESET;
+    if ((rc = wr(c, l.base, RDNA3_DCN_DMCUB_SEC_CNTL, sec))) return rc;
+    sec &= ~RDNA3_DCN_M_DMCUB_SEC_CNTL__DMCUB_SEC_RESET;
+    if ((rc = wr(c, l.base, RDNA3_DCN_DMCUB_SEC_CNTL, sec))) return rc;
+
+    if ((rc = rd(c, l.base, RDNA3_DCN_DMCUB_CNTL, &cntl))) return rc;
+    cntl |= RDNA3_DCN_M_DMCUB_CNTL__DMCUB_ENABLE;
+    if ((rc = wr(c, l.base, RDNA3_DCN_DMCUB_CNTL, cntl))) return rc;
+
+    /* Status is reported via GPINT/scratch in real firmware; here we just record that the
+     * boot sequence was issued (caller polls scratch/GPINT as needed). */
+    (void)wr(c, l.base, RDNA3_DCN_DMCUB_SCRATCH0, 0);
+    return RDNA3_OK;
+}
+
+static int dcn_wait_aux_done(rdna3_core_t* c, uint32_t base, uint32_t inst, uint32_t* status_out)
+{
+    /* Polling loop; delay_ms is optional. Limited iterations to stay bounded in tests. */
+    for (uint32_t i = 0; i < 1000; i++) {
+        uint32_t st = 0;
+        int rc = rd(c, base, RDNA3_DCN_AUX_SW_STATUS(inst), &st);
+        if (rc) return rc;
+        if (st & RDNA3_DCN_M_AUX_SW_STATUS__AUX_SW_DONE) {
+            if (status_out) *status_out = st;
+            return RDNA3_OK;
+        }
+        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+    }
+    return RDNA3_E_TIMEDOUT;
+}
+
+int rdna3_dcn_aux_transfer(rdna3_core_t* c, uint32_t aux_inst, uint8_t cmd, uint32_t addr,
+                           const uint8_t* data, uint8_t len, rdna3_dcn_aux_reply_t* out,
+                           uint32_t bringup_flags)
+{
+    dcn_loc_t l;
+    uint32_t ctl, sw, st;
+    int rc;
+    if ((rc = check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_LINK))) return rc;
+    if (!c || aux_inst >= RDNA3_DCN_MAX_AUX) return RDNA3_E_INVAL;
+    if (len > 16) return RDNA3_E_INVAL;
+    if (len && !data && (cmd == 0x8 || cmd == 0x0)) return RDNA3_E_INVAL; /* write needs data */
+    if ((rc = dcn_locate(c, &l))) return rc;
+
+    if ((rc = rd(c, l.base, RDNA3_DCN_AUX_CONTROL(aux_inst), &ctl))) return rc;
+    ctl |= RDNA3_DCN_M_AUX_CONTROL__AUX_EN;
+    if ((rc = wr(c, l.base, RDNA3_DCN_AUX_CONTROL(aux_inst), ctl))) return rc;
+
+    /* Clear done ack. */
+    if ((rc = wr(c, l.base, RDNA3_DCN_AUX_INTERRUPT_CONTROL(aux_inst), RDNA3_DCN_M_AUX_INTERRUPT_CONTROL__AUX_SW_DONE_ACK))) return rc;
+
+    /* Program data registers: first dword carries command/address/length as in amdgpu DC AUX.
+     * Minimal encoding: [3:0]=len-1, [7:4]=cmd, [27:8]=addr (20-bit). */
+    {
+        uint32_t d0 = ((uint32_t)(len ? (len - 1) : 0) & 0xFu) |
+                      (((uint32_t)cmd & 0xFu) << 4) |
+                      ((addr & 0xFFFFFu) << 8);
+        if ((rc = wr(c, l.base, RDNA3_DCN_AUX_SW_DATA(aux_inst), d0))) return rc;
+        /* Write payload bytes into subsequent data slots (simple 4-byte stride). */
+        if (data) {
+            for (uint8_t i = 0; i < len; i += 4) {
+                uint32_t dw = 0;
+                for (uint8_t j = 0; j < 4 && (uint32_t)i + j < len; j++)
+                    dw |= (uint32_t)data[i + j] << (8 * j);
+                if ((rc = wr(c, l.base, RDNA3_DCN_AUX_SW_DATA(aux_inst) + 1u + (i / 4u), dw))) return rc;
+            }
+        }
+    }
+
+    sw = RDNA3_DCN_M_AUX_SW_CONTROL__AUX_SW_GO |
+         (2u << RDNA3_DCN_S_AUX_SW_CONTROL__AUX_SW_START_DELAY) |
+         ((uint32_t)((data && len) ? len : 0) << RDNA3_DCN_S_AUX_SW_CONTROL__AUX_SW_WR_BYTES);
+    if ((rc = wr(c, l.base, RDNA3_DCN_AUX_SW_CONTROL(aux_inst), sw))) return rc;
+
+    st = 0;
+    rc = dcn_wait_aux_done(c, l.base, aux_inst, &st);
+    if (rc) return rc;
+    /* Ack done. */
+    (void)wr(c, l.base, RDNA3_DCN_AUX_INTERRUPT_CONTROL(aux_inst), RDNA3_DCN_M_AUX_INTERRUPT_CONTROL__AUX_SW_DONE_ACK);
+
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        out->count = (uint8_t)((st & RDNA3_DCN_M_AUX_SW_STATUS__AUX_SW_REPLY_BYTE_COUNT) >> RDNA3_DCN_S_AUX_SW_STATUS__AUX_SW_REPLY_BYTE_COUNT);
+        /* Read back data dwords. */
+        for (uint8_t i = 0; i < 4; i++) {
+            uint32_t dw = 0;
+            if (rd(c, l.base, RDNA3_DCN_AUX_SW_DATA(aux_inst) + i, &dw)) break;
+            for (uint8_t j = 0; j < 4 && (uint32_t)i * 4u + j < sizeof(out->data); j++)
+                out->data[i * 4u + j] = (uint8_t)(dw >> (8 * j));
+        }
+        out->reply = out->data[0] & 0xFu;
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_dpcd_read(rdna3_core_t* c, uint32_t aux_inst, uint32_t addr, uint8_t* out, uint32_t len,
+                        uint32_t bringup_flags)
+{
+    if (!out && len) return RDNA3_E_INVAL;
+    for (uint32_t off = 0; off < len; ) {
+        rdna3_dcn_aux_reply_t r;
+        uint8_t chunk = (uint8_t)((len - off) > 16 ? 16 : (len - off));
+        int rc = rdna3_dcn_aux_transfer(c, aux_inst, 0x9 /* DP AUX native read */, addr + off,
+                                        NULL, chunk, &r, bringup_flags);
+        if (rc) return rc;
+        for (uint8_t i = 0; i < chunk && (uint32_t)i + 1u < (uint32_t)sizeof(r.data); i++)
+            out[off + i] = r.data[i + 1]; /* first byte is reply */
+        off += chunk;
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_edid_read(rdna3_core_t* c, uint32_t aux_inst, uint8_t* out128, uint32_t bringup_flags)
+{
+    rdna3_dcn_aux_reply_t r;
+    int rc;
+    uint8_t seg = 0;
+    uint8_t off = 0;
+    if (!out128) return RDNA3_E_INVAL;
+    /* I2C-over-AUX: write address 0x50 (EDID) segment/offset then read 16-byte chunks. Minimal. */
+    rc = rdna3_dcn_aux_transfer(c, aux_inst, 0x4 /* I2C MOT write */, 0x50, &off, 1, &r, bringup_flags);
+    if (rc) return rc;
+    (void)seg;
+    for (uint32_t i = 0; i < 128; i += 16) {
+        uint8_t chunk = 16;
+        rc = rdna3_dcn_aux_transfer(c, aux_inst, 0x5 /* I2C MOT read */, 0x50, NULL, chunk, &r, bringup_flags);
+        if (rc) return rc;
+        for (uint8_t j = 0; j < chunk && (uint32_t)j + 1u < (uint32_t)sizeof(r.data); j++)
+            out128[i + j] = r.data[j + 1];
+    }
+    /* End I2C transaction. */
+    (void)rdna3_dcn_aux_transfer(c, aux_inst, 0x0 /* I2C write */, 0x50, NULL, 0, &r, bringup_flags);
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_link_train_dp(rdna3_core_t* c, uint32_t aux_inst, uint8_t lane_count, uint8_t link_rate,
+                            uint32_t bringup_flags)
+{
+    uint8_t dpcd[16];
+    uint8_t buf[2];
+    int rc;
+    if ((rc = check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_LINK))) return rc;
+    if (!c || lane_count == 0 || lane_count > 4) return RDNA3_E_INVAL;
+
+    /* Read DPCD receiver capability (0x00000..). */
+    memset(dpcd, 0, sizeof(dpcd));
+    rc = rdna3_dcn_dpcd_read(c, aux_inst, 0x0000, dpcd, sizeof(dpcd), bringup_flags);
+    if (rc) return rc;
+
+    /* Program link rate (0x00100) and lane count (0x00101). */
+    buf[0] = link_rate ? link_rate : dpcd[1];
+    rc = rdna3_dcn_aux_transfer(c, aux_inst, 0x8 /* native write */, 0x0100, buf, 1, NULL, bringup_flags);
+    if (rc) return rc;
+    buf[0] = lane_count;
+    rc = rdna3_dcn_aux_transfer(c, aux_inst, 0x8, 0x0101, buf, 1, NULL, bringup_flags);
+    if (rc) return rc;
+
+    /* CR training: training pattern 1, voltage swing 0. */
+    buf[0] = 0x21; /* TPS1 + scrambling disable (bit5 in DPCD training pattern set) */
+    rc = rdna3_dcn_aux_transfer(c, aux_inst, 0x8, 0x0102, buf, 1, NULL, bringup_flags);
+    if (rc) return rc;
+    buf[0] = 0x00; /* TRAINING_LANE0_SET */
+    rc = rdna3_dcn_aux_transfer(c, aux_inst, 0x8, 0x0103, buf, 1, NULL, bringup_flags);
+    if (rc) return rc;
+
+    /* EQ training: training pattern 2. */
+    buf[0] = 0x22;
+    rc = rdna3_dcn_aux_transfer(c, aux_inst, 0x8, 0x0102, buf, 1, NULL, bringup_flags);
+    if (rc) return rc;
+
+    /* Disable training pattern. */
+    buf[0] = 0x00;
+    rc = rdna3_dcn_aux_transfer(c, aux_inst, 0x8, 0x0102, buf, 1, NULL, bringup_flags);
+    if (rc) return rc;
+
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_set_mode(rdna3_core_t* c, uint32_t pipe, const rdna3_dcn_timing_t* tm,
+                       uint64_t mc_addr, uint32_t bringup_flags, rdna3_dcn_pipe_t* out_pipe)
+{
+    dcn_loc_t l;
+    rdna3_dcn_pipe_t cur;
+    uint32_t fc;
+    int rc, rc2, gone;
+    if ((rc = check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_MODESET))) return rc;
+    if (!c || !tm || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
+    if (!tm->h_active || !tm->v_active || !tm->h_total || !tm->v_total) return RDNA3_E_INVAL;
+    if (tm->h_active > tm->h_total || tm->v_active > tm->v_total) return RDNA3_E_INVAL;
+    if ((mc_addr & (RDNA3_DCN_SURFACE_ALIGN - 1)) || mc_addr == 0 || (mc_addr >> 48)) return RDNA3_E_INVAL;
+    if (!rdna3_dcn_format_bpp(tm->pixel_format)) return RDNA3_E_INVAL;
+    if (!tm->pitch_pixels) return RDNA3_E_INVAL;
+    if ((rc = dcn_locate(c, &l))) return rc;
+
+    /* Validate target as a linear surface with the requested geometry. */
+    memset(&cur, 0, sizeof(cur));
+    cur.pipe = (uint8_t)pipe;
+    cur.pixel_format = tm->pixel_format;
+    cur.bpp = (uint8_t)rdna3_dcn_format_bpp(tm->pixel_format);
+    cur.h_active = tm->h_active;
+    cur.v_active = tm->v_active;
+    cur.viewport_w = tm->h_active;
+    cur.viewport_h = tm->v_active;
+    cur.pitch_pixels = tm->pitch_pixels;
+    cur.sw_mode = 0;
+    cur.dcc_enable = 0;
+    cur.surface_mc = 0;
+    rc = validate_scanout_target(c, &cur, mc_addr);
+    if (rc) return rc;
+
+    /* Program OTG timing (minimal). */
+    if ((rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_H_TOTAL(pipe), (tm->h_total - 1) & 0x7FFFu))) return rc;
+    if ((rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_V_TOTAL(pipe), (tm->v_total - 1) & 0x7FFFu))) return rc;
+    {
+        uint32_t h_blank_start = tm->h_total - (tm->h_total - tm->h_active) / 2u; /* simple centered */
+        uint32_t h_blank_end = h_blank_start - tm->h_active;
+        uint32_t v_blank_start = tm->v_total - (tm->v_total - tm->v_active) / 2u;
+        uint32_t v_blank_end = v_blank_start - tm->v_active;
+        if (tm->h_sync_start && tm->h_sync_end) { h_blank_start = tm->h_active; h_blank_end = 0; (void)h_blank_start; (void)h_blank_end; }
+        /* Use active-derived blanking (same convention as probe). */
+        h_blank_start = tm->h_total;
+        h_blank_end = tm->h_total - tm->h_active;
+        v_blank_start = tm->v_total;
+        v_blank_end = tm->v_total - tm->v_active;
+        if ((rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_H_BLANK_START_END(pipe),
+                     (h_blank_start & 0x7FFFu) | ((h_blank_end & 0x7FFFu) << 16)))) return rc;
+        if ((rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_V_BLANK_START_END(pipe),
+                     (v_blank_start & 0x7FFFu) | ((v_blank_end & 0x7FFFu) << 16)))) return rc;
+        if (tm->h_sync_start || tm->h_sync_end) {
+            if ((rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_H_SYNC_A(pipe),
+                         (tm->h_sync_start & 0x7FFFu) | ((tm->h_sync_end & 0x7FFFu) << 16)))) return rc;
+        }
+        if (tm->v_sync_start || tm->v_sync_end) {
+            if ((rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_V_SYNC_A(pipe),
+                         (tm->v_sync_start & 0x7FFFu) | ((tm->v_sync_end & 0x7FFFu) << 16)))) return rc;
+        }
+    }
+
+    /* Program HUBP surface (linear). */
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBP_DCSURF_SURFACE_CONFIG(pipe), tm->pixel_format & 0x7Fu))) return rc;
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBP_DCSURF_ADDR_CONFIG(pipe), 0))) return rc; /* 1 pipe, linear */
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBP_DCSURF_TILING_CONFIG(pipe), 0))) return rc; /* SW_MODE linear */
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBP_DCSURF_PRI_VIEWPORT_DIMENSION(pipe),
+                 (tm->h_active & 0x3FFFu) | ((tm->v_active & 0x3FFFu) << 16)))) return rc;
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_SURFACE_PITCH(pipe), (tm->pitch_pixels - 1) & 0x3FFFu))) return rc;
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_SURFACE_CONTROL(pipe), 0))) return rc; /* DCC off */
+
+    /* Address update under lock. */
+    if ((rc = rd(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe), &fc))) return rc;
+    if (fc & RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK) return RDNA3_E_NOTREADY;
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe), fc | RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK))) return rc;
+    rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH(pipe), (uint32_t)(mc_addr >> 32));
+    if (!rc) rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS(pipe), (uint32_t)mc_addr);
+    rc2 = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe), fc & ~RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK);
+    if (rc) return rc;
+    if (rc2) return rc2;
+
+    /* Unblank HUBP and enable OTG master. */
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBP_DCHUBP_CNTL(pipe), 0))) return rc;
+    {
+        uint32_t otg = RDNA3_DCN_M_OTG_CONTROL__OTG_MASTER_EN;
+        if ((rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_CONTROL(pipe), otg))) return rc;
+    }
+
+    if (out_pipe) {
+        /* Readback; OTG_CURRENT_MASTER_EN_STATE may not be asserted in mock immediately,
+         * but read_pipe reports what hardware shows. */
+        (void)read_pipe(c, l.base, pipe, out_pipe, &gone);
+    }
+    return RDNA3_OK;
+}
