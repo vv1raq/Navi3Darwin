@@ -62,6 +62,7 @@ public:
     kern_return_t GfxReset() LOCALONLY;
     kern_return_t SdmaSmoke(uint32_t instance, uint32_t timeoutMs, uint64_t* fenceOut) LOCALONLY;
     kern_return_t GetMesStatus(void* out) LOCALONLY;
+    kern_return_t GetSdmaStatus(void* out) LOCALONLY;
     kern_return_t GPUReset() LOCALONLY;
     kern_return_t GPURecovery() LOCALONLY;
 };

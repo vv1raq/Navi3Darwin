@@ -696,8 +696,32 @@ uint32_t* rdna3_sdma_pkt_gcr_req(uint32_t* p)
     return p;
 }
 
+int rdna3_sdma_read_rptr(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t* rptr_out)
+{
+    if (rptr_out) *rptr_out = 0;
+    if (!c || !sdma || !rptr_out) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* r = sdma_ring_mut(sdma, instance);
+    if (!r) return RDNA3_E_NOENT;
+    uint8_t *ring_cpu = NULL, *wb_cpu = NULL;
+    int rc = sdma_ring_cpu(c, r, &ring_cpu, &wb_cpu);
+    if (rc) return rc;
+    uint64_t rptr_bytes = *(volatile uint64_t*)(wb_cpu + RDNA3_SDMA_WB_RPTR_OFF);
+    *rptr_out = (uint32_t)(rptr_bytes >> 2);
+    return RDNA3_OK;
+}
+
+int rdna3_sdma_read_wptr(const rdna3_sdma_t* sdma, uint32_t instance, uint32_t* wptr_out)
+{
+    if (wptr_out) *wptr_out = 0;
+    if (!sdma || !wptr_out) return RDNA3_E_INVAL;
+    const rdna3_sdma_ring_t* r = sdma_ring_const(sdma, instance);
+    if (!r) return RDNA3_E_NOENT;
+    *wptr_out = r->wptr;
+    return RDNA3_OK;
+}
+
 int rdna3_sdma_wait_fence(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
-                          uint32_t value, uint32_t timeout_ms)
+                          uint64_t value, uint32_t timeout_ms)
 {
     if (!c || !sdma) return RDNA3_E_INVAL;
     rdna3_sdma_ring_t* r = sdma_ring_mut(sdma, instance);
@@ -706,13 +730,88 @@ int rdna3_sdma_wait_fence(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance
     uint8_t *ring_cpu = NULL, *wb_cpu = NULL;
     int rc = sdma_ring_cpu(c, r, &ring_cpu, &wb_cpu);
     if (rc) return rc;
-    volatile uint32_t* fence = (volatile uint32_t*)(wb_cpu + RDNA3_SDMA_WB_FENCE_OFF);
+    volatile uint64_t* fence = (volatile uint64_t*)(wb_cpu + RDNA3_SDMA_WB_FENCE_OFF);
     for (uint32_t i = 0; i <= timeout_ms; i++) {
-        if (*fence == value) return RDNA3_OK;
+        uint64_t v = *fence;
+        if (v == value) return RDNA3_OK;
         c->hal.delay_ms(c->hal.ctx, 1);
     }
-    sdma_note_err(sdma, RDNA3_E_TIMEDOUT);
+    /* Snapshot diagnostics on timeout. */
+    sdma->last_error = RDNA3_E_TIMEDOUT;
+    (void)sdma_read_reg(c, sdma_reg_off(sdma, instance, SDMA0_STATUS_REG), &sdma->last_status);
+    (void)sdma_read_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_CNTL), &sdma->last_rb_cntl);
+    (void)sdma_read_reg(c, sdma_reg_off(sdma, instance, SDMA0_F32_CNTL), &sdma->last_f32_cntl);
     return RDNA3_E_TIMEDOUT;
+}
+
+int rdna3_sdma_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                    uint64_t src_gpu, uint64_t dst_gpu, uint32_t bytes,
+                    uint32_t timeout_ms, uint64_t* fence_out)
+{
+    if (fence_out) *fence_out = 0;
+    if (!c || !sdma || !src_gpu || !dst_gpu || bytes == 0) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* r = sdma_ring_mut(sdma, instance);
+    if (!r) return RDNA3_E_NOENT;
+    if (!c->hal.delay_ms) return RDNA3_E_UNSUPP;
+
+    int rc = rdna3_sdma_ring_active(c, sdma, instance);
+    if (rc) return rc;
+
+    uint8_t *ring_cpu = NULL, *wb_cpu = NULL;
+    rc = sdma_ring_cpu(c, r, &ring_cpu, &wb_cpu);
+    if (rc) return rc;
+
+    volatile uint64_t* fence = (volatile uint64_t*)(wb_cpu + RDNA3_SDMA_WB_FENCE_OFF);
+    uint64_t seq = *fence + 1u;
+    if (seq == 0) seq = 1;
+    *fence = 0;
+    __sync_synchronize();
+
+    uint64_t wb_gpu = rdna3_sdma_wb_addr(sdma, instance);
+    uint64_t fence_gpu = wb_gpu + RDNA3_SDMA_WB_FENCE_OFF;
+
+    /* SDMA COPY supports up to 26-bit count-1 per packet; split large copies. */
+    uint32_t remaining = bytes;
+    uint64_t src = src_gpu;
+    uint64_t dst = dst_gpu;
+    while (remaining) {
+        uint32_t chunk = remaining;
+        const uint32_t max_chunk = 0x3FFFFFFFu; /* count-1 field */
+        if (chunk > max_chunk) chunk = max_chunk;
+        uint32_t pkt[16];
+        uint32_t* p = pkt;
+        p = rdna3_sdma_pkt_copy_linear(p, src, dst, chunk);
+        uint32_t* start = pkt;
+        p = rdna3_sdma_pkt_pad8(p, start);
+        rdna3_sdma_emit_t emit;
+        rc = rdna3_sdma_emit_init(&emit, c, sdma, instance);
+        if (!rc) rc = rdna3_sdma_ring_emit(&emit, pkt, (uint32_t)(p - pkt));
+        if (rc) { sdma_note_err(sdma, rc); return rc; }
+        src += chunk;
+        dst += chunk;
+        remaining -= chunk;
+    }
+
+    /* Fence after copy. */
+    {
+        uint32_t pkt[16];
+        uint32_t* p = pkt;
+        p = rdna3_sdma_pkt_fence(p, fence_gpu, (uint32_t)seq);
+        /* also write high dword */
+        p = rdna3_sdma_pkt_fence(p, fence_gpu + 4u, (uint32_t)(seq >> 32));
+        uint32_t* start = pkt;
+        p = rdna3_sdma_pkt_pad8(p, start);
+        rdna3_sdma_emit_t emit;
+        rc = rdna3_sdma_emit_init(&emit, c, sdma, instance);
+        if (!rc) rc = rdna3_sdma_ring_emit(&emit, pkt, (uint32_t)(p - pkt));
+        if (rc) { sdma_note_err(sdma, rc); return rc; }
+    }
+
+    rc = rdna3_sdma_wait_fence(c, sdma, instance, seq, timeout_ms);
+    if (rc) return rc;
+    if (fence_out) *fence_out = seq;
+    sdma->last_error = RDNA3_OK;
+    return RDNA3_OK;
 }
 
 int rdna3_sdma_smoke_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,

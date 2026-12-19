@@ -260,6 +260,15 @@ static kern_return_t sGetMesStatus(OSObject* t, void*, IOUserClientMethodArgumen
     return a->structureOutput ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
+static kern_return_t sGetSdmaStatus(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3SdmaStatus st = {};
+    kern_return_t ret = D(t)->GetSdmaStatus(&st);
+    if (ret != kIOReturnSuccess) return ret;
+    a->structureOutput = OSData::withBytes(&st, sizeof(st));
+    return a->structureOutput ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
 // IOUserClientMethodDispatch has six fields: function, checkCompletionExists,
 // checkScalarInputCount, checkStructureInputSize, checkScalarOutputCount,
 // checkStructureOutputSize. Named initializers keep the counts from shifting.
@@ -299,6 +308,7 @@ static const IOUserClientMethodDispatch kMethods[] = {
     /* kRDNA3GfxReset        */ RDNA3_METHOD(sGfxReset,         0, 0, 0, 0),
     /* kRDNA3SdmaSmoke       */ RDNA3_METHOD(sSdmaSmoke,        2, 0, 1, 0),
     /* kRDNA3GetMesStatus    */ RDNA3_METHOD(sGetMesStatus,     0, 0, 0, sizeof(RDNA3MesStatus)),
+    /* kRDNA3GetSdmaStatus   */ RDNA3_METHOD(sGetSdmaStatus,    0, 0, 0, sizeof(RDNA3SdmaStatus)),
 };
 
 static_assert(sizeof(kMethods) / sizeof(kMethods[0]) == kRDNA3SelectorCount,

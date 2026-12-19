@@ -1145,6 +1145,31 @@ kern_return_t RDNA3Driver::GetMesStatus(void* out)
     return kIOReturnSuccess;
 }
 
+kern_return_t RDNA3Driver::GetSdmaStatus(void* out)
+{
+    if (!out) return kIOReturnBadArgument;
+    RDNA3SdmaStatus st = {};
+    st.numInstances = ivars->sdma.num_instances;
+    st.error = ivars->sdma.last_error;
+    for (uint32_t i = 0; i < ivars->sdma.num_instances && i < 2; i++) {
+        st.enabled[i] = ivars->sdma.ring[i].enabled;
+        st.ringSize[i] = ivars->sdma.ring[i].ring_size;
+        st.ringGpu[i] = rdna3_sdma_ring_addr(&ivars->sdma, i);
+        st.wbGpu[i] = rdna3_sdma_wb_addr(&ivars->sdma, i);
+        st.wptr[i] = ivars->sdma.ring[i].wptr;
+    }
+    rdna3_sdma_status_t hw = {};
+    if (rdna3_sdma_get_status(&ivars->core, &ivars->sdma, &hw) == RDNA3_OK) {
+        for (uint32_t i = 0; i < hw.num_instances && i < 2; i++) {
+            st.statusReg[i] = hw.status[i];
+            st.rbCntl[i] = hw.rb_cntl[i];
+            st.f32Cntl[i] = hw.f32_cntl[i];
+        }
+    }
+    *(RDNA3SdmaStatus*)out = st;
+    return kIOReturnSuccess;
+}
+
 // Engine reset of the GFX/CP block using GRBM_SOFT_RESET (same path as rdna3_gfx_soft_reset).
 // This is a last-resort CP/GFX reset, not a full PSP/GMC reset; CP firmware must be reloaded.
 kern_return_t RDNA3Driver::GPUReset()
@@ -1188,9 +1213,12 @@ kern_return_t RDNA3Driver::GPURecovery()
         if (rdna3_sdma_ring_init(&ivars->core, &ivars->sdma, 0, RDNA3_SDMA_RING_SIZE) == RDNA3_OK) {
             MapSdmaRing(ivars);
             (void)rdna3_sdma_emit_init(&ivars->sdma_emit, &ivars->core, &ivars->sdma, 0);
-            (void)rdna3_sdma_start(&ivars->core, &ivars->sdma, 0);
+            int sRc = rdna3_sdma_start(&ivars->core, &ivars->sdma, 0);
+            if (sRc) LOG("SDMA restart after recovery failed: %d", sRc);
         }
     }
+    /* Recreate software ring tracking. Destroy old rings first to avoid duplicates. */
+    rdna3_ring_destroy_all(&ivars->core);
     if (rdna3_ring_create_all(&ivars->core, RDNA3_RING_DEFAULT_SLOTS) != RDNA3_OK)
         return K(RDNA3_E_NOSPC);
     if (InitIH()) {                                   /* optional: rings stay polled without it */

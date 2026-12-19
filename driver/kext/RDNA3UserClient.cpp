@@ -332,6 +332,19 @@ static IOReturn sGetMesStatus(OSObject* target, void*, IOExternalMethodArguments
     return kIOReturnSuccess;
 }
 
+static IOReturn sGetSdmaStatus(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    RDNA3SdmaStatus st = {};
+    IOReturn ret = uc->driver()->GetSdmaStatus(&st);
+    if (ret != kIOReturnSuccess) return ret;
+    if (a->structureOutputSize < sizeof(st)) return kIOReturnBadArgument;
+    memcpy(a->structureOutput, &st, sizeof(st));
+    a->structureOutputSize = sizeof(st);
+    return kIOReturnSuccess;
+}
+
 // Kernel IOExternalMethodDispatch has 5 fields.
 #define RDNA3_METHOD(fn, scIn, stIn, scOut, stOut) \
     { (fn), (scIn), (stIn), (scOut), (stOut) }
@@ -366,6 +379,7 @@ static const IOExternalMethodDispatch kMethods[] = {
     /* kRDNA3GfxReset        */ RDNA3_METHOD(sGfxReset,         0, 0, 0, 0),
     /* kRDNA3SdmaSmoke       */ RDNA3_METHOD(sSdmaSmoke,        2, 0, 1, 0),
     /* kRDNA3GetMesStatus    */ RDNA3_METHOD(sGetMesStatus,     0, 0, 0, sizeof(RDNA3MesStatus)),
+    /* kRDNA3GetSdmaStatus   */ RDNA3_METHOD(sGetSdmaStatus,    0, 0, 0, sizeof(RDNA3SdmaStatus)),
 };
 
 static_assert(sizeof(kMethods) / sizeof(kMethods[0]) == kRDNA3SelectorCount,

@@ -1350,6 +1350,31 @@ kern_return_t RDNA3Driver::GetMesStatus(void* out)
     return kIOReturnSuccess;
 }
 
+kern_return_t RDNA3Driver::GetSdmaStatus(void* out)
+{
+    if (!out) return kIOReturnBadArgument;
+    RDNA3SdmaStatus st = {};
+    st.numInstances = ivars->sdma.num_instances;
+    st.error = ivars->sdma.last_error;
+    for (uint32_t i = 0; i < ivars->sdma.num_instances && i < 2; i++) {
+        st.enabled[i] = ivars->sdma.ring[i].enabled;
+        st.ringSize[i] = ivars->sdma.ring[i].ring_size;
+        st.ringGpu[i] = rdna3_sdma_ring_addr(&ivars->sdma, i);
+        st.wbGpu[i] = rdna3_sdma_wb_addr(&ivars->sdma, i);
+        st.wptr[i] = ivars->sdma.ring[i].wptr;
+    }
+    rdna3_sdma_status_t hw = {};
+    if (rdna3_sdma_get_status(&ivars->core, &ivars->sdma, &hw) == RDNA3_OK) {
+        for (uint32_t i = 0; i < hw.num_instances && i < 2; i++) {
+            st.statusReg[i] = hw.status[i];
+            st.rbCntl[i] = hw.rb_cntl[i];
+            st.f32Cntl[i] = hw.f32_cntl[i];
+        }
+    }
+    *(RDNA3SdmaStatus*)out = st;
+    return kIOReturnSuccess;
+}
+
 // Engine reset of the GFX/CP block using GRBM_SOFT_RESET (same path as rdna3_gfx_soft_reset).
 // This is a last-resort CP/GFX reset, not a full PSP/GMC reset; CP firmware must be reloaded.
 kern_return_t RDNA3Driver::GPUReset()

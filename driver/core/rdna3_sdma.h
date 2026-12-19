@@ -107,20 +107,27 @@ uint32_t* rdna3_sdma_pkt_gcr_req(uint32_t* p);
 /* Pad packet buffer to 8-dword boundary with NOPs. Returns new p. */
 uint32_t* rdna3_sdma_pkt_pad8(uint32_t* p, uint32_t* start);
 
+/* Read ring pointers for diagnostics. rptr is returned as dword counter (HW byte counter >> 2). */
+int rdna3_sdma_read_rptr(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t* rptr_out);
+int rdna3_sdma_read_wptr(const rdna3_sdma_t* sdma, uint32_t instance, uint32_t* wptr_out);
+
+/* Submit a linear copy (bytes) followed by a 64-bit fence to the WB fence page.
+ * Polls for completion. Returns RDNA3_E_TIMEDOUT and snapshots diagnostics on timeout. */
+int rdna3_sdma_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                    uint64_t src_gpu, uint64_t dst_gpu, uint32_t bytes,
+                    uint32_t timeout_ms, uint64_t* fence_out);
+
 /* Smoke: submit WRITE to WB scratch + FENCE to WB fence, poll for completion. */
 int rdna3_sdma_smoke_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
                           uint32_t timeout_ms, uint64_t* fence_out);
 
-/* Smoke IB path: build a small IB in the ring's writeback scratch area (not ideal for real use)
- * is avoided; instead submit an INDIRECT packet pointing to an IB placed in the ring buffer itself
- * is not supported. This smoke submits a direct WRITE+FENCE sequence and also validates poll/fence.
- * For a real IB smoke, use rdna3_sdma_smoke_ib() which allocates a temporary DMA IB. */
+/* Smoke IB path: allocates a temporary DMA IB, submits INDIRECT -> IB(WRITE+FENCE), polls. */
 int rdna3_sdma_smoke_ib(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
                         uint32_t timeout_ms, uint64_t* fence_out);
 
-/* Wait for SDMA WB fence (32-bit at fence_off low dword) to become value. */
+/* Wait for SDMA WB fence (64-bit at fence_off) to become value. */
 int rdna3_sdma_wait_fence(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
-                          uint32_t value, uint32_t timeout_ms);
+                          uint64_t value, uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }

@@ -51,6 +51,7 @@ enum RDNA3Selector {
     kRDNA3GfxReset,      // no args: GRBM soft reset of GFX/CP
     kRDNA3SdmaSmoke,     // in: scalar[0]=instance, scalar[1]=timeout_ms. out: scalar[0]=fence
     kRDNA3GetMesStatus,  // out: struct RDNA3MesStatus
+    kRDNA3GetSdmaStatus, // out: struct RDNA3SdmaStatus
     kRDNA3SelectorCount
 };
 
@@ -260,3 +261,16 @@ typedef struct {
     uint64_t wptr;
     uint64_t nextFence;
 } RDNA3MesStatus;
+
+typedef struct {
+    uint32_t numInstances;
+    int32_t  error;
+    uint32_t enabled[2];
+    uint32_t ringSize[2];
+    uint64_t ringGpu[2];
+    uint64_t wbGpu[2];
+    uint32_t wptr[2];
+    uint32_t statusReg[2];
+    uint32_t rbCntl[2];
+    uint32_t f32Cntl[2];
+} RDNA3SdmaStatus;

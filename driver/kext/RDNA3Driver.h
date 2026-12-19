@@ -65,6 +65,7 @@ public:
     kern_return_t GfxReset();
     kern_return_t SdmaSmoke(uint32_t instance, uint32_t timeoutMs, uint64_t* fenceOut);
     kern_return_t GetMesStatus(void* out);
+    kern_return_t GetSdmaStatus(void* out);
     kern_return_t GPUReset();
     kern_return_t GPURecovery();
 
