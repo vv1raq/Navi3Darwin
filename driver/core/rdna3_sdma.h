@@ -1,0 +1,117 @@
+/* RDNA 3 SDMA v6.0 bring-up (GFX ring / queue 0). */
+#ifndef RDNA3_SDMA_H
+#define RDNA3_SDMA_H
+
+#include <stdint.h>
+#include "rdna3_core.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RDNA3_SDMA_RING_SIZE (64u << 10)
+#define RDNA3_SDMA_WB_SIZE   4096u
+
+/* Writeback page layout (SDMA): rptr is a 64-bit byte counter written by HW.
+ * Software reads it as dword rptr by shifting >> 2. wptr shadow is written as
+ * dword wptr << 2. Fence/scratch are used by tests and fence packets. */
+#define RDNA3_SDMA_WB_RPTR_OFF    0x00u
+#define RDNA3_SDMA_WB_WPTR_OFF    0x08u
+#define RDNA3_SDMA_WB_FENCE_OFF   0x10u
+#define RDNA3_SDMA_WB_SCRATCH_OFF 0x20u
+
+/* SDMA doorbell dword indices (soc21 / sdma_v6_0): engine0=0x100, engine1=0x10A;
+ * ring doorbell index is (engine<<1), so 0x200/0x214. Byte offset = index*4. */
+#define RDNA3_SDMA_DOORBELL_INDEX0 (0x100u << 1)
+#define RDNA3_SDMA_DOORBELL_INDEX1 (0x10Au << 1)
+
+typedef struct {
+    uint32_t hw_id;
+    uint32_t instance;
+    uint32_t gc_base;
+    uint32_t gc_base1;
+    uint32_t ring_slot;
+    uint32_t ring_size;
+    uint32_t doorbell_index;  /* dword index */
+    uint32_t wptr;            /* software wptr in dwords (free-running) */
+    uint64_t ring_iova;
+    uint64_t wb_iova;
+    uint64_t ring_gpu;
+    uint64_t wb_gpu;
+    uint8_t  doorbell_bar;
+    uint8_t  doorbell_bar_valid;
+    uint8_t  enabled;
+    uint8_t  _pad;
+} rdna3_sdma_ring_t;
+
+typedef struct {
+    uint32_t gc_base;
+    uint32_t gc_base1;
+    uint32_t gc_num_base;
+    uint32_t gc_major;
+    uint32_t num_instances;
+    rdna3_sdma_ring_t ring[2];
+    /* last diagnostics */
+    int32_t  last_error;
+    uint32_t last_status;
+    uint32_t last_rb_cntl;
+    uint32_t last_f32_cntl;
+} rdna3_sdma_t;
+
+typedef struct {
+    uint32_t num_instances;
+    int32_t  error;
+    uint32_t status[2];
+    uint32_t rb_cntl[2];
+    uint32_t f32_cntl[2];
+} rdna3_sdma_status_t;
+
+/* Emit backend (like rdna3_gfx_ring_t) for rdna3_n48n_ring_t. */
+typedef struct {
+    rdna3_core_t* core;
+    rdna3_sdma_t* sdma;
+    uint32_t instance;
+    uint32_t _pad;
+} rdna3_sdma_emit_t;
+
+int rdna3_sdma_probe(rdna3_core_t* c, rdna3_sdma_t* sdma);
+int rdna3_sdma_ring_init(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t ring_size);
+uint64_t rdna3_sdma_ring_addr(const rdna3_sdma_t* sdma, uint32_t instance);
+uint64_t rdna3_sdma_wb_addr(const rdna3_sdma_t* sdma, uint32_t instance);
+
+int rdna3_sdma_start(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance);
+int rdna3_sdma_stop(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance);
+int rdna3_sdma_soft_reset(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance);
+int rdna3_sdma_get_status(rdna3_core_t* c, rdna3_sdma_t* sdma, rdna3_sdma_status_t* out);
+
+/* Queue helpers */
+int rdna3_sdma_emit_init(rdna3_sdma_emit_t* e, rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance);
+int rdna3_sdma_ring_emit(void* ctx, const uint32_t* dw, uint32_t ndw);
+void rdna3_sdma_emit_fini(rdna3_sdma_emit_t* e);
+int rdna3_sdma_ring_active(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance);
+
+/* Packet builders. All append to dw[] at *p and advance *p. Callers ensure capacity.
+ * SDMA IB/ring submissions must be padded to 8 DW boundaries. */
+uint32_t* rdna3_sdma_pkt_nop(uint32_t* p, uint32_t count_dw);
+uint32_t* rdna3_sdma_pkt_copy_linear(uint32_t* p, uint64_t src, uint64_t dst, uint32_t bytes);
+uint32_t* rdna3_sdma_pkt_write(uint32_t* p, uint64_t dst, uint32_t value);
+uint32_t* rdna3_sdma_pkt_fence(uint32_t* p, uint64_t addr, uint32_t value);
+uint32_t* rdna3_sdma_pkt_fence64(uint32_t* p, uint64_t addr, uint64_t value);
+uint32_t* rdna3_sdma_pkt_trap(uint32_t* p, uint32_t int_ctx);
+uint32_t* rdna3_sdma_pkt_indirect(uint32_t* p, uint64_t ib_addr, uint32_t ib_dw, uint32_t vmid);
+uint32_t* rdna3_sdma_pkt_poll_regmem32(uint32_t* p, uint64_t addr, uint32_t value, uint32_t mask,
+                                       uint32_t func, uint32_t mem_poll, uint32_t interval, uint32_t retry);
+uint32_t* rdna3_sdma_pkt_srbm_write(uint32_t* p, uint32_t reg, uint32_t value);
+uint32_t* rdna3_sdma_pkt_gcr_req(uint32_t* p);
+
+/* Pad packet buffer to 8-dword boundary with NOPs. Returns new p. */
+uint32_t* rdna3_sdma_pkt_pad8(uint32_t* p, uint32_t* start);
+
+/* Smoke: submit WRITE to WB scratch + FENCE to WB fence, poll for completion. */
+int rdna3_sdma_smoke_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                          uint32_t timeout_ms, uint64_t* fence_out);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
