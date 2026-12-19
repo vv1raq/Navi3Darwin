@@ -47,6 +47,10 @@ enum RDNA3Selector {
     kRDNA3DCNSetScanout, // in: scalar[0]=pipe, scalar[1]=GPU (MC) address
     kRDNA3GetIHStats,    // out: struct RDNA3IHStats (kIOReturnNotReady if IH is not set up)
     kRDNA3GfxSmoke,      // in: scalar[0]=timeout_ms (0 => default). out: scalar[0]=fence. Bring-up only.
+    kRDNA3GetGfxStatus,  // out: struct RDNA3GfxStatus
+    kRDNA3GfxReset,      // no args: GRBM soft reset of GFX/CP
+    kRDNA3SdmaSmoke,     // in: scalar[0]=instance, scalar[1]=timeout_ms. out: scalar[0]=fence
+    kRDNA3GetMesStatus,  // out: struct RDNA3MesStatus
     kRDNA3SelectorCount
 };
 
@@ -218,3 +222,41 @@ typedef struct {
     uint8_t  lastCpFaultSource;
     uint8_t  _pad[3];
 } RDNA3IHStats;
+
+typedef struct {
+    uint32_t stage;
+    uint32_t failStage;
+    int32_t  error;
+    uint32_t cpStat;
+    uint32_t rbActive;
+    uint32_t grbmSoftReset;
+    uint32_t rlcCntl;
+    uint32_t meCntl;
+    uint32_t mecCntl;
+    uint32_t rbCntl;
+    uint32_t gfxEnabled;
+    uint32_t rlcLoaded;
+    uint32_t pfpLoaded;
+    uint32_t meLoaded;
+    uint32_t mecLoaded;
+    uint32_t ringSize;
+    uint64_t ringGpu;
+    uint64_t wbGpu;
+} RDNA3GfxStatus;
+
+typedef struct {
+    uint32_t ready;
+    uint32_t booted;
+    uint32_t running;
+    uint32_t hwResourcesSet;
+    uint32_t kiqReady;
+    uint32_t kiqBooted;
+    uint32_t kiqRunning;
+    uint32_t queueCount;
+    uint32_t ucodeVersion;
+    uint32_t dataVersion;
+    uint32_t ringSize;
+    uint64_t ringIova;
+    uint64_t wptr;
+    uint64_t nextFence;
+} RDNA3MesStatus;

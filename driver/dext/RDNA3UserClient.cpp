@@ -227,6 +227,39 @@ static kern_return_t sGfxSmoke(OSObject* t, void*, IOUserClientMethodArguments* 
     return kIOReturnSuccess;
 }
 
+static kern_return_t sGetGfxStatus(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3GfxStatus st = {};
+    kern_return_t ret = D(t)->GetGfxStatus(&st);
+    if (ret != kIOReturnSuccess) return ret;
+    a->structureOutput = OSData::withBytes(&st, sizeof(st));
+    return a->structureOutput ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+static kern_return_t sGfxReset(OSObject* t, void*, IOUserClientMethodArguments*)
+{
+    return D(t)->GfxReset();
+}
+
+static kern_return_t sSdmaSmoke(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    uint64_t fence = 0;
+    kern_return_t ret = D(t)->SdmaSmoke((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1], &fence);
+    if (ret != kIOReturnSuccess) return ret;
+    a->scalarOutput[0] = fence;
+    a->scalarOutputCount = 1;
+    return kIOReturnSuccess;
+}
+
+static kern_return_t sGetMesStatus(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3MesStatus st = {};
+    kern_return_t ret = D(t)->GetMesStatus(&st);
+    if (ret != kIOReturnSuccess) return ret;
+    a->structureOutput = OSData::withBytes(&st, sizeof(st));
+    return a->structureOutput ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
 // IOUserClientMethodDispatch has six fields: function, checkCompletionExists,
 // checkScalarInputCount, checkStructureInputSize, checkScalarOutputCount,
 // checkStructureOutputSize. Named initializers keep the counts from shifting.
@@ -262,6 +295,10 @@ static const IOUserClientMethodDispatch kMethods[] = {
     /* kRDNA3DCNSetScanout   */ RDNA3_METHOD(sDCNSetScanout,    2, 0, 0, 0),
     /* kRDNA3GetIHStats      */ RDNA3_METHOD(sGetIHStats,       0, 0, 0, sizeof(RDNA3IHStats)),
     /* kRDNA3GfxSmoke        */ RDNA3_METHOD(sGfxSmoke,         1, 0, 1, 0),
+    /* kRDNA3GetGfxStatus    */ RDNA3_METHOD(sGetGfxStatus,     0, 0, 0, sizeof(RDNA3GfxStatus)),
+    /* kRDNA3GfxReset        */ RDNA3_METHOD(sGfxReset,         0, 0, 0, 0),
+    /* kRDNA3SdmaSmoke       */ RDNA3_METHOD(sSdmaSmoke,        2, 0, 1, 0),
+    /* kRDNA3GetMesStatus    */ RDNA3_METHOD(sGetMesStatus,     0, 0, 0, sizeof(RDNA3MesStatus)),
 };
 
 static_assert(sizeof(kMethods) / sizeof(kMethods[0]) == kRDNA3SelectorCount,

@@ -1124,6 +1124,112 @@ static uint32_t* pm4_push_release_mem_fence(uint32_t* p, uint64_t addr, uint64_t
     return p;
 }
 
+int rdna3_gfx_read_fence(rdna3_core_t* c, rdna3_gfx_t* gfx, uint64_t* fence_out)
+{
+    if (fence_out) *fence_out = 0;
+    if (!c || !gfx || !fence_out) return RDNA3_E_INVAL;
+    uint8_t *ring_cpu = NULL, *wb_cpu = NULL;
+    int rc = gfx_ring_cpu(c, gfx, &ring_cpu, &wb_cpu);
+    if (rc) return rc;
+    volatile uint64_t* fence = (volatile uint64_t*)(wb_cpu + RDNA3_GFX_WB_FENCE_OFF);
+    *fence_out = *fence;
+    return RDNA3_OK;
+}
+
+int rdna3_gfx_wait_fence(rdna3_core_t* c, rdna3_gfx_t* gfx, uint64_t value, uint32_t timeout_ms)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    if (!c->hal.delay_ms) return RDNA3_E_UNSUPP;
+    uint8_t *ring_cpu = NULL, *wb_cpu = NULL;
+    int rc = gfx_ring_cpu(c, gfx, &ring_cpu, &wb_cpu);
+    if (rc) return rc;
+    volatile uint64_t* fence = (volatile uint64_t*)(wb_cpu + RDNA3_GFX_WB_FENCE_OFF);
+    for (uint32_t i = 0; i <= timeout_ms; i++) {
+        uint64_t v = *fence;
+        if (v >= value && value != 0) return RDNA3_OK;
+        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+    }
+    gfx->last_error = RDNA3_E_TIMEDOUT;
+    gfx->fail_stage = RDNA3_GFX_STAGE_READY;
+    gfx_snapshot(c, gfx);
+    return RDNA3_E_TIMEDOUT;
+}
+
+#define GFX_PM4_INDIRECT_BUFFER 0x3Fu
+
+static uint32_t* pm4_push_indirect_buffer(uint32_t* p, uint64_t ib_gpu, uint32_t ib_dw)
+{
+    /* INDIRECT_BUFFER: header + IB_BASE_LO + IB_BASE_HI + CONTROL (size in dwords, VMID=0, chain=1) */
+    *p++ = GFX_PM4_PKT3(GFX_PM4_INDIRECT_BUFFER, 2u);
+    *p++ = (uint32_t)ib_gpu & ~3u;
+    *p++ = (uint32_t)(ib_gpu >> 32);
+    /* control: IB_SIZE[19:0]=ib_dw, chain=1(bit20), valid=1(bit23), VMID=0 */
+    *p++ = (ib_dw & 0x000FFFFFu) | (1u << 20) | (1u << 23);
+    return p;
+}
+
+int rdna3_gfx_submit_ib(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t* ring,
+                        uint64_t ib_gpu, uint32_t ib_dw,
+                        uint32_t timeout_ms, uint64_t* fence_out)
+{
+    if (fence_out) *fence_out = 0;
+    if (!c || !gfx || !ring) return RDNA3_E_INVAL;
+    if (!ib_gpu || (ib_gpu & 3u) || ib_dw == 0 || ib_dw > 0xFFFFFu) return RDNA3_E_INVAL;
+    if (!c->hal.delay_ms) return RDNA3_E_UNSUPP;
+
+    int rc = rdna3_gfx_ring_active(c, gfx);
+    if (rc) return rc;
+
+    uint8_t* ring_cpu = NULL;
+    uint8_t* wb_cpu = NULL;
+    rc = gfx_ring_cpu(c, gfx, &ring_cpu, &wb_cpu);
+    if (rc) return rc;
+
+    volatile uint64_t* fence = (volatile uint64_t*)(wb_cpu + RDNA3_GFX_WB_FENCE_OFF);
+    uint64_t seq = *fence + 1u;
+    if (seq == 0) seq = 1;
+    *fence = 0;
+    __sync_synchronize();
+
+    uint64_t wb_gpu = rdna3_gfx_wb_addr(gfx);
+    uint64_t fence_addr = wb_gpu + RDNA3_GFX_WB_FENCE_OFF;
+
+    uint32_t pm4[32];
+    uint32_t* p = pm4;
+    p = pm4_push_nop(p, 1);
+    p = pm4_push_indirect_buffer(p, ib_gpu, ib_dw);
+    p = pm4_push_release_mem_fence(p, fence_addr, seq);
+    while (((uint32_t)(p - pm4) & 7u) != 0)
+        p = pm4_push_nop(p, 1);
+
+    rc = rdna3_gfx_ring_emit(ring, pm4, (uint32_t)(p - pm4));
+    if (rc) return rc;
+
+    rc = rdna3_gfx_wait_fence(c, gfx, seq, timeout_ms);
+    if (rc) return rc;
+    if (fence_out) *fence_out = seq;
+    return RDNA3_OK;
+}
+
+int rdna3_gfx_mec_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
+    if (!gfx->mec_loaded) return RDNA3_E_NOTREADY;
+    /* Unhalt MEC RS64 pipes. Do not clear reset bits blindly; just release HALT.
+     * Compute queue programming is owned by MES/KCQ path. */
+    uint32_t v = 0;
+    int rc = gfx_read_reg(c, gc_reg1(gfx, GC_CP_MEC_RS64_CNTL), &v);
+    if (rc) return rc;
+    if (v == 0xFFFFFFFFu) return RDNA3_E_NODEV;
+    v &= ~MEC_RS64_HALT;
+    rc = gfx_write_reg(c, gc_reg1(gfx, GC_CP_MEC_RS64_CNTL), v);
+    if (rc) return rc;
+    /* Readback best-effort. */
+    (void)gfx_read_reg(c, gc_reg1(gfx, GC_CP_MEC_RS64_CNTL), &gfx->last_mec_cntl);
+    return RDNA3_OK;
+}
+
 int rdna3_gfx_smoke_submit(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t* ring,
                            uint32_t timeout_ms, uint64_t* fence_out)
 {

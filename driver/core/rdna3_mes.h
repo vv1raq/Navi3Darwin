@@ -220,6 +220,12 @@ int rdna3_mes_remove_queues_for_vmid(rdna3_core_t* c, rdna3_mes_t* mes, uint32_t
 int rdna3_mes_queue_count(const rdna3_mes_t* mes, uint32_t* out);
 int rdna3_mes_stop(rdna3_core_t* c, rdna3_mes_t* mes);
 
+/* Read basic MES HW status (CP_MES_CNTL/MINSTRET) for pipe0. Does not submit packets.
+ * Returns RDNA3_OK if registers are readable; sets cntl_out/minstret_out when non-NULL. */
+int rdna3_mes_hw_status(rdna3_core_t* c, const rdna3_mes_t* mes,
+                        uint32_t* cntl_out, uint32_t* minstret_out);
+
+
 #ifdef __cplusplus
 }
 #endif

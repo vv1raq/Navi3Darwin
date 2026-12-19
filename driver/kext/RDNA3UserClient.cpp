@@ -287,6 +287,51 @@ static IOReturn sGfxSmoke(OSObject* target, void*, IOExternalMethodArguments* a)
     return kIOReturnSuccess;
 }
 
+static IOReturn sGetGfxStatus(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    RDNA3GfxStatus st = {};
+    IOReturn ret = uc->driver()->GetGfxStatus(&st);
+    if (ret != kIOReturnSuccess) return ret;
+    if (a->structureOutputSize < sizeof(st)) return kIOReturnBadArgument;
+    memcpy(a->structureOutput, &st, sizeof(st));
+    a->structureOutputSize = sizeof(st);
+    return kIOReturnSuccess;
+}
+
+static IOReturn sGfxReset(OSObject* target, void*, IOExternalMethodArguments*)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    return uc->driver()->GfxReset();
+}
+
+static IOReturn sSdmaSmoke(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    uint64_t fence = 0;
+    IOReturn ret = uc->driver()->SdmaSmoke((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1], &fence);
+    if (ret != kIOReturnSuccess) return ret;
+    a->scalarOutput[0] = fence;
+    a->scalarOutputCount = 1;
+    return kIOReturnSuccess;
+}
+
+static IOReturn sGetMesStatus(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    RDNA3MesStatus st = {};
+    IOReturn ret = uc->driver()->GetMesStatus(&st);
+    if (ret != kIOReturnSuccess) return ret;
+    if (a->structureOutputSize < sizeof(st)) return kIOReturnBadArgument;
+    memcpy(a->structureOutput, &st, sizeof(st));
+    a->structureOutputSize = sizeof(st);
+    return kIOReturnSuccess;
+}
+
 // Kernel IOExternalMethodDispatch has 5 fields.
 #define RDNA3_METHOD(fn, scIn, stIn, scOut, stOut) \
     { (fn), (scIn), (stIn), (scOut), (stOut) }
@@ -317,6 +362,10 @@ static const IOExternalMethodDispatch kMethods[] = {
     /* kRDNA3DCNSetScanout   */ RDNA3_METHOD(sDCNSetScanout,    2, 0, 0, 0),
     /* kRDNA3GetIHStats      */ RDNA3_METHOD(sGetIHStats,       0, 0, 0, sizeof(RDNA3IHStats)),
     /* kRDNA3GfxSmoke        */ RDNA3_METHOD(sGfxSmoke,         1, 0, 1, 0),
+    /* kRDNA3GetGfxStatus    */ RDNA3_METHOD(sGetGfxStatus,     0, 0, 0, sizeof(RDNA3GfxStatus)),
+    /* kRDNA3GfxReset        */ RDNA3_METHOD(sGfxReset,         0, 0, 0, 0),
+    /* kRDNA3SdmaSmoke       */ RDNA3_METHOD(sSdmaSmoke,        2, 0, 1, 0),
+    /* kRDNA3GetMesStatus    */ RDNA3_METHOD(sGetMesStatus,     0, 0, 0, sizeof(RDNA3MesStatus)),
 };
 
 static_assert(sizeof(kMethods) / sizeof(kMethods[0]) == kRDNA3SelectorCount,

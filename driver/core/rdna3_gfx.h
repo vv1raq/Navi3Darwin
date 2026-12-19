@@ -165,6 +165,24 @@ int rdna3_gfx_ring_active(rdna3_core_t* c, rdna3_gfx_t* gfx);
 int rdna3_gfx_smoke_submit(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t* ring,
                            uint32_t timeout_ms, uint64_t* fence_out);
 
+/* Submit a PM4 indirect buffer (IB) on the real GFX ring and append a RELEASE_MEM
+ * fence to the WB fence page. `ib_gpu` must be 4-byte aligned; `ib_dw` is in dwords.
+ * Polls the WB fence for completion. Returns RDNA3_E_TIMEDOUT on timeout and snapshots
+ * diagnostics. */
+int rdna3_gfx_submit_ib(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t* ring,
+                        uint64_t ib_gpu, uint32_t ib_dw,
+                        uint32_t timeout_ms, uint64_t* fence_out);
+
+/* Read the current GFX WB fence value. */
+int rdna3_gfx_read_fence(rdna3_core_t* c, rdna3_gfx_t* gfx, uint64_t* fence_out);
+
+/* Wait for the GFX WB fence to reach (or pass) `value`. */
+int rdna3_gfx_wait_fence(rdna3_core_t* c, rdna3_gfx_t* gfx, uint64_t value, uint32_t timeout_ms);
+
+/* Controlled MEC start (unhalt) after RS64 load. Safe no-op if already started.
+ * This only unhals MEC; compute queue creation is handled by MES. */
+int rdna3_gfx_mec_start(rdna3_core_t* c, rdna3_gfx_t* gfx);
+
 #ifdef __cplusplus
 }
 #endif

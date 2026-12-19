@@ -58,6 +58,10 @@ public:
     kern_return_t DCNSetScanout(uint32_t pipe, uint64_t mcAddr) LOCALONLY;
     kern_return_t GetIHStats(void* out) LOCALONLY;
     kern_return_t GfxSmoke(uint32_t timeoutMs, uint64_t* fenceOut) LOCALONLY;
+    kern_return_t GetGfxStatus(void* out) LOCALONLY;
+    kern_return_t GfxReset() LOCALONLY;
+    kern_return_t SdmaSmoke(uint32_t instance, uint32_t timeoutMs, uint64_t* fenceOut) LOCALONLY;
+    kern_return_t GetMesStatus(void* out) LOCALONLY;
     kern_return_t GPUReset() LOCALONLY;
     kern_return_t GPURecovery() LOCALONLY;
 };

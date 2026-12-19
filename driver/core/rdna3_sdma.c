@@ -696,6 +696,25 @@ uint32_t* rdna3_sdma_pkt_gcr_req(uint32_t* p)
     return p;
 }
 
+int rdna3_sdma_wait_fence(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                          uint32_t value, uint32_t timeout_ms)
+{
+    if (!c || !sdma) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* r = sdma_ring_mut(sdma, instance);
+    if (!r) return RDNA3_E_NOENT;
+    if (!c->hal.delay_ms) return RDNA3_E_UNSUPP;
+    uint8_t *ring_cpu = NULL, *wb_cpu = NULL;
+    int rc = sdma_ring_cpu(c, r, &ring_cpu, &wb_cpu);
+    if (rc) return rc;
+    volatile uint32_t* fence = (volatile uint32_t*)(wb_cpu + RDNA3_SDMA_WB_FENCE_OFF);
+    for (uint32_t i = 0; i <= timeout_ms; i++) {
+        if (*fence == value) return RDNA3_OK;
+        c->hal.delay_ms(c->hal.ctx, 1);
+    }
+    sdma_note_err(sdma, RDNA3_E_TIMEDOUT);
+    return RDNA3_E_TIMEDOUT;
+}
+
 int rdna3_sdma_smoke_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
                           uint32_t timeout_ms, uint64_t* fence_out)
 {
@@ -745,6 +764,73 @@ int rdna3_sdma_smoke_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance
         }
         c->hal.delay_ms(c->hal.ctx, 1);
     }
+    sdma_note_err(sdma, RDNA3_E_TIMEDOUT);
+    return RDNA3_E_TIMEDOUT;
+}
+
+int rdna3_sdma_smoke_ib(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                        uint32_t timeout_ms, uint64_t* fence_out)
+{
+    if (fence_out) *fence_out = 0;
+    if (!c || !sdma) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* r = sdma_ring_mut(sdma, instance);
+    if (!r) return RDNA3_E_NOENT;
+    if (!c->hal.delay_ms || !c->hal.dma_alloc || !c->hal.dma_cpu) return RDNA3_E_UNSUPP;
+
+    int rc = rdna3_sdma_ring_active(c, sdma, instance);
+    if (rc) return rc;
+
+    uint8_t *ring_cpu = NULL, *wb_cpu = NULL;
+    rc = sdma_ring_cpu(c, r, &ring_cpu, &wb_cpu);
+    if (rc) return rc;
+
+    volatile uint64_t* fence = (volatile uint64_t*)(wb_cpu + RDNA3_SDMA_WB_FENCE_OFF);
+    volatile uint32_t* scratch = (volatile uint32_t*)(wb_cpu + RDNA3_SDMA_WB_SCRATCH_OFF);
+    *scratch = 0;
+    *fence = 0;
+    __sync_synchronize();
+
+    uint64_t wb_gpu = rdna3_sdma_wb_addr(sdma, instance);
+    uint64_t scratch_gpu = wb_gpu + RDNA3_SDMA_WB_SCRATCH_OFF;
+    uint64_t fence_gpu = wb_gpu + RDNA3_SDMA_WB_FENCE_OFF;
+
+    /* Allocate a small IB in DMA memory and submit it via INDIRECT packet. */
+    uint32_t ib_slot = 0; uint64_t ib_iova = 0;
+    rc = rdna3_dma_alloc(c, 256, &ib_slot, &ib_iova);
+    if (rc) return rc;
+    void* ib_opaque = NULL;
+    rc = rdna3_dma_get(c, ib_slot, &ib_opaque);
+    uint8_t* ib_cpu = (!rc && ib_opaque) ? (uint8_t*)c->hal.dma_cpu(c->hal.ctx, ib_opaque) : NULL;
+    if (rc || !ib_cpu) { rdna3_dma_free(c, ib_slot); return rc ? rc : RDNA3_E_UNSUPP; }
+    memset(ib_cpu, 0, 256);
+    uint32_t* ib = (uint32_t*)ib_cpu;
+    uint32_t* ip = ib;
+    ip = rdna3_sdma_pkt_write(ip, scratch_gpu, 0xBADC0DEu);
+    ip = rdna3_sdma_pkt_fence(ip, fence_gpu, 2u);
+    while (((uint32_t)(ip - ib) & 7u) != 0) *ip++ = sdma_pkt_header(SDMA_OP_NOP, 0);
+    uint32_t ib_dw = (uint32_t)(ip - ib);
+
+    uint32_t pkt[16];
+    uint32_t* p = pkt;
+    p = rdna3_sdma_pkt_indirect(p, ib_iova, ib_dw, 0);
+    while (((uint32_t)(p - pkt) & 7u) != 0) *p++ = sdma_pkt_header(SDMA_OP_NOP, 0);
+
+    rdna3_sdma_emit_t emit;
+    rc = rdna3_sdma_emit_init(&emit, c, sdma, instance);
+    if (!rc) rc = rdna3_sdma_ring_emit(&emit, pkt, (uint32_t)(p - pkt));
+    if (rc) { rdna3_dma_free(c, ib_slot); return rc; }
+
+    for (uint32_t i = 0; i <= timeout_ms; i++) {
+        uint64_t fv = *fence;
+        uint32_t sv = *scratch;
+        if (fv == 2u && sv == 0xBADC0DEu) {
+            if (fence_out) *fence_out = fv;
+            rdna3_dma_free(c, ib_slot);
+            return RDNA3_OK;
+        }
+        c->hal.delay_ms(c->hal.ctx, 1);
+    }
+    rdna3_dma_free(c, ib_slot);
     sdma_note_err(sdma, RDNA3_E_TIMEDOUT);
     return RDNA3_E_TIMEDOUT;
 }

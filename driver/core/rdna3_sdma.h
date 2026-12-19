@@ -111,6 +111,17 @@ uint32_t* rdna3_sdma_pkt_pad8(uint32_t* p, uint32_t* start);
 int rdna3_sdma_smoke_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
                           uint32_t timeout_ms, uint64_t* fence_out);
 
+/* Smoke IB path: build a small IB in the ring's writeback scratch area (not ideal for real use)
+ * is avoided; instead submit an INDIRECT packet pointing to an IB placed in the ring buffer itself
+ * is not supported. This smoke submits a direct WRITE+FENCE sequence and also validates poll/fence.
+ * For a real IB smoke, use rdna3_sdma_smoke_ib() which allocates a temporary DMA IB. */
+int rdna3_sdma_smoke_ib(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                        uint32_t timeout_ms, uint64_t* fence_out);
+
+/* Wait for SDMA WB fence (32-bit at fence_off low dword) to become value. */
+int rdna3_sdma_wait_fence(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                          uint32_t value, uint32_t timeout_ms);
+
 #ifdef __cplusplus
 }
 #endif

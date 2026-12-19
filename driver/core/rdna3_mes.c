@@ -1151,6 +1151,25 @@ int rdna3_mes_remove_queue(rdna3_core_t* c, rdna3_mes_t* mes,
     return RDNA3_OK;
 }
 
+int rdna3_mes_hw_status(rdna3_core_t* c, const rdna3_mes_t* mes,
+                        uint32_t* cntl_out, uint32_t* minstret_out)
+{
+    if (cntl_out) *cntl_out = 0;
+    if (minstret_out) *minstret_out = 0;
+    if (!c || !mes) return RDNA3_E_INVAL;
+    if (!mes->ready && !mes->booted) return RDNA3_E_NOTREADY;
+    int rc = mes_select_scheduler_pipe(c, mes);
+    if (rc) return rc;
+    uint32_t cntl = 0, minstret = 0;
+    rc = mes_reg_read(c, mes, MES_REG_CP_MES_CNTL, &cntl);
+    if (!rc) rc = mes_reg_read(c, mes, MES_REG_CP_MES_MINSTRET_LO, &minstret);
+    (void)mes_restore_grbm_selection(c, mes);
+    if (rc) return rc;
+    if (cntl_out) *cntl_out = cntl;
+    if (minstret_out) *minstret_out = minstret;
+    return RDNA3_OK;
+}
+
 int rdna3_mes_stop(rdna3_core_t* c, rdna3_mes_t* mes)
 {
     if (!c || !mes) return RDNA3_E_INVAL;

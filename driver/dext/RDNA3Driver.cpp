@@ -403,6 +403,9 @@ bool RDNA3Driver::InitIH()
     // 2. Ring memory, dummy page, default handlers.
     int rc = rdna3_ih_init(&ivars->core, &ivars->ih, RDNA3_IH_RING_SIZE, 0);
     if (rc) { LOG("IH: init failed: %d", rc); return false; }
+    /* Ring 1 (retry page faults) - best effort. */
+    int r1 = rdna3_ih_init_ring1(&ivars->core, &ivars->ih, RDNA3_IH_RING_SIZE, 0);
+    if (r1) LOG("IH: ring1 init skipped/failed: %d", r1);
     rc = rdna3_ih_install_default_handlers(&ivars->ih);
     if (rc) { LOG("IH: handler setup failed: %d", rc); StopIH(); return false; }
 
@@ -421,6 +424,17 @@ bool RDNA3Driver::InitIH()
         }
         if (rc) { LOG("IH: GART mapping failed: %d", rc); StopIH(); return false; }
         ivars->ih.ring_gpu = gpu;
+
+        if (ivars->ih.ring1_valid) {
+            uint32_t np1 = (uint32_t)(RDNA3_IH_TOTAL_SIZE(ivars->ih.ring1_size) / RDNA3_GPU_PAGE_SIZE);
+            uint64_t gpu1 = 0;
+            if (np1 <= sizeof(pages) / sizeof(pages[0])) {
+                for (uint32_t i = 0; i < np1; i++) pages[i] = ivars->ih.ring1_iova + (uint64_t)i * RDNA3_GPU_PAGE_SIZE;
+                rc = rdna3_gart_map(&ivars->core, &ivars->gmc, pages, np1, &gpu1);
+                if (rc == RDNA3_OK) ivars->ih.ring1_gpu = gpu1;
+                else LOG("IH: ring1 GART mapping failed: %d (continuing)", rc);
+            }
+        }
     }
 
     // 4. Arm the MSI source on the default queue.
@@ -465,6 +479,12 @@ void RDNA3Driver::StopIH()
         OSSafeReleaseNULL(ivars->irqSource);
     }
     OSSafeReleaseNULL(ivars->irqAction);
+    if (ih->valid && ih->ring1_gpu && ivars->gmc.ready) {
+        uint32_t npages = (uint32_t)(RDNA3_IH_TOTAL_SIZE(ih->ring1_size) / RDNA3_GPU_PAGE_SIZE);
+        if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ih->ring1_gpu, npages))
+            LOG("IH: ring1 GART unmap failed");
+    }
+    ih->ring1_gpu = 0;
     if (ih->valid && ih->ring_gpu && ivars->gmc.ready) {
         uint32_t npages = (uint32_t)(RDNA3_IH_TOTAL_SIZE(ih->ring_size) / RDNA3_GPU_PAGE_SIZE);
         if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ih->ring_gpu, npages))
@@ -646,6 +666,16 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
         MapGfxRing(ivars);
         (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
         rc = rdna3_gfx_start(&ivars->core, &ivars->gfx);
+        if (!rc) {
+            /* MEC was loaded but left halted during RS64 load. Unhalt it so MES/compute
+             * can program queues on top. Failure is reported but GFX may still work. */
+            int mrc = rdna3_gfx_mec_start(&ivars->core, &ivars->gfx);
+            if (mrc) {
+                LOG("GFX: MEC unhalt failed: %d (GFX ring still active)", mrc);
+            } else {
+                LOG("GFX: MEC unhalted (RS64 loaded)");
+            }
+        }
     }
     return rc ? K(rc) : kIOReturnSuccess;
 }
@@ -867,6 +897,17 @@ kern_return_t RDNA3Driver::FreeRing(uint32_t index)
 
 kern_return_t RDNA3Driver::BindRingVmid(uint32_t index, uint32_t vmid)
 {
+    /* VMID isolation: only kernel VMID 0 or a registered GMC VMID (1..7) may be bound. */
+    if (ivars->gmc.ready) {
+        if (vmid != 0) {
+            if (vmid < RDNA3_VMID_FIRST || vmid >= RDNA3_VMID_FIRST + RDNA3_VMID_COUNT)
+                return kIOReturnBadArgument;
+            const rdna3_vm_t* vm = &ivars->gmc.vm[vmid - RDNA3_VMID_FIRST];
+            if (!vm->used || !vm->tables[0].cpu) return kIOReturnBadArgument;
+        }
+    } else if (vmid > 15u) {
+        return kIOReturnBadArgument;
+    }
     int rc = rdna3_ring_bind_vmid(&ivars->core, index, vmid);
     return rc ? K(rc) : kIOReturnSuccess;
 }
@@ -1015,6 +1056,92 @@ kern_return_t RDNA3Driver::GfxSmoke(uint32_t timeoutMs, uint64_t* fenceOut)
     }
     *fenceOut = fence;
     LOG("GFX smoke OK: fence=%llu", (unsigned long long)fence);
+    return kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::GetGfxStatus(void* out)
+{
+    if (!out) return kIOReturnBadArgument;
+    rdna3_gfx_status_t st = {};
+    (void)rdna3_gfx_get_status(&ivars->core, &ivars->gfx, &st);
+    RDNA3GfxStatus gs = {};
+    gs.stage = (uint32_t)st.stage;
+    gs.failStage = (uint32_t)st.fail_stage;
+    gs.error = st.error;
+    gs.cpStat = st.cp_stat;
+    gs.rbActive = st.rb_active;
+    gs.grbmSoftReset = st.grbm_soft_reset;
+    gs.rlcCntl = st.rlc_cntl;
+    gs.meCntl = st.me_cntl;
+    gs.mecCntl = st.mec_cntl;
+    gs.rbCntl = st.rb_cntl;
+    gs.gfxEnabled = ivars->gfx.gfx_enabled;
+    gs.rlcLoaded = ivars->gfx.rlc_loaded;
+    gs.pfpLoaded = ivars->gfx.pfp_loaded;
+    gs.meLoaded = ivars->gfx.me_loaded;
+    gs.mecLoaded = ivars->gfx.mec_loaded;
+    gs.ringSize = ivars->gfx.ring_size;
+    gs.ringGpu = rdna3_gfx_ring_addr(&ivars->gfx);
+    gs.wbGpu = rdna3_gfx_wb_addr(&ivars->gfx);
+    *(RDNA3GfxStatus*)out = gs;
+    return kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::GfxReset()
+{
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    return GPUReset();
+}
+
+kern_return_t RDNA3Driver::SdmaSmoke(uint32_t instance, uint32_t timeoutMs, uint64_t* fenceOut)
+{
+    if (!fenceOut) return kIOReturnBadArgument;
+    *fenceOut = 0;
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    if (!ivars) return kIOReturnNotReady;
+    if (ivars->sdma.num_instances == 0) return kIOReturnNotFound;
+    if (instance >= ivars->sdma.num_instances) return kIOReturnBadArgument;
+
+    uint32_t timeout = timeoutMs ? timeoutMs : 2000u;
+    uint64_t fence = 0;
+    int rc = rdna3_sdma_smoke_copy(&ivars->core, &ivars->sdma, instance, timeout, &fence);
+    if (rc) {
+        rdna3_sdma_status_t st = {};
+        (void)rdna3_sdma_get_status(&ivars->core, &ivars->sdma, &st);
+        LOG("SDMA%u smoke failed: rc=%d status=0x%x rb_cntl=0x%x f32=0x%x",
+            instance, rc, st.status[instance & 1], st.rb_cntl[instance & 1], st.f32_cntl[instance & 1]);
+        /* Timeout/hang recovery hint: attempt soft reset on timeout. */
+        if (rc == RDNA3_E_TIMEDOUT) {
+            int rrc = rdna3_sdma_soft_reset(&ivars->core, &ivars->sdma, instance);
+            LOG("SDMA%u soft reset after timeout: %d", instance, rrc);
+            (void)rdna3_sdma_start(&ivars->core, &ivars->sdma, instance);
+        }
+        return K(rc);
+    }
+    *fenceOut = fence;
+    LOG("SDMA%u smoke OK: fence=%llu", instance, (unsigned long long)fence);
+    return kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::GetMesStatus(void* out)
+{
+    if (!out) return kIOReturnBadArgument;
+    RDNA3MesStatus ms = {};
+    ms.ready = ivars->mes.ready;
+    ms.booted = ivars->mes.booted;
+    ms.running = ivars->mes.running;
+    ms.hwResourcesSet = ivars->mes.hw_resources_set;
+    ms.kiqReady = ivars->mes.kiq_ready;
+    ms.kiqBooted = ivars->mes.kiq_booted;
+    ms.kiqRunning = ivars->mes.kiq_running;
+    (void)rdna3_mes_queue_count(&ivars->mes, &ms.queueCount);
+    ms.ucodeVersion = ivars->mes.mes_ucode_version;
+    ms.dataVersion = ivars->mes.mes_data_version;
+    ms.ringSize = ivars->mes.mes_ring_size;
+    ms.ringIova = ivars->mes.mes_ring_iova;
+    ms.wptr = ivars->mes.mes_wptr;
+    ms.nextFence = ivars->mes.next_fence;
+    *(RDNA3MesStatus*)out = ms;
     return kIOReturnSuccess;
 }
 
