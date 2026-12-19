@@ -25,6 +25,7 @@
 #include "rdna3_mes.h"
 #include "rdna3_fw.h"
 #include "rdna3_dcn.h"
+#include "rdna3_sdma.h"
 
 #define LOG(fmt, ...) IOLog("RDNA3: " fmt "\n", ##__VA_ARGS__)
 
@@ -47,6 +48,10 @@ struct RDNA3Driver::IVars {
     rdna3_gfx_ring_t gfx_ring;
     uint64_t      gfx_ring_gart;            // GART base of [ring][wb], 0 = not mapped
     uint32_t      gfx_ring_gart_pages;
+    rdna3_sdma_t  sdma;
+    rdna3_sdma_emit_t sdma_emit;
+    uint64_t      sdma_ring_gart;           // GART base of SDMA0 [ring][wb]
+    uint32_t      sdma_ring_gart_pages;
     rdna3_ih_ring_t ih;
     rdna3_mes_t   mes;
     bool          ihReady;                  // the IH ring is enabled and the handler may run
@@ -412,6 +417,44 @@ static void UnmapGfxRing(RDNA3Driver::IVars* ivars)
     ivars->gfx.wb_gpu = 0;
 }
 
+static void UnmapSdmaRing(RDNA3Driver::IVars* ivars)
+{
+    if (!ivars || !ivars->sdma_ring_gart || !ivars->gmc.ready) return;
+    if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ivars->sdma_ring_gart, ivars->sdma_ring_gart_pages))
+        LOG("SDMA ring GART unmap failed");
+    ivars->sdma_ring_gart = 0;
+    ivars->sdma_ring_gart_pages = 0;
+    if (ivars->sdma.num_instances > 0) {
+        ivars->sdma.ring[0].ring_gpu = 0;
+        ivars->sdma.ring[0].wb_gpu = 0;
+    }
+}
+
+static void MapSdmaRing(RDNA3Driver::IVars* ivars)
+{
+    if (!ivars || !ivars->gmc.ready || ivars->sdma.num_instances == 0) return;
+    rdna3_sdma_ring_t* r = &ivars->sdma.ring[0];
+    if (r->ring_slot == 0xFFFFFFFFu || r->ring_iova == 0) return;
+    if (ivars->sdma_ring_gart) return;
+
+    uint32_t npages = (r->ring_size + RDNA3_SDMA_WB_SIZE) >> 12;
+    uint64_t* pages = (uint64_t*)IOMalloc(sizeof(uint64_t) * npages);
+    if (!pages) return;
+    for (uint32_t i = 0; i < npages; i++)
+        pages[i] = r->ring_iova + (uint64_t)i * RDNA3_GPU_PAGE_SIZE;
+    uint64_t gpu = 0;
+    int rc = rdna3_gart_map(&ivars->core, &ivars->gmc, pages, npages, &gpu);
+    IOFree(pages, sizeof(uint64_t) * npages);
+    if (rc) {
+        LOG("SDMA ring GART map failed: %d", rc);
+        return;
+    }
+    ivars->sdma_ring_gart = gpu;
+    ivars->sdma_ring_gart_pages = npages;
+    r->ring_gpu = gpu;
+    r->wb_gpu = gpu + r->ring_size;
+}
+
 static void MapGfxRing(RDNA3Driver::IVars* ivars)
 {
     if (!ivars || !ivars->gmc.ready) return;
@@ -478,6 +521,16 @@ void RDNA3Driver::InitRings()
             ivars->gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
             MapGfxRing(ivars);
             (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+        }
+    }
+    if (rdna3_sdma_probe(&ivars->core, &ivars->sdma) == RDNA3_OK) {
+        if (rdna3_sdma_ring_init(&ivars->core, &ivars->sdma, 0, RDNA3_SDMA_RING_SIZE) == RDNA3_OK) {
+            MapSdmaRing(ivars);
+            (void)rdna3_sdma_emit_init(&ivars->sdma_emit, &ivars->core, &ivars->sdma, 0);
+            /* Start is best-effort; firmware may be required on real hardware. */
+            int src = rdna3_sdma_start(&ivars->core, &ivars->sdma, 0);
+            if (src) LOG("SDMA0 start skipped/failed: %d (firmware/hw bring-up may be required)", src);
+            else LOG("SDMA0 ring started");
         }
     }
     InitIH();
@@ -923,8 +976,13 @@ void RDNA3Driver::stop(IOService* provider)
     if (mesRc) LOG("MES stop failed during teardown: %d", mesRc);
     int gfxRc = rdna3_gfx_stop(&ivars->core, &ivars->gfx);
     if (gfxRc) LOG("GFX stop failed during teardown: %d", gfxRc);
+    if (ivars->sdma.num_instances > 0) {
+        int sRc = rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
+        if (sRc) LOG("SDMA stop failed during teardown: %d", sRc);
+    }
     StopIH();
     UnmapGfxRing(ivars);            // CP is halted before its GART mapping is removed
+    UnmapSdmaRing(ivars);
     int rc = rdna3_gmc_fini(&ivars->core, &ivars->gmc);
     if (rc) LOG("GMC teardown failed: %d", rc);
     rdna3_core_shutdown(&ivars->core);
@@ -984,7 +1042,16 @@ kern_return_t RDNA3Driver::OpenNative(void* server)
     rdna3_n48n_ring_t ring = {};
     ring.ctx = &ivars->gfx_ring;
     ring.emit = rdna3_gfx_ring_emit;
-    return K(rdna3_n48n_open((rdna3_n48n_t*)server, &ivars->core, &ivars->gmc, &ring));
+    int rc = rdna3_n48n_open((rdna3_n48n_t*)server, &ivars->core, &ivars->gmc, &ring);
+    if (rc) return K(rc);
+    if (ivars->sdma.num_instances > 0 && ivars->sdma.ring[0].ring_slot != 0xFFFFFFFFu) {
+        (void)rdna3_sdma_emit_init(&ivars->sdma_emit, &ivars->core, &ivars->sdma, 0);
+        rdna3_n48n_ring_t sdma = {};
+        sdma.ctx = &ivars->sdma_emit;
+        sdma.emit = rdna3_sdma_ring_emit;
+        (void)rdna3_n48n_set_queue((rdna3_n48n_t*)server, N48N_HW_IP_SDMA, 0, 0, &sdma);
+    }
+    return K(RDNA3_OK);
 }
 
 kern_return_t RDNA3Driver::CopyNativeMemory(void* dmaHandle, IOMemoryDescriptor** mem)
@@ -1250,8 +1317,13 @@ kern_return_t RDNA3Driver::GPURecovery()
     if (mesRc) { LOG("MES stop failed during recovery: %d", mesRc); return K(mesRc); }
     int gfxRc = rdna3_gfx_stop(&ivars->core, &ivars->gfx);
     if (gfxRc) { LOG("GFX stop failed during recovery: %d", gfxRc); return K(gfxRc); }
+    if (ivars->sdma.num_instances > 0) {
+        int sRc = rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
+        if (sRc) LOG("SDMA stop failed during recovery: %d", sRc);
+    }
     StopIH();
     UnmapGfxRing(ivars);
+    UnmapSdmaRing(ivars);
     if (!ivars->gmc.ready) {
         int rc = rdna3_gmc_init(&ivars->core, &ivars->gmc, nullptr);
         if (rc) return K(rc);
@@ -1262,6 +1334,13 @@ kern_return_t RDNA3Driver::GPURecovery()
             ivars->gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
             MapGfxRing(ivars);
             (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+        }
+    }
+    if (rdna3_sdma_probe(&ivars->core, &ivars->sdma) == RDNA3_OK) {
+        if (rdna3_sdma_ring_init(&ivars->core, &ivars->sdma, 0, RDNA3_SDMA_RING_SIZE) == RDNA3_OK) {
+            MapSdmaRing(ivars);
+            (void)rdna3_sdma_emit_init(&ivars->sdma_emit, &ivars->core, &ivars->sdma, 0);
+            (void)rdna3_sdma_start(&ivars->core, &ivars->sdma, 0);
         }
     }
     if (rdna3_ring_create_all(&ivars->core, RDNA3_RING_DEFAULT_SLOTS) != RDNA3_OK)
