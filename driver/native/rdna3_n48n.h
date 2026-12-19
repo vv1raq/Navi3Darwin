@@ -44,8 +44,9 @@ extern "C" {
 #define RDNA3_N48N_MAX_BO         (256ull << 20)
 #define RDNA3_N48N_FENCE_BO_MAX   (64ull << 10)
 #define RDNA3_N48N_IB_MAX_DW      0xFFFFFu
-/* per IB: max INDIRECT_BUFFER (4 GFX) / SDMA IB (5); at most two fences (8 GFX / 5 SDMA) */
-#define RDNA3_N48N_PM4_MAX        (N48N_MAX_IBS * 8u + 2u * 8u)
+/* per IB: max GFX INDIRECT_BUFFER (4 DW) or SDMA INDIRECT (6 DW) + up to 7 NOP pad DWs;
+ * fences: up to two 64-bit fences (8 DW each for GFX or SDMA) + up to 7 NOP pad DWs. */
+#define RDNA3_N48N_PM4_MAX        (N48N_MAX_IBS * 16u + 4u * 8u + 16u)
 #define RDNA3_N48N_IMPORT_MAX_BO  N48N_IMPORT_MAX_BO
 #define RDNA3_N48N_IMPORT_CAP     N48N_IMPORT_CAP
 

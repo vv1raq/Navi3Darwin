@@ -482,25 +482,44 @@ static int ip_uses_gfx_pm4(uint32_t ip_type)
     return ip_type == N48N_HW_IP_GFX || ip_type == N48N_HW_IP_COMPUTE;
 }
 
-/* SDMA indirect buffer packet: DWORD0 op/sub-op, VA_LO/HI (dword aligned), COUNT(20 bits), RESV.
- * This matches the common SDMA IB packet layout (op 4, sub-op 0). */
-static uint32_t* sdma_indirect(uint32_t* p, uint64_t va, uint32_t ib_bytes)
+static uint32_t* sdma_nop(uint32_t* p, uint32_t count)
 {
-    *p++ = (4u << 0) | (0u << 8); /* SDMA_OP_INDIRECT_BUFFER, sub-op 0 */
-    *p++ = (uint32_t)va;
-    *p++ = (uint32_t)(va >> 32);
-    *p++ = ib_bytes & 0xFFFFFu;
-    *p++ = 0;
+    while (count--) *p++ = 0u; /* SDMA_OP_NOP */
     return p;
 }
 
-/* SDMA fence: write 64-bit value to addr (op 5 fence). */
-static uint32_t* sdma_fence(uint32_t* p, uint64_t addr, uint64_t value)
+static uint32_t* sdma_pad8(uint32_t* p, uint32_t* start)
 {
-    *p++ = (5u << 0) | (0u << 8); /* SDMA_OP_FENCE */
+    uint32_t used = (uint32_t)(p - start);
+    uint32_t pad = (8u - (used & 7u)) & 7u;
+    return sdma_nop(p, pad);
+}
+
+/* SDMA v6.0 INDIRECT_BUFFER (op=4): 6 DW, must start/end on 8-DW boundary.
+ * vmid in header bits 16..19; ib_size is DWORD count. */
+static uint32_t* sdma_indirect(uint32_t* p, uint64_t va, uint32_t ib_bytes, uint32_t vmid)
+{
+    *p++ = (4u << 0) | ((vmid & 0xFu) << 16); /* SDMA_OP_INDIRECT | VMID */
+    *p++ = (uint32_t)va & 0xFFFFFFE0u;        /* 32-byte aligned */
+    *p++ = (uint32_t)(va >> 32);
+    *p++ = (ib_bytes / 4u) & 0x000FFFFFu;      /* ib_size in DWORDs */
+    *p++ = 0; /* csa lo */
+    *p++ = 0; /* csa hi */
+    return p;
+}
+
+/* SDMA FENCE (op=5): 4 DW, mtype UC. 64-bit value uses two fence packets. */
+static uint32_t* sdma_fence64(uint32_t* p, uint64_t addr, uint64_t value)
+{
+    /* low 32 */
+    *p++ = (5u << 0) | (3u << 16); /* SDMA_OP_FENCE | MTYPE_UC */
     *p++ = (uint32_t)addr;
     *p++ = (uint32_t)(addr >> 32);
     *p++ = (uint32_t)value;
+    /* high 32 at addr+4 */
+    *p++ = (5u << 0) | (3u << 16);
+    *p++ = (uint32_t)(addr + 4u);
+    *p++ = (uint32_t)((addr + 4u) >> 32);
     *p++ = (uint32_t)(value >> 32);
     return p;
 }
@@ -587,7 +606,9 @@ static uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* s
             *p++ = (uint32_t)(va >> 32);
             *p++ = ib.ib_bytes / 4 | (s->vmid << 24);
         } else if (q_ip == N48N_HW_IP_SDMA) {
-            p = sdma_indirect(p, va, ib.ib_bytes);
+            /* SDMA IBs must start on 8-DW boundary. */
+            p = sdma_pad8(p, pm4);
+            p = sdma_indirect(p, va, ib.ib_bytes, s->vmid);
         } else {
             /* VCN_DEC/ENC/JPEG: queue routing is accepted but IB packet format is not built here. */
             return RDNA3_KR_UNSUPPORTED;
@@ -613,12 +634,14 @@ static uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* s
             if (rc) { b->gart = 0; return kr_of(rc); }
         }
         if (gfx_pm4) p = release_mem(p, b->gart + h.fence_offset, seq);
-        else if (q_ip == N48N_HW_IP_SDMA) p = sdma_fence(p, b->gart + h.fence_offset, seq);
+        else if (q_ip == N48N_HW_IP_SDMA) { p = sdma_pad8(p, pm4); p = sdma_fence64(p, b->gart + h.fence_offset, seq); }
         else return RDNA3_KR_UNSUPPORTED;
     }
     if (gfx_pm4) p = release_mem(p, s->fence_gart, seq);
-    else if (q_ip == N48N_HW_IP_SDMA) p = sdma_fence(p, s->fence_gart, seq);
+    else if (q_ip == N48N_HW_IP_SDMA) { p = sdma_pad8(p, pm4); p = sdma_fence64(p, s->fence_gart, seq); }
     else return RDNA3_KR_UNSUPPORTED;
+
+    if (!gfx_pm4 && q_ip == N48N_HW_IP_SDMA) p = sdma_pad8(p, pm4);
 
     if ((uint32_t)(p - pm4) > RDNA3_N48N_PM4_MAX) return RDNA3_KR_BAD_ARGUMENT;
 

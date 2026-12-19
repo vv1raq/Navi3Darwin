@@ -130,11 +130,28 @@ int main(void)
     cs.ib.ip_type = N48N_HW_IP_COMPUTE;
     cs.ib.ring = 1;
     assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0 && out[0] == 1);
-    /* Unknown queue is rejected. */
+    /* SDMA queue: not registered yet => not ready. */
     cs.ib.ip_type = N48N_HW_IP_SDMA;
     cs.ib.ip_instance = 0;
     cs.ib.ring = 0;
     assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == RDNA3_KR_NOT_READY);
+
+    /* Register SDMA queue and verify packet format/alignment. */
+    rdna3_n48n_ring_t sdma_ring = { 0, cp_emit };
+    assert(rdna3_n48n_set_queue(&srv, N48N_HW_IP_SDMA, 0, 0, &sdma_ring) == RDNA3_OK);
+    memset(&cp, 0, sizeof(cp));
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0);
+    assert(cp.sdma_packets == 1);
+    assert(cp.sdma_fences >= 2); /* 64-bit fence emits 2x4DW packets; fence BO + internal fence */
+    assert(cp.ib_dw == 4); /* 16 bytes / 4 */
+    assert(cp.vmid == srv.vmid);
+    assert((cp.last_n % 8u) == 0); /* SDMA submission must be 8-DW aligned */
+    /* First emitted packet is INDIRECT (op=4) and VMID is encoded. */
+    assert((cp.last_dw[0] & 0xFF) == 4);
+    assert(((cp.last_dw[0] >> 16) & 0xF) == srv.vmid);
+    assert((cp.last_dw[1] & 0x1Fu) == 0); /* 32-byte aligned base */
+    assert(cp.last_dw[3] == 4); /* ib length in dwords */
+
     /* Restore GFX submit shape for following checks. */
     cs.ib.ip_type = N48N_HW_IP_GFX;
     cs.ib.ip_instance = 0;
@@ -189,13 +206,13 @@ int main(void)
 
     /* A GPU that never retires: wait reports busy and close leaks instead of freeing. */
     cp_stall = 1;
-    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0 && out[0] == 2);
-    const uint64_t w[3] = { 2, 5000000, 0 };
-    assert(call(N48N_SEL_WAITSEQ, w, 3, 0, 0, out, 3, 0, 0) == 0 && out[0] == 1 && out[1] == 1);
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0 && out[0] == 3);
+    const uint64_t w[3] = { 3, 5000000, 0 };
+    assert(call(N48N_SEL_WAITSEQ, w, 3, 0, 0, out, 3, 0, 0) == 0 && out[0] == 1 && out[1] == 2);
     const int before = live;
     assert(rdna3_n48n_close(&srv) == RDNA3_E_TIMEDOUT && live == before);
 
-    srv.fence.cpu[0] = 2;                                                    /* it retires after all */
+    srv.fence.cpu[0] = 3;                                                    /* it retires after all */
     assert(rdna3_n48n_close(&srv) == RDNA3_OK);
     assert(rdna3_gmc_fini(&core, &gmc) == RDNA3_OK && live == 0);
     puts("n48n: OK");

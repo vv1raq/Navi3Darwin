@@ -14,7 +14,7 @@ static int live, cp_stall;
 static rdna3_core_t core;
 static rdna3_gmc_t gmc;
 static rdna3_n48n_t srv;
-static struct { uint32_t ibs, ib_dw, vmid, first_dword; } cp;
+static struct { uint32_t ibs, ib_dw, vmid, first_dword; uint32_t sdma_packets; uint32_t sdma_fences; uint32_t last_op; uint32_t last_dw[64]; uint32_t last_n; } cp;
 
 static uint32_t at(unsigned h, int r) { return gmc.hub[h].base[gmc.hub[h].regs[r].idx] + gmc.hub[h].regs[r].off; }
 static int mr(void* c, uint8_t b, uint32_t o, uint32_t* v)
@@ -56,25 +56,60 @@ static void* vm_ptr(uint32_t vmid, uint64_t va)
     assert(rdna3_vm_pt_lookup(&gmc.vm[vmid - 1], va & ~0xFFFull, &pte) == RDNA3_OK);
     return (void*)(uintptr_t)((pte & RDNA3_PTE_ADDR_MASK) | (va & 0xFFF));
 }
+static uint32_t sdma_op_len(uint32_t op)
+{
+    switch (op) {
+    case 0: return 1; /* NOP */
+    case 1: return 7; /* COPY */
+    case 2: return 5; /* WRITE (1 dword payload case used in tests) */
+    case 4: return 6; /* INDIRECT */
+    case 5: return 4; /* FENCE */
+    case 6: return 2; /* TRAP */
+    default: return 1;
+    }
+}
+
 static int cp_emit(void* c, const uint32_t* dw, uint32_t n)
 {
     (void)c;
     if (cp_stall) return 0;                     /* accepted, never executed */
+    cp.last_n = n < 64 ? n : 64;
+    for (uint32_t i = 0; i < cp.last_n; i++) cp.last_dw[i] = dw[i];
     for (uint32_t i = 0; i < n; ) {
-        assert(dw[i] >> 30 == 3);
-        uint32_t op = (dw[i] >> 8) & 0xFF, len = ((dw[i] >> 16) & 0x3FFF) + 2;
-        uint64_t lo = dw[i + 1], hi = dw[i + 2];
-        if (op == 0x3F) {
-            cp.ibs++;
-            cp.ib_dw = dw[i + 3] & 0xFFFFF;
-            cp.vmid = dw[i + 3] >> 24;
-            cp.first_dword = *(uint32_t*)vm_ptr(cp.vmid, lo | hi << 32);
+        if ((dw[i] >> 30) == 3) {
+            uint32_t op = (dw[i] >> 8) & 0xFF, len = ((dw[i] >> 16) & 0x3FFF) + 2;
+            uint64_t lo = dw[i + 1], hi = dw[i + 2];
+            if (op == 0x3F) {
+                cp.ibs++;
+                cp.ib_dw = dw[i + 3] & 0xFFFFF;
+                cp.vmid = dw[i + 3] >> 24;
+                cp.first_dword = *(uint32_t*)vm_ptr(cp.vmid, lo | hi << 32);
+            } else {
+                assert(op == 0x49 && len == 8);
+                uint64_t addr = dw[i + 3] | (uint64_t)dw[i + 4] << 32;
+                *(uint64_t*)gart_ptr(addr) = dw[i + 5] | (uint64_t)dw[i + 6] << 32;
+            }
+            i += len;
         } else {
-            assert(op == 0x49 && len == 8);
-            uint64_t addr = dw[i + 3] | (uint64_t)dw[i + 4] << 32;
-            *(uint64_t*)gart_ptr(addr) = dw[i + 5] | (uint64_t)dw[i + 6] << 32;
+            uint32_t op = dw[i] & 0xFF;
+            uint32_t len = sdma_op_len(op);
+            cp.last_op = op;
+            if (op == 4) { /* INDIRECT */
+                cp.sdma_packets++;
+                cp.ib_dw = dw[i + 3] & 0xFFFFF;
+                cp.vmid = (dw[i] >> 16) & 0xF;
+            } else if (op == 5) { /* FENCE */
+                uint64_t addr = dw[i + 1] | (uint64_t)dw[i + 2] << 32;
+                uint64_t v = dw[i + 3];
+                /* store low dword; 64-bit fences come as two packets */
+                uint64_t* dst = (uint64_t*)gart_ptr(addr & ~7ull);
+                if ((addr & 7u) == 0) *dst = (*dst & 0xFFFFFFFF00000000ull) | v;
+                else *dst = (*dst & 0x00000000FFFFFFFFull) | ((uint64_t)v << 32);
+                cp.sdma_fences++;
+            }
+            /* NOP (0) and others ignored */
+            i += len;
         }
-        i += len;
     }
     return 0;
 }
