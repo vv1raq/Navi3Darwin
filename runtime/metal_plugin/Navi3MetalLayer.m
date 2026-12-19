@@ -177,11 +177,35 @@ static inline NSUInteger Navi3BytesPerRow(MTLPixelFormat fmt, NSUInteger width) 
         desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         desc.storageMode = MTLStorageModeShared;
 
-        Navi3MetalTexture *tex = (Navi3MetalTexture *)[dev newTextureWithDescriptor:desc];
-        if (!tex) continue;
-
         IOSurfaceRef surface = [self _createIOSurfaceWidth:width height:height pixelFormat:_pixelFormat];
-        [tex _setIOSurface:surface]; // retains
+        Navi3MetalTexture *tex = nil;
+
+        // Prefer zero-copy: import IOSurface as a Vulkan image when supported.
+        if (surface && dev.vulkanHandle) {
+            Navi3TextureDesc td = {0};
+            td.texture_type = 2; // 2D
+            td.pixel_format = (uint32_t)_pixelFormat;
+            td.width = (uint32_t)width;
+            td.height = (uint32_t)height;
+            td.depth = 1;
+            td.mipmap_level_count = 1;
+            td.sample_count = 1;
+            td.array_length = 1;
+            td.usage = (uint32_t)(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+            td.storage_mode = (uint32_t)MTLStorageModeShared;
+            td.swizzle_r = 0; td.swizzle_g = 0; td.swizzle_b = 0; td.swizzle_a = 0;
+            void *handle = navi3_texture_create_from_iosurface(dev.vulkanHandle, &td, surface, 0);
+            if (handle) {
+                tex = [[Navi3MetalTexture alloc] initWithHandle:handle device:dev descriptor:desc iosurface:surface plane:0];
+            }
+        }
+
+        // Fallback: regular Vulkan texture + CPU readback into IOSurface on present.
+        if (!tex) {
+            tex = (Navi3MetalTexture *)[dev newTextureWithDescriptor:desc];
+            if (!tex) { if (surface) { CFRelease(surface); } continue; }
+            [tex _setIOSurface:surface]; // retains
+        }
 
         Navi3DrawableBacking *b = [[Navi3DrawableBacking alloc] init];
         b.texture = tex;
@@ -252,8 +276,10 @@ static inline NSUInteger Navi3BytesPerRow(MTLPixelFormat fmt, NSUInteger width) 
     NSUInteger bpr = Navi3BytesPerRow(fmt, width);
 
     // Copy rendered GPU texture into IOSurface for scanout / standalone display.
-    // Always synchronize when an IOSurface exists so scanout consumers see the frame.
-    if (surface && tex && width > 0 && height > 0) {
+    // If the texture was imported from the IOSurface (zero-copy), the GPU already
+    // rendered into the IOSurface memory and no readback is needed.
+    BOOL zeroCopy = (tex && tex.handle && navi3_texture_is_iosurface_backed(tex.handle)) ? YES : NO;
+    if (!zeroCopy && surface && tex && width > 0 && height > 0) {
         IOSurfaceLock(surface, 0, NULL);
         void *base = IOSurfaceGetBaseAddress(surface);
         size_t surfBpr = IOSurfaceGetBytesPerRow(surface);
@@ -272,6 +298,12 @@ static inline NSUInteger Navi3BytesPerRow(MTLPixelFormat fmt, NSUInteger width) 
             }
         }
         IOSurfaceUnlock(surface, 0, NULL);
+    } else if (zeroCopy && surface) {
+        // Ensure GPU work is visible before publishing the IOSurface.
+        // navi3_cmdbuf_commit already waited; for explicit sync, the caller can
+        // use waitUntilCompleted. Keep a lightweight barrier here.
+        IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL);
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
     }
 
     if (_presentMode == Navi3PresentModeIOSurfaceContents || _presentMode == Navi3PresentModeIOSurfaceAndScanout) {

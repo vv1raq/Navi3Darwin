@@ -5055,6 +5055,54 @@ impl Compiler {
             "degrees" => self.ext_unary_float(ctx, name, args, GLSL_DEGREES),
             "pow" => self.ext_binary_float(ctx, name, args, GLSL_POW),
             "atan2" => self.ext_binary_float(ctx, name, args, GLSL_ATAN2),
+            "dfdx" | "dFdx" | "ddx" => {
+                Self::arity("dfdx", args, 1)?;
+                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`dfdx` requires a floating-point argument".into()); }
+                let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 207, &[tid, out, id]); Ok(Val::R(out, ty))
+            }
+            "dfdy" | "dFdy" | "ddy" => {
+                Self::arity("dfdy", args, 1)?;
+                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`dfdy` requires a floating-point argument".into()); }
+                let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 208, &[tid, out, id]); Ok(Val::R(out, ty))
+            }
+            "fwidth" => {
+                Self::arity("fwidth", args, 1)?;
+                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`fwidth` requires a floating-point argument".into()); }
+                let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 209, &[tid, out, id]); Ok(Val::R(out, ty))
+            }
+            "dfdx_coarse" => {
+                Self::arity(name, args, 1)?; let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`dfdx_coarse` requires a floating-point argument".into()); }
+                let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 210, &[tid, out, id]); Ok(Val::R(out, ty))
+            }
+            "dfdy_coarse" => {
+                Self::arity(name, args, 1)?; let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`dfdy_coarse` requires a floating-point argument".into()); }
+                let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 211, &[tid, out, id]); Ok(Val::R(out, ty))
+            }
+            "fwidth_coarse" => {
+                Self::arity(name, args, 1)?; let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`fwidth_coarse` requires a floating-point argument".into()); }
+                let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 212, &[tid, out, id]); Ok(Val::R(out, ty))
+            }
+            "dfdx_fine" => {
+                Self::arity(name, args, 1)?; let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`dfdx_fine` requires a floating-point argument".into()); }
+                let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 213, &[tid, out, id]); Ok(Val::R(out, ty))
+            }
+            "dfdy_fine" => {
+                Self::arity(name, args, 1)?; let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`dfdy_fine` requires a floating-point argument".into()); }
+                let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 214, &[tid, out, id]); Ok(Val::R(out, ty))
+            }
+            "fwidth_fine" => {
+                Self::arity(name, args, 1)?; let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`fwidth_fine` requires a floating-point argument".into()); }
+                let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 215, &[tid, out, id]); Ok(Val::R(out, ty))
+            }
             "fmod" => {
                 Self::arity(name, args, 2)?;
                 let (ids, ty) = self.common_args(ctx, args, 2)?;
@@ -5266,7 +5314,7 @@ impl Compiler {
             }
             "clz" => {
                 Self::arity(name, args, 1)?;
-                let (ids, ty) = self.common_args(ctx, args, 1)?;
+                let (_ids, ty) = self.common_args(ctx, args, 1)?;
                 match scalar_elem(&ty) {
                     Some(Ty::Int(_, _)) => {}
                     _ => return Err("`clz` requires an integer argument".into()),
@@ -5472,33 +5520,6 @@ impl Compiler {
                 // OpImageQueryLevels = 100
                 self.emit(ctx, 100, &[rtid, out, image]);
                 Ok(Val::R(out, Ty::Int(32, false)))
-            }
-            "get_array_size" => {
-                Self::arity(name, args, 0)?;
-                if !img.arrayed {
-                    return Err("`get_array_size` is only valid for array textures".into());
-                }
-                self.capability(50); // ImageQuery
-                let image = if is_ptr { let t = Ty::Image(Box::new(img.clone())); self.load(ctx, id, &t)? } else { id };
-                // Use OpImageQuerySizeLod/Size to get size vector then extract array component.
-                // For arrayed textures the array size is the last component of the size query.
-                let base = match img.dim { 0 => 1u32, 1 => 2, 2 => 3, 3 => 2, 4 => 2, 5 => 1, _ => return Err("unsupported texture dimensionality".into()) };
-                let count = base + 1; // + array layer count
-                let scalar_ty = Ty::Int(32, false);
-                let size_ty = Ty::Vector(Box::new(Ty::Int(32, true)), count);
-                let stid = self.ty_id(&size_ty)?;
-                let size_id = self.id();
-                if img.sampled_flag == 1 && !img.ms {
-                    let lod = self.const_i32(0)?;
-                    self.emit(ctx, 103, &[stid, size_id, image, lod]); // OpImageQuerySizeLod
-                } else {
-                    self.emit(ctx, 104, &[stid, size_id, image]); // OpImageQuerySize
-                }
-                let signed = self.composite_extract(ctx, size_id, &Ty::Int(32, true), &[count - 1])?;
-                let rtid = self.ty_id(&scalar_ty)?;
-                let out = self.id();
-                self.emit(ctx, 111, &[rtid, out, signed]); // OpBitcast (i32->u32 same width)
-                Ok(Val::R(out, scalar_ty))
             }
             "get_num_samples" => {
                 Self::arity(name, args, 0)?;

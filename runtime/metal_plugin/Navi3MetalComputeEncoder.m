@@ -35,8 +35,14 @@ static inline void *samplerHandle(id<MTLSamplerState> s) { return [s isKindOfCla
 }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     if (!bytes || length == 0) { navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_COMPUTE, (uint32_t)index, NULL, 0); return; }
-    Navi3MetalBuffer *b = [[Navi3MetalBuffer alloc] initWithDevice:_cb.device length:length options:MTLResourceStorageModeShared contents:bytes];
-    if (!b) return;
+    Navi3MetalDevice *dev = (Navi3MetalDevice *)_cb.device;
+    if (!dev || !dev.vulkanHandle) return;
+    void *handle = navi3_buffer_create(dev.vulkanHandle, (uint64_t)length, 0);
+    if (!handle) return;
+    void *contents = navi3_buffer_contents(handle);
+    if (contents) memcpy(contents, bytes, length);
+    Navi3MetalBuffer *b = [[Navi3MetalBuffer alloc] initWithHandle:handle device:dev];
+    if (!b) { navi3_buffer_destroy(handle); return; }
     [_transientBuffers addObject:b];
     navi3_cmd_bind_buffer(_cb.handle, NAVI3_STAGE_COMPUTE, (uint32_t)index, b.handle, 0);
 }

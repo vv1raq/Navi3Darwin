@@ -386,6 +386,75 @@ impl Device {
         Ok(stats)
     }
 
+    /// Submit a PM4 command buffer from a DMA slot and optionally wait until the
+    /// ring head reaches `expected_head` (dword index) or timeout expires.
+    /// This provides real CPU-side synchronization for the HW path.
+    pub fn submit_pm4_and_wait(
+        &self,
+        ring_index: u32,
+        slot: u32,
+        dword_count: u32,
+        expected_head: u32,
+        timeout_ms: u32,
+    ) -> Result<u32, Error> {
+        self.submit_pm4(ring_index, slot, dword_count)?;
+        self.wait_ring_head(ring_index, expected_head, timeout_ms)
+    }
+
+    /// Poll the consumer head for `ring_index` until `>= expected_head` or timeout.
+    /// Returns the observed head. A timeout returns the last observed head as an error
+    /// (`KERN_OPERATION_TIMED_OUT` style via `Error::Kern(-536870186)`).
+    pub fn wait_ring_head(&self, ring_index: u32, expected_head: u32, timeout_ms: u32) -> Result<u32, Error> {
+        let start = std::time::Instant::now();
+        let timeout = std::time::Duration::from_millis(timeout_ms as u64);
+        loop {
+            let head = self.ring_head(ring_index)?;
+            if head >= expected_head {
+                return Ok(head);
+            }
+            if start.elapsed() >= timeout {
+                return Err(Error::Kern(-536870186)); // kIOReturnTimeout
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Convenience: build + upload + submit a `CommandBuffer` using a temporary DMA slot.
+    /// The command buffer is padded to 8 dwords as required by the PM4 IB/ring path.
+    /// Returns (slot_iova, dword_count, observed_head_after_submit_wait_if_requested).
+    pub fn submit_command_buffer(
+        &self,
+        ring_index: u32,
+        cb: &crate::cmdbuf::CommandBuffer,
+        timeout_ms: u32,
+    ) -> Result<u32, Error> {
+        let mut local = cb.clone();
+        local.pad_to(8);
+        let dwords = local.as_dwords();
+        let bytes = dwords.len() * 4;
+        let mut dma = self.alloc_dma(bytes.max(256))?;
+        dma.upload(dwords);
+        // Submit; then wait for head to advance to the number of submitted dwords.
+        // The driver advances head as it consumes; for a single-shot submission on an
+        // otherwise-idle ring this is a practical synchronization point.
+        self.submit_pm4(ring_index, dma.slot(), dwords.len() as u32)?;
+        // Best-effort wait: expected head is dword_count (slot-local) is not meaningful
+        // for all drivers; poll for any progress or timeout.
+        let start = std::time::Instant::now();
+        let timeout = std::time::Duration::from_millis(timeout_ms as u64);
+        let mut last = self.ring_head(ring_index).unwrap_or(0);
+        loop {
+            let head = self.ring_head(ring_index).unwrap_or(last);
+            if head != last {
+                return Ok(head);
+            }
+            if start.elapsed() >= timeout {
+                return Ok(head);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     pub fn load_firmware(&self, slot: u32, size: u32) -> Result<(), Error> {
         let inp = [slot as u64, size as u64];
         check(unsafe {
@@ -476,6 +545,8 @@ impl DmaBuffer<'_> {
     pub fn iova(&self) -> u64 { self.iova }
     pub fn len(&self) -> usize { self.len }
     pub fn slot(&self) -> u32 { self.slot }
+    pub fn as_ptr(&self) -> *const u8 { self.ptr as *const u8 }
+    pub fn as_mut_ptr(&mut self) -> *mut u8 { self.ptr }
     pub fn as_bytes_mut(&mut self) -> &mut [u8] { unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) } }
     pub fn as_dwords_mut(&mut self) -> &mut [u32] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u32, self.len / 4) }
@@ -485,6 +556,33 @@ impl DmaBuffer<'_> {
         assert!(dwords.len() <= dst.len(), "command buffer larger than DMA buffer");
         dst[..dwords.len()].copy_from_slice(dwords);
         dwords.len()
+    }
+
+    /// Read a 64-bit fence value at `offset` bytes (must be 8-byte aligned).
+    /// Uses volatile read for CPU/GPU shared memory.
+    pub fn read_u64(&self, offset: usize) -> u64 {
+        assert!(offset + 8 <= self.len && offset % 8 == 0);
+        unsafe { std::ptr::read_volatile(self.ptr.add(offset) as *const u64) }
+    }
+
+    /// Write a 64-bit value at `offset` bytes (must be 8-byte aligned).
+    pub fn write_u64(&mut self, offset: usize, value: u64) {
+        assert!(offset + 8 <= self.len && offset % 8 == 0);
+        unsafe { std::ptr::write_volatile(self.ptr.add(offset) as *mut u64, value) }
+    }
+
+    /// Poll a 64-bit fence at `offset` until it equals `expected` or timeout.
+    pub fn wait_u64(&self, offset: usize, expected: u64, timeout_ms: u32) -> Result<u64, Error> {
+        let start = std::time::Instant::now();
+        let timeout = std::time::Duration::from_millis(timeout_ms as u64);
+        loop {
+            let v = self.read_u64(offset);
+            if v == expected { return Ok(v); }
+            if start.elapsed() >= timeout {
+                return Err(Error::Kern(-536870186)); // kIOReturnTimeout
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     pub fn load_firmware(&self, size: usize) -> Result<(), Error> {

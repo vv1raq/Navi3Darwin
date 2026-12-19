@@ -10,6 +10,7 @@
     NSMutableArray<void (^)(id<MTLDrawable>)> *_presentedHandlers;
     CFTimeInterval _requestedPresentTime;
     BOOL _presentScheduled;
+    NSUInteger _drawableID;
 }
 
 - (instancetype)initWithLayer:(Navi3MetalLayer *)layer

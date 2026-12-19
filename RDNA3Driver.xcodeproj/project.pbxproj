@@ -118,8 +118,6 @@
 				runtime/src/shader/mod.rs,
 				runtime/src/shader/validate.rs,
 				runtime/src/sys.rs,
-				runtime/target,
-				runtime,
 				runtime/tests/shader.rs,
 				tests/mesa_loopback.c,
 				tests/test_core.c,

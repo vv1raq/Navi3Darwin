@@ -68,6 +68,30 @@ pub fn indirect_buffer(out: &mut Vec<u32>, addr: u64, size_dw: u32, vmid: u32) {
     out.push(size_dw | (vmid << 24));
 }
 
+pub const PKT3_RELEASE_MEM: u8 = 0x49;
+
+/// RELEASE_MEM: write a fence value to memory (gfx10+/gfx11 layout, 7 body dwords).
+/// `event_type` selects the event (e.g. 0x16=CACHE_FLUSH_AND_INV_TS_EVENT).
+/// `data_sel`: 0=none, 1=32-bit, 2=64-bit, 3=GPU clock.
+/// `int_sel`: 0=none, 1=interrupt only, 2=interrupt on write confirm.
+/// `dst_sel`: 0=mem-mapped reg, 1=TC/L2, 2=memory.
+pub fn release_mem(out: &mut Vec<u32>, addr: u64, value: u64, event_type: u32, data_sel: u32, int_sel: u32, dst_sel: u32) {
+    let header = (event_type & 0x3f)
+        | ((0u32 & 0xf) << 8)   // event_index (5 for timestamp event index in some encodings; keep 0 for generic)
+        | ((data_sel & 0x3) << 29)
+        | ((int_sel & 0x3) << 24)
+        | ((dst_sel & 0x3) << 16);
+    out.push(type3(PKT3_RELEASE_MEM, 7));
+    out.push(header);
+    // DW1: selector bits; keep conservative zero.
+    out.push(0);
+    out.push(addr as u32);
+    out.push((addr >> 32) as u32);
+    out.push(value as u32);
+    out.push((value >> 32) as u32);
+    out.push(0); // int_ctxid
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

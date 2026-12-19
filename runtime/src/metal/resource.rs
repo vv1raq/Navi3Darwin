@@ -617,6 +617,7 @@ pub struct Texture {
     pub base_layer: u32,
     pub layer_count: u32,
     pub mtl_type: u32,
+    pub iosurface_backed: bool,
     pub id: u64,
 }
 
@@ -859,9 +860,92 @@ impl Texture {
                 base_layer: 0,
                 layer_count: array_layers,
                 mtl_type,
+                iosurface_backed: false,
                 id: next_id(),
             }))
         }
+    }
+
+    /// Import an IOSurface as a Vulkan image for zero-copy scanout/present.
+    ///
+    /// This requires a Vulkan device that exposes VK_EXT_metal_objects and a
+    /// driver (e.g. MoltenVK) that can import IOSurfaces. When unavailable the
+    /// caller should fall back to CPU readback.
+    pub fn create_from_iosurface(
+        device_ptr: *mut VulkanDevice,
+        desc: &crate::metal::Navi3TextureDesc,
+        iosurface: *mut std::ffi::c_void,
+        _plane: u32,
+    ) -> Result<Box<Self>, String> {
+        if device_ptr.is_null() { return Err("null Vulkan device".into()); }
+        if iosurface.is_null() { return Err("null IOSurface".into()); }
+        #[cfg(target_os = "macos")]
+        unsafe { return Self::create_from_iosurface_macos(device_ptr, desc, iosurface, _plane); }
+        #[cfg(not(target_os = "macos"))]
+        { let _ = (device_ptr, desc, iosurface, _plane); Err("IOSurface import is only supported on macOS".into()) }
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn create_from_iosurface_macos(
+        device_ptr: *mut VulkanDevice,
+        desc: &crate::metal::Navi3TextureDesc,
+        iosurface: *mut std::ffi::c_void,
+        _plane: u32,
+    ) -> Result<Box<Self>, String> {
+        use std::ffi::CStr;
+        let device = dev(device_ptr);
+        let d = device.device();
+        let physical = device.physical_device();
+        let inst = device.instance();
+        let ext_name = CStr::from_bytes_with_nul_unchecked(b"VK_EXT_metal_objects\0");
+        let supported = inst
+            .enumerate_device_extension_properties(physical)
+            .map_err(|e| format!("vkEnumerateDeviceExtensionProperties: {e:?}"))?
+            .iter()
+            .any(|p| CStr::from_ptr(p.extension_name.as_ptr()) == ext_name);
+        if !supported { return Err("VK_EXT_metal_objects is not supported by the selected Vulkan device".into()); }
+        // We attempt image creation directly; if extension/feature is missing
+        // the Vulkan call will fail and caller can fall back to CPU readback.
+        let format = mtl_pixel_format(desc.pixel_format)?;
+        let aspect = format_aspect(format);
+        let mtl_type = desc.texture_type;
+        let image_type = match mtl_type { 0 | 1 => vk::ImageType::TYPE_1D, _ => vk::ImageType::TYPE_2D };
+        let extent = vk::Extent3D { width: desc.width.max(1), height: desc.height.max(1), depth: if image_type == vk::ImageType::TYPE_3D { desc.depth.max(1) } else { 1 } };
+        let array_layers = match mtl_type { 1 | 3 => desc.array_length.max(1), 5 => 6, _ => 1 };
+        let mip_levels = desc.mipmap_level_count.max(1);
+        let samples = match desc.sample_count { 4 => vk::SampleCountFlags::TYPE_4, 2 => vk::SampleCountFlags::TYPE_2, _ => vk::SampleCountFlags::TYPE_1 };
+        let view_type = image_view_type(mtl_type, array_layers)?;
+
+        #[repr(C)]
+        struct VkImportMetalIOSurfaceInfoEXT { s_type: vk::StructureType, p_next: *const std::ffi::c_void, io_surface: *mut std::ffi::c_void }
+        let mut import_info = VkImportMetalIOSurfaceInfoEXT { s_type: vk::StructureType::from_raw(1000218005), p_next: std::ptr::null(), io_surface: iosurface };
+
+        let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        if aspect.contains(vk::ImageAspectFlags::DEPTH) || aspect.contains(vk::ImageAspectFlags::STENCIL) {
+            usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        }
+
+        let mut info = vk::ImageCreateInfo::default()
+            .image_type(image_type).format(format).extent(extent)
+            .mip_levels(mip_levels).array_layers(array_layers).samples(samples)
+            .tiling(vk::ImageTiling::OPTIMAL).usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED);
+        info.p_next = &import_info as *const VkImportMetalIOSurfaceInfoEXT as *const std::ffi::c_void;
+
+        let image = d.create_image(&info, None).map_err(|e| format!("vkCreateImage(import IOSurface): {e:?}"))?;
+        let memory = vk::DeviceMemory::null();
+        let swizzle = vk::ComponentMapping { r: swizzle_component(desc.swizzle_r), g: swizzle_component(desc.swizzle_g), b: swizzle_component(desc.swizzle_b), a: swizzle_component(desc.swizzle_a) };
+        let view_info = vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(format).components(swizzle)
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: mip_levels, base_array_layer: 0, layer_count: array_layers });
+        let view = match d.create_image_view(&view_info, None) { Ok(v) => v, Err(e) => { d.destroy_image(image, None); return Err(format!("vkCreateImageView(imported IOSurface): {e:?}")); } };
+
+        Ok(Box::new(Self {
+            device: device_ptr, image, memory, view, view_type, format,
+            mtl_format: desc.pixel_format, extent, mip_levels, array_layers, samples, image_type, aspect,
+            layout: Arc::new(Mutex::new(vk::ImageLayout::UNDEFINED)), owns_image: true, parent: std::ptr::null_mut(),
+            base_mip: 0, mip_count: mip_levels, base_layer: 0, layer_count: array_layers, mtl_type,
+            iosurface_backed: true, id: next_id(),
+        }))
     }
 
     pub fn create_view(
@@ -950,6 +1034,7 @@ impl Texture {
                 base_layer,
                 layer_count,
                 mtl_type: texture_type,
+                iosurface_backed: false,
                 id: next_id(),
             }))
         }
@@ -1527,6 +1612,31 @@ impl ShaderFunction {
             msl::Stage::Fragment => 1,
             msl::Stage::Kernel => 2,
         }
+    }
+
+    /// Construct a shader function from precompiled SPIR-V bytes.
+    /// Used for N3SPV1 containers and extracted AIR bitcode blobs.
+    pub fn from_spirv(name: String, stage_code: u32, spirv: Vec<u8>) -> Result<Self, String> {
+        let stage = match stage_code {
+            0 => msl::Stage::Vertex,
+            1 => msl::Stage::Fragment,
+            2 => msl::Stage::Kernel,
+            _ => return Err(format!("invalid shader stage code {stage_code}")),
+        };
+        if spirv.len() % 4 != 0 {
+            return Err("SPIR-V byte length is not a multiple of 4".into());
+        }
+        let name_c = CString::new(name.as_str())
+            .map_err(|_| "entry point name contains NUL".to_string())?;
+        let compiled = CompiledMsl {
+            spirv,
+            stage,
+            entry_point: name,
+            workgroup_size: [1, 1, 1],
+            bindings: Vec::new(),
+            vertex_inputs: Vec::new(),
+        };
+        Ok(Self { compiled, name_c })
     }
 }
 

@@ -2,7 +2,7 @@
 
 use crate::pm4;
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct CommandBuffer {
     dw: Vec<u32>,
 }
@@ -37,6 +37,22 @@ impl CommandBuffer {
             if need == 1 { need += align; } // a NOP is at least 2 dwords
             self.nop(need as u32 - 1);
         }
+        self
+    }
+
+    /// Write a 64-bit fence value to `addr` when prior commands complete.
+    /// Uses RELEASE_MEM (gfx10+/gfx11). This is the real HW synchronization primitive
+    /// for PM4 command buffers.
+    pub fn write_fence(&mut self, addr: u64, value: u64) -> &mut Self {
+        // event_type=0x16 (CACHE_FLUSH_AND_INV_TS_EVENT) is a common choice for fence writes.
+        // data_sel=2 (64-bit), int_sel=0 (none), dst_sel=2 (memory).
+        pm4::release_mem(&mut self.dw, addr, value, 0x16, 2, 0, 2);
+        self
+    }
+
+    /// Write a 32-bit fence value to `addr` when prior commands complete.
+    pub fn write_fence32(&mut self, addr: u64, value: u32) -> &mut Self {
+        pm4::release_mem(&mut self.dw, addr, value as u64, 0x16, 1, 0, 2);
         self
     }
 }
