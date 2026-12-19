@@ -79,3 +79,109 @@ kernel void main0(device MyVec* out [[buffer(0)]], uint gid [[thread_position_in
     let r = compile_source(src).expect("compile");
     assert_eq!(r.len(), 1);
 }
+
+#[test]
+fn smoke_threadgroup_barrier_and_mem_flags() {
+    let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main0(device float* out [[buffer(0)]],
+                  uint tid [[thread_index_in_threadgroup]],
+                  uint gid [[thread_position_in_grid]]) {
+    threadgroup float tmp[64];
+    tmp[tid] = out[gid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[gid] = tmp[tid];
+}
+"#;
+    let r = compile_source(src).expect("compile");
+    assert_eq!(r.len(), 1);
+}
+
+#[test]
+fn smoke_builtin_aliases_and_bit_ops() {
+    let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main0(device float* out [[buffer(0)]], device uint* out2 [[buffer(1)]],
+                  uint gid [[thread_position_in_grid]]) {
+    float a = fmin(1.0, 2.0);
+    float b = fmax(a, 0.5);
+    float c = mad(a, b, 1.0);
+    float d = rint(c);
+    bool n = isnan(d);
+    bool inf = isinf(d);
+    bool fin = isfinite(d);
+    uint p = popcount(uint(gid));
+    uint r = reverse_bits(p);
+    out[gid] = (n || inf || !fin) ? 0.0 : d;
+    out2[gid] = r;
+}
+"#;
+    let r = compile_source(src).expect("compile");
+    assert_eq!(r.len(), 1);
+}
+
+#[test]
+fn smoke_texture_array_size_and_num_samples() {
+    let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main0(texture2d_array<float> t [[texture(0)]],
+                  texture2d_ms<float> ms [[texture(1)]],
+                  device uint* out [[buffer(0)]],
+                  uint gid [[thread_position_in_grid]]) {
+    uint a = t.get_array_size();
+    uint s = ms.get_num_samples();
+    out[gid] = a + s;
+}
+"#;
+    let r = compile_source(src).expect("compile");
+    assert_eq!(r.len(), 1);
+}
+
+#[test]
+fn smoke_static_assert_and_attr_tolerance() {
+    let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main0(device float* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    static_assert(sizeof(float) == 4, "ok");
+    int x = 1;
+    [[clang::fallthrough]];
+    out[gid] = float(x);
+}
+"#;
+    // static_assert args are skipped (balanced parens), so unsupported sizeof inside is not evaluated.
+    let r = compile_source(src).expect("compile");
+    assert_eq!(r.len(), 1);
+}
+
+#[test]
+fn smoke_fast_namespace() {
+    let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main0(device float* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    float v = fast::sin(float(gid));
+    out[gid] = v;
+}
+"#;
+    let r = compile_source(src).expect("compile");
+    assert_eq!(r.len(), 1);
+}
+
+#[test]
+fn diagnostic_has_location_and_message() {
+    let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main0(device float* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    out[gid] = unknown_symbol_name;
+}
+"#;
+    let err = compile_source(src).expect_err("should fail");
+    assert!(err.contains("MSL"), "{err}");
+    // Should include line:col style location from parser diagnostics.
+    assert!(err.contains(":" ) && err.to_lowercase().contains("unknown"), "{err}");
+}

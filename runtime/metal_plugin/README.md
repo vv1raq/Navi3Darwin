@@ -97,7 +97,17 @@ Objective-C Metal plugin wired to the Rust Vulkan/Metal bridge.
 - The standalone WSI displays IOSurface contents via a CALayer/AppKit window or a
   headless scanout sink; it is not a WindowServer-private CAMetalLayer replacement
   and does not program DCN scanout registers directly.
-- MSL compiler supports a broader practical subset (threadgroup/device globals, array/depth/MS texture forms, non-literal switch cases, typedef/using aliases), but still not full Metal shading language (no templates/full stdlib).
+- MSL compiler (
+untime/src/shader/msl.rs) supports a practical subset for real shaders:
+  - Stages: ertex / ragment / kernel entry points, stage-in/out, buffer/texture/sampler bindings.
+  - Types/qualifiers: structs, arrays, typedef/using aliases (including local using), constant/device/	hread/	hreadgroup address spaces, const/constexpr globals (including program-scope constant T x = ... constants), function-scope locals.
+  - Control flow: if/else, or, while, do-while, switch/case/default (including non-literal/const-expression case values), reak/continue/
+eturn, ternary.
+  - Textures/samplers: sample (bias/lod/gradient), 
+ead/write, get_width/height/depth, get_array_size(), get_num_samples(), get_num_mip_levels(), depth/MS/array/cube-array forms.
+  - Builtins: common math (bs/fabs/min/max/fmin/fmax/clamp/saturate/mix/step/smoothstep, trig/exp/log/pow/sqrt/rsqrt/fma/mad, dot/cross/normalize/length/distance/reflect/refract, select/all/any, sign/floor/ceil/fract/round/trunc/rint, isnan/isinf/isfinite, popcount/reverse_bits), 	hreadgroup_barrier (mem_flags scope constants), discard_fragment().
+  - Parser/diagnostics: line/column source locations and clearer parse/compile error messages; tolerant [[attribute]] parsing (including namespaced attrs); static_assert(...) accepted as no-op; string/char literals skipped; ast::/precise:: scoped names normalized.
+  - Not supported (explicit): full Metal standard library/templates/overload resolution, enums, atomics, SIMD-group reductions/shuffles (except barrier placeholder), ray tracing/mesh/tile stages, clz/ctz (no portable SPIR-V 1.3 mapping in this backend), sizeof as expression, full preprocessor, and many advanced Metal attributes/semantics.
 - Apple metallib binaries are only loadable when they contain embedded LLVM AIR bitcode
   that the Navi3 translator can compile; fully proprietary metallib archives without
   extractable AIR bitcode are rejected with diagnostics.
