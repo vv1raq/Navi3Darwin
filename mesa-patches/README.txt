@@ -23,17 +23,20 @@ Status
   the known constant. RADV_DARWIN_ALLOW_ADDRCFG=1 overrides a mismatch.
 - 0011 (ours): the IOKit transport also looks up the RDNA3Driver DriverKit extension when the
   Navi48 kext class is not present.
-- Kernel half (ours): driver/native/rdna3_n48n.c implements the N48N v1.0 core selectors:
+- Kernel half (ours): driver/native/rdna3_n48n.c implements the N48N core selectors:
   Hello (0), QueryInfo (1), ReadRegs (2, RREG32 read-only MMIO window), BoCreate (3), BoFree (4),
-  GemVa (5, map/unmap), Ctx (6), Submit (7) and WaitSeq (8). Hello and QueryInfo report ABI major 1,
-  minor 1. Minor 1 advertises ReadRegs + multi-queue submit + strict selector validation; it does
-  NOT claim scanout/DAL/metal/host-import support. Selectors 9..26 (scanout, DAL/mode trial, Metal
-  nub, host-memory import, instance-2 scanout) answer Unsupported (shape-validated) before touching
-  hardware.
-- Memory: every BO is a system-memory DMA allocation (rdna3_table_alloc), including BOs
-  requested in the VRAM domain; there is no physical VRAM allocator and no BAR0 CPU mapping of
-  BOs. QueryInfo reports 384 MiB for each heap (combined allocation cap 768 MiB) and a 256 MiB
-  per-BO cap. GemVa rejects PRT/sparse mappings (Unsupported). No host-memory import, no scanout/WSI.
+  GemVa (5, map/unmap, incl. PRT/sparse), Ctx (6), Submit (7), WaitSeq (8), scanout/WSI (9..14:
+  Query/Acquire/Register/Present/Status/Release, software-tracked state machine), and host-memory
+  import (21, BoImportHost). Hello/QueryInfo report ABI major 1, minor 9. DAL/mode-trial/metal-nub/
+  instance-2 scanout selectors remain Unsupported (shape-validated).
+- Synchronization: optional internal lock (rdna3_n48n_set_lock) serializes call/close/set_queue;
+  caller must serialize when no lock is provided.
+- Memory: VRAM BOs use the GMC VRAM allocator when available (physical VRAM domain) with BAR0
+  CPU mapping when the platform exposes it; otherwise/system BOs use DMA (rdna3_table_alloc). QueryInfo
+  reports VRAM/GTT heaps and caps. GemVa supports PRT/sparse (PRT flag). Host-memory import (selector 21)
+  pins caller pages and maps them per-page as SYSTEM memory (ownership/alignment/lifecycle validated).
+  Scanout/WSI (selectors 9..14) is implemented as a software-tracked state machine in the portable core;
+  real DCN plane programming is platform-specific wiring.
   Submit routes by (ip_type, instance, ring): GFX/COMPUTE use GFX PM4 IB packets; SDMA uses SDMA IB
   packets when a matching queue emitter is registered; VCN queue IDs are validated/routed but packet
   wrapping is not implemented in this portable core (Unsupported). Legacy open registers GFX/0/0.
@@ -55,8 +58,24 @@ Status
   links Mesa's own ac_darwin_kext.c from a patched Mesa tree
   (`make test-mesa MESA_DIR=/path/to/patched/mesa`) against rdna3_n48n.c on the mock. No macOS
   SDK or GPU is needed for these host tests.
-- NOT verified: nothing was built on macOS (neither the dext nor RADV/Mesa) and nothing ran on
-  a GPU. The DriverKit client/dext glue still needs Xcode and the macOS SDK; the register and
-  firmware paths have only been exercised against mocks.
+Build Mesa/RADV on macOS (after applying patches)
+-------------------------------------------------
+  # deps: brew install meson ninja python3 pkg-config cmake libdrm-expat ... (Mesa usual macOS deps)
+  git clone https://github.com/notaz/mesa.git && cd mesa
+  git checkout f5cb8ee032adabef599ae892ec4e42d796b84da9
+  git am --keep-cr /path/to/Navi3Darwin/mesa-patches/0*.patch
+  meson setup build-macos -Dplatforms=macos -Dvulkan-drivers=amd -Dgallium-drivers= \
+      -Dbuildtype=release -Dprefix=$PWD/install-macos
+  meson compile -C build-macos
+  meson install -C build-macos
+
+  # run (requires loaded RDNA3Driver kext/dext and RADV_DARWIN_CHIP set)
+  export VK_ICD_FILENAMES=$PWD/install-macos/share/vulkan/icd.d/radeon_icd.*.json
+  export RADV_DARWIN_CHIP=navi31   # or navi33 / gfx1201
+  vulkaninfo --summary
+
+- NOT verified: nothing was run on a real GPU in this environment. The DriverKit client/dext glue
+  still needs Xcode and the macOS SDK; register/firmware paths have only been exercised against mocks.
+  Mesa build/run on macOS depends on local Mesa/macOS toolchain availability.
 - An unsigned or unentitled Vulkan process may be refused by IOServiceOpen on a DriverKit
   extension; see Apple's com.apple.developer.driverkit.userclient-access entitlement.

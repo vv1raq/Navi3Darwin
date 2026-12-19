@@ -1,6 +1,6 @@
 BUILD  := build
 INC    := -Icommon -Idriver/core -Idriver/smu -Idriver/gmc -Idriver/dcn -Idriver/native
-CFLAGS := -std=c11 -Wall -Wextra -Werror $(INC)
+CFLAGS := -std=c11 -Wall -Wextra -Werror -pthread $(INC)
 
 CORE := driver/core/rdna3_core.c driver/core/rdna3_ring.c
 DISC := driver/core/rdna3_discovery.c

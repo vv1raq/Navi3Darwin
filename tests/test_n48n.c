@@ -1,6 +1,7 @@
 /* Refusals and failure paths of the N48N server; the success path through Mesa's own
  * marshaller is tests/mesa_loopback.c (make test-mesa MESA_DIR=...). */
 #include "n48n_mock.h"
+#include <pthread.h>
 
 static uint32_t call(uint32_t sel, const uint64_t* sin, uint32_t nsin, const void* stin, size_t stsz,
                      uint64_t* sout, uint32_t ncap, void* out, size_t ocap)
@@ -30,6 +31,22 @@ static void mock_import_unpin(void* ctx, uint64_t host_va, uint64_t size, const 
     if (host_va == imp_last_va && size == imp_last_size) imp_unpin_calls++;
 }
 
+static pthread_mutex_t g_n48n_mtx = PTHREAD_MUTEX_INITIALIZER;
+static void n48n_test_lock(void* ctx){ pthread_mutex_lock((pthread_mutex_t*)ctx); }
+static void n48n_test_unlock(void* ctx){ pthread_mutex_unlock((pthread_mutex_t*)ctx); }
+static void* mt_query(void* arg){
+    rdna3_n48n_t* s = (rdna3_n48n_t*)arg;
+    for (int i = 0; i < 200; i++) {
+        struct n48n_info info;
+        uint32_t n = 0; size_t sz = sizeof(info);
+        uint32_t kr = rdna3_n48n_call(s, N48N_SEL_QUERYINFO, 0, 0, 0, 0, 0, &n, &info, &sz);
+        assert(kr == RDNA3_KR_SUCCESS);
+        assert(info.abi_version == N48N_ABI_VERSION);
+    }
+    return 0;
+}
+
+
 int main(void)
 {
     uint64_t out[4];
@@ -49,15 +66,23 @@ int main(void)
     {   uint64_t rr_bad[3] = { 2, 1, 0xFFFFFFFFu }; uint32_t rr_out[1] = {0};
         assert(call(N48N_SEL_READREGS, rr_bad, 3, 0, 0, 0, 0, rr_out, sizeof(rr_out)) == RDNA3_KR_BAD_ARGUMENT);
     }
-    /* Selectors 9..26 remain mostly unsupported in this portable core, but are ABI-shaped. */
-    assert(call(N48N_SEL_SCAN_QUERY, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    /* Scanout selectors 9..14 are implemented (software-tracked WSI/scanout path). */
+    {
+        struct n48n_scan_query q;
+        assert(call(N48N_SEL_SCAN_QUERY, 0, 0, 0, 0, 0, 0, &q, sizeof(q)) == 0);
+        assert(q.acquired == 0);
+        /* No mode configured yet => not lit/geom_ok. */
+        assert((q.flags & N48N_SCANQ_GEOM_OK) == 0);
+    }
     /* BO_IMPORT_HOST is implemented but requires an importer; bad shape is rejected. */
     assert(call(N48N_SEL_BO_IMPORT_HOST, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
     {
         uint64_t in[4] = { 0x1000, 0x1000, 0, 0 };
         assert(call(N48N_SEL_BO_IMPORT_HOST, in, 4, 0, 0, out, 4, 0, 0) == RDNA3_KR_UNSUPPORTED);
     }
+    /* Scanout X (instance 2) / DAL / mode / metal nub remain unsupported in portable core. */
     assert(call(N48N_SEL_SCANX_ACQUIRE, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    assert(call(N48N_SEL_DAL_STEP, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
 
     assert(call(N48N_SEL_QUERYINFO, 0, 0, 0, 0, 0, 0, &info, sizeof(info)) == 0);
     assert(info.reserved[2] == RDNA3_N48N_ABI_MINOR && info.max_ibs == N48N_MAX_IBS);
@@ -202,6 +227,59 @@ int main(void)
         const uint64_t free_in2[1] = { out[0] };
         assert(call(N48N_SEL_BOFREE, free_in2, 1, 0, 0, 0, 0, 0, 0) == 0);
         assert(imp_unpin_calls == 2);
+    }
+
+    /* Thread-safety smoke: internal lock serializes concurrent calls. */
+    {
+        rdna3_n48n_lock_t lk = { &g_n48n_mtx, n48n_test_lock, n48n_test_unlock };
+        rdna3_n48n_set_lock(&srv, &lk);
+        pthread_t th[4];
+        for (int i = 0; i < 4; i++) assert(pthread_create(&th[i], 0, mt_query, &srv) == 0);
+        for (int i = 0; i < 4; i++) assert(pthread_join(th[i], 0) == 0);
+        rdna3_n48n_set_lock(&srv, 0);
+    }
+
+    /* Scanout/WSI ABI: configure mode, acquire/register/present/status/release. */
+    {
+        rdna3_n48n_scanout_set_mode(&srv, 2560, 1440, 2560, 60000, 0xF0000000ull);
+        struct n48n_scan_query q;
+        assert(call(N48N_SEL_SCAN_QUERY, 0, 0, 0, 0, 0, 0, &q, sizeof(q)) == 0);
+        assert(q.h_active == 2560 && q.v_active == 1440 && q.pitch_px == 2560);
+        assert((q.flags & (N48N_SCANQ_LIT|N48N_SCANQ_GEOM_OK|N48N_SCANQ_DTO_VALID)) ==
+               (N48N_SCANQ_LIT|N48N_SCANQ_GEOM_OK|N48N_SCANQ_DTO_VALID));
+        /* Acquire */
+        uint64_t ain[1] = {0};
+        assert(call(N48N_SEL_SCAN_ACQUIRE, ain, 1, 0, 0, out, 2, 0, 0) == 0);
+        assert(out[0] == 0xF0000000ull);
+        /* Register a VRAM BO as scanout slot */
+        struct n48n_gem_create_in gs = { 2560ull*1440ull*4ull, 0x10000, N48N_GEM_DOMAIN_VRAM, 0 };
+        uint64_t scan_bo[4];
+        assert(call(N48N_SEL_BOCREATE, 0, 0, &gs, sizeof(gs), scan_bo, 4, 0, 0) == 0);
+        struct n48n_scan_reg reg = {0};
+        reg.handle = (uint32_t)scan_bo[0];
+        reg.offset = 0;
+        reg.pitch_bytes = 2560*4;
+        reg.height = 1440;
+        reg.width = 2560;
+        reg.format = N48N_SCAN_FMT_ARGB8888;
+        assert(call(N48N_SEL_SCAN_REGISTER, 0, 0, &reg, sizeof(reg), out, 2, 0, 0) == 0);
+        uint64_t slot = out[0];
+        assert(slot < N48N_SCAN_MAX_SLOTS);
+        /* Present */
+        uint64_t pin[2] = { slot, 0 };
+        assert(call(N48N_SEL_SCAN_PRESENT, pin, 2, 0, 0, out, 3, 0, 0) == 0);
+        assert(out[0] >= 1);
+        /* Status */
+        struct n48n_scan_status st;
+        assert(call(N48N_SEL_SCAN_STATUS, 0, 0, 0, 0, 0, 0, &st, sizeof(st)) == 0);
+        assert(st.acquired == 1);
+        assert(st.presents == 1);
+        assert(st.front_slot == (uint32_t)slot);
+        /* Release */
+        assert(call(N48N_SEL_SCAN_RELEASE, 0, 0, 0, 0, out, 2, 0, 0) == 0);
+        assert(out[0] == 1 && out[1] == 0xF0000000ull);
+        /* idempotent */
+        assert(call(N48N_SEL_SCAN_RELEASE, 0, 0, 0, 0, out, 2, 0, 0) == 0);
     }
 
     /* A GPU that never retires: wait reports busy and close leaks instead of freeing. */

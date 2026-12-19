@@ -89,6 +89,16 @@ BSD-3-Clause.
 
 ## RADV (Mesa) Darwin patches
 
-`mesa-patches/` holds the RADV macOS backend as a patch series on a pinned Mesa commit: 0001-0009 from [Cobalt64](https://github.com/Almosst-DEV/Cobalt64), MIT, plus 0010-0011 from this project (chip selection and IOKit lookup of the `RDNA3Driver` extension). `driver/native/` is the kernel side of that ABI. It implements only the N48N v1.0 core selectors and reports ABI 1.0 (minor 0), so Mesa keeps the scanout and host-memory-import extensions disabled. Every BO lives in system memory (no physical VRAM allocator, PRT, host-memory import, scanout/WSI or compute queue). The KEXT wires `rdna3_gfx_ring_emit()` into `OpenNative()` in bring-up mode, but `Submit` answers NotReady until the CP is enabled. Current RS64 `gc_11_0_0_pfp/me/mec.bin` images are loaded by the RS64 direct loader, which is untested on hardware. The KEXT compiles with the included Xcode project on macOS (MacKernelSDK / Xcode kernel headers as configured by the project), but RADV/Mesa has not been built on macOS and nothing has been run on a GPU. Status: `mesa-patches/README.txt` and [docs/DRIVER.md](docs/DRIVER.md#n48n-radv-backend).
+`mesa-patches/` holds the RADV macOS backend as a patch series on a pinned Mesa commit: 0001-0009 from [Cobalt64](https://github.com/Almosst-DEV/Cobalt64), MIT, plus 0010-0011 from this project (chip selection and IOKit lookup of the `RDNA3Driver` extension). `driver/native/` is the kernel side of that ABI.
+
+Current N48N core (`driver/native/rdna3_n48n.c`):
+- ABI 1.0 selectors 0..8: Hello/QueryInfo/ReadRegs/BoCreate/BoFree/GemVa/Ctx/Submit/WaitSeq.
+- Host-memory import (selector 21, ABI 1.9): page-aligned caller memory imported as a SYSTEM BO, with ownership/lifecycle validation and per-client caps.
+- Scanout/WSI selectors 9..14 (ABI 1.1): Query/Acquire/Register/Present/Status/Release with software-tracked state machine (validates BO/geometry/pitch/format, tracks slots/latches/presents). Real DCN programming remains a platform wiring task.
+- Multi-queue submit routing: GFX/COMPUTE use GFX PM4 IB packets; SDMA uses SDMA IB packets (8-DW aligned). Queue emitters are registered via `rdna3_n48n_set_queue()`.
+- VRAM path: BOs use the GMC VRAM allocator when available (physical VRAM domain) with GTT/system fallback where allowed.
+- Synchronization: optional internal lock (`rdna3_n48n_set_lock`) serializes call/close/set_queue; when unset caller must serialize.
+
+The KEXT wires `rdna3_gfx_ring_emit()` into `OpenNative()` in bring-up mode, but `Submit` answers NotReady until the CP is enabled. RS64 `gc_11_0_0_pfp/me/mec.bin` images are loaded by the RS64 direct loader (untested on hardware). The KEXT compiles with the included Xcode project on macOS (MacKernelSDK / Xcode kernel headers as configured by the project), but RADV/Mesa has not been built on macOS and nothing has been run on a GPU. Status: `mesa-patches/README.txt` and [docs/DRIVER.md](docs/DRIVER.md#n48n-radv-backend).
 
 

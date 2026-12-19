@@ -5,15 +5,17 @@
  * drive it through Mesa's own marshaller (ac_darwin_kext.c).
  *
  * Implemented selectors: Hello, QueryInfo, ReadRegs, BoCreate, BoFree, BoImportHost,
- * GemVa (map/unmap, incl. PRT/sparse flag), Ctx, Submit, WaitSeq. Scanout/DAL/mode/
- * metal-nub selectors remain Unsupported. Host import requires an importer callback
+ * GemVa (map/unmap, incl. PRT/sparse flag), Ctx, Submit, WaitSeq, plus scanout/WSI
+ * selectors (Query/Acquire/Register/Present/Status/Release) with software-tracked
+ * state and optional DCN hook points. Host import requires an importer callback
  * (platform wires IOMemoryDescriptor; tests provide a mock) and validates alignment,
  * ownership/lifecycle and per-client caps.
  *
  * VRAM BOs use the GMC VRAM allocator when available; otherwise/system BOs use DMA.
  * Imported BOs are SYSTEM pages pinned by the importer and mapped per-page.
  *
- * One client. Not thread safe: the caller serialises all calls. */
+ * Threading: caller may provide mtx; when set, call/close/set_queue serialize
+ * internally. When NULL, caller must serialize (legacy behavior). */
 #ifndef RDNA3_N48N_H
 #define RDNA3_N48N_H
 
@@ -49,6 +51,13 @@ extern "C" {
 #define RDNA3_N48N_PM4_MAX        (N48N_MAX_IBS * 16u + 4u * 8u + 16u)
 #define RDNA3_N48N_IMPORT_MAX_BO  N48N_IMPORT_MAX_BO
 #define RDNA3_N48N_IMPORT_CAP     N48N_IMPORT_CAP
+
+/* Optional serialization callbacks. NULL = caller serializes externally. */
+typedef struct {
+    void* ctx;
+    void (*lock)(void* ctx);
+    void (*unlock)(void* ctx);
+} rdna3_n48n_lock_t;
 
 /* The GFX ring of VMID 0. emit() appends ndw dwords and rings the doorbell, all or
  * nothing; non-zero means no room. NULL = no working command processor: Submit
@@ -100,6 +109,31 @@ typedef struct {
 } rdna3_n48n_map_t;
 
 typedef struct {
+    uint32_t acquired;
+    uint32_t front_slot;
+    uint32_t pending_slot;
+    uint32_t mode_valid;
+    uint32_t w, h, pitch_px, refresh_mhz;
+    uint64_t console_mc;
+    uint64_t plane_mc;
+    uint64_t presents;
+    uint64_t latched;
+    uint64_t replaced;
+    uint64_t repeats;
+    uint64_t vupdates;
+    uint64_t last_latch_frame;
+    uint64_t frame_base;
+    uint32_t slot_used[N48N_SCAN_MAX_SLOTS];
+    uint64_t slot_mc[N48N_SCAN_MAX_SLOTS];
+    uint64_t slot_bo[N48N_SCAN_MAX_SLOTS];
+    uint64_t slot_off[N48N_SCAN_MAX_SLOTS];
+    uint32_t slot_pitch[N48N_SCAN_MAX_SLOTS];
+    uint32_t slot_flags[N48N_SCAN_MAX_SLOTS];
+    uint32_t slot_presents[N48N_SCAN_MAX_SLOTS];
+    uint32_t slot_latches[N48N_SCAN_MAX_SLOTS];
+} rdna3_n48n_scan_t;
+
+typedef struct {
     rdna3_core_t*     core;
     rdna3_gmc_t*      gmc;
     rdna3_n48n_ring_t ring;          /* legacy GFX/0/0 */
@@ -115,12 +149,16 @@ typedef struct {
     uint64_t          fence_gart;
     uint64_t          used_vram, used_gtt, used_import;
     rdna3_n48n_importer_t importer;  /* optional, for BO_IMPORT_HOST */
+    rdna3_n48n_lock_t  mtx;           /* optional internal serializer */
+    rdna3_n48n_scan_t scan;          /* scanout/WSI state (software-tracked) */
     rdna3_n48n_bo_t   bo[N48N_MAX_BOS];
     rdna3_n48n_map_t  map[RDNA3_N48N_MAX_MAPS];
 } rdna3_n48n_t;
 
 /* `s` must be zeroed. Needs a ready GMC. ring may be NULL. Takes one VMID. */
 int rdna3_n48n_open(rdna3_n48n_t* s, rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_n48n_ring_t* ring);
+/* Optional: install internal serializer before concurrent use. */
+void rdna3_n48n_set_lock(rdna3_n48n_t* s, const rdna3_n48n_lock_t* mtx);
 /* Register/replace a queue emitter for (ip_type, ip_instance, ring). May be called after open. */
 int rdna3_n48n_set_queue(rdna3_n48n_t* s, uint32_t ip_type, uint32_t ip_instance, uint32_t ring_id,
                          const rdna3_n48n_ring_t* q);
@@ -137,6 +175,12 @@ uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
 
 /* The BO behind a CPU mapping request (memory type = handle), or NULL. */
 const rdna3_n48n_bo_t* rdna3_n48n_bo(const rdna3_n48n_t* s, uint64_t handle);
+
+/* Configure software-reported scanout mode (for WSI/scanout path). When not set,
+ * Query reports no lit/geom_ok mode and Acquire fails with NOT_READY. */
+void rdna3_n48n_scanout_set_mode(rdna3_n48n_t* s, uint32_t w, uint32_t h, uint32_t pitch_px,
+                                 uint32_t refresh_mhz, uint64_t console_mc);
+
 
 #ifdef __cplusplus
 }

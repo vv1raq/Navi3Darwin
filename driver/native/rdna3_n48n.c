@@ -35,6 +35,22 @@ static uint32_t kr_of(int rc)
     }
 }
 
+static inline void n48n_lock(rdna3_n48n_t* s)
+{
+    if (s->mtx.lock) s->mtx.lock(s->mtx.ctx);
+}
+static inline void n48n_unlock(rdna3_n48n_t* s)
+{
+    if (s->mtx.unlock) s->mtx.unlock(s->mtx.ctx);
+}
+
+void rdna3_n48n_set_lock(rdna3_n48n_t* s, const rdna3_n48n_lock_t* mtx)
+{
+    if (!s) return;
+    if (mtx) s->mtx = *mtx;
+    else memset(&s->mtx, 0, sizeof(s->mtx));
+}
+
 static uint64_t retired(const rdna3_n48n_t* s)
 {
     return __atomic_load_n(&s->fence.cpu[0], __ATOMIC_ACQUIRE);
@@ -94,7 +110,7 @@ int rdna3_n48n_open(rdna3_n48n_t* s, rdna3_core_t* c, rdna3_gmc_t* g, const rdna
     return RDNA3_OK;
 }
 
-int rdna3_n48n_close(rdna3_n48n_t* s)
+static int n48n_close_locked(rdna3_n48n_t* s)
 {
     if (!s || !s->vmid) return RDNA3_E_INVAL;
     if (wait_seq(s, s->seq, 2000)) return RDNA3_E_TIMEDOUT;     /* leak everything */
@@ -123,6 +139,23 @@ int rdna3_n48n_close(rdna3_n48n_t* s)
     if (r) rc = r;
     else rdna3_table_free(s->core, &s->fence);
     memset(s, 0, sizeof(*s));
+    return rc;
+}
+
+int rdna3_n48n_close(rdna3_n48n_t* s)
+{
+    if (!s) return RDNA3_E_INVAL;
+    rdna3_n48n_lock_t mtx = s->mtx;
+    n48n_lock(s);
+    int rc = n48n_close_locked(s);
+    /* if close zeroed state, we still need to unlock the original mutex */
+    if (rc == RDNA3_OK) {
+        /* s was memset to zero including mtx; unlock using copied mtx */
+        if (mtx.unlock) mtx.unlock(mtx.ctx);
+        return rc;
+    }
+    /* on failure (TIMEOUT leak path) state is still live */
+    n48n_unlock(s);
     return rc;
 }
 
@@ -580,21 +613,25 @@ static uint32_t* sdma_fence64(uint32_t* p, uint64_t addr, uint64_t value)
 int rdna3_n48n_set_queue(rdna3_n48n_t* s, uint32_t ip_type, uint32_t ip_instance, uint32_t ring_id,
                          const rdna3_n48n_ring_t* q)
 {
-    if (!s || !s->vmid || !q || !q->emit || !ip_type_supported(ip_type))
+    if (!s || !q || !q->emit || !ip_type_supported(ip_type))
         return RDNA3_E_INVAL;
+    n48n_lock(s);
+    if (!s->vmid) { n48n_unlock(s); return RDNA3_E_INVAL; }
     for (uint32_t i = 0; i < s->num_queues; i++) {
         rdna3_n48n_queue_t* e = &s->queues[i];
         if (e->ip_type == ip_type && e->ip_instance == ip_instance && e->ring == ring_id) {
             e->q = *q;
+            n48n_unlock(s);
             return RDNA3_OK;
         }
     }
-    if (s->num_queues >= RDNA3_N48N_MAX_QUEUES) return RDNA3_E_NOSPC;
+    if (s->num_queues >= RDNA3_N48N_MAX_QUEUES) { n48n_unlock(s); return RDNA3_E_NOSPC; }
     rdna3_n48n_queue_t* e = &s->queues[s->num_queues++];
     e->ip_type = ip_type;
     e->ip_instance = ip_instance;
     e->ring = ring_id;
     e->q = *q;
+    n48n_unlock(s);
     return RDNA3_OK;
 }
 
@@ -717,6 +754,184 @@ static uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* s
 
 /* ---- dispatch ---- */
 
+/* ---- scanout / WSI (software-tracked state machine) ---- */
+
+static uint64_t scan_frame(const rdna3_n48n_t* s)
+{
+    return s->scan.frame_base + s->scan.latched + s->scan.vupdates;
+}
+
+void rdna3_n48n_scanout_set_mode(rdna3_n48n_t* s, uint32_t w, uint32_t h, uint32_t pitch_px,
+                                 uint32_t refresh_mhz, uint64_t console_mc)
+{
+    if (!s) return;
+    n48n_lock(s);
+    s->scan.mode_valid = (w && h && pitch_px >= w) ? 1u : 0u;
+    s->scan.w = w; s->scan.h = h; s->scan.pitch_px = pitch_px;
+    s->scan.refresh_mhz = refresh_mhz ? refresh_mhz : 60000u;
+    s->scan.console_mc = console_mc;
+    if (!s->scan.plane_mc) s->scan.plane_mc = console_mc;
+    n48n_unlock(s);
+}
+
+static void scan_fill_query(const rdna3_n48n_t* s, struct n48n_scan_query* q)
+{
+    memset(q, 0, sizeof(*q));
+    q->h_active = s->scan.w;
+    q->v_active = s->scan.h;
+    q->h_total = s->scan.w; /* unknown totals in software model */
+    q->v_total = s->scan.h;
+    q->pitch_px = s->scan.pitch_px;
+    q->hubp_format = N48N_SCAN_FMT_ARGB8888;
+    q->refresh_mhz = s->scan.refresh_mhz;
+    q->dcc_en = 0;
+    q->frame_count = scan_frame(s);
+    q->console_mc = s->scan.console_mc;
+    q->plane_mc = s->scan.plane_mc ? s->scan.plane_mc : s->scan.console_mc;
+    q->earliest_mc = q->plane_mc;
+    q->acquired = s->scan.acquired;
+    q->plane_w = s->scan.w;
+    q->plane_h = s->scan.h;
+    if (s->scan.mode_valid) {
+        q->flags |= N48N_SCANQ_LIT | N48N_SCANQ_NATIVE | N48N_SCANQ_GEOM_OK | N48N_SCANQ_DTO_VALID;
+    }
+    if (s->scan.acquired) q->flags |= N48N_SCANQ_ACQUIRED;
+}
+
+static uint32_t scan_acquire(rdna3_n48n_t* s, uint64_t* out)
+{
+    if (!s->scan.mode_valid) return RDNA3_KR_NOT_READY;
+    if (s->scan.acquired) return RDNA3_KR_BUSY;
+    s->scan.acquired = 1;
+    s->scan.front_slot = N48N_SCAN_NO_SLOT;
+    s->scan.pending_slot = N48N_SCAN_NO_SLOT;
+    s->scan.plane_mc = s->scan.console_mc;
+    s->scan.frame_base = scan_frame(s); /* keep monotonic */
+    s->scan.vupdates = 0;
+    out[0] = s->scan.console_mc;
+    out[1] = scan_frame(s);
+    return RDNA3_KR_SUCCESS;
+}
+
+static uint32_t scan_register(rdna3_n48n_t* s, const struct n48n_scan_reg* r, uint64_t* out)
+{
+    if (!s->scan.acquired) return RDNA3_KR_NOT_READY;
+    if (!r || r->reserved0) return RDNA3_KR_BAD_ARGUMENT;
+    if (r->format != N48N_SCAN_FMT_ARGB8888) return RDNA3_KR_BAD_ARGUMENT;
+    if (!s->scan.mode_valid) return RDNA3_KR_NOT_READY;
+    if (r->width != s->scan.w || r->height != s->scan.h) return RDNA3_KR_BAD_ARGUMENT;
+    if (r->pitch_bytes != s->scan.pitch_px * 4u) return RDNA3_KR_BAD_ARGUMENT;
+    rdna3_n48n_bo_t* b = bo_of(s, r->handle);
+    if (!b) return RDNA3_KR_NOT_FOUND;
+    /* Scanout requires a visible VRAM BO (ABI contract). */
+    if (b->domain != N48N_GEM_DOMAIN_VRAM || b->is_import) return RDNA3_KR_BAD_ARGUMENT;
+    const uint64_t need = r->offset + (uint64_t)r->pitch_bytes * (uint64_t)r->height;
+    if (need < r->offset || need > b->size) return RDNA3_KR_BAD_ARGUMENT;
+    const uint64_t mc = b->iova + r->offset;
+    if (mc & 0xFFFFu) return RDNA3_KR_BAD_ARGUMENT; /* 64KB aligned */
+    /* Reuse existing slot for same BO/offset or allocate free slot. */
+    uint32_t slot = N48N_SCAN_NO_SLOT;
+    for (uint32_t i = 0; i < N48N_SCAN_MAX_SLOTS; i++) {
+        if (s->scan.slot_used[i] && s->scan.slot_bo[i] == r->handle && s->scan.slot_off[i] == r->offset) {
+            slot = i; break;
+        }
+    }
+    if (slot == N48N_SCAN_NO_SLOT) {
+        for (uint32_t i = 0; i < N48N_SCAN_MAX_SLOTS; i++) {
+            if (!s->scan.slot_used[i]) { slot = i; break; }
+        }
+    }
+    if (slot == N48N_SCAN_NO_SLOT) return RDNA3_KR_NO_RESOURCES;
+    s->scan.slot_used[slot] = 1;
+    s->scan.slot_mc[slot] = mc;
+    s->scan.slot_bo[slot] = r->handle;
+    s->scan.slot_off[slot] = r->offset;
+    s->scan.slot_pitch[slot] = r->pitch_bytes;
+    s->scan.slot_flags[slot] = N48N_SCANSLOT_REUSABLE;
+    out[0] = slot;
+    out[1] = mc;
+    return RDNA3_KR_SUCCESS;
+}
+
+static uint32_t scan_present(rdna3_n48n_t* s, uint64_t slot, uint64_t flags, uint64_t* out)
+{
+    if (!s->scan.acquired) return RDNA3_KR_NOT_READY;
+    if (flags != 0) return RDNA3_KR_BAD_ARGUMENT;
+    if (slot >= N48N_SCAN_MAX_SLOTS || !s->scan.slot_used[slot]) return RDNA3_KR_NOT_FOUND;
+    /* Software model: latch immediately. */
+    if (s->scan.pending_slot != N48N_SCAN_NO_SLOT && s->scan.pending_slot != (uint32_t)slot)
+        s->scan.replaced++;
+    s->scan.pending_slot = (uint32_t)slot;
+    s->scan.presents++;
+    s->scan.slot_presents[slot]++;
+    s->scan.vupdates++;
+    /* latch now */
+    s->scan.front_slot = (uint32_t)slot;
+    s->scan.pending_slot = N48N_SCAN_NO_SLOT;
+    s->scan.plane_mc = s->scan.slot_mc[slot];
+    s->scan.latched++;
+    s->scan.slot_latches[slot]++;
+    s->scan.last_latch_frame = scan_frame(s);
+    s->scan.slot_flags[slot] = N48N_SCANSLOT_INUSE;
+    for (uint32_t i = 0; i < N48N_SCAN_MAX_SLOTS; i++) {
+        if (i != (uint32_t)slot && s->scan.slot_used[i])
+            s->scan.slot_flags[i] = N48N_SCANSLOT_REUSABLE;
+    }
+    out[0] = s->scan.presents; /* present id */
+    out[1] = scan_frame(s);    /* target frame */
+    out[2] = s->scan.vupdates; /* vupdate count at program */
+    return RDNA3_KR_SUCCESS;
+}
+
+static void scan_fill_status(const rdna3_n48n_t* s, struct n48n_scan_status* st)
+{
+    memset(st, 0, sizeof(*st));
+    st->acquired = s->scan.acquired;
+    st->flags = 0;
+    st->front_slot = s->scan.front_slot;
+    st->pending_slot = s->scan.pending_slot;
+    st->frame_count = scan_frame(s);
+    st->console_mc = s->scan.console_mc;
+    st->plane_mc = s->scan.plane_mc ? s->scan.plane_mc : s->scan.console_mc;
+    st->earliest_mc = st->plane_mc;
+    st->presents = s->scan.presents;
+    st->latched = s->scan.latched;
+    st->replaced = s->scan.replaced;
+    st->repeats = s->scan.repeats;
+    st->vupdates = s->scan.vupdates;
+    for (uint32_t i = 0; i < N48N_SCAN_MAX_SLOTS; i++) {
+        st->slot[i].mc = s->scan.slot_mc[i];
+        st->slot[i].latched_frame = (s->scan.front_slot == i) ? s->scan.last_latch_frame : 0;
+        st->slot[i].used = s->scan.slot_used[i];
+        st->slot[i].flags = s->scan.slot_flags[i];
+        st->slot[i].presents = s->scan.slot_presents[i];
+        st->slot[i].latches = s->scan.slot_latches[i];
+    }
+}
+
+static uint32_t scan_release(rdna3_n48n_t* s, uint64_t* out)
+{
+    /* idempotent */
+    if (s->scan.acquired) {
+        s->scan.plane_mc = s->scan.console_mc;
+        s->scan.acquired = 0;
+        s->scan.front_slot = N48N_SCAN_NO_SLOT;
+        s->scan.pending_slot = N48N_SCAN_NO_SLOT;
+        for (uint32_t i = 0; i < N48N_SCAN_MAX_SLOTS; i++) {
+            s->scan.slot_used[i] = 0;
+            s->scan.slot_mc[i] = 0;
+            s->scan.slot_bo[i] = 0;
+            s->scan.slot_off[i] = 0;
+            s->scan.slot_flags[i] = 0;
+            s->scan.slot_presents[i] = 0;
+            s->scan.slot_latches[i] = 0;
+        }
+    }
+    out[0] = 1; /* console restore verified (software model) */
+    out[1] = s->scan.console_mc;
+    return RDNA3_KR_SUCCESS;
+}
+
 static void query_info(const rdna3_n48n_t* s, struct n48n_info* i)
 {
     memset(i, 0, sizeof(*i));
@@ -815,7 +1030,7 @@ static uint32_t unsupported_selector(uint32_t sel, uint32_t nsin, size_t stinsz,
     }
 }
 
-uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
+static uint32_t n48n_call_locked(rdna3_n48n_t* s, uint32_t sel,
                          const uint64_t* sin, uint32_t nsin, const void* stin, size_t stinsz,
                          uint64_t* sout, uint32_t* nsout, void* stout, size_t* stoutsz)
 {
@@ -907,12 +1122,49 @@ uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
         if (nsout) *nsout = 3;
         return RDNA3_KR_SUCCESS;
     }
-    case N48N_SEL_SCAN_QUERY:
-    case N48N_SEL_SCAN_ACQUIRE:
-    case N48N_SEL_SCAN_REGISTER:
-    case N48N_SEL_SCAN_PRESENT:
-    case N48N_SEL_SCAN_STATUS:
-    case N48N_SEL_SCAN_RELEASE:
+    case N48N_SEL_SCAN_QUERY: {
+        if (!shape(nsin, 0, stinsz, 0, ncap, 0, ocap, sizeof(struct n48n_scan_query))) return RDNA3_KR_BAD_ARGUMENT;
+        struct n48n_scan_query q;
+        scan_fill_query(s, &q);
+        memcpy(stout, &q, sizeof(q));
+        if (stoutsz) *stoutsz = sizeof(q);
+        return RDNA3_KR_SUCCESS;
+    }
+    case N48N_SEL_SCAN_ACQUIRE: {
+        if (nsin != 1 || stinsz != 0 || ncap < 2) return RDNA3_KR_BAD_ARGUMENT;
+        if (sin[0] != 0) return RDNA3_KR_BAD_ARGUMENT;
+        uint32_t kr = scan_acquire(s, sout);
+        if (!kr && nsout) *nsout = 2;
+        return kr;
+    }
+    case N48N_SEL_SCAN_REGISTER: {
+        if (!shape(nsin, 0, stinsz, sizeof(struct n48n_scan_reg), ncap, 2, ocap, 0)) return RDNA3_KR_BAD_ARGUMENT;
+        struct n48n_scan_reg r;
+        memcpy(&r, stin, sizeof(r));
+        uint32_t kr = scan_register(s, &r, sout);
+        if (!kr && nsout) *nsout = 2;
+        return kr;
+    }
+    case N48N_SEL_SCAN_PRESENT: {
+        if (nsin != 2 || stinsz != 0 || ncap < 3) return RDNA3_KR_BAD_ARGUMENT;
+        uint32_t kr = scan_present(s, sin[0], sin[1], sout);
+        if (!kr && nsout) *nsout = 3;
+        return kr;
+    }
+    case N48N_SEL_SCAN_STATUS: {
+        if (!shape(nsin, 0, stinsz, 0, ncap, 0, ocap, sizeof(struct n48n_scan_status))) return RDNA3_KR_BAD_ARGUMENT;
+        struct n48n_scan_status st;
+        scan_fill_status(s, &st);
+        memcpy(stout, &st, sizeof(st));
+        if (stoutsz) *stoutsz = sizeof(st);
+        return RDNA3_KR_SUCCESS;
+    }
+    case N48N_SEL_SCAN_RELEASE: {
+        if (nsin != 0 || stinsz != 0 || ncap < 2) return RDNA3_KR_BAD_ARGUMENT;
+        uint32_t kr = scan_release(s, sout);
+        if (!kr && nsout) *nsout = 2;
+        return kr;
+    }
     case N48N_SEL_DAL_STEP:
     case N48N_SEL_MODE_TRIAL:
     case N48N_SEL_MODE_HOLD:
@@ -931,4 +1183,13 @@ uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
 }
 
 
-
+uint32_t rdna3_n48n_call(rdna3_n48n_t* s, uint32_t sel,
+                         const uint64_t* sin, uint32_t nsin, const void* stin, size_t stinsz,
+                         uint64_t* sout, uint32_t* nsout, void* stout, size_t* stoutsz)
+{
+    if (!s) return RDNA3_KR_NOT_READY;
+    n48n_lock(s);
+    uint32_t kr = n48n_call_locked(s, sel, sin, nsin, stin, stinsz, sout, nsout, stout, stoutsz);
+    n48n_unlock(s);
+    return kr;
+}
