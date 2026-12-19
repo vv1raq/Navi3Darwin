@@ -129,6 +129,7 @@
 				tests/test_psp.c,
 				tests/test_rebar.c,
 				tests/test_ring.c,
+				tests/test_sdma.c,
 				tests/test_smu.c,
 				tests/test_vm.c,
 				tests/test_vram.c,

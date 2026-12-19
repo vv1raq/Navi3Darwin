@@ -513,15 +513,12 @@ static int load_rs64(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_fw_kind_t kind,
         default: return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, RDNA3_E_UNSUPP);
     }
 
-    {
-        const char* kname = (kind == RDNA3_FW_PFP) ? "PFP" : (kind == RDNA3_FW_ME) ? "ME" : "MEC";
-        RDNA3_GFX_LOG(
-                "[rdna3_gfx] RS64 %s: start_pc=0x%llx ucode_ver=0x%x feat_ver=0x%x (code_off=%u code_sz=%u data_off=%u data_sz=%u)\n",
-                kname,
-                (unsigned long long)fw.start_addr,
-                fw.ucode_version, fw.feature_version,
-                fw.ucode_offset, fw.ucode_size, fw.data_offset, fw.data_size);
-    }
+    RDNA3_GFX_LOG(
+            "[rdna3_gfx] RS64 %s: start_pc=0x%llx ucode_ver=0x%x feat_ver=0x%x (code_off=%u code_sz=%u data_off=%u data_sz=%u)\n",
+            (kind == RDNA3_FW_PFP) ? "PFP" : (kind == RDNA3_FW_ME) ? "ME" : "MEC",
+            (unsigned long long)fw.start_addr,
+            fw.ucode_version, fw.feature_version,
+            fw.ucode_offset, fw.ucode_size, fw.data_offset, fw.data_size);
 
     /* halt first: a reload frees the buffer the engine may still be fetching from */
     rc = (kind == RDNA3_FW_MEC) ? halt_mec_rs64(c, gfx) : halt_cp_gfx(c, gfx);

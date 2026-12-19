@@ -553,7 +553,7 @@ static void mes_copy_ip_bases(rdna3_core_t* c, uint32_t hwid,
 {
     const RDNA3IPEntry* ip = NULL;
     memset(out, 0, 8 * sizeof(*out));
-    if (!c || rdna3_ip_find(c, hwid, 0, &ip) || !ip) return;
+    if (!c || rdna3_ip_find(c, (uint16_t)hwid, 0, &ip) || !ip) return;
     for (uint32_t i = 0; i < ip->numBase && i < 8u; i++)
         out[i] = ip->base[i];
 }
