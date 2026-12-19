@@ -35,6 +35,20 @@ pub enum Selector {
     DcnSetScanout = 22,
     GetIhStats = 23,
     GfxSmoke = 24,
+    GetGfxStatus = 25,
+    GfxReset = 26,
+    SdmaSmoke = 27,
+    GetMesStatus = 28,
+    GetSdmaStatus = 29,
+    DcnPageFlip = 30,
+    DcnGetFlipStatus = 31,
+    DcnGetVblank = 32,
+    DcnWaitVblank = 33,
+    DcnSetMode = 34,
+    DcnDisablePipe = 35,
+    DcnHpdRead = 36,
+    DcnListOutputs = 37,
+    DcnReadEdid = 38,
 }
 
 /// Firmware kind for `Selector::LoadGcFirmware` (kRDNA3LoadGCFirmware, selector 16).
@@ -268,6 +282,7 @@ pub struct RingSummary {
 }
 
 pub const DCN_MAX_PIPES: usize = 4;
+pub const DCN_MAX_OUTPUTS: usize = 6;
 pub const DCN_FMT_ARGB1555: u32 = 1;
 pub const DCN_FMT_RGB565: u32 = 3;
 pub const DCN_FMT_ARGB8888: u32 = 8;
@@ -295,6 +310,14 @@ pub struct DcnPipe {
     pub vram_offset: u64,
     pub in_vram: u8,
     pub cpu_visible: u8,
+    pub sw_mode: u8,
+    pub pipe_aligned: u8,
+    pub num_pipes: u8,
+    pub pipe_interleave: u8,
+    pub dcc_enable: u8,
+    pub dcc_ind_blk: u8,
+    pub _pad_layout: u16,
+    pub meta_surface_mc: u64,
 }
 
 #[repr(C)]
@@ -308,6 +331,79 @@ pub struct DcnInfo {
     pub _pad: [u8; 3],
     pub base: u32,
     pub pipe: [DcnPipe; DCN_MAX_PIPES],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DcnFlipStatus {
+    pub pipe: u8,
+    pub pending: u8,
+    pub locked: u8,
+    pub _pad: u8,
+    pub current_mc: u64,
+    pub requested_mc: u64,
+    pub flip_count: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DcnVblank {
+    pub pipe: u8,
+    pub in_vblank: u8,
+    pub in_active: u8,
+    pub v_update_pending: u8,
+    pub v_count: u32,
+    pub h_count: u32,
+    pub vblank_count: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DcnHpd {
+    pub hpd: u8,
+    pub connected: u8,
+    pub rx_int: u8,
+    pub enabled: u8,
+    pub raw_status: u32,
+    pub raw_control: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DcnOutput {
+    pub id: u8,
+    pub out_type: u8,
+    pub aux_inst: u8,
+    pub hpd_inst: u8,
+    pub pipe: i8,
+    pub connected: u8,
+    pub _pad: [u8; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DcnOutputs {
+    pub count: u8,
+    pub _pad: [u8; 3],
+    pub out: [DcnOutput; DCN_MAX_OUTPUTS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DcnModeSet {
+    pub h_active: u32,
+    pub v_active: u32,
+    pub h_total: u32,
+    pub v_total: u32,
+    pub h_sync_start: u32,
+    pub h_sync_end: u32,
+    pub v_sync_start: u32,
+    pub v_sync_end: u32,
+    pub pixel_format: u32,
+    pub pitch_pixels: u32,
+    pub mc_addr: u64,
+    pub pipe: u32,
+    pub flags: u32,
 }
 
 #[repr(C)]
@@ -495,12 +591,27 @@ mod tests {
 
     #[test]
     fn dcn_and_ih_layouts_match_c() {
-        assert_eq!(core::mem::size_of::<DcnPipe>(), 64);
+        assert_eq!(core::mem::size_of::<DcnPipe>(), 80);
         assert_eq!(core::mem::align_of::<DcnPipe>(), 8);
-        assert_eq!(core::mem::size_of::<DcnInfo>(), 16 + DCN_MAX_PIPES * 64);
+        assert_eq!(core::mem::size_of::<DcnInfo>(), 16 + DCN_MAX_PIPES * 80);
         assert_eq!(core::mem::align_of::<DcnInfo>(), 8);
         assert_eq!(core::mem::size_of::<IhStats>(), 72);
         assert_eq!(core::mem::align_of::<IhStats>(), 8);
+        assert_eq!(core::mem::size_of::<DcnFlipStatus>(), 32);
+        assert_eq!(core::mem::size_of::<DcnVblank>(), 24);
+        assert_eq!(core::mem::size_of::<DcnHpd>(), 12);
+        assert_eq!(core::mem::size_of::<DcnOutput>(), 8);
+        assert_eq!(core::mem::size_of::<DcnOutputs>(), 4 + DCN_MAX_OUTPUTS * 8);
+        assert_eq!(core::mem::size_of::<DcnModeSet>(), 56);
+        assert_eq!(Selector::DcnPageFlip as u32, 30);
+        assert_eq!(Selector::DcnGetFlipStatus as u32, 31);
+        assert_eq!(Selector::DcnGetVblank as u32, 32);
+        assert_eq!(Selector::DcnWaitVblank as u32, 33);
+        assert_eq!(Selector::DcnSetMode as u32, 34);
+        assert_eq!(Selector::DcnDisablePipe as u32, 35);
+        assert_eq!(Selector::DcnHpdRead as u32, 36);
+        assert_eq!(Selector::DcnListOutputs as u32, 37);
+        assert_eq!(Selector::DcnReadEdid as u32, 38);
     }
 
     #[test]

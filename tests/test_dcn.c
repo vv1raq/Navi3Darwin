@@ -371,6 +371,91 @@ static void test_dccg_init(void)
     assert(g_regs[BYTE(RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2) / 4] & 0x2);
 }
 
+static void test_page_flip_vblank_hpd_outputs(void)
+{
+    rdna3_dcn_flip_status_t fs;
+    rdna3_dcn_vblank_t vb;
+    rdna3_dcn_hpd_t hpd;
+    rdna3_dcn_outputs_t outs;
+    const uint64_t nb = FB_START + 0x04000000ull;
+    uint32_t fc = BYTE(RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(0));
+
+    setup(1, 3, 2, 3);
+    /* Page flip: behaves like scanout and records state. */
+    assert(rdna3_dcn_page_flip(&g_core, 0, nb, 0, &fs) == RDNA3_OK);
+    assert(fs.pipe == 0 && fs.pending == 0 && fs.locked == 0);
+    assert(fs.current_mc == nb && fs.requested_mc == nb && fs.flip_count == 1);
+    assert(g_core.dcn_flip_count[0] == 1 && g_core.dcn_requested_mc[0] == nb);
+
+    /* get_flip_status reads back HW state. */
+    assert(rdna3_dcn_get_flip_status(&g_core, 0, &fs) == RDNA3_OK);
+    assert(fs.current_mc == nb && fs.flip_count == 1);
+
+    /* wait/clear pending: simulate pending then clear on first poll iteration. */
+    g_regs[fc / 4] = RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_FLIP_PENDING;
+    /* dcn_wait_flip_clear polls; we clear pending via fail-safe: make it already clear by zeroing */
+    g_regs[fc / 4] = 0;
+    assert(rdna3_dcn_page_flip(&g_core, 0, FB_START + FB_VRAM_OFF, 0, &fs) == RDNA3_OK);
+    assert(fs.requested_mc == FB_START + FB_VRAM_OFF && fs.flip_count == 2);
+
+    /* invalid pipe/args */
+    assert(rdna3_dcn_page_flip(&g_core, 4, nb, 0, &fs) == RDNA3_E_INVAL);
+    assert(rdna3_dcn_get_flip_status(&g_core, 4, &fs) == RDNA3_E_INVAL);
+
+    /* Vblank: mock OTG_STATUS / STATUS_POSITION. */
+    setup(1, 3, 2, 3);
+    g_regs[BYTE(RDNA3_DCN_OTG_OTG_STATUS(0)) / 4] = RDNA3_DCN_M_OTG_STATUS__OTG_V_BLANK;
+    g_regs[BYTE(RDNA3_DCN_OTG_OTG_STATUS_POSITION(0)) / 4] = (123u << 16) | 456u;
+    assert(rdna3_dcn_get_vblank(&g_core, 0, &vb) == RDNA3_OK);
+    assert(vb.pipe == 0 && vb.in_vblank == 1 && vb.in_active == 0);
+    assert(vb.v_count == 123 && vb.h_count == 456);
+    assert(vb.vblank_count == 1); /* rising edge */
+
+    /* same state -> no new edge */
+    assert(rdna3_dcn_get_vblank(&g_core, 0, &vb) == RDNA3_OK);
+    assert(vb.vblank_count == 1);
+    /* leave vblank then enter again -> edge */
+    g_regs[BYTE(RDNA3_DCN_OTG_OTG_STATUS(0)) / 4] = 0;
+    assert(rdna3_dcn_get_vblank(&g_core, 0, &vb) == RDNA3_OK && vb.in_vblank == 0);
+    g_regs[BYTE(RDNA3_DCN_OTG_OTG_STATUS(0)) / 4] = RDNA3_DCN_M_OTG_STATUS__OTG_V_BLANK;
+    assert(rdna3_dcn_get_vblank(&g_core, 0, &vb) == RDNA3_OK && vb.vblank_count == 2);
+
+    /* wait_vblank: no edge within bounded iters -> timeout (no delay_ms in mock). */
+    g_regs[BYTE(RDNA3_DCN_OTG_OTG_STATUS(0)) / 4] = RDNA3_DCN_M_OTG_STATUS__OTG_V_BLANK;
+    assert(rdna3_dcn_get_vblank(&g_core, 0, &vb) == RDNA3_OK);
+    /* stays in vblank -> no rising edge */
+    assert(rdna3_dcn_wait_vblank(&g_core, 0, 2, &vb) == RDNA3_E_TIMEDOUT);
+    assert(vb.in_vblank == 1);
+
+    /* HPD read. */
+    setup(1, 3, 2, 3);
+    g_regs[BYTE(RDNA3_DCN_HPD_DC_HPD_INT_STATUS(1)) / 4] = RDNA3_DCN_M_DC_HPD_INT_STATUS__DC_HPD_SENSE_DELAYED;
+    g_regs[BYTE(RDNA3_DCN_HPD_DC_HPD_CONTROL(1)) / 4] = RDNA3_DCN_M_DC_HPD_CONTROL__DC_HPD_EN;
+    assert(rdna3_dcn_hpd_read(&g_core, 1, &hpd) == RDNA3_OK);
+    assert(hpd.hpd == 1 && hpd.connected == 1 && hpd.enabled == 1);
+    assert(rdna3_dcn_hpd_read(&g_core, RDNA3_DCN_MAX_HPD, &hpd) == RDNA3_E_INVAL);
+
+    /* Outputs list: static mapping, marks active pipe 0. */
+    setup(1, 3, 2, 3);
+    assert(rdna3_dcn_list_outputs(&g_core, &outs) == RDNA3_OK);
+    assert(outs.count == RDNA3_DCN_MAX_OUTPUTS);
+    assert(outs.out[0].pipe == 0 && outs.out[0].connected == 1);
+    assert(outs.out[1].pipe == -1);
+    /* HPD sense can mark output connected even without active pipe. */
+    g_regs[BYTE(RDNA3_DCN_HPD_DC_HPD_INT_STATUS(2)) / 4] = RDNA3_DCN_M_DC_HPD_INT_STATUS__DC_HPD_SENSE_DELAYED;
+    assert(rdna3_dcn_list_outputs(&g_core, &outs) == RDNA3_OK);
+    assert(outs.out[2].connected == 1);
+
+    /* Disable pipe (bringup gated). */
+    setup(1, 3, 2, 3);
+    g_regs[BYTE(RDNA3_DCN_OTG_OTG_CONTROL(0)) / 4] = RDNA3_DCN_M_OTG_CONTROL__OTG_MASTER_EN;
+    g_regs[BYTE(RDNA3_DCN_HUBP_DCHUBP_CNTL(0)) / 4] = 0;
+    assert(rdna3_dcn_disable_pipe(&g_core, 0, 0) == RDNA3_E_INVAL);
+    assert(rdna3_dcn_disable_pipe(&g_core, 0, RDNA3_DCN_BRINGUP_MODESET) == RDNA3_OK);
+    assert((g_regs[BYTE(RDNA3_DCN_OTG_OTG_CONTROL(0)) / 4] & RDNA3_DCN_M_OTG_CONTROL__OTG_MASTER_EN) == 0);
+    assert((g_regs[BYTE(RDNA3_DCN_HUBP_DCHUBP_CNTL(0)) / 4] & RDNA3_DCN_M_DCHUBP_CNTL__HUBP_BLANK_EN) != 0);
+}
+
 int main(void)
 {
     /* Shared ABI structs must match the core DCN structs exactly. */
@@ -397,6 +482,7 @@ int main(void)
     test_aux_dpcd_edid();
     test_link_train();
     test_dccg_init();
+    test_page_flip_vblank_hpd_outputs();
     puts("dcn: OK");
     return 0;
 }

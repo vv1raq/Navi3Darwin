@@ -29,7 +29,7 @@ Core work:
 - **GMC / GPUVM** вЂ” apertures, GART, page tables, VMIDs and TLB flush.
 - **GC 11 command processor** вЂ” load and start the RLC, load PFP/ME/MEC (RS64) firmware, set up one graphics ring; MES pipe-0 boot.
 - **RADV backend** вЂ” kernel side of the N48N user client used by the patched Mesa (see below).
-- **DCN 3.2 boot display** вЂ” read back the framebuffer the firmware already lit and optionally move its scanout address. No modesetting.
+- **DCN 3.2 display (boot + bringup)** вЂ” read back firmware-lit framebuffers (all pipes), stable scanout/page-flip path (address update under SURFACE_UPDATE_LOCK, flip status), polled vblank status/wait, modesetting for linear buffers (OTG timing + HUBP surface programming, bringup-gated), HPD sense/read, DP AUX/DPCD/EDID read, minimal DP link-training state machine, and logical output enumeration. Full cold DP/HDMI PHY/MPC/DIO programming is still incomplete and unverified on hardware.
 - **Read-only default** вЂ” no hardware writes unless explicitly enabled.
 
 ## What Is Needed
@@ -78,7 +78,7 @@ The checked-in project builds unsigned (`CODE_SIGNING_ALLOWED = NO`), so no Appl
   lowering, and `typedef`/`using` aliases), but it is still not a full Metal shader compiler
   (no templates/metaprogramming and not complete Metal stdlib coverage). The old AIR/LLVM textual IR
   translator remains available for tests but is not a full Metal AIR frontend.
-- Display output limited to firmware framebuffer level (if any)
+- Display: modeset/page-flip/HPD/EDID/link paths are implemented in core + ABI but are bringup-gated and not hardware-validated; full DCN cold bring-up (DIO/PHY/MPC/DMUB messaging, HDMI/DP PHY programming) is incomplete
 - Nothing has been run on real RDNA 3 hardware; all driver code is tested against mocks only
 - No signed binary or installer is shipped; build and sign the `.kext` yourself
 - No stability guarantee; may cause hangs or panics

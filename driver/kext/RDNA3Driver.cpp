@@ -1221,6 +1221,14 @@ kern_return_t RDNA3Driver::GetDCNInfo(void* out)
         o.vramOffset = p.vram_offset;
         o.inVram = p.in_vram;
         o.cpuVisible = p.cpu_visible;
+        o.swMode = p.sw_mode;
+        o.pipeAligned = p.pipe_aligned;
+        o.numPipes = p.num_pipes;
+        o.pipeInterleave = p.pipe_interleave;
+        o.dccEnable = p.dcc_enable;
+        o.dccIndBlk = p.dcc_ind_blk;
+        o._padLayout = 0;
+        o.metaSurfaceMc = p.meta_surface_mc;
     }
     *(RDNA3DCNInfo*)out = shared;
     return kIOReturnSuccess;
@@ -1248,6 +1256,126 @@ kern_return_t RDNA3Driver::DCNSetScanout(uint32_t pipe, uint64_t mcAddr)
         if (grc) return K(grc);
     }
     int rc = rdna3_dcn_set_scanout(&ivars->core, pipe, mcAddr, nullptr);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::DCNPageFlip(uint32_t pipe, uint64_t mcAddr, uint32_t waitVblank, void* out)
+{
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    if (pipe >= RDNA3_DCN_MAX_PIPES || !out) return kIOReturnBadArgument;
+    rdna3_dcn_flip_status_t st = {};
+    int rc = rdna3_dcn_page_flip(&ivars->core, pipe, mcAddr, waitVblank, &st);
+    if (rc) return K(rc);
+    RDNA3DCNFlipStatus shared = {};
+    shared.pipe = st.pipe; shared.pending = st.pending; shared.locked = st.locked;
+    shared.currentMc = st.current_mc; shared.requestedMc = st.requested_mc; shared.flipCount = st.flip_count;
+    *(RDNA3DCNFlipStatus*)out = shared;
+    return kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::DCNGetFlipStatus(uint32_t pipe, void* out)
+{
+    if (!out || pipe >= RDNA3_DCN_MAX_PIPES) return kIOReturnBadArgument;
+    rdna3_dcn_flip_status_t st = {};
+    int rc = rdna3_dcn_get_flip_status(&ivars->core, pipe, &st);
+    if (rc) return K(rc);
+    RDNA3DCNFlipStatus shared = {};
+    shared.pipe = st.pipe; shared.pending = st.pending; shared.locked = st.locked;
+    shared.currentMc = st.current_mc; shared.requestedMc = st.requested_mc; shared.flipCount = st.flip_count;
+    *(RDNA3DCNFlipStatus*)out = shared;
+    return kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::DCNGetVblank(uint32_t pipe, void* out)
+{
+    if (!out || pipe >= RDNA3_DCN_MAX_PIPES) return kIOReturnBadArgument;
+    rdna3_dcn_vblank_t v = {};
+    int rc = rdna3_dcn_get_vblank(&ivars->core, pipe, &v);
+    if (rc) return K(rc);
+    RDNA3DCNVblank shared = {};
+    shared.pipe = v.pipe; shared.inVblank = v.in_vblank; shared.inActive = v.in_active;
+    shared.vUpdatePending = v.v_update_pending; shared.vCount = v.v_count; shared.hCount = v.h_count;
+    shared.vblankCount = v.vblank_count;
+    *(RDNA3DCNVblank*)out = shared;
+    return kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::DCNWaitVblank(uint32_t pipe, uint32_t timeoutMs, void* out)
+{
+    if (!out || pipe >= RDNA3_DCN_MAX_PIPES) return kIOReturnBadArgument;
+    rdna3_dcn_vblank_t v = {};
+    int rc = rdna3_dcn_wait_vblank(&ivars->core, pipe, timeoutMs, &v);
+    RDNA3DCNVblank shared = {};
+    shared.pipe = v.pipe; shared.inVblank = v.in_vblank; shared.inActive = v.in_active;
+    shared.vUpdatePending = v.v_update_pending; shared.vCount = v.v_count; shared.hCount = v.h_count;
+    shared.vblankCount = v.vblank_count;
+    *(RDNA3DCNVblank*)out = shared;
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::DCNSetMode(const void* in, void* outInfo)
+{
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    if (!in || !outInfo) return kIOReturnBadArgument;
+    const RDNA3DCNModeSet& m = *(const RDNA3DCNModeSet*)in;
+    rdna3_dcn_timing_t tm = {};
+    tm.h_active = m.hActive; tm.v_active = m.vActive;
+    tm.h_total = m.hTotal; tm.v_total = m.vTotal;
+    tm.h_sync_start = m.hSyncStart; tm.h_sync_end = m.hSyncEnd;
+    tm.v_sync_start = m.vSyncStart; tm.v_sync_end = m.vSyncEnd;
+    tm.pixel_format = m.pixelFormat; tm.pitch_pixels = m.pitchPixels;
+    rdna3_dcn_pipe_t p = {};
+    int rc = rdna3_dcn_set_mode(&ivars->core, m.pipe, &tm, m.mcAddr, m.flags, &p);
+    if (rc) return K(rc);
+    /* Return refreshed full DCN info for convenience. */
+    return GetDCNInfo(outInfo);
+}
+
+kern_return_t RDNA3Driver::DCNDisablePipe(uint32_t pipe, uint32_t flags)
+{
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    int rc = rdna3_dcn_disable_pipe(&ivars->core, pipe, flags);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::DCNHpdRead(uint32_t hpd, void* out)
+{
+    if (!out) return kIOReturnBadArgument;
+    rdna3_dcn_hpd_t h = {};
+    int rc = rdna3_dcn_hpd_read(&ivars->core, hpd, &h);
+    if (rc) return K(rc);
+    RDNA3DCNHpd shared = {};
+    shared.hpd = h.hpd; shared.connected = h.connected; shared.rxInt = h.rx_int; shared.enabled = h.enabled;
+    shared.rawStatus = h.raw_status; shared.rawControl = h.raw_control;
+    *(RDNA3DCNHpd*)out = shared;
+    return kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::DCNListOutputs(void* out)
+{
+    if (!out) return kIOReturnBadArgument;
+    rdna3_dcn_outputs_t o = {};
+    int rc = rdna3_dcn_list_outputs(&ivars->core, &o);
+    if (rc) return K(rc);
+    RDNA3DCNOutputs shared = {};
+    shared.count = o.count;
+    for (uint8_t i = 0; i < o.count && i < RDNA3_DCN_MAX_OUTPUTS; i++) {
+        shared.out[i].id = o.out[i].id;
+        shared.out[i].type = o.out[i].type;
+        shared.out[i].auxInst = o.out[i].aux_inst;
+        shared.out[i].hpdInst = o.out[i].hpd_inst;
+        shared.out[i].pipe = o.out[i].pipe;
+        shared.out[i].connected = o.out[i].connected;
+    }
+    *(RDNA3DCNOutputs*)out = shared;
+    return kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::DCNReadEdid(uint32_t auxInst, void* out128)
+{
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    if (!out128) return kIOReturnBadArgument;
+    int rc = rdna3_dcn_edid_read(&ivars->core, auxInst, (uint8_t*)out128, RDNA3_DCN_BRINGUP_LINK);
     return rc ? K(rc) : kIOReturnSuccess;
 }
 

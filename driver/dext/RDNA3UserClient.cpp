@@ -278,6 +278,68 @@ static kern_return_t sGetSdmaStatus(OSObject* t, void*, IOUserClientMethodArgume
       .checkScalarOutputCount = (scOut), .checkStructureOutputSize = (stOut) }
 
 // Indexed by RDNA3Selector; one entry per selector (checked by the static_assert below).
+static kern_return_t sDCNPageFlip(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3DCNFlipStatus st = {};
+    kern_return_t ret = D(t)->DCNPageFlip((uint32_t)a->scalarInput[0], (uint64_t)a->scalarInput[1], (uint32_t)a->scalarInput[2], &st);
+    if (ret == kIOReturnSuccess) { memcpy(a->structureOutput, &st, sizeof(st)); a->structureOutputSize = sizeof(st); }
+    return ret;
+}
+static kern_return_t sDCNGetFlipStatus(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3DCNFlipStatus st = {};
+    kern_return_t ret = D(t)->DCNGetFlipStatus((uint32_t)a->scalarInput[0], &st);
+    if (ret == kIOReturnSuccess) { memcpy(a->structureOutput, &st, sizeof(st)); a->structureOutputSize = sizeof(st); }
+    return ret;
+}
+static kern_return_t sDCNGetVblank(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3DCNVblank v = {};
+    kern_return_t ret = D(t)->DCNGetVblank((uint32_t)a->scalarInput[0], &v);
+    if (ret == kIOReturnSuccess) { memcpy(a->structureOutput, &v, sizeof(v)); a->structureOutputSize = sizeof(v); }
+    return ret;
+}
+static kern_return_t sDCNWaitVblank(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3DCNVblank v = {};
+    kern_return_t ret = D(t)->DCNWaitVblank((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1], &v);
+    if (ret == kIOReturnSuccess) { memcpy(a->structureOutput, &v, sizeof(v)); a->structureOutputSize = sizeof(v); }
+    return ret;
+}
+static kern_return_t sDCNSetMode(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    if (a->structureInputSize < sizeof(RDNA3DCNModeSet)) return kIOReturnBadArgument;
+    RDNA3DCNInfo info = {};
+    kern_return_t ret = D(t)->DCNSetMode(a->structureInput, &info);
+    if (ret == kIOReturnSuccess) { memcpy(a->structureOutput, &info, sizeof(info)); a->structureOutputSize = sizeof(info); }
+    return ret;
+}
+static kern_return_t sDCNDisablePipe(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->DCNDisablePipe((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1]);
+}
+static kern_return_t sDCNHpdRead(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3DCNHpd h = {};
+    kern_return_t ret = D(t)->DCNHpdRead((uint32_t)a->scalarInput[0], &h);
+    if (ret == kIOReturnSuccess) { memcpy(a->structureOutput, &h, sizeof(h)); a->structureOutputSize = sizeof(h); }
+    return ret;
+}
+static kern_return_t sDCNListOutputs(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    RDNA3DCNOutputs o = {};
+    kern_return_t ret = D(t)->DCNListOutputs(&o);
+    if (ret == kIOReturnSuccess) { memcpy(a->structureOutput, &o, sizeof(o)); a->structureOutputSize = sizeof(o); }
+    return ret;
+}
+static kern_return_t sDCNReadEdid(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    uint8_t edid[128] = {};
+    kern_return_t ret = D(t)->DCNReadEdid((uint32_t)a->scalarInput[0], edid);
+    if (ret == kIOReturnSuccess) { memcpy(a->structureOutput, edid, sizeof(edid)); a->structureOutputSize = sizeof(edid); }
+    return ret;
+}
+
 static const IOUserClientMethodDispatch kMethods[] = {
     /* kRDNA3GetInfo         */ RDNA3_METHOD(sGetInfo,          0, 0, 0, sizeof(RDNA3Info)),
     /* kRDNA3ReadReg         */ RDNA3_METHOD(sReadReg,          1, 0, 1, 0),
@@ -309,6 +371,15 @@ static const IOUserClientMethodDispatch kMethods[] = {
     /* kRDNA3SdmaSmoke       */ RDNA3_METHOD(sSdmaSmoke,        2, 0, 1, 0),
     /* kRDNA3GetMesStatus    */ RDNA3_METHOD(sGetMesStatus,     0, 0, 0, sizeof(RDNA3MesStatus)),
     /* kRDNA3GetSdmaStatus   */ RDNA3_METHOD(sGetSdmaStatus,    0, 0, 0, sizeof(RDNA3SdmaStatus)),
+    /* kRDNA3DCNPageFlip     */ RDNA3_METHOD(sDCNPageFlip,      3, 0, 0, sizeof(RDNA3DCNFlipStatus)),
+    /* kRDNA3DCNGetFlipStatus*/ RDNA3_METHOD(sDCNGetFlipStatus, 1, 0, 0, sizeof(RDNA3DCNFlipStatus)),
+    /* kRDNA3DCNGetVblank    */ RDNA3_METHOD(sDCNGetVblank,     1, 0, 0, sizeof(RDNA3DCNVblank)),
+    /* kRDNA3DCNWaitVblank   */ RDNA3_METHOD(sDCNWaitVblank,    2, 0, 0, sizeof(RDNA3DCNVblank)),
+    /* kRDNA3DCNSetMode      */ RDNA3_METHOD(sDCNSetMode,       0, sizeof(RDNA3DCNModeSet), 0, sizeof(RDNA3DCNInfo)),
+    /* kRDNA3DCNDisablePipe  */ RDNA3_METHOD(sDCNDisablePipe,   2, 0, 0, 0),
+    /* kRDNA3DCNHpdRead      */ RDNA3_METHOD(sDCNHpdRead,       1, 0, 0, sizeof(RDNA3DCNHpd)),
+    /* kRDNA3DCNListOutputs  */ RDNA3_METHOD(sDCNListOutputs,   0, 0, 0, sizeof(RDNA3DCNOutputs)),
+    /* kRDNA3DCNReadEdid     */ RDNA3_METHOD(sDCNReadEdid,      1, 0, 0, 128),
 };
 
 static_assert(sizeof(kMethods) / sizeof(kMethods[0]) == kRDNA3SelectorCount,

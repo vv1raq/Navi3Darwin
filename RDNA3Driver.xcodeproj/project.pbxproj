@@ -10,6 +10,8 @@
 		434CB43230D46EA000B4B485 /* RDNA3Driver.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = RDNA3Driver.xcodeproj; sourceTree = "<group>"; };
 		434CB54930D46F4600B4B485 /* RDNA3Driver.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = RDNA3Driver.xcodeproj; sourceTree = "<group>"; };
 		434CBDC830D472D800B4B485 /* RDNA3Driver.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = RDNA3Driver.xcodeproj; sourceTree = "<group>"; };
+		434E2EFA30D70E9B002824E8 /* Navi3MetalPlugin.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = Navi3MetalPlugin.xcodeproj; sourceTree = "<group>"; };
+		434E2F4530D70E9B002824E8 /* RDNA3Driver.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = RDNA3Driver.xcodeproj; sourceTree = "<group>"; };
 		43E60F1530D65C2D003AE7AC /* Navi3MetalPlugin.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = Navi3MetalPlugin.xcodeproj; sourceTree = "<group>"; };
 		43E610CA30D65C2D003AE7AC /* RDNA3Driver.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = RDNA3Driver.xcodeproj; sourceTree = "<group>"; };
 		43E6153130D65C52003AE7AC /* Navi3MetalPlugin.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = Navi3MetalPlugin.xcodeproj; sourceTree = "<group>"; };
@@ -37,6 +39,7 @@
 				driver/kext/Info.plist,
 				LICENSE,
 				Makefile,
+				build,
 				"mesa-patches/0001-radv-Darwin-macOS-backend-with-canned-gfx1201-device.patch",
 				"mesa-patches/0002-radv-Darwin-native-backend-Mesa-half-of-the-Navi48-k.patch",
 				"mesa-patches/0003-radv-Darwin-scanout-API-on-the-N48N-connection-ABI-1.patch",
@@ -115,6 +118,8 @@
 				runtime/src/shader/mod.rs,
 				runtime/src/shader/validate.rs,
 				runtime/src/sys.rs,
+				runtime/target,
+				runtime,
 				runtime/tests/shader.rs,
 				tests/mesa_loopback.c,
 				tests/test_core.c,
@@ -174,6 +179,18 @@
 		};
 		434CBDCA30D472D800B4B485 /* Products */ = {
 			isa = PBXGroup;
+			name = Products;
+			sourceTree = "<group>";
+		};
+		434E2F4730D70E9B002824E8 /* Products */ = {
+			isa = PBXGroup;
+			name = Products;
+			sourceTree = "<group>";
+		};
+		434E2F4930D70E9B002824E8 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+			);
 			name = Products;
 			sourceTree = "<group>";
 		};
@@ -301,12 +318,20 @@
 					ProjectRef = 43E6153130D65C52003AE7AC /* Navi3MetalPlugin.xcodeproj */;
 				},
 				{
+					ProductGroup = 434E2F4930D70E9B002824E8 /* Products */;
+					ProjectRef = 434E2EFA30D70E9B002824E8 /* Navi3MetalPlugin.xcodeproj */;
+				},
+				{
 					ProductGroup = 43E610CC30D65C2D003AE7AC /* Products */;
 					ProjectRef = 43E60F1530D65C2D003AE7AC /* Navi3MetalPlugin.xcodeproj */;
 				},
 				{
 					ProductGroup = 434CBDCA30D472D800B4B485 /* Products */;
 					ProjectRef = 434CBDC830D472D800B4B485 /* RDNA3Driver.xcodeproj */;
+				},
+				{
+					ProductGroup = 434E2F4730D70E9B002824E8 /* Products */;
+					ProjectRef = 434E2F4530D70E9B002824E8 /* RDNA3Driver.xcodeproj */;
 				},
 				{
 					ProductGroup = 43E610CE30D65C2D003AE7AC /* Products */;

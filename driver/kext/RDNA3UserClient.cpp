@@ -345,6 +345,110 @@ static IOReturn sGetSdmaStatus(OSObject* target, void*, IOExternalMethodArgument
     return kIOReturnSuccess;
 }
 
+static IOReturn sDCNPageFlip(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    RDNA3DCNFlipStatus st = {};
+    IOReturn ret = uc->driver()->DCNPageFlip((uint32_t)a->scalarInput[0], (uint64_t)a->scalarInput[1], (uint32_t)a->scalarInput[2], &st);
+    if (ret != kIOReturnSuccess) return ret;
+    if (a->structureOutputSize < sizeof(st)) return kIOReturnBadArgument;
+    memcpy(a->structureOutput, &st, sizeof(st));
+    a->structureOutputSize = sizeof(st);
+    return kIOReturnSuccess;
+}
+static IOReturn sDCNGetFlipStatus(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    RDNA3DCNFlipStatus st = {};
+    IOReturn ret = uc->driver()->DCNGetFlipStatus((uint32_t)a->scalarInput[0], &st);
+    if (ret != kIOReturnSuccess) return ret;
+    if (a->structureOutputSize < sizeof(st)) return kIOReturnBadArgument;
+    memcpy(a->structureOutput, &st, sizeof(st));
+    a->structureOutputSize = sizeof(st);
+    return kIOReturnSuccess;
+}
+static IOReturn sDCNGetVblank(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    RDNA3DCNVblank v = {};
+    IOReturn ret = uc->driver()->DCNGetVblank((uint32_t)a->scalarInput[0], &v);
+    if (ret != kIOReturnSuccess) return ret;
+    if (a->structureOutputSize < sizeof(v)) return kIOReturnBadArgument;
+    memcpy(a->structureOutput, &v, sizeof(v));
+    a->structureOutputSize = sizeof(v);
+    return kIOReturnSuccess;
+}
+static IOReturn sDCNWaitVblank(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    RDNA3DCNVblank v = {};
+    IOReturn ret = uc->driver()->DCNWaitVblank((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1], &v);
+    if (ret != kIOReturnSuccess) return ret;
+    if (a->structureOutputSize < sizeof(v)) return kIOReturnBadArgument;
+    memcpy(a->structureOutput, &v, sizeof(v));
+    a->structureOutputSize = sizeof(v);
+    return kIOReturnSuccess;
+}
+static IOReturn sDCNSetMode(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    if (a->structureInputSize < sizeof(RDNA3DCNModeSet)) return kIOReturnBadArgument;
+    RDNA3DCNInfo info = {};
+    IOReturn ret = uc->driver()->DCNSetMode(a->structureInput, &info);
+    if (ret != kIOReturnSuccess) return ret;
+    if (a->structureOutputSize < sizeof(info)) return kIOReturnBadArgument;
+    memcpy(a->structureOutput, &info, sizeof(info));
+    a->structureOutputSize = sizeof(info);
+    return kIOReturnSuccess;
+}
+static IOReturn sDCNDisablePipe(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    return uc->driver()->DCNDisablePipe((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1]);
+}
+static IOReturn sDCNHpdRead(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    RDNA3DCNHpd h = {};
+    IOReturn ret = uc->driver()->DCNHpdRead((uint32_t)a->scalarInput[0], &h);
+    if (ret != kIOReturnSuccess) return ret;
+    if (a->structureOutputSize < sizeof(h)) return kIOReturnBadArgument;
+    memcpy(a->structureOutput, &h, sizeof(h));
+    a->structureOutputSize = sizeof(h);
+    return kIOReturnSuccess;
+}
+static IOReturn sDCNListOutputs(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    RDNA3DCNOutputs o = {};
+    IOReturn ret = uc->driver()->DCNListOutputs(&o);
+    if (ret != kIOReturnSuccess) return ret;
+    if (a->structureOutputSize < sizeof(o)) return kIOReturnBadArgument;
+    memcpy(a->structureOutput, &o, sizeof(o));
+    a->structureOutputSize = sizeof(o);
+    return kIOReturnSuccess;
+}
+static IOReturn sDCNReadEdid(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    uint8_t edid[128] = {};
+    IOReturn ret = uc->driver()->DCNReadEdid((uint32_t)a->scalarInput[0], edid);
+    if (ret != kIOReturnSuccess) return ret;
+    if (a->structureOutputSize < sizeof(edid)) return kIOReturnBadArgument;
+    memcpy(a->structureOutput, edid, sizeof(edid));
+    a->structureOutputSize = sizeof(edid);
+    return kIOReturnSuccess;
+}
+
 // Kernel IOExternalMethodDispatch has 5 fields.
 #define RDNA3_METHOD(fn, scIn, stIn, scOut, stOut) \
     { (fn), (scIn), (stIn), (scOut), (stOut) }
@@ -380,6 +484,15 @@ static const IOExternalMethodDispatch kMethods[] = {
     /* kRDNA3SdmaSmoke       */ RDNA3_METHOD(sSdmaSmoke,        2, 0, 1, 0),
     /* kRDNA3GetMesStatus    */ RDNA3_METHOD(sGetMesStatus,     0, 0, 0, sizeof(RDNA3MesStatus)),
     /* kRDNA3GetSdmaStatus   */ RDNA3_METHOD(sGetSdmaStatus,    0, 0, 0, sizeof(RDNA3SdmaStatus)),
+    /* kRDNA3DCNPageFlip     */ RDNA3_METHOD(sDCNPageFlip,      3, 0, 0, sizeof(RDNA3DCNFlipStatus)),
+    /* kRDNA3DCNGetFlipStatus*/ RDNA3_METHOD(sDCNGetFlipStatus, 1, 0, 0, sizeof(RDNA3DCNFlipStatus)),
+    /* kRDNA3DCNGetVblank    */ RDNA3_METHOD(sDCNGetVblank,     1, 0, 0, sizeof(RDNA3DCNVblank)),
+    /* kRDNA3DCNWaitVblank   */ RDNA3_METHOD(sDCNWaitVblank,    2, 0, 0, sizeof(RDNA3DCNVblank)),
+    /* kRDNA3DCNSetMode      */ RDNA3_METHOD(sDCNSetMode,       0, sizeof(RDNA3DCNModeSet), 0, sizeof(RDNA3DCNInfo)),
+    /* kRDNA3DCNDisablePipe  */ RDNA3_METHOD(sDCNDisablePipe,   2, 0, 0, 0),
+    /* kRDNA3DCNHpdRead      */ RDNA3_METHOD(sDCNHpdRead,       1, 0, 0, sizeof(RDNA3DCNHpd)),
+    /* kRDNA3DCNListOutputs  */ RDNA3_METHOD(sDCNListOutputs,   0, 0, 0, sizeof(RDNA3DCNOutputs)),
+    /* kRDNA3DCNReadEdid     */ RDNA3_METHOD(sDCNReadEdid,      1, 0, 0, 128),
 };
 
 static_assert(sizeof(kMethods) / sizeof(kMethods[0]) == kRDNA3SelectorCount,

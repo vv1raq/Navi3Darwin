@@ -56,6 +56,15 @@ public:
     kern_return_t MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t queue) LOCALONLY;
     kern_return_t GetDCNInfo(void* out) LOCALONLY;
     kern_return_t DCNSetScanout(uint32_t pipe, uint64_t mcAddr) LOCALONLY;
+    kern_return_t DCNPageFlip(uint32_t pipe, uint64_t mcAddr, uint32_t waitVblank, void* out) LOCALONLY;
+    kern_return_t DCNGetFlipStatus(uint32_t pipe, void* out) LOCALONLY;
+    kern_return_t DCNGetVblank(uint32_t pipe, void* out) LOCALONLY;
+    kern_return_t DCNWaitVblank(uint32_t pipe, uint32_t timeoutMs, void* out) LOCALONLY;
+    kern_return_t DCNSetMode(const void* in, void* outInfo) LOCALONLY;
+    kern_return_t DCNDisablePipe(uint32_t pipe, uint32_t flags) LOCALONLY;
+    kern_return_t DCNHpdRead(uint32_t hpd, void* out) LOCALONLY;
+    kern_return_t DCNListOutputs(void* out) LOCALONLY;
+    kern_return_t DCNReadEdid(uint32_t auxInst, void* out128) LOCALONLY;
     kern_return_t GetIHStats(void* out) LOCALONLY;
     kern_return_t GfxSmoke(uint32_t timeoutMs, uint64_t* fenceOut) LOCALONLY;
     kern_return_t GetGfxStatus(void* out) LOCALONLY;

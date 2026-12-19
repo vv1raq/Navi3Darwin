@@ -100,6 +100,11 @@ typedef struct {
     uint16_t        ring_submit_dma[RDNA3_MAX_RINGS][RDNA3_RING_MAX_TRACKED]; /* DMA slot per tracked in-flight submit position */
     uint8_t         ring_submit_live[RDNA3_MAX_RINGS][RDNA3_RING_MAX_TRACKED]; /* 1 if position holds an in-flight submit ref */
     uint32_t        ring_retired_seq[RDNA3_MAX_RINGS]; /* next submission seq to retire (free-running, matches rptr) */
+    /* DCN display state (software bookkeeping, no HW side effects). */
+    uint64_t        dcn_requested_mc[RDNA3_DCN_MAX_PIPES];
+    uint64_t        dcn_flip_count[RDNA3_DCN_MAX_PIPES];
+    uint64_t        dcn_vblank_count[RDNA3_DCN_MAX_PIPES];
+    uint8_t         dcn_last_vblank[RDNA3_DCN_MAX_PIPES];
 } rdna3_core_t;
 
 int  rdna3_is_supported(uint16_t vendor, uint16_t device);

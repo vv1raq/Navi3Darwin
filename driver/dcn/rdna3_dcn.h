@@ -1,29 +1,22 @@
-/* DCN 3.2 boot display (Navi 31/32/33): find the framebuffer the firmware (VBIOS/GOP) is
- * already scanning out, and optionally re-point a pipe at a driver-owned buffer.
+/* DCN 3.2 display (Navi 31/32/33): boot-framebuffer readback plus a minimal,
+ * bringup-gated modesetting/scanout/page-flip/HPD/EDID path.
  *
- * Scope. This is NOT a full amdgpu DC display stack. Bringing a display up from cold needs the
- * DMUB firmware, DCCG/DIO/HPO link programming, DP AUX/DPCD and PHY training (amdgpu dc/ + dmub);
- * this module provides a minimal, bringup-gated path for those steps plus readback.
+ * Scope. This is NOT a full amdgpu DC display stack. Full cold bring-up needs DMUB
+ * firmware messaging, DCCG/DIO/HPO/PHY/link programming and plane/OTG/MPC clocks
+ * (amdgpu dc/ + dmub). This module provides a coherent, testable subset:
+ *   - read-only probe of all pipes (firmware-lit or programmed by us)
+ *   - stable scanout/page-flip path (address update under SURFACE_UPDATE_LOCK)
+ *   - polled vblank status/wait and flip-pending tracking
+ *   - minimal modeset for linear buffers (OTG timing + HUBP surface) (gated)
+ *   - HPD sense/read (register-based, offsets UNVERIFIED) + AUX DPCD/EDID (gated)
+ *   - output enumeration (logical outputs mapped to aux/hpd/pipe slots)
+ *   - DMUB boot / DCCG / DP AUX/link training helpers (gated, unverified)
  *
- * Implemented:
- *   rdna3_dcn_probe()        read-only. Per pipe: OTG timing, HUBP surface address/format/pitch,
- *                            viewport and tiling/DCC layout. Needs IP discovery (DMU, hw id 271,
- *                            DCN 3.2.x). Never writes.
- *   rdna3_dcn_set_scanout()  write path, opt-in. Moves primary surface address of an
- *                            already-running pipe under SURFACE_UPDATE_LOCK. Timing/format/pitch/link
- *                            left alone; buffer must match reported geometry/layout.
- *   rdna3_dcn_set_mode()     minimal modeset/program-pipe path (gated). Programs OTG timing + HUBP
- *                            surface registers for a linear scanout buffer.
- *   rdna3_dcn_dmub_*()      DMUB firmware load/boot (gated), integrated with rdna3_fw parser.
- *   rdna3_dcn_aux_*()        DP AUX transaction / DPCD read / EDID readback (gated).
- *   rdna3_dcn_link_train_dp() minimal DP link training over AUX/DPCD (gated).
- *   rdna3_dcn_bringup_*()    orchestrated cold bring-up helpers (gated).
+ * Register offsets come from amdgpu dcn_3_2_0/3_2_1 headers; DCN base is base index 2
+ * of the DMU block from IP discovery, never hard-coded.
  *
- * Register offsets come from amdgpu dcn_3_2_0/3_2_1 headers; DCN base is base index 2 of the DMU
- * block from IP discovery, never hard-coded.
- *
- * Unverified on hardware. If the DCN block is clock/power gated, MMIO reads may return all ones
- * (reported as RDNA3_E_NODEV) or, on some boards, stall; the probe cannot tell. */
+ * Unverified on hardware. If DCN is clock/power gated, reads may return all ones
+ * (RDNA3_E_NODEV) or stall on some boards. */
 #ifndef RDNA3_DCN_H
 #define RDNA3_DCN_H
 
@@ -125,6 +118,67 @@ typedef struct {
     uint8_t data[16];
 } rdna3_dcn_aux_reply_t;
 
+/* HPD sense status (register-based; offsets UNVERIFIED). */
+typedef struct {
+    uint8_t  hpd;            /* HPD instance */
+    uint8_t  connected;      /* DC_HPD_SENSE_DELAYED */
+    uint8_t  rx_int;         /* DC_HPD_RX_INT_DELAYED */
+    uint8_t  enabled;        /* DC_HPD_EN */
+    uint32_t raw_status;
+    uint32_t raw_control;
+} rdna3_dcn_hpd_t;
+
+/* Vblank/scan position snapshot (polled). */
+typedef struct {
+    uint8_t  pipe;
+    uint8_t  in_vblank;
+    uint8_t  in_active;
+    uint8_t  v_update_pending;
+    uint32_t v_count;
+    uint32_t h_count;
+    uint64_t vblank_count;   /* software counter tracked by this driver instance */
+} rdna3_dcn_vblank_t;
+
+/* Page flip status/result. */
+typedef struct {
+    uint8_t  pipe;
+    uint8_t  pending;        /* SURFACE_FLIP_PENDING */
+    uint8_t  locked;         /* SURFACE_UPDATE_LOCK held */
+    uint8_t  _pad;
+    uint64_t current_mc;     /* primary surface address read from HW */
+    uint64_t requested_mc;   /* last address requested through this driver instance */
+    uint64_t flip_count;     /* successful flips through this driver instance */
+} rdna3_dcn_flip_status_t;
+
+/* Logical output descriptor. This is a stable software mapping, not a full DC link
+ * topology. aux_inst/hpd_inst are slot indices; pipe is -1 if not assigned. */
+enum {
+    RDNA3_DCN_OUT_NONE = 0,
+    RDNA3_DCN_OUT_DP   = 1,
+    RDNA3_DCN_OUT_EDP  = 2,
+    RDNA3_DCN_OUT_HDMI = 3,
+};
+
+typedef struct {
+    uint8_t  id;
+    uint8_t  type;           /* RDNA3_DCN_OUT_* */
+    uint8_t  aux_inst;       /* AUX instance */
+    uint8_t  hpd_inst;       /* HPD instance */
+    int8_t   pipe;           /* assigned pipe or -1 */
+    uint8_t  connected;      /* best-effort: HPD sense or AUX/DPCD probe */
+    uint8_t  _pad[2];
+} rdna3_dcn_output_t;
+
+#ifndef RDNA3_DCN_MAX_OUTPUTS
+#define RDNA3_DCN_MAX_OUTPUTS 6u
+#endif
+
+typedef struct {
+    uint8_t count;
+    uint8_t _pad[3];
+    rdna3_dcn_output_t out[RDNA3_DCN_MAX_OUTPUTS];
+} rdna3_dcn_outputs_t;
+
 /* Read-only probe. Returns RDNA3_OK (even if no pipe is active: check active_pipes),
  * RDNA3_E_INVAL, RDNA3_E_NOENT (no DMU in the IP table), RDNA3_E_UNSUPP (not DCN 3.2),
  * RDNA3_E_DATA (DMU lacks base index 2), RDNA3_E_NODEV (every pipe reads all ones),
@@ -141,12 +195,36 @@ uint32_t rdna3_dcn_format_bpp(uint32_t fmt);
  * argument, plus the probe error codes. */
 int rdna3_dcn_set_scanout(rdna3_core_t* c, uint32_t pipe, uint64_t mc_addr, rdna3_dcn_pipe_t* out_pipe);
 
+/* Page flip: same safety/locking as set_scanout but records flip state and can optionally
+ * wait for SURFACE_FLIP_PENDING to clear (vsync boundary) when wait_vblank!=0. */
+int rdna3_dcn_page_flip(rdna3_core_t* c, uint32_t pipe, uint64_t mc_addr, uint32_t wait_vblank,
+                        rdna3_dcn_flip_status_t* out);
+
+/* Read current flip status (no writes). */
+int rdna3_dcn_get_flip_status(rdna3_core_t* c, uint32_t pipe, rdna3_dcn_flip_status_t* out);
+
+/* Poll vblank status (no writes). Updates per-pipe software vblank counter on rising edge. */
+int rdna3_dcn_get_vblank(rdna3_core_t* c, uint32_t pipe, rdna3_dcn_vblank_t* out);
+
+/* Wait for a vblank edge (polling, bounded). timeout_ms==0 uses a small default.
+ * No-op busy wait uses hal.delay_ms when available. */
+int rdna3_dcn_wait_vblank(rdna3_core_t* c, uint32_t pipe, uint32_t timeout_ms, rdna3_dcn_vblank_t* out);
+
 /* Minimal modeset/program-pipe path (bringup-gated). Programs OTG timing, HUBP viewport/format/
  * pitch and primary surface address for a LINEAR surface. Preserves safe boot-fb reuse path:
  * caller may still use rdna3_dcn_set_scanout() on an already-running pipe.
  * Requires RDNA3_DCN_BRINGUP_MODESET in bringup_flags. */
 int rdna3_dcn_set_mode(rdna3_core_t* c, uint32_t pipe, const rdna3_dcn_timing_t* tm,
                        uint64_t mc_addr, uint32_t bringup_flags, rdna3_dcn_pipe_t* out_pipe);
+
+/* Disable/blank a pipe (bringup-gated). Clears OTG master enable and blanks HUBP. */
+int rdna3_dcn_disable_pipe(rdna3_core_t* c, uint32_t pipe, uint32_t bringup_flags);
+
+/* HPD sense read (no writes). Register offsets are UNVERIFIED on hardware. */
+int rdna3_dcn_hpd_read(rdna3_core_t* c, uint32_t hpd_inst, rdna3_dcn_hpd_t* out);
+
+/* Enumerate logical outputs (static mapping over HPD/AUX slots; no writes). */
+int rdna3_dcn_list_outputs(rdna3_core_t* c, rdna3_dcn_outputs_t* out);
 
 /* DMUB firmware load/boot (bringup-gated). Parses/validates firmware with rdna3_fw_parse_ucode()
  * and loads it into DMUB-accessible memory region programming (DMCUB_REGION3). Requires

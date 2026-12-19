@@ -196,23 +196,28 @@ The IH is only set up in bring-up mode (`RDNA3Bringup`), because enabling it wri
 
 **Not verified.** The register programming has only been run against a mock register file in `tests/test_ih.c`. The KEXT interrupt side (`InitIH`, `InterruptOccurred`) has been ported to `IOInterruptEventSource` but has not been built or run on hardware; in particular MSI/vector selection on a PCIe GPU is untested.
 
-## DCN 3.2 boot display
+## DCN 3.2 display
 
 `driver/dcn/rdna3_dcn.{c,h}`, registers in `rdna3_dcn_regs.h` (generated/extended from amdgpu `dcn_3_2_0` / `dcn_3_2_1` headers). The DCN base is base index 2 of the DMU block (hw id 271) from IP discovery; DCN 3.2.x is required, anything else is `RDNA3_E_UNSUPP`.
 
-**What it is.** A minimal DCN 3.2 bring-up/display module. The safe boot-framebuffer reuse path is preserved as fallback: if firmware/GOP already lit a pipe, probe can find it and `rdna3_dcn_set_scanout()` can move only the primary surface address.
+**What it is.** A DCN 3.2 bring-up/display module with a safe boot-framebuffer reuse path and bringup-gated programming paths. It is not a full amdgpu DC stack (no full MPC/DPP/DIO/PHY/DMUB-RPC pipeline).
 
-- `rdna3_dcn_probe()` is read-only. For each of the 4 pipes it reads `OTG_CONTROL` (a pipe runs only if `OTG_MASTER_EN` and `OTG_CURRENT_MASTER_EN_STATE` are both set), timing (`h_total`/`v_total` hold total-1; active = blank_start - blank_end), HUBP surface state (pixel format, viewport, pitch in pixels, 48-bit primary/meta surface address) and tiling/DCC layout (`DCSURF_TILING_CONFIG` SW_MODE/pipe alignment, `DCSURF_ADDR_CONFIG`, `DCSURF_SURFACE_CONTROL` DCC enable/block). With GMC aperture probe done, the surface is translated to a VRAM offset (`surface_mc - fb_start`). `cpu_visible` is reported only for linear, non-DCC surfaces whose full span fits inside BAR0; tiled/DCC layouts are read back but not treated as linear CPU-visible buffers.
-- `rdna3_dcn_set_scanout()` remains the safe fallback write path: for an active pipe it sets `SURFACE_UPDATE_LOCK`, writes `PRIMARY_SURFACE_ADDRESS_HIGH` then low, and releases the lock (also on write failure). Address must be 256-byte aligned and below 2^48. Linear surfaces keep the existing full-span aperture/reservation checks; tiled/DCC surfaces are treated as unknown-span (same-surface no-op allowed, reserved-region start collisions rejected). Timing/pitch/format are not touched.
-- `rdna3_dcn_set_mode()` is a minimal bringup-gated modeset/program-pipe path (`RDNA3_DCN_BRINGUP_MODESET`). It validates a linear target, programs OTG totals/blank/sync, HUBP viewport/format/pitch/linear tiling/DCC-off config, writes the primary address under update lock, then unblanks HUBP and enables OTG master.
-- `rdna3_dcn_dmub_boot()` is a bringup-gated DMUB boot path (`RDNA3_DCN_BRINGUP_DMUB`). It parses firmware via `rdna3_fw_parse_ucode()` (firmware-loader integration), programs DMCUB region0/3 windows to the firmware VRAM location, issues DMCUB reset/enable, and clears scratch0. Real DMUB inbox/RPC bring-up is not complete.
+- `rdna3_dcn_probe()` is read-only. For each of the 4 pipes it reads OTG timing, HUBP surface state (pixel format, viewport, pitch, 48-bit primary/meta surface address) and tiling/DCC layout. With GMC aperture probe done, the surface is translated to a VRAM offset (`surface_mc - fb_start`). `cpu_visible` is reported only for linear, non-DCC surfaces whose full span fits inside BAR0.
+- `rdna3_dcn_set_scanout()` remains the safe fallback write path for an already-running pipe: sets `SURFACE_UPDATE_LOCK`, writes `PRIMARY_SURFACE_ADDRESS_HIGH` then low, releases lock (also on write failure). Linear surfaces keep full-span aperture/reservation checks; tiled/DCC surfaces are treated as unknown-span.
+- `rdna3_dcn_page_flip()` / `rdna3_dcn_get_flip_status()` provide the stable scanout path with software flip bookkeeping and optional wait for SURFACE_FLIP_PENDING clear.
+- `rdna3_dcn_get_vblank()` / `rdna3_dcn_wait_vblank()` provide polled vblank/status readback (`OTG_STATUS`/`OTG_STATUS_POSITION`) and a software vblank edge counter.
+- `rdna3_dcn_set_mode()` is a minimal bringup-gated modeset path (`RDNA3_DCN_BRINGUP_MODESET`): validates a linear target, programs OTG totals/blank/sync, HUBP viewport/format/pitch/linear tiling/DCC-off config, writes primary address under update lock, unblanks HUBP and enables OTG master.
+- `rdna3_dcn_disable_pipe()` blanks HUBP and clears OTG master enable (bringup-gated).
+- `rdna3_dcn_hpd_read()` reads HPD sense/control registers (read-only; register offsets are UNVERIFIED).
+- `rdna3_dcn_list_outputs()` exposes a logical output map (AUX/HPD/pipe slots) for multiple pipes/outputs; connected state is best-effort (HPD sense / active pipe).
+- `rdna3_dcn_dmub_boot()` is a bringup-gated DMUB boot path (`RDNA3_DCN_BRINGUP_DMUB`): parses firmware via `rdna3_fw_parse_ucode()`, programs DMCUB region0/3 windows, issues reset/enable, clears scratch0. Real DMUB inbox/RPC bring-up is not complete.
 - `rdna3_dcn_dccg_init()` is a bringup-gated minimal DCCG clock gate enable (`RDNA3_DCN_BRINGUP_DCCG`).
-- `rdna3_dcn_aux_transfer()` / `rdna3_dcn_dpcd_read()` / `rdna3_dcn_edid_read()` provide bringup-gated DP AUX/DPCD/EDID readback (`RDNA3_DCN_BRINGUP_LINK`) with a minimal AUX SW register sequence.
+- `rdna3_dcn_aux_transfer()` / `rdna3_dcn_dpcd_read()` / `rdna3_dcn_edid_read()` provide bringup-gated DP AUX/DPCD/EDID readback (`RDNA3_DCN_BRINGUP_LINK`).
 - `rdna3_dcn_link_train_dp()` is a bringup-gated minimal DP link-training state machine over DPCD/AUX (CR/EQ/training-off writes). PHY register programming is board-specific and unverified.
 
-All new hardware write paths are gated by explicit `RDNA3_DCN_BRINGUP_*` flags (no implicit writes). The existing probe and boot-framebuffer reuse path remain available without bringup flags.
+All hardware write paths are gated by explicit `RDNA3_DCN_BRINGUP_*` flags (no implicit writes). Probe/readback and boot-framebuffer reuse remain available without bringup flags.
 
-Verified: mock register-file tests (`tests/test_dcn.c`): read-only probe, lock/HIGH/LOW/unlock ordering, argument/error paths, version rejection, tiling/DCC layout readback and non-linear span handling, bringup-gated modeset register programming, DMUB region/reset/enable sequence, AUX/DPCD/EDID transactions, DP link-training AUX writes, DCCG gate enable. Real hardware behavior is unverified (clock/power gating, DMUB SRAM/window requirements, AUX PHY wiring, DPCD timings).
+Verified: mock register-file tests (`tests/test_dcn.c`): probe/readback, lock/HIGH/LOW/unlock ordering, scanout conflicts, tiling/DCC handling, modeset programming, DMUB boot sequence, AUX/DPCD/EDID, link training, DCCG, page flip status, polled vblank edge/timeout behavior, HPD read, output enumeration, pipe disable. Real hardware behavior is unverified (clock/power gating, DMUB SRAM/window requirements, AUX/HPD offsets, PHY/link training, atomic vblank/IRQ).
 
 ## MES (GC 11.0)
 

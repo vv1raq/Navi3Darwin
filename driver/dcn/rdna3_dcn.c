@@ -247,6 +247,9 @@ int rdna3_dcn_set_scanout(rdna3_core_t* c, uint32_t pipe, uint64_t mc_addr, rdna
     if (rc) return rc;
     if (rc2) return rc2;
 
+    c->dcn_requested_mc[pipe] = mc_addr;
+    c->dcn_flip_count[pipe]++;
+
     if (out_pipe && (rc = read_pipe(c, l.base, pipe, out_pipe, &gone))) return rc;
     return RDNA3_OK;
 }
@@ -557,6 +560,9 @@ int rdna3_dcn_set_mode(rdna3_core_t* c, uint32_t pipe, const rdna3_dcn_timing_t*
     if (rc) return rc;
     if (rc2) return rc2;
 
+    c->dcn_requested_mc[pipe] = mc_addr;
+    c->dcn_flip_count[pipe]++;
+
     /* Unblank HUBP and enable OTG master. */
     if ((rc = wr(c, l.base, RDNA3_DCN_HUBP_DCHUBP_CNTL(pipe), 0))) return rc;
     {
@@ -568,6 +574,202 @@ int rdna3_dcn_set_mode(rdna3_core_t* c, uint32_t pipe, const rdna3_dcn_timing_t*
         /* Readback; OTG_CURRENT_MASTER_EN_STATE may not be asserted in mock immediately,
          * but read_pipe reports what hardware shows. */
         (void)read_pipe(c, l.base, pipe, out_pipe, &gone);
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_get_flip_status(rdna3_core_t* c, uint32_t pipe, rdna3_dcn_flip_status_t* out)
+{
+    dcn_loc_t l;
+    uint32_t fc, lo, hi;
+    int rc;
+    if (!c || !out || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
+    if ((rc = dcn_locate(c, &l))) return rc;
+    if ((rc = rd(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe), &fc))) return rc;
+    if ((rc = rd(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS(pipe), &lo))) return rc;
+    if ((rc = rd(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH(pipe), &hi))) return rc;
+    memset(out, 0, sizeof(*out));
+    out->pipe = (uint8_t)pipe;
+    out->pending = (fc & RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_FLIP_PENDING) ? 1 : 0;
+    out->locked = (fc & RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK) ? 1 : 0;
+    out->current_mc = ((uint64_t)FLD(hi, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH__PRIMARY_SURFACE_ADDRESS_HIGH) << 32) | lo;
+    out->requested_mc = c->dcn_requested_mc[pipe];
+    out->flip_count = c->dcn_flip_count[pipe];
+    return RDNA3_OK;
+}
+
+static int dcn_wait_flip_clear(rdna3_core_t* c, uint32_t base, uint32_t pipe, uint32_t timeout_ms)
+{
+    uint32_t iters = timeout_ms ? timeout_ms : 100u;
+    for (uint32_t i = 0; i < iters; i++) {
+        uint32_t fc = 0;
+        int rc = rd(c, base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe), &fc);
+        if (rc) return rc;
+        if (!(fc & RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_FLIP_PENDING) &&
+            !(fc & RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK))
+            return RDNA3_OK;
+        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+    }
+    return RDNA3_E_TIMEDOUT;
+}
+
+int rdna3_dcn_page_flip(rdna3_core_t* c, uint32_t pipe, uint64_t mc_addr, uint32_t wait_vblank,
+                        rdna3_dcn_flip_status_t* out)
+{
+    dcn_loc_t l;
+    rdna3_dcn_pipe_t cur;
+    uint32_t fc;
+    int rc, rc2, gone;
+
+    if (!c || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
+    if ((mc_addr & (RDNA3_DCN_SURFACE_ALIGN - 1)) || mc_addr == 0 || (mc_addr >> 48)) return RDNA3_E_INVAL;
+    if ((rc = dcn_locate(c, &l))) return rc;
+    if ((rc = read_pipe(c, l.base, pipe, &cur, &gone))) return rc;
+    if (gone) return RDNA3_E_NODEV;
+    if (!cur.hubp_active) return RDNA3_E_NOTREADY;
+    if ((rc = validate_scanout_target(c, &cur, mc_addr))) return rc;
+
+    if ((rc = rd(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe), &fc))) return rc;
+    if (fc & RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK) return RDNA3_E_NOTREADY;
+    /* If a previous flip is still pending, wait (bounded) or fail. */
+    if (fc & RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_FLIP_PENDING) {
+        rc = dcn_wait_flip_clear(c, l.base, pipe, wait_vblank ? 1000 : 0);
+        if (rc) return rc;
+        if ((rc = rd(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe), &fc))) return rc;
+    }
+
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe),
+                 fc | RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK))) return rc;
+    rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH(pipe), (uint32_t)(mc_addr >> 32));
+    if (!rc) rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS(pipe), (uint32_t)mc_addr);
+    rc2 = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe),
+             fc & ~RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK);
+    if (rc) return rc;
+    if (rc2) return rc2;
+
+    c->dcn_requested_mc[pipe] = mc_addr;
+    c->dcn_flip_count[pipe]++;
+
+    if (wait_vblank) {
+        rc = dcn_wait_flip_clear(c, l.base, pipe, 1000);
+        if (rc) return rc;
+    }
+    if (out) return rdna3_dcn_get_flip_status(c, pipe, out);
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_get_vblank(rdna3_core_t* c, uint32_t pipe, rdna3_dcn_vblank_t* out)
+{
+    dcn_loc_t l;
+    uint32_t st = 0, pos = 0;
+    int rc;
+    if (!c || !out || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
+    if ((rc = dcn_locate(c, &l))) return rc;
+    if ((rc = rd(c, l.base, RDNA3_DCN_OTG_OTG_STATUS(pipe), &st))) return rc;
+    if ((rc = rd(c, l.base, RDNA3_DCN_OTG_OTG_STATUS_POSITION(pipe), &pos))) return rc;
+    memset(out, 0, sizeof(*out));
+    out->pipe = (uint8_t)pipe;
+    out->in_vblank = (st & RDNA3_DCN_M_OTG_STATUS__OTG_V_BLANK) ? 1 : 0;
+    out->in_active = (st & RDNA3_DCN_M_OTG_STATUS__OTG_V_ACTIVE_DISP) ? 1 : 0;
+    out->v_update_pending = (st & RDNA3_DCN_M_OTG_STATUS__OTG_V_UPDATE_PENDING) ? 1 : 0;
+    out->v_count = FLD(pos, OTG_STATUS_POSITION__OTG_VERT_COUNT);
+    out->h_count = FLD(pos, OTG_STATUS_POSITION__OTG_HORZ_COUNT);
+    /* Software edge counter (rising edge of vblank). */
+    if (out->in_vblank && !c->dcn_last_vblank[pipe])
+        c->dcn_vblank_count[pipe]++;
+    c->dcn_last_vblank[pipe] = out->in_vblank;
+    out->vblank_count = c->dcn_vblank_count[pipe];
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_wait_vblank(rdna3_core_t* c, uint32_t pipe, uint32_t timeout_ms, rdna3_dcn_vblank_t* out)
+{
+    rdna3_dcn_vblank_t v;
+    uint32_t iters = timeout_ms ? timeout_ms : 1000u;
+    int rc;
+    uint8_t prev = 0;
+    if (!c || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
+    /* Sample current state to detect an edge. */
+    rc = rdna3_dcn_get_vblank(c, pipe, &v);
+    if (rc) return rc;
+    prev = v.in_vblank;
+    for (uint32_t i = 0; i < iters; i++) {
+        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+        rc = rdna3_dcn_get_vblank(c, pipe, &v);
+        if (rc) return rc;
+        if (v.in_vblank && !prev) {
+            if (out) *out = v;
+            return RDNA3_OK;
+        }
+        prev = v.in_vblank;
+    }
+    if (out) *out = v;
+    return RDNA3_E_TIMEDOUT;
+}
+
+int rdna3_dcn_disable_pipe(rdna3_core_t* c, uint32_t pipe, uint32_t bringup_flags)
+{
+    dcn_loc_t l;
+    uint32_t ctl;
+    int rc;
+    if ((rc = check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_MODESET))) return rc;
+    if (!c || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
+    if ((rc = dcn_locate(c, &l))) return rc;
+    /* Blank HUBP first, then disable OTG master. */
+    if ((rc = rd(c, l.base, RDNA3_DCN_HUBP_DCHUBP_CNTL(pipe), &ctl))) return rc;
+    ctl |= RDNA3_DCN_M_DCHUBP_CNTL__HUBP_BLANK_EN;
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBP_DCHUBP_CNTL(pipe), ctl))) return rc;
+    if ((rc = rd(c, l.base, RDNA3_DCN_OTG_OTG_CONTROL(pipe), &ctl))) return rc;
+    ctl &= ~RDNA3_DCN_M_OTG_CONTROL__OTG_MASTER_EN;
+    return wr(c, l.base, RDNA3_DCN_OTG_OTG_CONTROL(pipe), ctl);
+}
+
+int rdna3_dcn_hpd_read(rdna3_core_t* c, uint32_t hpd_inst, rdna3_dcn_hpd_t* out)
+{
+    dcn_loc_t l;
+    uint32_t st = 0, ctl = 0;
+    int rc;
+    if (!c || !out || hpd_inst >= RDNA3_DCN_MAX_HPD) return RDNA3_E_INVAL;
+    if ((rc = dcn_locate(c, &l))) return rc;
+    /* HPD register offsets are UNVERIFIED on real hardware. */
+    if ((rc = rd(c, l.base, RDNA3_DCN_HPD_DC_HPD_INT_STATUS(hpd_inst), &st))) return rc;
+    if ((rc = rd(c, l.base, RDNA3_DCN_HPD_DC_HPD_CONTROL(hpd_inst), &ctl))) return rc;
+    memset(out, 0, sizeof(*out));
+    out->hpd = (uint8_t)hpd_inst;
+    out->raw_status = st;
+    out->raw_control = ctl;
+    out->connected = (st & RDNA3_DCN_M_DC_HPD_INT_STATUS__DC_HPD_SENSE_DELAYED) ? 1 : 0;
+    out->rx_int = (st & RDNA3_DCN_M_DC_HPD_INT_STATUS__DC_HPD_RX_INT_DELAYED) ? 1 : 0;
+    out->enabled = (ctl & RDNA3_DCN_M_DC_HPD_CONTROL__DC_HPD_EN) ? 1 : 0;
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_list_outputs(rdna3_core_t* c, rdna3_dcn_outputs_t* out)
+{
+    rdna3_dcn_info_t info;
+    int rc;
+    if (!c || !out) return RDNA3_E_INVAL;
+    memset(out, 0, sizeof(*out));
+    /* Probe pipes to map active pipes to outputs (best-effort static mapping). */
+    rc = rdna3_dcn_probe(c, &info);
+    out->count = RDNA3_DCN_MAX_OUTPUTS;
+    for (uint8_t i = 0; i < RDNA3_DCN_MAX_OUTPUTS; i++) {
+        out->out[i].id = i;
+        out->out[i].type = RDNA3_DCN_OUT_DP;
+        out->out[i].aux_inst = i;
+        out->out[i].hpd_inst = i;
+        out->out[i].pipe = -1;
+        out->out[i].connected = 0;
+        if (rc == RDNA3_OK && i < RDNA3_DCN_MAX_PIPES && info.pipe[i].hubp_active) {
+            out->out[i].pipe = (int8_t)i;
+            out->out[i].connected = 1;
+        }
+    }
+    /* HPD sense augments connected status when readable. */
+    for (uint8_t i = 0; i < out->count && i < RDNA3_DCN_MAX_HPD; i++) {
+        rdna3_dcn_hpd_t hpd;
+        if (rdna3_dcn_hpd_read(c, i, &hpd) == RDNA3_OK && hpd.connected)
+            out->out[i].connected = 1;
     }
     return RDNA3_OK;
 }

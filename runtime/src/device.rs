@@ -1,8 +1,8 @@
 //! Safe wrapper around the dext's IOUserClient.
 
 use crate::proto::{
-    DcnInfo, FwKind, GmcInfo, IhStats, Info, IpEntry, IpSummary, PspInfo, RingSummary, Selector,
-    SmuInfo,
+    DcnFlipStatus, DcnHpd, DcnInfo, DcnModeSet, DcnOutputs, DcnVblank, FwKind, GmcInfo, IhStats,
+    Info, IpEntry, IpSummary, PspInfo, RingSummary, Selector, SmuInfo,
 };
 use crate::sys::*;
 use std::ffi::CString;
@@ -267,6 +267,113 @@ impl Device {
             IOConnectCallScalarMethod(self.conn, Selector::DcnSetScanout as u32,
                                       inp.as_ptr(), 2, ptr::null_mut(), ptr::null_mut())
         })
+    }
+
+    pub fn dcn_page_flip(&self, pipe: u32, mc_addr: u64, wait_vblank: bool) -> Result<DcnFlipStatus, Error> {
+        let inp = [pipe as u64, mc_addr, if wait_vblank { 1 } else { 0 }];
+        let mut out = DcnFlipStatus::default();
+        let mut sz = std::mem::size_of::<DcnFlipStatus>();
+        check(unsafe {
+            IOConnectCallMethod(self.conn, Selector::DcnPageFlip as u32,
+                                inp.as_ptr(), 3, ptr::null(), 0,
+                                ptr::null_mut(), ptr::null_mut(),
+                                &mut out as *mut DcnFlipStatus as *mut c_void, &mut sz)
+        })?;
+        Ok(out)
+    }
+
+    pub fn dcn_flip_status(&self, pipe: u32) -> Result<DcnFlipStatus, Error> {
+        let inp = [pipe as u64];
+        let mut out = DcnFlipStatus::default();
+        let mut sz = std::mem::size_of::<DcnFlipStatus>();
+        check(unsafe {
+            IOConnectCallMethod(self.conn, Selector::DcnGetFlipStatus as u32,
+                                inp.as_ptr(), 1, ptr::null(), 0,
+                                ptr::null_mut(), ptr::null_mut(),
+                                &mut out as *mut DcnFlipStatus as *mut c_void, &mut sz)
+        })?;
+        Ok(out)
+    }
+
+    pub fn dcn_vblank(&self, pipe: u32) -> Result<DcnVblank, Error> {
+        let inp = [pipe as u64];
+        let mut out = DcnVblank::default();
+        let mut sz = std::mem::size_of::<DcnVblank>();
+        check(unsafe {
+            IOConnectCallMethod(self.conn, Selector::DcnGetVblank as u32,
+                                inp.as_ptr(), 1, ptr::null(), 0,
+                                ptr::null_mut(), ptr::null_mut(),
+                                &mut out as *mut DcnVblank as *mut c_void, &mut sz)
+        })?;
+        Ok(out)
+    }
+
+    pub fn dcn_wait_vblank(&self, pipe: u32, timeout_ms: u32) -> Result<DcnVblank, Error> {
+        let inp = [pipe as u64, timeout_ms as u64];
+        let mut out = DcnVblank::default();
+        let mut sz = std::mem::size_of::<DcnVblank>();
+        check(unsafe {
+            IOConnectCallMethod(self.conn, Selector::DcnWaitVblank as u32,
+                                inp.as_ptr(), 2, ptr::null(), 0,
+                                ptr::null_mut(), ptr::null_mut(),
+                                &mut out as *mut DcnVblank as *mut c_void, &mut sz)
+        })?;
+        Ok(out)
+    }
+
+    pub fn dcn_set_mode(&self, req: &DcnModeSet) -> Result<DcnInfo, Error> {
+        let mut out = DcnInfo::default();
+        let mut out_sz = std::mem::size_of::<DcnInfo>();
+        check(unsafe {
+            IOConnectCallStructMethod(self.conn, Selector::DcnSetMode as u32,
+                                      req as *const DcnModeSet as *const c_void, std::mem::size_of::<DcnModeSet>(),
+                                      &mut out as *mut DcnInfo as *mut c_void, &mut out_sz)
+        })?;
+        Ok(out)
+    }
+
+    pub fn dcn_disable_pipe(&self, pipe: u32, flags: u32) -> Result<(), Error> {
+        let inp = [pipe as u64, flags as u64];
+        check(unsafe {
+            IOConnectCallScalarMethod(self.conn, Selector::DcnDisablePipe as u32,
+                                      inp.as_ptr(), 2, ptr::null_mut(), ptr::null_mut())
+        })
+    }
+
+    pub fn dcn_hpd_read(&self, hpd: u32) -> Result<DcnHpd, Error> {
+        let inp = [hpd as u64];
+        let mut out = DcnHpd::default();
+        let mut sz = std::mem::size_of::<DcnHpd>();
+        check(unsafe {
+            IOConnectCallMethod(self.conn, Selector::DcnHpdRead as u32,
+                                inp.as_ptr(), 1, ptr::null(), 0,
+                                ptr::null_mut(), ptr::null_mut(),
+                                &mut out as *mut DcnHpd as *mut c_void, &mut sz)
+        })?;
+        Ok(out)
+    }
+
+    pub fn dcn_list_outputs(&self) -> Result<DcnOutputs, Error> {
+        let mut out = DcnOutputs::default();
+        let mut sz = std::mem::size_of::<DcnOutputs>();
+        check(unsafe {
+            IOConnectCallStructMethod(self.conn, Selector::DcnListOutputs as u32, ptr::null(), 0,
+                                      &mut out as *mut DcnOutputs as *mut c_void, &mut sz)
+        })?;
+        Ok(out)
+    }
+
+    pub fn dcn_read_edid(&self, aux_inst: u32) -> Result<[u8; 128], Error> {
+        let inp = [aux_inst as u64];
+        let mut out = [0u8; 128];
+        let mut sz: usize = 128;
+        check(unsafe {
+            IOConnectCallMethod(self.conn, Selector::DcnReadEdid as u32,
+                                inp.as_ptr(), 1, ptr::null(), 0,
+                                ptr::null_mut(), ptr::null_mut(),
+                                out.as_mut_ptr() as *mut c_void, &mut sz)
+        })?;
+        Ok(out)
     }
 
     pub fn ih_stats(&self) -> Result<IhStats, Error> {

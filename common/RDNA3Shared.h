@@ -52,6 +52,15 @@ enum RDNA3Selector {
     kRDNA3SdmaSmoke,     // in: scalar[0]=instance, scalar[1]=timeout_ms. out: scalar[0]=fence
     kRDNA3GetMesStatus,  // out: struct RDNA3MesStatus
     kRDNA3GetSdmaStatus, // out: struct RDNA3SdmaStatus
+    kRDNA3DCNPageFlip,   // in: scalar[0]=pipe, [1]=mc_addr, [2]=wait_vblank  out: struct RDNA3DCNFlipStatus
+    kRDNA3DCNGetFlipStatus, // in: scalar[0]=pipe  out: struct RDNA3DCNFlipStatus
+    kRDNA3DCNGetVblank,  // in: scalar[0]=pipe  out: struct RDNA3DCNVblank
+    kRDNA3DCNWaitVblank, // in: scalar[0]=pipe, [1]=timeout_ms  out: struct RDNA3DCNVblank
+    kRDNA3DCNSetMode,    // in: struct RDNA3DCNModeSet  out: struct RDNA3DCNInfo (refreshed)
+    kRDNA3DCNDisablePipe,// in: scalar[0]=pipe, [1]=flags
+    kRDNA3DCNHpdRead,    // in: scalar[0]=hpd  out: struct RDNA3DCNHpd
+    kRDNA3DCNListOutputs,// out: struct RDNA3DCNOutputs
+    kRDNA3DCNReadEdid,   // in: scalar[0]=aux_inst  out: 128 bytes EDID
     kRDNA3SelectorCount
 };
 
@@ -169,9 +178,9 @@ typedef struct {
     RDNA3Ring rings[RDNA3_MAX_RINGS];
 } RDNA3RingSummary;
 
-// DCN 3.2 boot display (see driver/dcn/rdna3_dcn.h). Structures mirror rdna3_dcn_info_t /
-// rdna3_dcn_pipe_t; the probe is read-only, set_scanout writes registers in bring-up mode.
+// DCN 3.2 display (see driver/dcn/rdna3_dcn.h). Structures mirror rdna3_dcn_* types.
 #define RDNA3_DCN_MAX_PIPES 4
+#define RDNA3_DCN_MAX_OUTPUTS 6
 
 typedef struct {
     uint8_t  pipe;
@@ -205,6 +214,63 @@ typedef struct {
     uint32_t base;
     RDNA3DCNPipe pipe[RDNA3_DCN_MAX_PIPES];
 } RDNA3DCNInfo;
+
+typedef struct {
+    uint8_t  pipe;
+    uint8_t  pending;
+    uint8_t  locked;
+    uint8_t  _pad;
+    uint64_t currentMc;
+    uint64_t requestedMc;
+    uint64_t flipCount;
+} RDNA3DCNFlipStatus;
+
+typedef struct {
+    uint8_t  pipe;
+    uint8_t  inVblank;
+    uint8_t  inActive;
+    uint8_t  vUpdatePending;
+    uint32_t vCount;
+    uint32_t hCount;
+    uint64_t vblankCount;
+} RDNA3DCNVblank;
+
+typedef struct {
+    uint8_t  hpd;
+    uint8_t  connected;
+    uint8_t  rxInt;
+    uint8_t  enabled;
+    uint32_t rawStatus;
+    uint32_t rawControl;
+} RDNA3DCNHpd;
+
+typedef struct {
+    uint8_t  id;
+    uint8_t  type;
+    uint8_t  auxInst;
+    uint8_t  hpdInst;
+    int8_t   pipe;
+    uint8_t  connected;
+    uint8_t  _pad[2];
+} RDNA3DCNOutput;
+
+typedef struct {
+    uint8_t count;
+    uint8_t _pad[3];
+    RDNA3DCNOutput out[RDNA3_DCN_MAX_OUTPUTS];
+} RDNA3DCNOutputs;
+
+typedef struct {
+    uint32_t hActive, vActive;
+    uint32_t hTotal, vTotal;
+    uint32_t hSyncStart, hSyncEnd;
+    uint32_t vSyncStart, vSyncEnd;
+    uint32_t pixelFormat;
+    uint32_t pitchPixels;
+    uint64_t mcAddr;
+    uint32_t pipe;
+    uint32_t flags; /* RDNA3_DCN_BRINGUP_* */
+} RDNA3DCNModeSet;
 
 // IH statistics (see rdna3_ih_stats_t in driver/core/rdna3_ih.h). Mirrored in the shared ABI
 // for the kRDNA3GetIHStats selector.
