@@ -35,18 +35,21 @@ static int ins_block(rdna3_vram_t* v, uint32_t i, uint64_t off, uint64_t size, u
 
 static void merge_free(rdna3_vram_t* v, uint32_t i)
 {
+    if (i >= v->nblocks) return;
     while (i + 1 < v->nblocks) {
         rdna3_vram_block_t* a = &v->block[i];
         rdna3_vram_block_t* b = &v->block[i + 1];
         if (a->used || b->used) break;
         if (a->offset + a->size != b->offset) break;
+        if (UINT64_MAX - a->size < b->size) break;
         a->size += b->size;
         del_block(v, i + 1);
     }
-    if (i > 0) {
+    if (i > 0 && i < v->nblocks) {
         rdna3_vram_block_t* a = &v->block[i - 1];
         rdna3_vram_block_t* b = &v->block[i];
-        if (!a->used && !b->used && a->offset + a->size == b->offset) {
+        if (!a->used && !b->used && a->offset + a->size == b->offset &&
+            UINT64_MAX - a->size >= b->size) {
             a->size += b->size;
             del_block(v, i);
         }
@@ -92,7 +95,12 @@ int rdna3_vram_reserve(rdna3_vram_t* v, uint64_t offset, uint64_t size)
             if (b->reserved && offset >= b->offset && end <= b_end) return RDNA3_OK;
             return RDNA3_E_NOSPC;
         }
-        /* Split free block around [offset,end). */
+        /* Split free block around [offset,end). May need up to 2 inserts. */
+        uint32_t need = 0;
+        if (offset > b->offset) need++;
+        if (end < b_end) need++;
+        if (v->nblocks + need > RDNA3_VRAM_MAX_BLOCKS) return RDNA3_E_NOSPC;
+
         if (offset > b->offset) {
             uint64_t left = offset - b->offset;
             uint64_t right = b_end - offset;
@@ -111,6 +119,7 @@ int rdna3_vram_reserve(rdna3_vram_t* v, uint64_t offset, uint64_t size)
         }
         b->used = 1;
         b->reserved = 1;
+        if (UINT64_MAX - v->used_bytes < b->size) return RDNA3_E_INVAL;
         v->used_bytes += b->size;
         return RDNA3_OK;
     }
@@ -133,52 +142,100 @@ int rdna3_vram_alloc_range(rdna3_vram_t* v, uint64_t size, uint64_t align, uint6
     uint64_t asize;
     int rc = align_up_u64(size, RDNA3_VRAM_PAGE, &asize);
     if (rc) return rc;
+    if (!asize || asize > limit) return RDNA3_E_NOSPC;
+
+    /*
+     * Best-fit: pick the smallest free block that can satisfy the aligned request.
+     * This reduces fragmentation compared to first-fit. We also respect `limit`
+     * (visible VRAM window) by treating space above limit as unusable.
+     *
+     * To avoid metadata exhaustion, prefer candidates that require no/fewer splits
+     * when the block table is near capacity.
+     */
+    int best = -1;
+    uint64_t best_aoff = 0;
+    uint64_t best_tail = UINT64_MAX;
+    uint32_t best_splits = 3;
 
     for (uint32_t i = 0; i < v->nblocks; i++) {
         rdna3_vram_block_t* b = &v->block[i];
         if (b->used) continue;
         if (b->offset >= limit) continue;
-        /* Do not allocate past limit: split off the portion above limit. */
+
+        uint64_t b_start = b->offset;
         uint64_t b_end = b->offset + b->size;
-        if (b_end > limit) {
-            uint64_t keep = limit - b->offset;
-            uint64_t right = b->size - keep;
-            b->size = keep;
-            rc = ins_block(v, i + 1, limit, right, 0, 0);
-            if (rc) return rc;
-            b = &v->block[i];
-            b_end = b->offset + b->size;
-        }
+        if (b_end > limit) b_end = limit;
+        if (b_end <= b_start) continue;
+
         uint64_t aoff;
-        rc = align_up_u64(b->offset, align, &aoff);
+        rc = align_up_u64(b_start, align, &aoff);
         if (rc) continue;
-        if (aoff < b->offset || aoff >= b_end) continue;
+        if (aoff < b_start || aoff >= b_end) continue;
         uint64_t tail = b_end - aoff;
         if (tail < asize) continue;
 
-        /* Split: [b->offset,aoff) free, [aoff,aoff+asize) used, [aoff+asize,b_end) free */
-        if (aoff > b->offset) {
-            uint64_t left = aoff - b->offset;
-            uint64_t right = b->size - left;
-            b->size = left;
-            rc = ins_block(v, i + 1, aoff, right, 0, 0);
-            if (rc) return rc;
-            i++;
-            b = &v->block[i];
+        uint32_t splits = 0;
+        if (aoff > b_start) splits++;
+        if (asize < (b_end - aoff)) splits++;
+        /* If we would need to split off space above limit too, account for it. */
+        uint32_t splits_with_limit = splits + ((b->offset + b->size > limit) ? 1u : 0u);
+        if (v->nblocks + splits_with_limit > RDNA3_VRAM_MAX_BLOCKS) {
+            /* Can we still use this block without splitting above-limit tail by
+             * choosing a fit that consumes the whole in-limit area? no - the
+             * above-limit split is independent. Skip if it would overflow. */
+            continue;
         }
-        if (asize < b->size) {
-            uint64_t right = b->size - asize;
-            b->size = asize;
-            rc = ins_block(v, i + 1, b->offset + asize, right, 0, 0);
-            if (rc) return rc;
+
+        /* Prefer best-fit on tail waste; tie-break on fewer splits, then lower offset. */
+        uint64_t waste = tail - asize;
+        if (best < 0 || waste < best_tail ||
+            (waste == best_tail && splits_with_limit < best_splits) ||
+            (waste == best_tail && splits_with_limit == best_splits && aoff < best_aoff)) {
+            best = (int)i;
+            best_aoff = aoff;
+            best_tail = waste;
+            best_splits = splits_with_limit;
         }
-        b->used = 1;
-        b->reserved = 0;
-        v->used_bytes += b->size;
-        *offset = b->offset;
-        return RDNA3_OK;
     }
-    return RDNA3_E_NOSPC;
+
+    if (best < 0) return RDNA3_E_NOSPC;
+
+    uint32_t i = (uint32_t)best;
+    rdna3_vram_block_t* b = &v->block[i];
+
+    /* Split off the portion above limit if present (kept as free). */
+    if (b->offset < limit && b->offset + b->size > limit) {
+        uint64_t keep = limit - b->offset;
+        uint64_t right = b->size - keep;
+        b->size = keep;
+        rc = ins_block(v, i + 1, limit, right, 0, 0);
+        if (rc) return rc;
+        b = &v->block[i];
+    }
+
+    /* Split: [b->offset,aoff) free, [aoff,aoff+asize) used, [aoff+asize,b_end) free */
+    if (best_aoff > b->offset) {
+        uint64_t left = best_aoff - b->offset;
+        uint64_t right = b->size - left;
+        b->size = left;
+        rc = ins_block(v, i + 1, best_aoff, right, 0, 0);
+        if (rc) return rc;
+        i++;
+        b = &v->block[i];
+    }
+    if (asize < b->size) {
+        uint64_t right = b->size - asize;
+        b->size = asize;
+        rc = ins_block(v, i + 1, b->offset + asize, right, 0, 0);
+        if (rc) return rc;
+    }
+    b->used = 1;
+    b->reserved = 0;
+    if (UINT64_MAX - v->used_bytes < b->size) return RDNA3_E_INVAL;
+    v->used_bytes += b->size;
+    v->alloc_count++;
+    *offset = b->offset;
+    return RDNA3_OK;
 }
 
 int rdna3_vram_free(rdna3_vram_t* v, uint64_t offset, uint64_t size)
@@ -197,7 +254,9 @@ int rdna3_vram_free(rdna3_vram_t* v, uint64_t offset, uint64_t size)
             if (b->reserved) return RDNA3_E_INVAL;
             b->used = 0;
             b->reserved = 0;
-            v->used_bytes -= asize;
+            if (v->used_bytes >= asize) v->used_bytes -= asize;
+            else v->used_bytes = 0;
+            if (v->alloc_count) v->alloc_count--;
             merge_free(v, i);
             return RDNA3_OK;
         }

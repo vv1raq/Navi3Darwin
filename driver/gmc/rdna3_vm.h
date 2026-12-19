@@ -49,7 +49,7 @@ extern "C" {
  * MES firmware, as amdgpu does. */
 #define RDNA3_VMID_FIRST      1u
 #define RDNA3_VMID_COUNT      7u
-#define RDNA3_VM_MAX_TABLES   512u   /* per VM; enough to map about 1 GB densely */
+#define RDNA3_VM_MAX_TABLES   2048u  /* per VM; enough to map about 4 GB densely */
 
 typedef struct {
     void*     opaque;    /* dma_alloc handle */

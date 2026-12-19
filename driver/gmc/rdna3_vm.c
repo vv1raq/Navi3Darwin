@@ -58,8 +58,9 @@ static rdna3_table_t* child_of(const rdna3_vm_t* vm, const rdna3_table_t* parent
 {
     uint64_t pde = parent->cpu[idx];
     if (!(pde & RDNA3_PTE_VALID)) return 0;
+    uint64_t iova = pde & RDNA3_PTE_ADDR_MASK;
     for (unsigned i = 1; i < vm->ntables; i++)
-        if (vm->tables[i].iova == (pde & RDNA3_PTE_ADDR_MASK))
+        if (vm->tables[i].iova == iova)
             return (rdna3_table_t*)&vm->tables[i];
     return 0;
 }
@@ -124,6 +125,30 @@ int rdna3_vm_pt_lookup(const rdna3_vm_t* vm, uint64_t va, uint64_t* pte)
     return RDNA3_OK;
 }
 
+static void rollback_tables(rdna3_core_t* c, rdna3_vm_t* vm, uint16_t old_ntables)
+{
+    if (!c || !vm || vm->ntables <= old_ntables) return;
+    /* Clear PDEs that point to tables we are about to free. */
+    for (uint16_t ti = 0; ti < old_ntables && ti < vm->ntables; ti++) {
+        rdna3_table_t* t = &vm->tables[ti];
+        if (t->level >= PTB_LEVEL) continue;
+        for (unsigned i = 0; i < RDNA3_PT_ENTRIES; i++) {
+            uint64_t pde = t->cpu[i];
+            if (!(pde & RDNA3_PTE_VALID)) continue;
+            uint64_t iova = pde & RDNA3_PTE_ADDR_MASK;
+            for (uint16_t ni = old_ntables; ni < vm->ntables; ni++) {
+                if (vm->tables[ni].iova == iova) {
+                    t->cpu[i] = empty_entry(t->level);
+                    break;
+                }
+            }
+        }
+    }
+    for (uint16_t i = old_ntables; i < vm->ntables; i++)
+        rdna3_table_free(c, &vm->tables[i]);
+    vm->ntables = old_ntables;
+}
+
 int rdna3_vm_pt_map(rdna3_core_t* c, rdna3_vm_t* vm, uint64_t va, uint64_t pa,
                     uint64_t size, uint32_t flags)
 {
@@ -135,12 +160,20 @@ int rdna3_vm_pt_map(rdna3_core_t* c, rdna3_vm_t* vm, uint64_t va, uint64_t pa,
     /* A table holds at most 2 MB, so this also bounds the loops below. */
     if (size > (uint64_t)RDNA3_VM_MAX_TABLES * PTB_SPAN) return RDNA3_E_NOSPC;
 
+    const uint16_t old_ntables = vm->ntables;
+
     /* First make sure the whole range is free and all tables exist ... */
     for (uint64_t off = 0; off < size; off += RDNA3_GPU_PAGE_SIZE) {
         uint64_t pte;
-        if (rdna3_vm_pt_lookup(vm, va + off, &pte) == RDNA3_OK) return RDNA3_E_NOSPC;
+        if (rdna3_vm_pt_lookup(vm, va + off, &pte) == RDNA3_OK) {
+            rollback_tables(c, vm, old_ntables);
+            return RDNA3_E_NOSPC;
+        }
         int rc = ensure_ptb(c, vm, va + off);
-        if (rc) return rc;
+        if (rc) {
+            rollback_tables(c, vm, old_ntables);
+            return rc;
+        }
     }
 
     uint64_t bits = RDNA3_PTE_VALID;
@@ -152,8 +185,19 @@ int rdna3_vm_pt_map(rdna3_core_t* c, rdna3_vm_t* vm, uint64_t va, uint64_t pa,
     bits |= RDNA3_PTE_MTYPE((flags & RDNA3_VM_UNCACHED) ? RDNA3_MTYPE_UC : RDNA3_MTYPE_NC);
 
     /* ... then fill the PTEs, which cannot fail. */
-    for (uint64_t off = 0; off < size; off += RDNA3_GPU_PAGE_SIZE)
-        find_ptb(vm, va + off)->cpu[idx_at(va + off, PTB_LEVEL)] = (pa + off) | bits;
+    for (uint64_t off = 0; off < size; off += RDNA3_GPU_PAGE_SIZE) {
+        rdna3_table_t* ptb = find_ptb(vm, va + off);
+        if (!ptb) {
+            /* Should not happen (ensured above), but keep state consistent. */
+            for (uint64_t roff = 0; roff < off; roff += RDNA3_GPU_PAGE_SIZE) {
+                rdna3_table_t* r = find_ptb(vm, va + roff);
+                if (r) r->cpu[idx_at(va + roff, PTB_LEVEL)] = empty_entry(PTB_LEVEL);
+            }
+            rollback_tables(c, vm, old_ntables);
+            return RDNA3_E_IO;
+        }
+        ptb->cpu[idx_at(va + off, PTB_LEVEL)] = (pa + off) | bits;
+    }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return RDNA3_OK;
 }

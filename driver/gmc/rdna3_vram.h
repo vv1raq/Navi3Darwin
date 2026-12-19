@@ -16,8 +16,8 @@ extern "C" {
 #endif
 
 #define RDNA3_VRAM_PAGE        4096ull
-#define RDNA3_VRAM_MAX_BLOCKS  128u
-#define RDNA3_VRAM_MAX_REGIONS 32u
+#define RDNA3_VRAM_MAX_BLOCKS  2048u
+#define RDNA3_VRAM_MAX_REGIONS 64u
 
 typedef struct {
     uint64_t offset;
@@ -31,6 +31,7 @@ typedef struct {
     uint64_t visible;   /* bytes CPU-visible through BAR0 */
     uint64_t used_bytes;
     uint32_t nblocks;
+    uint32_t alloc_count; /* number of active (non-reserved) allocations */
     uint8_t  ready;
     rdna3_vram_block_t block[RDNA3_VRAM_MAX_BLOCKS];
 } rdna3_vram_t;
@@ -77,6 +78,28 @@ void rdna3_vram_fini(rdna3_vram_t* v);
 static inline uint64_t rdna3_vram_free_bytes(const rdna3_vram_t* v)
 {
     return v && v->ready && v->used_bytes <= v->total ? v->total - v->used_bytes : 0;
+}
+
+/* Largest contiguous free span (page-aligned). Useful for fragmentation diagnostics. */
+static inline uint64_t rdna3_vram_largest_free(const rdna3_vram_t* v)
+{
+    uint64_t best = 0;
+    if (!v || !v->ready) return 0;
+    for (uint32_t i = 0; i < v->nblocks; i++) {
+        const rdna3_vram_block_t* b = &v->block[i];
+        if (!b->used && b->size > best) best = b->size;
+    }
+    return best;
+}
+
+/* Count free fragments (useful for fragmentation/limit diagnostics). */
+static inline uint32_t rdna3_vram_free_fragments(const rdna3_vram_t* v)
+{
+    uint32_t n = 0;
+    if (!v || !v->ready) return 0;
+    for (uint32_t i = 0; i < v->nblocks; i++)
+        if (!v->block[i].used) n++;
+    return n;
 }
 
 /* ---- layout / reservation accounting ---- */

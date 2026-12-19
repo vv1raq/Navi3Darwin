@@ -565,15 +565,26 @@ int rdna3_gart_unmap(rdna3_core_t* c, rdna3_gmc_t* g, uint64_t gpu_addr, uint32_
         (gpu_addr & (RDNA3_GPU_PAGE_SIZE - 1)))
         return RDNA3_E_INVAL;
     uint64_t first = (gpu_addr - g->info.gartStart) / RDNA3_GPU_PAGE_SIZE;
+    if (first + npages < first) return RDNA3_E_INVAL;
     if (first >= g->gart_pages || npages > g->gart_pages - first) return RDNA3_E_INVAL;
     for (uint32_t i = 0; i < npages; i++)
         if (!gart_busy(g, (uint32_t)first + i)) return RDNA3_E_NOENT;
     for (uint32_t i = 0; i < npages; i++) {
         uint32_t p = (uint32_t)first + i;
         g->gart.cpu[p] = 0;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    int rc = rdna3_gmc_flush_tlb(c, g, 0);
+    if (rc) {
+        /* PTEs are already cleared but TLB may retain stale entries.
+         * Keep bitmap marked used so the range is never reused. */
+        return rc;
+    }
+    for (uint32_t i = 0; i < npages; i++) {
+        uint32_t p = (uint32_t)first + i;
         g->gart_used[p / 32] &= ~(1u << (p % 32));
     }
-    return rdna3_gmc_flush_tlb(c, g, 0);
+    return RDNA3_OK;
 }
 
 int rdna3_gart_validate_range(const rdna3_gmc_t* g, uint64_t gpu_addr, uint64_t size)
