@@ -21,11 +21,15 @@ bool RDNA3NativeClient::start(IOService* provider)
     if (!fDriver) return false;
     fDriver->retain();
     fSrv = (rdna3_n48n_t*)IOMallocZero(sizeof(rdna3_n48n_t));
-    if (!fSrv) return false;
+    if (!fSrv) {
+        OSSafeReleaseNULL(fDriver);
+        return false;
+    }
     kern_return_t kr = fDriver->OpenNative(fSrv);
     if (kr != kIOReturnSuccess) {
         IOFree(fSrv, sizeof(rdna3_n48n_t));
         fSrv = nullptr;
+        OSSafeReleaseNULL(fDriver);
         return false;
     }
     return true;

@@ -1,4 +1,4 @@
-﻿// KEXT shim: HAL on top of IOPCIDevice/IODMACommand, delegating to the C core.
+// KEXT shim: HAL on top of IOPCIDevice/IODMACommand, delegating to the C core.
 // Ported from the DriverKit (DEXT) implementation.
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
@@ -42,6 +42,11 @@ struct RDNA3Driver::IVars {
     IOWorkLoop*   workLoop;
     IOInterruptEventSource* irqSource;
     bool          opened;
+    bool          started;                  // start() completed and service is live
+    bool          stopping;                 // stop() in progress; reject new work
+    bool          recovering;               // recovery/reset in progress
+    bool          coreReady;                // rdna3_core_init/probe succeeded
+    bool          ringsCreated;             // rdna3_ring_create_all succeeded
     rdna3_core_t  core;
     rdna3_gmc_t   gmc;
     rdna3_gfx_t   gfx;
@@ -55,6 +60,7 @@ struct RDNA3Driver::IVars {
     rdna3_ih_ring_t ih;
     rdna3_mes_t   mes;
     bool          ihReady;                  // the IH ring is enabled and the handler may run
+    bool          ihMemoryLeaked;           // IH disable failed: DMA memory must not be freed
     uint32_t      ihLogBudget;              // rate limit for fault logging
 };
 
@@ -256,8 +262,19 @@ static kern_return_t K(int rc)
         case RDNA3_E_TIMEDOUT: return kIOReturnTimeout;
         case RDNA3_E_UNSUPP:   return kIOReturnUnsupported;
         case RDNA3_E_NOTREADY: return kIOReturnNotReady;
+        case RDNA3_E_REJECT:   return kIOReturnNotPermitted;
         default:            return kIOReturnIOError;
     }
+}
+
+static inline bool DriverReady(RDNA3Driver::IVars* iv)
+{
+    return iv && iv->started && !iv->stopping;
+}
+
+static inline bool DriverBringupReady(RDNA3Driver::IVars* iv)
+{
+    return DriverReady(iv) && !iv->recovering;
 }
 
 OSDefineMetaClassAndStructors(RDNA3Driver, IOService)
@@ -339,6 +356,7 @@ bool RDNA3Driver::start(IOService* provider)
         OSSafeReleaseNULL(ivars->pci);
         return false;
     }
+    ivars->coreReady = true;
     LOG("GPU %04x:%04x rev %02x, MMIO BAR %u",
         ivars->core.info.vendorID, ivars->core.info.deviceID,
         ivars->core.info.revision, ivars->core.mmio_bar);
@@ -402,6 +420,7 @@ bool RDNA3Driver::start(IOService* provider)
 
     // Firmware and queue initialization are driven by user-space uploads (kRDNA3LoadFirmware /
     // kRDNA3LoadFirmwareVram / kRDNA3LoadGCFirmware) once bring-up mode is enabled.
+    ivars->started = true;
     registerService();
     return true;
 }
@@ -466,7 +485,7 @@ static void MapGfxRing(RDNA3Driver::IVars* ivars)
     uint32_t npages = (uint32_t)((total + RDNA3_GPU_PAGE_SIZE - 1) / RDNA3_GPU_PAGE_SIZE);
     uint64_t pages[(RDNA3_GFX_RING_SIZE + RDNA3_GFX_WB_SIZE) / RDNA3_GPU_PAGE_SIZE];
     if (npages > (uint32_t)(sizeof(pages) / sizeof(pages[0]))) {
-        LOG("GFX ring too large to map");
+        LOG("GFX ring too large to map"); // bro i fucking hate this, its following me 
         return;
     }
     for (uint32_t i = 0; i < npages; i++)
@@ -474,7 +493,7 @@ static void MapGfxRing(RDNA3Driver::IVars* ivars)
     uint64_t gpu = 0;
     int rc = rdna3_gart_map(&ivars->core, &ivars->gmc, pages, npages, &gpu);
     if (rc) {
-        LOG("GFX ring GART map failed: %d", rc);
+        LOG("GFX ring GART map failed: %d", rc); //NIGGER NI### ######
         return;
     }
     ivars->gfx_ring_gart = gpu;
@@ -515,14 +534,25 @@ static void SetGfxMapper(RDNA3Driver::IVars* ivars)
 // Allocate GFX ring storage and bring up the interrupt handler.
 void RDNA3Driver::InitRings()
 {
+    if (!ivars || ivars->stopping) return;
+
+    bool gfxReady = false;
+    bool sdmaReady = false;
+
     if (rdna3_gfx_probe(&ivars->core, &ivars->gfx) == RDNA3_OK) {
         SetGfxMapper(ivars);
         if (rdna3_gfx_init_ring(&ivars->core, &ivars->gfx, RDNA3_GFX_RING_SIZE) == RDNA3_OK) {
             ivars->gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
             MapGfxRing(ivars);
             (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+            gfxReady = true;
+        } else {
+            LOG("GFX ring init failed");
         }
+    } else {
+        LOG("GFX probe failed; GFX ring not initialized");
     }
+
     if (rdna3_sdma_probe(&ivars->core, &ivars->sdma) == RDNA3_OK) {
         if (rdna3_sdma_ring_init(&ivars->core, &ivars->sdma, 0, RDNA3_SDMA_RING_SIZE) == RDNA3_OK) {
             MapSdmaRing(ivars);
@@ -531,15 +561,35 @@ void RDNA3Driver::InitRings()
             int src = rdna3_sdma_start(&ivars->core, &ivars->sdma, 0);
             if (src) LOG("SDMA0 start skipped/failed: %d (firmware/hw bring-up may be required)", src);
             else LOG("SDMA0 ring started");
+            sdmaReady = true;
+        } else {
+            LOG("SDMA ring init failed");
         }
+    } else {
+        LOG("SDMA probe failed; SDMA ring not initialized");
     }
-    InitIH();
-    rdna3_mes_probe(&ivars->core, &ivars->mes);
+
+    /* IH is optional: without it rings stay polled. */
+    (void)InitIH();
+    (void)rdna3_mes_probe(&ivars->core, &ivars->mes);
 
     if (rdna3_ring_create_all(&ivars->core, RDNA3_RING_DEFAULT_SLOTS) != RDNA3_OK) {
-        LOG("ring setup failed");
+        LOG("ring setup failed; rolling back ring/IH/GFX/SDMA bring-up");
+        rdna3_ring_destroy_all(&ivars->core);
+        StopIH();
+        if (sdmaReady) {
+            (void)rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
+            UnmapSdmaRing(ivars);
+        }
+        if (gfxReady) {
+            (void)rdna3_gfx_stop(&ivars->core, &ivars->gfx);
+            UnmapGfxRing(ivars);
+        }
+        ivars->ringsCreated = false;
         return;
     }
+    ivars->ringsCreated = true;
+
     if (!ivars->ihReady) return;        // no interrupt vector: rings stay polled
     for (uint32_t i = 0; i < ivars->core.nrings; i++) {
         if (rdna3_ring_irq_attach(&ivars->core, i) == RDNA3_OK)
@@ -552,7 +602,12 @@ void RDNA3Driver::InitRings()
 // without it the driver still works, rings are just not interrupt driven. Runs on the workloop.
 bool RDNA3Driver::InitIH()
 {
+    if (!ivars || !ivars->workLoop) return false;
     if (ivars->ihReady) return true;
+    if (ivars->ih.valid || ivars->irqSource) {
+        /* Clean up a stale partial state before reinitializing. */
+        StopIH();
+    }
 
     // 1. Find an interrupt vector. Try indices 0..N and pick the first that can be attached.
     int index = -1;
@@ -635,18 +690,35 @@ bool RDNA3Driver::InitIH()
 // GPU may still write to the ring, so everything it can touch is left in place.
 void RDNA3Driver::StopIH()
 {
+    if (!ivars) return;
     rdna3_ih_ring_t* ih = &ivars->ih;
     ivars->ihReady = false;                     // InterruptOccurred() ignores what is still queued
-    if (ih->valid && ih->programmed && rdna3_ih_disable(&ivars->core, ih) != RDNA3_OK) {
-        LOG("IH: could not disable the ring; keeping its memory");
-        return;
+
+    const bool programmed = ih->valid && ih->programmed;
+    bool disableFailed = false;
+    if (programmed) {
+        if (rdna3_ih_disable(&ivars->core, ih) != RDNA3_OK) {
+            LOG("IH: could not disable the ring; keeping its memory mapped");
+            disableFailed = true;
+        } else {
+            ih->programmed = 0;
+            ih->ring1_programmed = 0;
+        }
     }
+
     if (ivars->irqSource) {
         ivars->irqSource->disable();
         if (ivars->workLoop)
             ivars->workLoop->removeEventSource(ivars->irqSource);
         OSSafeReleaseNULL(ivars->irqSource);
     }
+
+    /* If disable failed, do not unmap/free memory the GPU may still touch. */
+    if (disableFailed) {
+        ivars->ihMemoryLeaked = true;
+        return;
+    }
+
     if (ih->valid && ih->ring_gpu && ivars->gmc.ready) {
         uint32_t npages = (uint32_t)(RDNA3_IH_TOTAL_SIZE(ih->ring_size) / RDNA3_GPU_PAGE_SIZE);
         if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ih->ring_gpu, npages))
@@ -659,7 +731,7 @@ void RDNA3Driver::StopIH()
     }
     ih->ring_gpu = 0;
     ih->ring1_gpu = 0;
-    if (!ih->valid) return;                     // read-only mode: the IH was never set up
+    if (!ih->valid && !ih->ring1_valid) return;                     // read-only mode: the IH was never set up
     LOG("IH: %llu vectors, %llu unhandled, %llu overflows, %llu EOP, %llu CP faults, %llu page faults, %llu SDMA, %llu MES, %llu retry, %llu storms",
         ih->stats.entries, ih->stats.unhandled, ih->stats.overflows,
         ih->stats.cp_eop, ih->stats.cp_faults, ih->stats.vm_faults,
@@ -671,7 +743,7 @@ void RDNA3Driver::StopIH()
 void RDNA3Driver::InterruptOccurred(OSObject* owner, IOInterruptEventSource* /*src*/, int /*count*/)
 {
     auto* self = OSDynamicCast(RDNA3Driver, owner);
-    if (!self || !self->ivars || !self->ivars->ihReady) return;
+    if (!self || !self->ivars || self->ivars->stopping || self->ivars->recovering || !self->ivars->ihReady) return;
 
     const rdna3_ih_stats_t before = self->ivars->ih.stats;
     int n = 0;
@@ -684,10 +756,11 @@ void RDNA3Driver::InterruptOccurred(OSObject* owner, IOInterruptEventSource* /*s
     const rdna3_ih_stats_t& s = self->ivars->ih.stats;
     /* Storm/flood throttling: if we drained at the batch limit repeatedly, back off by
      * disabling the interrupt source briefly. The ring RPTR has already been published. */
-    if (s.storms != before.storms && self->ivars->irqSource) {
+    if (s.storms != before.storms && self->ivars->irqSource && !self->ivars->stopping) {
         self->ivars->irqSource->disable();
         /* Re-enable immediately after drain; hardware will re-signal if pending. */
-        self->ivars->irqSource->enable();
+        if (!self->ivars->stopping)
+            self->ivars->irqSource->enable();
         if (self->ivars->ihLogBudget) {
             self->ivars->ihLogBudget--;
             LOG("IH: interrupt storm throttled (%llu storms)", s.storms);
@@ -695,7 +768,7 @@ void RDNA3Driver::InterruptOccurred(OSObject* owner, IOInterruptEventSource* /*s
     }
 
     /* EOP wakeup: notify user clients that work completed. */
-    if (s.cp_eop != before.cp_eop) {
+    if (s.cp_eop != before.cp_eop && !self->ivars->stopping) {
         self->messageClients(kRDNA3MessageEop, (void*)(uintptr_t)s.cp_eop);
     }
 
@@ -746,6 +819,7 @@ bool RDNA3Driver::InitPSP()
 // After a successful boot the GMC and SMU stages that start() deferred are run once.
 kern_return_t RDNA3Driver::LoadFirmware(uint32_t slot, uint32_t size)
 {
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
 
     int rc = rdna3_psp_load_slot(&ivars->core, slot, size);
@@ -768,6 +842,7 @@ kern_return_t RDNA3Driver::LoadFirmware(uint32_t slot, uint32_t size)
 // address. Requires the read-only aperture probe done in start() to have succeeded.
 kern_return_t RDNA3Driver::LoadFirmwareVram(uint32_t slot, uint32_t size, uint64_t vramOffset)
 {
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
 
     /* Refresh the firmware-lit display surfaces before writing BAR0. These ranges
@@ -813,6 +888,7 @@ kern_return_t RDNA3Driver::LoadFirmwareVram(uint32_t slot, uint32_t size, uint64
 
 kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t kind)
 {
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
     if (kind >= RDNA3_FW_KIND_COUNT) return kIOReturnBadArgument;
 
@@ -821,7 +897,15 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
     if (fwKind == RDNA3_FW_MES) {
         /* Reloading replaces the staged firmware/ring buffers, so stop the running scheduler first. */
         rc = rdna3_mes_stop(&ivars->core, &ivars->mes);
-        if (rc) return K(rc);
+        if (rc) {
+            LOG("MES: stop before reload failed: %d", rc);
+            return K(rc);
+        }
+        ivars->mes.running = 0;
+        ivars->mes.booted = 0;
+        ivars->mes.kiq_running = 0;
+        ivars->mes.kiq_booted = 0;
+
         rc = rdna3_mes_load_fw(&ivars->core, &ivars->mes, slot, size);
         if (!rc)
             rc = rdna3_mes_init_ring(&ivars->core, &ivars->mes,
@@ -865,7 +949,12 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
                 ivars->mes.mes_data_version, (unsigned)ivars->mes.hw_resources_1_set,
                 (unsigned)ivars->mes.scheduling_config_set, (unsigned)ivars->mes.log_enabled);
         } else {
-            LOG("MES: firmware load/start failed: %d", rc);
+            LOG("MES: firmware load/start failed: %d (rolling back MES state)", rc);
+            (void)rdna3_mes_stop(&ivars->core, &ivars->mes);
+            ivars->mes.running = 0;
+            ivars->mes.booted = 0;
+            ivars->mes.kiq_running = 0;
+            ivars->mes.kiq_booted = 0;
         }
     } else {
         rc = rdna3_gfx_load_ucode(&ivars->core, &ivars->gfx,
@@ -897,6 +986,9 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
                 (unsigned)st.stage, (unsigned)st.fail_stage, rc,
                 st.cp_stat, st.rb_active, st.rb_cntl, st.grbm_soft_reset,
                 st.rlc_cntl, st.me_cntl, st.mec_cntl);
+            /* Do not leave a half-started CP exposed as usable. */
+            (void)rdna3_gfx_stop(&ivars->core, &ivars->gfx);
+            UnmapGfxRing(ivars);
         } else {
             rdna3_gfx_status_t st = {};
             (void)rdna3_gfx_get_status(&ivars->core, &ivars->gfx, &st);
@@ -956,8 +1048,15 @@ void RDNA3Driver::ProbeSMU()
 // so it only runs in bring-up mode; before registerService(), so nothing else touches the hubs.
 void RDNA3Driver::InitGMC()
 {
+    if (!ivars || ivars->stopping || ivars->gmc.ready) return;
     int rc = rdna3_gmc_init(&ivars->core, &ivars->gmc, nullptr);
-    if (rc) { LOG("GMC init failed: %d", rc); return; }
+    if (rc) {
+        LOG("GMC init failed: %d", rc);
+        /* Ensure partially-initialized GMC is not treated as ready. */
+        ivars->gmc.ready = 0;
+        ivars->core.gart_aperture_valid = 0;
+        return;
+    }
 
     const RDNA3GMCInfo& i = ivars->gmc.info;
     ivars->core.gart_aperture_valid = 1;
@@ -970,22 +1069,97 @@ void RDNA3Driver::InitGMC()
 
 void RDNA3Driver::stop(IOService* provider)
 {
+    if (!ivars) {
+        IOService::stop(provider);
+        return;
+    }
+    if (ivars->stopping) {
+        IOService::stop(provider);
+        return;
+    }
+
+    ivars->stopping = true;
+    ivars->started = false;
+
     /* Teardown is best-effort: a failed engine halt must not leave the driver half-stopped
      * (the system unloads the kext and releases its memory regardless). */
-    int mesRc = rdna3_mes_stop(&ivars->core, &ivars->mes);
-    if (mesRc) LOG("MES stop failed during teardown: %d", mesRc);
-    int gfxRc = rdna3_gfx_stop(&ivars->core, &ivars->gfx);
-    if (gfxRc) LOG("GFX stop failed during teardown: %d", gfxRc);
-    if (ivars->sdma.num_instances > 0) {
-        int sRc = rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
-        if (sRc) LOG("SDMA stop failed during teardown: %d", sRc);
+    if (ivars->coreReady) {
+        int mesRc = rdna3_mes_stop(&ivars->core, &ivars->mes);
+        if (mesRc) LOG("MES stop failed during teardown: %d", mesRc);
+
+        int gfxRc = rdna3_gfx_stop(&ivars->core, &ivars->gfx);
+        if (gfxRc) LOG("GFX stop failed during teardown: %d", gfxRc);
+
+        if (ivars->sdma.num_instances > 0) {
+            int sRc = rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
+            if (sRc) LOG("SDMA stop failed during teardown: %d", sRc);
+        }
+        for (uint32_t i = 1; i < ivars->sdma.num_instances && i < RDNA3_SDMA_MAX_INSTANCES; i++) {
+            int sRc = rdna3_sdma_stop(&ivars->core, &ivars->sdma, i);
+            if (sRc) LOG("SDMA%u stop failed during teardown: %d", i, sRc);
+        }
     }
+
     StopIH();
+
+    /* Unmap ring GART windows while GMC tables are still valid. */
     UnmapGfxRing(ivars);            // CP is halted before its GART mapping is removed
     UnmapSdmaRing(ivars);
-    int rc = rdna3_gmc_fini(&ivars->core, &ivars->gmc);
-    if (rc) LOG("GMC teardown failed: %d", rc);
-    rdna3_core_shutdown(&ivars->core);
+
+    if (ivars->coreReady) {
+        if (ivars->gmc.ready) {
+            int rc = rdna3_gmc_fini(&ivars->core, &ivars->gmc);
+            if (rc) LOG("GMC teardown failed: %d", rc);
+        }
+        ivars->core.gart_aperture_valid = 0;
+        ivars->core.gart_start = 0;
+        ivars->core.gart_end = 0;
+
+        if (ivars->ihMemoryLeaked) {
+            /* IH disable failed: GPU may still DMA into IH ring memory. Destroy rings but
+             * leak IH DMA slots to avoid freeing memory the hardware can still touch. */
+            LOG("IH memory was kept after failed disable; leaking IH DMA slots during teardown");
+            rdna3_ring_destroy_all(&ivars->core);
+            for (uint32_t i = 0; i < RDNA3_MAX_DMA; i++) {
+                if (!ivars->core.dma[i].used) continue;
+                if (i == ivars->ih.ring_slot || i == ivars->ih.dummy_slot || i == ivars->ih.ring1_slot)
+                    continue;
+                ivars->core.dma[i].pins = 0;
+                (void)rdna3_dma_free(&ivars->core, i);
+            }
+        } else {
+            rdna3_core_shutdown(&ivars->core);
+        }
+        ivars->coreReady = false;
+    }
+
+    /* Invalidate stale engine state. */
+    ivars->gmc.ready = 0;
+    ivars->gfx.ring_slot = 0xFFFFFFFFu;
+    ivars->gfx.ring_gpu = 0;
+    ivars->gfx.wb_gpu = 0;
+    ivars->gfx_ring_gart = 0;
+    ivars->gfx_ring_gart_pages = 0;
+    ivars->gfx_ring.ctx = nullptr;
+    ivars->sdma_emit.ctx = nullptr;
+    for (uint32_t i = 0; i < 4; i++) {
+        ivars->sdma.ring[i].ring_gpu = 0;
+        ivars->sdma.ring[i].wb_gpu = 0;
+        ivars->sdma.ring[i].enabled = 0;
+    }
+    ivars->sdma_ring_gart = 0;
+    ivars->sdma_ring_gart_pages = 0;
+    ivars->mes.ready = 0;
+    ivars->mes.running = 0;
+    ivars->mes.booted = 0;
+    ivars->mes.kiq_ready = 0;
+    ivars->mes.kiq_running = 0;
+    ivars->mes.kiq_booted = 0;
+
+    ivars->ringsCreated = false;
+    ivars->recovering = false;
+    ivars->ihLogBudget = RDNA3_IH_LOG_BUDGET;
+
     if (ivars->pci) {
         for (int i = 0; i < 6; i++) {
             if (ivars->barMap[i]) { ivars->barMap[i]->release(); ivars->barMap[i] = nullptr; }
@@ -1002,6 +1176,7 @@ IOReturn RDNA3Driver::newUserClient(task_t owningTask, void* securityID, UInt32 
 {
     if (!handler) return kIOReturnBadArgument;
     *handler = nullptr;
+    if (!DriverReady(ivars)) return kIOReturnNotReady;
 
     IOUserClient* client = nullptr;
     if (type == N48N_UC_TYPE)
@@ -1027,15 +1202,33 @@ IOReturn RDNA3Driver::newUserClient(task_t owningTask, void* securityID, UInt32 
     return kIOReturnSuccess;
 }
 // ---------- LOCALONLY API for RDNA3UserClient ----------
-kern_return_t RDNA3Driver::GetInfo(void* out)        { *(RDNA3Info*)out = ivars->core.info; return kIOReturnSuccess; }
-kern_return_t RDNA3Driver::ReadReg(uint32_t o, uint32_t* v)  { return K(rdna3_reg_read(&ivars->core, o, v)); }
-kern_return_t RDNA3Driver::AllocDMA(uint64_t size, uint32_t* slot, uint64_t* iova) { return K(rdna3_dma_alloc(&ivars->core, size, slot, iova)); }
-kern_return_t RDNA3Driver::FreeDMA(uint32_t slot)    { return K(rdna3_dma_free(&ivars->core, slot)); }
+kern_return_t RDNA3Driver::GetInfo(void* out)
+{
+    if (!DriverReady(ivars) || !out) return kIOReturnNotReady;
+    *(RDNA3Info*)out = ivars->core.info;
+    return kIOReturnSuccess;
+}
+kern_return_t RDNA3Driver::ReadReg(uint32_t o, uint32_t* v)
+{
+    if (!DriverReady(ivars) || !v) return kIOReturnNotReady;
+    return K(rdna3_reg_read(&ivars->core, o, v));
+}
+kern_return_t RDNA3Driver::AllocDMA(uint64_t size, uint32_t* slot, uint64_t* iova)
+{
+    if (!DriverReady(ivars) || !slot || !iova) return kIOReturnNotReady;
+    return K(rdna3_dma_alloc(&ivars->core, size, slot, iova));
+}
+kern_return_t RDNA3Driver::FreeDMA(uint32_t slot)
+{
+    if (!DriverReady(ivars)) return kIOReturnNotReady;
+    return K(rdna3_dma_free(&ivars->core, slot));
+}
 
 // RADV's client. The submission ring is wired when GFX bring-up has a mapped ring;
 // emit() refuses while CP is not enabled, so firmware can be loaded after open.
 kern_return_t RDNA3Driver::OpenNative(void* server)
 {
+    if (!DriverReady(ivars) || !server) return kIOReturnNotReady;
     if (!ivars->gmc.ready) return kIOReturnNotReady;
     if (ivars->gfx.ring_slot != 0xFFFFFFFFu)
         (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
@@ -1056,7 +1249,9 @@ kern_return_t RDNA3Driver::OpenNative(void* server)
 
 kern_return_t RDNA3Driver::CopyNativeMemory(void* dmaHandle, IOMemoryDescriptor** mem)
 {
+    if (!DriverReady(ivars) || !dmaHandle || !mem) return kIOReturnNotReady;
     IOBufferMemoryDescriptor* m = ((DmaObj*)dmaHandle)->mem;
+    if (!m) return kIOReturnNotReady;
     m->retain();
     *mem = m;
     return kIOReturnSuccess;
@@ -1064,10 +1259,13 @@ kern_return_t RDNA3Driver::CopyNativeMemory(void* dmaHandle, IOMemoryDescriptor*
 
 kern_return_t RDNA3Driver::CopyDMAMemory(uint32_t slot, IOMemoryDescriptor** mem)
 {
+    if (!DriverReady(ivars) || !mem) return kIOReturnNotReady;
     void* op = nullptr;
     int rc = rdna3_dma_get(&ivars->core, slot, &op);
     if (rc) return K(rc);
+    if (!op) return kIOReturnNotReady;
     IOBufferMemoryDescriptor* m = ((DmaObj*)op)->mem;
+    if (!m) return kIOReturnNotReady;
     m->retain();
     *mem = m;
     return kIOReturnSuccess;
@@ -1075,6 +1273,7 @@ kern_return_t RDNA3Driver::CopyDMAMemory(uint32_t slot, IOMemoryDescriptor** mem
 
 kern_return_t RDNA3Driver::GetIPSummary(void* out)
 {
+    if (!DriverReady(ivars) || !out) return kIOReturnNotReady;
     if (!ivars->core.ip_valid) return kIOReturnNotReady;
     *(RDNA3IPSummary*)out = ivars->core.ip_info;
     return kIOReturnSuccess;
@@ -1082,6 +1281,7 @@ kern_return_t RDNA3Driver::GetIPSummary(void* out)
 
 kern_return_t RDNA3Driver::GetIPEntry(uint32_t index, void* out)
 {
+    if (!DriverReady(ivars) || !out) return kIOReturnNotReady;
     const RDNA3IPEntry* e = nullptr;
     int rc = rdna3_ip_get(&ivars->core, index, &e);
     if (rc) return K(rc);
@@ -1091,6 +1291,7 @@ kern_return_t RDNA3Driver::GetIPEntry(uint32_t index, void* out)
 
 kern_return_t RDNA3Driver::GetSMUInfo(void* out)
 {
+    if (!DriverReady(ivars) || !out) return kIOReturnNotReady;
     if (!ivars->core.smu_valid) return kIOReturnNotReady;
     *(RDNA3SMUInfo*)out = ivars->core.smu_info;
     return kIOReturnSuccess;
@@ -1098,6 +1299,7 @@ kern_return_t RDNA3Driver::GetSMUInfo(void* out)
 
 kern_return_t RDNA3Driver::GetGMCInfo(void* out)
 {
+    if (!DriverReady(ivars) || !out) return kIOReturnNotReady;
     if (!ivars->gmc.ready) return kIOReturnNotReady;
     *(RDNA3GMCInfo*)out = ivars->gmc.info;
     return kIOReturnSuccess;
@@ -1105,6 +1307,7 @@ kern_return_t RDNA3Driver::GetGMCInfo(void* out)
 
 kern_return_t RDNA3Driver::GetPSPInfo(void* out)
 {
+    if (!DriverReady(ivars) || !out) return kIOReturnNotReady;
     if (!ivars->core.psp_valid) return kIOReturnNotReady;
     *(RDNA3PSPInfo*)out = ivars->core.psp_info;
     return kIOReturnSuccess;
@@ -1112,6 +1315,7 @@ kern_return_t RDNA3Driver::GetPSPInfo(void* out)
 
 kern_return_t RDNA3Driver::GetRingInfo(void* out)
 {
+    if (!DriverReady(ivars) || !out) return kIOReturnNotReady;
     RDNA3RingSummary sum = {};
     for (uint32_t i = 0; i < ivars->core.nrings && sum.count < RDNA3_MAX_RINGS; i++) {
         RDNA3Ring r;
@@ -1124,18 +1328,21 @@ kern_return_t RDNA3Driver::GetRingInfo(void* out)
 
 kern_return_t RDNA3Driver::AllocRing(uint32_t nslots, uint32_t* index)
 {
+    if (!DriverReady(ivars)) return kIOReturnNotReady;
     if (!index || nslots == 0 || nslots > 0xFFFF) return kIOReturnBadArgument;
     return K(rdna3_ring_create(&ivars->core, -1, nslots, index));
 }
 
 kern_return_t RDNA3Driver::FreeRing(uint32_t index)
 {
+    if (!DriverReady(ivars)) return kIOReturnNotReady;
     rdna3_ring_destroy(&ivars->core, index);
     return kIOReturnSuccess;
 }
 
 kern_return_t RDNA3Driver::BindRingVmid(uint32_t index, uint32_t vmid)
 {
+    if (!DriverReady(ivars)) return kIOReturnNotReady;
     /* VMID isolation: only kernel VMID 0 or a registered GMC VMID (1..7) may be bound. */
     if (ivars->gmc.ready) {
         if (vmid != 0) {
@@ -1156,6 +1363,7 @@ kern_return_t RDNA3Driver::BindRingVmid(uint32_t index, uint32_t vmid)
 // kIOReturnNotReady if the ring has no VMID bound yet.
 kern_return_t RDNA3Driver::Submit(uint32_t ringIndex, uint32_t slot, uint32_t dwordCount)
 {
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
     int rc = rdna3_ring_submit(&ivars->core, ringIndex, slot, dwordCount);
     return rc ? K(rc) : kIOReturnSuccess;
@@ -1163,6 +1371,7 @@ kern_return_t RDNA3Driver::Submit(uint32_t ringIndex, uint32_t slot, uint32_t dw
 
 kern_return_t RDNA3Driver::GetRingHead(uint32_t ringIndex, uint32_t* wptr)
 {
+    if (!DriverReady(ivars)) return kIOReturnNotReady;
     if (!wptr) return kIOReturnBadArgument;
     int rc = rdna3_ring_head(&ivars->core, ringIndex, wptr);
     return rc ? K(rc) : kIOReturnSuccess;
@@ -1172,6 +1381,8 @@ kern_return_t RDNA3Driver::MesMapQueue(uint32_t type, uint32_t pipe, uint32_t qu
                                        uint32_t doorbell, uint64_t mqd,
                                        uint64_t wptr, uint64_t pt, uint32_t vmid)
 {
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
+    if (!BringupRequested()) return kIOReturnUnsupported;
     rdna3_mes_queue_t q = {};
     q.queue_type = (rdna3_mes_queue_type_t)type;
     q.pipe_id = pipe;
@@ -1187,6 +1398,8 @@ kern_return_t RDNA3Driver::MesMapQueue(uint32_t type, uint32_t pipe, uint32_t qu
 
 kern_return_t RDNA3Driver::MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t queue)
 {
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
+    if (!BringupRequested()) return kIOReturnUnsupported;
     int rc = rdna3_mes_remove_queue(&ivars->core, &ivars->mes,
                                     (rdna3_mes_queue_type_t)type, pipe, queue);
     return rc ? K(rc) : kIOReturnSuccess;
@@ -1194,7 +1407,7 @@ kern_return_t RDNA3Driver::MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t
 
 kern_return_t RDNA3Driver::GetDCNInfo(void* out)
 {
-    if (!out) return kIOReturnBadArgument;
+    if (!DriverReady(ivars) || !out) return kIOReturnNotReady;
     rdna3_dcn_info_t info;
     int rc = rdna3_dcn_probe(&ivars->core, &info);
     if (rc) return K(rc);
@@ -1236,6 +1449,7 @@ kern_return_t RDNA3Driver::GetDCNInfo(void* out)
 
 kern_return_t RDNA3Driver::DCNSetScanout(uint32_t pipe, uint64_t mcAddr)
 {
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
     if (pipe >= RDNA3_DCN_MAX_PIPES) return kIOReturnBadArgument;
     /* If the target lies in GART, require every page of the full current
@@ -1261,6 +1475,7 @@ kern_return_t RDNA3Driver::DCNSetScanout(uint32_t pipe, uint64_t mcAddr)
 
 kern_return_t RDNA3Driver::DCNPageFlip(uint32_t pipe, uint64_t mcAddr, uint32_t waitVblank, void* out)
 {
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
     if (pipe >= RDNA3_DCN_MAX_PIPES || !out) return kIOReturnBadArgument;
     rdna3_dcn_flip_status_t st = {};
@@ -1275,6 +1490,7 @@ kern_return_t RDNA3Driver::DCNPageFlip(uint32_t pipe, uint64_t mcAddr, uint32_t 
 
 kern_return_t RDNA3Driver::DCNGetFlipStatus(uint32_t pipe, void* out)
 {
+    if (!DriverReady(ivars)) return kIOReturnNotReady;
     if (!out || pipe >= RDNA3_DCN_MAX_PIPES) return kIOReturnBadArgument;
     rdna3_dcn_flip_status_t st = {};
     int rc = rdna3_dcn_get_flip_status(&ivars->core, pipe, &st);
@@ -1288,6 +1504,7 @@ kern_return_t RDNA3Driver::DCNGetFlipStatus(uint32_t pipe, void* out)
 
 kern_return_t RDNA3Driver::DCNGetVblank(uint32_t pipe, void* out)
 {
+    if (!DriverReady(ivars)) return kIOReturnNotReady;
     if (!out || pipe >= RDNA3_DCN_MAX_PIPES) return kIOReturnBadArgument;
     rdna3_dcn_vblank_t v = {};
     int rc = rdna3_dcn_get_vblank(&ivars->core, pipe, &v);
@@ -1302,6 +1519,7 @@ kern_return_t RDNA3Driver::DCNGetVblank(uint32_t pipe, void* out)
 
 kern_return_t RDNA3Driver::DCNWaitVblank(uint32_t pipe, uint32_t timeoutMs, void* out)
 {
+    if (!DriverReady(ivars)) return kIOReturnNotReady;
     if (!out || pipe >= RDNA3_DCN_MAX_PIPES) return kIOReturnBadArgument;
     rdna3_dcn_vblank_t v = {};
     int rc = rdna3_dcn_wait_vblank(&ivars->core, pipe, timeoutMs, &v);
@@ -1315,6 +1533,7 @@ kern_return_t RDNA3Driver::DCNWaitVblank(uint32_t pipe, uint32_t timeoutMs, void
 
 kern_return_t RDNA3Driver::DCNSetMode(const void* in, void* outInfo)
 {
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
     if (!in || !outInfo) return kIOReturnBadArgument;
     const RDNA3DCNModeSet& m = *(const RDNA3DCNModeSet*)in;
@@ -1333,6 +1552,7 @@ kern_return_t RDNA3Driver::DCNSetMode(const void* in, void* outInfo)
 
 kern_return_t RDNA3Driver::DCNDisablePipe(uint32_t pipe, uint32_t flags)
 {
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
     int rc = rdna3_dcn_disable_pipe(&ivars->core, pipe, flags);
     return rc ? K(rc) : kIOReturnSuccess;
@@ -1340,7 +1560,7 @@ kern_return_t RDNA3Driver::DCNDisablePipe(uint32_t pipe, uint32_t flags)
 
 kern_return_t RDNA3Driver::DCNHpdRead(uint32_t hpd, void* out)
 {
-    if (!out) return kIOReturnBadArgument;
+    if (!DriverReady(ivars) || !out) return kIOReturnNotReady;
     rdna3_dcn_hpd_t h = {};
     int rc = rdna3_dcn_hpd_read(&ivars->core, hpd, &h);
     if (rc) return K(rc);
@@ -1353,7 +1573,7 @@ kern_return_t RDNA3Driver::DCNHpdRead(uint32_t hpd, void* out)
 
 kern_return_t RDNA3Driver::DCNListOutputs(void* out)
 {
-    if (!out) return kIOReturnBadArgument;
+    if (!DriverReady(ivars) || !out) return kIOReturnNotReady;
     rdna3_dcn_outputs_t o = {};
     int rc = rdna3_dcn_list_outputs(&ivars->core, &o);
     if (rc) return K(rc);
@@ -1373,6 +1593,7 @@ kern_return_t RDNA3Driver::DCNListOutputs(void* out)
 
 kern_return_t RDNA3Driver::DCNReadEdid(uint32_t auxInst, void* out128)
 {
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
     if (!out128) return kIOReturnBadArgument;
     int rc = rdna3_dcn_edid_read(&ivars->core, auxInst, (uint8_t*)out128, RDNA3_DCN_BRINGUP_LINK);
@@ -1381,7 +1602,7 @@ kern_return_t RDNA3Driver::DCNReadEdid(uint32_t auxInst, void* out128)
 
 kern_return_t RDNA3Driver::GetIHStats(void* out)
 {
-    if (!out) return kIOReturnBadArgument;
+    if (!DriverReady(ivars) || !out) return kIOReturnNotReady;
     if (!ivars->ih.valid) return kIOReturnNotReady;
     const rdna3_ih_stats_t& s = ivars->ih.stats;
     RDNA3IHStats shared = {};
@@ -1405,8 +1626,8 @@ kern_return_t RDNA3Driver::GfxSmoke(uint32_t timeoutMs, uint64_t* fenceOut)
 {
     if (!fenceOut) return kIOReturnBadArgument;
     *fenceOut = 0;
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
-    if (!ivars || !ivars->opened) return kIOReturnNotReady;
 
     /* Ensure ring backend is bound to current gfx state. */
     (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
@@ -1428,7 +1649,7 @@ kern_return_t RDNA3Driver::GfxSmoke(uint32_t timeoutMs, uint64_t* fenceOut)
 
 kern_return_t RDNA3Driver::GetGfxStatus(void* out)
 {
-    if (!out) return kIOReturnBadArgument;
+    if (!DriverReady(ivars) || !out) return kIOReturnNotReady;
     rdna3_gfx_status_t st = {};
     (void)rdna3_gfx_get_status(&ivars->core, &ivars->gfx, &st);
     RDNA3GfxStatus gs = {};
@@ -1452,6 +1673,7 @@ kern_return_t RDNA3Driver::SdmaSmoke(uint32_t instance, uint32_t timeoutMs, uint
 {
     if (!fenceOut) return kIOReturnBadArgument;
     *fenceOut = 0;
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
     if (ivars->sdma.num_instances == 0 || instance >= ivars->sdma.num_instances) return kIOReturnNotFound;
     uint32_t timeout = timeoutMs ? timeoutMs : 2000u;
@@ -1467,7 +1689,7 @@ kern_return_t RDNA3Driver::SdmaSmoke(uint32_t instance, uint32_t timeoutMs, uint
 
 kern_return_t RDNA3Driver::GetMesStatus(void* out)
 {
-    if (!out) return kIOReturnBadArgument;
+    if (!DriverReady(ivars) || !out) return kIOReturnNotReady;
     RDNA3MesStatus ms = {};
     ms.ready = ivars->mes.ready; ms.booted = ivars->mes.booted; ms.running = ivars->mes.running; ms.hwResourcesSet = ivars->mes.hw_resources_set;
     ms.kiqReady = ivars->mes.kiq_ready; ms.kiqBooted = ivars->mes.kiq_booted; ms.kiqRunning = ivars->mes.kiq_running;
@@ -1480,7 +1702,7 @@ kern_return_t RDNA3Driver::GetMesStatus(void* out)
 
 kern_return_t RDNA3Driver::GetSdmaStatus(void* out)
 {
-    if (!out) return kIOReturnBadArgument;
+    if (!DriverReady(ivars) || !out) return kIOReturnNotReady;
     RDNA3SdmaStatus st = {};
     st.numInstances = ivars->sdma.num_instances;
     st.error = ivars->sdma.last_error;
@@ -1507,6 +1729,7 @@ kern_return_t RDNA3Driver::GetSdmaStatus(void* out)
 // This is a last-resort CP/GFX reset, not a full PSP/GMC reset; CP firmware must be reloaded.
 kern_return_t RDNA3Driver::GPUReset()
 {
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
     if (!ivars->gfx.gc_base) {
         int prc = rdna3_gfx_probe(&ivars->core, &ivars->gfx);
@@ -1528,43 +1751,105 @@ kern_return_t RDNA3Driver::GPUReset()
 // GPU recovery: after a reset the GMC and the rings must be rebuilt.
 kern_return_t RDNA3Driver::GPURecovery()
 {
+    if (!DriverReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
+    if (ivars->recovering) return kIOReturnBusy;
+    if (ivars->ihMemoryLeaked) return kIOReturnNotPermitted;
+
+    ivars->recovering = true;
+
+    /* Best-effort halt: keep going to reach a consistent quiesced state. */
+    int firstErr = RDNA3_OK;
     int mesRc = rdna3_mes_stop(&ivars->core, &ivars->mes);
-    if (mesRc) { LOG("MES stop failed during recovery: %d", mesRc); return K(mesRc); }
+    if (mesRc) {
+        LOG("MES stop failed during recovery: %d", mesRc);
+        if (!firstErr) firstErr = mesRc;
+    }
+    /* MES state is not rebuilt here; user space must reload MES firmware. */
+    ivars->mes.running = 0;
+    ivars->mes.booted = 0;
+    ivars->mes.kiq_running = 0;
+    ivars->mes.kiq_booted = 0;
     int gfxRc = rdna3_gfx_stop(&ivars->core, &ivars->gfx);
-    if (gfxRc) { LOG("GFX stop failed during recovery: %d", gfxRc); return K(gfxRc); }
+    if (gfxRc) {
+        LOG("GFX stop failed during recovery: %d", gfxRc);
+        if (!firstErr) firstErr = gfxRc;
+    }
     if (ivars->sdma.num_instances > 0) {
         int sRc = rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
         if (sRc) LOG("SDMA stop failed during recovery: %d", sRc);
     }
+
     StopIH();
     UnmapGfxRing(ivars);
     UnmapSdmaRing(ivars);
+
+    /* Drop stale ring objects before rebuilding. core_shutdown is not used here because
+     * the core/GMC may remain valid; destroy rings explicitly. */
+    if (ivars->ringsCreated) {
+        rdna3_ring_destroy_all(&ivars->core);
+        ivars->ringsCreated = false;
+    }
+
+    /* Rebuild GMC only if it is not ready. If fini previously failed, keep memory as-is. */
     if (!ivars->gmc.ready) {
         int rc = rdna3_gmc_init(&ivars->core, &ivars->gmc, nullptr);
-        if (rc) return K(rc);
+        if (rc) {
+            LOG("GMC init failed during recovery: %d", rc);
+            ivars->recovering = false;
+            return K(rc);
+        }
+        ivars->core.gart_aperture_valid = 1;
+        ivars->core.gart_start = ivars->gmc.info.gartStart;
+        ivars->core.gart_end = ivars->gmc.info.gartEnd;
     }
+
+    /* Recreate GFX ring (best-effort; firmware must be reloaded by user space). */
     if (rdna3_gfx_probe(&ivars->core, &ivars->gfx) == RDNA3_OK) {
         SetGfxMapper(ivars);
         if (rdna3_gfx_init_ring(&ivars->core, &ivars->gfx, RDNA3_GFX_RING_SIZE) == RDNA3_OK) {
             ivars->gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
             MapGfxRing(ivars);
             (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+        } else {
+            LOG("GFX ring reinit failed during recovery");
+            if (!firstErr) firstErr = RDNA3_E_IO;
         }
+    } else {
+        LOG("GFX probe failed during recovery");
+        if (!firstErr) firstErr = RDNA3_E_IO;
     }
+
+    /* Recreate SDMA ring (best-effort). */
     if (rdna3_sdma_probe(&ivars->core, &ivars->sdma) == RDNA3_OK) {
         if (rdna3_sdma_ring_init(&ivars->core, &ivars->sdma, 0, RDNA3_SDMA_RING_SIZE) == RDNA3_OK) {
             MapSdmaRing(ivars);
             (void)rdna3_sdma_emit_init(&ivars->sdma_emit, &ivars->core, &ivars->sdma, 0);
-            (void)rdna3_sdma_start(&ivars->core, &ivars->sdma, 0);
+            int src = rdna3_sdma_start(&ivars->core, &ivars->sdma, 0);
+            if (src) LOG("SDMA0 restart skipped/failed during recovery: %d", src);
+        } else {
+            LOG("SDMA ring reinit failed during recovery");
         }
+    } else {
+        LOG("SDMA probe failed during recovery");
     }
-    if (rdna3_ring_create_all(&ivars->core, RDNA3_RING_DEFAULT_SLOTS) != RDNA3_OK)
-        return K(RDNA3_E_NOSPC);
+
+    int ringRc = rdna3_ring_create_all(&ivars->core, RDNA3_RING_DEFAULT_SLOTS);
+    if (ringRc != RDNA3_OK) {
+        LOG("ring recreate failed during recovery: %d", ringRc);
+        ivars->recovering = false;
+        return K(ringRc);
+    }
+    ivars->ringsCreated = true;
+
+    ivars->ihLogBudget = RDNA3_IH_LOG_BUDGET;
     if (InitIH()) {                                   /* optional: rings stay polled without it */
         for (uint32_t i = 0; i < ivars->core.nrings; i++)
             rdna3_ring_irq_attach(&ivars->core, i);
     }
+
+    ivars->recovering = false;
+    if (firstErr) return K(firstErr);
     return kIOReturnSuccess;
 }
 
