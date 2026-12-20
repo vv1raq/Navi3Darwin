@@ -889,8 +889,12 @@ enum Ty {
     Int(u32, bool),
     Float(u32),
     Vector(Box<Ty>, u32),
+    /// Packed vector (MSL packed_floatN/packed_intN...): element, lanes.
+    PackedVector(Box<Ty>, u32),
     /// element, columns, rows (column-major)
     Matrix(Box<Ty>, u32, u32),
+    /// Packed matrix: element, columns, rows.
+    PackedMatrix(Box<Ty>, u32, u32),
     Array(Box<Ty>, u32),
     /// Array with an explicit buffer layout (bool: std140).
     BufArray(Box<Ty>, u32, bool),
@@ -914,6 +918,33 @@ impl Ty {
     }
     fn vec(elem: Ty, n: u32) -> Ty {
         Ty::Vector(Box::new(elem), n)
+    }
+    fn packed_vec(elem: Ty, n: u32) -> Ty {
+        Ty::PackedVector(Box::new(elem), n)
+    }
+    fn as_vector(&self) -> Option<(&Ty, u32, bool)> {
+        match self {
+            Ty::Vector(e, n) => Some((e.as_ref(), *n, false)),
+            Ty::PackedVector(e, n) => Some((e.as_ref(), *n, true)),
+            _ => None,
+        }
+    }
+    fn as_matrix(&self) -> Option<(&Ty, u32, u32, bool)> {
+        match self {
+            Ty::Matrix(e, c, r) => Some((e.as_ref(), *c, *r, false)),
+            Ty::PackedMatrix(e, c, r) => Some((e.as_ref(), *c, *r, true)),
+            _ => None,
+        }
+    }
+    fn is_packed(&self) -> bool {
+        matches!(self, Ty::PackedVector(..) | Ty::PackedMatrix(..))
+    }
+    fn unpacked_equiv(&self) -> Ty {
+        match self {
+            Ty::PackedVector(e, n) => Ty::Vector(e.clone(), *n),
+            Ty::PackedMatrix(e, c, r) => Ty::Matrix(e.clone(), *c, *r),
+            other => other.clone(),
+        }
     }
 }
 
@@ -2083,11 +2114,14 @@ impl Parser {
             "ulong" | "uint64_t" => Ty::Int(64, false),
             "atomic_int" => Ty::Int(32, true),
             "atomic_uint" => Ty::Int(32, false),
+            "atomic_long" | "atomic_int64_t" => Ty::Int(64, true),
+            "atomic_ulong" | "atomic_uint64_t" => Ty::Int(64, false),
             _ => return None,
         })
     }
 
     fn vector_type(&self, name: &str) -> Option<Ty> {
+        let packed = name.starts_with("packed_");
         let n = name.strip_prefix("packed_").unwrap_or(name);
         let (base, count) = split_vec_name(n)?;
         let elem = match base {
@@ -2099,10 +2133,15 @@ impl Parser {
             "bool" => Ty::Bool,
             _ => return None,
         };
-        Some(Ty::Vector(Box::new(elem), count))
+        Some(if packed {
+            Ty::PackedVector(Box::new(elem), count)
+        } else {
+            Ty::Vector(Box::new(elem), count)
+        })
     }
 
     fn matrix_type(&self, name: &str) -> Option<Ty> {
+        let packed = name.starts_with("packed_");
         let n = name.strip_prefix("packed_").unwrap_or(name);
         let idx = n.find('x')?;
         let (lhs, rhs) = (&n[..idx], &n[idx + 1..]);
@@ -2125,7 +2164,11 @@ impl Parser {
             "float" | "half" | "double" | "float32_t" => Ty::Float(32),
             _ => return None,
         };
-        Some(Ty::Matrix(Box::new(elem), cols, rows))
+        Some(if packed {
+            Ty::PackedMatrix(Box::new(elem), cols, rows)
+        } else {
+            Ty::Matrix(Box::new(elem), cols, rows)
+        })
     }
 
     fn parse_template_type(&mut self, name: &str) -> Result<Ty, String> {
@@ -2164,9 +2207,9 @@ impl Parser {
                 let elem = self.parse_type(None)?.ty;
                 self.expect_op(">")?;
                 match elem {
-                    Ty::Int(32, _) => Ok(elem),
+                    Ty::Int(32, _) | Ty::Int(64, _) => Ok(elem),
                     other => Err(format!(
-                        "atomic<{other:?}> is not supported (only 32-bit integer atomics are supported)"
+                        "atomic<{other:?}> is not supported (only 32-bit and 64-bit integer atomics are supported)"
                     )),
                 }
             }
@@ -2332,7 +2375,9 @@ impl Parser {
             Ty::Int(w, s) => format!("{}{}", if *s { "i" } else { "u" }, w),
             Ty::Float(w) => format!("f{w}"),
             Ty::Vector(e, n) => format!("vec{}_{}", n, Self::mangle_ty(e)),
+            Ty::PackedVector(e, n) => format!("pvec{}_{}", n, Self::mangle_ty(e)),
             Ty::Matrix(e, c, r) => format!("mat{}x{}_{}", c, r, Self::mangle_ty(e)),
+            Ty::PackedMatrix(e, c, r) => format!("pmat{}x{}_{}", c, r, Self::mangle_ty(e)),
             Ty::Array(e, n) => format!("arr{}_{}", n, Self::mangle_ty(e)),
             Ty::BufArray(e, n, _) => format!("barr{}_{}", n, Self::mangle_ty(e)),
             Ty::RuntimeArray(e) => format!("rtarr_{}", Self::mangle_ty(e)),
@@ -2353,7 +2398,9 @@ impl Parser {
     fn substitute_ty(ty: &Ty, subs: &HashMap<u32, Ty>) -> Ty {
         match ty {
             Ty::Vector(e, n) => Ty::Vector(Box::new(Self::substitute_ty(e, subs)), *n),
+            Ty::PackedVector(e, n) => Ty::PackedVector(Box::new(Self::substitute_ty(e, subs)), *n),
             Ty::Matrix(e, c, r) => Ty::Matrix(Box::new(Self::substitute_ty(e, subs)), *c, *r),
+            Ty::PackedMatrix(e, c, r) => Ty::PackedMatrix(Box::new(Self::substitute_ty(e, subs)), *c, *r),
             Ty::Array(e, n) => Ty::Array(Box::new(Self::substitute_ty(e, subs)), *n),
             Ty::BufArray(e, n, s) => Ty::BufArray(Box::new(Self::substitute_ty(e, subs)), *n, *s),
             Ty::RuntimeArray(e) => Ty::RuntimeArray(Box::new(Self::substitute_ty(e, subs))),
@@ -3002,7 +3049,7 @@ impl Parser {
                                 | Some(Tok::Op("--"))
                         );
                         // Avoid mis-parsing `(name)` where name is both type and var? Rare in MSL; prefer cast only for obvious cases.
-                        let is_plain_type = matches!(pty.ty, Ty::Void|Ty::Bool|Ty::Int(_,_)|Ty::Float(_)|Ty::Vector(_,_)|Ty::Matrix(_,_,_)|Ty::Array(_,_)|Ty::Struct(_)|Ty::Image(_)|Ty::Sampler|Ty::Ptr(_,_)|Ty::BufArray(_,_,_)|Ty::RuntimeArray(_)|Ty::BufRuntimeArray(_,_)|Ty::SampledImage(_));
+                        let is_plain_type = matches!(pty.ty, Ty::Void|Ty::Bool|Ty::Int(_,_)|Ty::Float(_)|Ty::Vector(_,_)|Ty::PackedVector(_,_)|Ty::Matrix(_,_,_)|Ty::PackedMatrix(_,_,_)|Ty::Array(_,_)|Ty::Struct(_)|Ty::Image(_)|Ty::Sampler|Ty::Ptr(_,_)|Ty::BufArray(_,_,_)|Ty::RuntimeArray(_)|Ty::BufRuntimeArray(_,_)|Ty::SampledImage(_));
                         if can_cast && is_plain_type {
                             self.pos += 1; // ')'
                             let e = self.parse_unary()?;
@@ -3246,11 +3293,23 @@ fn msl_type_size_align(ty: &Ty, structs: &[StructDef]) -> Result<(u32, u32), Str
                     Ok((es * 4, es * 4))
                 }
             }
+            Ty::PackedVector(elem, n) => {
+                let (es, ea) = rec(elem, structs, depth + 1)?;
+                let size = es.checked_mul(*n).ok_or("size overflow")?;
+                // Packed vectors use the element alignment (no padding).
+                Ok((size, ea))
+            }
             Ty::Matrix(elem, cols, rows) => {
                 let col = Ty::Vector(elem.clone(), *rows);
                 let (cs, ca) = rec(&col, structs, depth + 1)?;
                 let stride = round_up(cs, ca);
                 Ok((cols.checked_mul(stride).ok_or("size overflow")?, ca))
+            }
+            Ty::PackedMatrix(elem, cols, rows) => {
+                let col = Ty::PackedVector(elem.clone(), *rows);
+                let (cs, ca) = rec(&col, structs, depth + 1)?;
+                let stride = round_up(cs, ca.max(1));
+                Ok((cols.checked_mul(stride).ok_or("size overflow")?, ca.max(1)))
             }
             Ty::Array(elem, n) | Ty::BufArray(elem, n, _) => {
                 let (es, ea) = rec(elem, structs, depth + 1)?;
@@ -3369,6 +3428,8 @@ const BI_SUBGROUP_ID: u32 = 40;
 const BI_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 const BI_VERTEX_INDEX: u32 = 42;
 const BI_INSTANCE_INDEX: u32 = 43;
+const BI_BASE_VERTEX: u32 = 4424;
+const BI_BASE_INSTANCE: u32 = 4425;
 
 // GLSL.std.450 instructions.
 const GLSL_ROUND: u32 = 1;
@@ -3464,6 +3525,14 @@ fn ty_size_align(ty: &Ty, structs: &[StructDef], l: Layout) -> Result<(u32, u32)
             let align = if *n == 2 { 2 * s } else { 4 * s };
             Ok((size, align))
         }
+        Ty::PackedVector(elem, n) => {
+            let (s, a) = ty_size_align(elem, structs, l)?;
+            let size = s
+                .checked_mul(*n)
+                .ok_or_else(|| "vector layout overflow".to_string())?;
+            // Packed vectors are tightly packed: alignment is the scalar alignment.
+            Ok((size, a))
+        }
         Ty::Matrix(elem, cols, rows) => {
             let col = Ty::Vector(elem.clone(), *rows);
             let (csize, calign) = ty_size_align(&col, structs, l)?;
@@ -3475,6 +3544,15 @@ fn ty_size_align(ty: &Ty, structs: &[StructDef], l: Layout) -> Result<(u32, u32)
                 .checked_mul(*cols)
                 .ok_or_else(|| "matrix layout overflow".to_string())?;
             Ok((size, calign))
+        }
+        Ty::PackedMatrix(elem, cols, rows) => {
+            let col = Ty::PackedVector(elem.clone(), *rows);
+            let (csize, calign) = ty_size_align(&col, structs, l)?;
+            let stride = round_up(csize, calign.max(1));
+            let size = stride
+                .checked_mul(*cols)
+                .ok_or_else(|| "matrix layout overflow".to_string())?;
+            Ok((size, calign.max(1)))
         }
         Ty::Array(elem, n) | Ty::BufArray(elem, n, _) => {
             let (esize, ealign) = ty_size_align(elem, structs, l)?;
@@ -3720,7 +3798,7 @@ impl Compiler {
                 }
                 vec![hdr(22, 3), id, *w]
             }
-            Ty::Vector(elem, n) => {
+            Ty::Vector(elem, n) | Ty::PackedVector(elem, n) => {
                 if !(2..=4).contains(n) {
                     return Err(format!("unsupported vector width {n}"));
                 }
@@ -3730,7 +3808,7 @@ impl Compiler {
                 let e = self.ty_id(elem)?;
                 vec![hdr(23, 4), id, e, *n]
             }
-            Ty::Matrix(elem, cols, rows) => {
+            Ty::Matrix(elem, cols, rows) | Ty::PackedMatrix(elem, cols, rows) => {
                 if !(2..=4).contains(cols) || !(2..=4).contains(rows) {
                     return Err(format!("unsupported matrix shape {cols}x{rows}"));
                 }
@@ -3970,7 +4048,7 @@ impl Compiler {
                 Ok(arr)
             }
             Ty::BufArray(..) | Ty::BufRuntimeArray(..) => Ok(ty.clone()),
-            Ty::Vector(..) | Ty::Matrix(..) | Ty::Int(..) | Ty::Float(..) | Ty::Bool => {
+            Ty::Vector(..) | Ty::PackedVector(..) | Ty::Matrix(..) | Ty::PackedMatrix(..) | Ty::Int(..) | Ty::Float(..) | Ty::Bool => {
                 Ok(ty.clone())
             }
             other => Err(format!("type {other:?} cannot be placed in a buffer")),
@@ -4352,15 +4430,19 @@ impl Compiler {
             Place::Swizzle { base, comps, ty } => {
                 let b = self.load_place(ctx, base)?;
                 let (bid, bty) = self.as_rvalue(ctx, b)?;
-                let elem = match &bty {
-                    Ty::Vector(e, _) => (**e).clone(),
+                let elem = match bty.as_vector() {
+                    Some((e, _, _)) => e.clone(),
                     _ => return Err("swizzle base is not a vector".into()),
                 };
                 if comps.len() == 1 {
                     let id = self.composite_extract(ctx, bid, ty, &[comps[0]])?;
                     Ok(Val::R(id, ty.clone()))
                 } else {
-                    let vty = Ty::Vector(Box::new(elem), comps.len() as u32);
+                    let vty = if bty.is_packed() {
+                        Ty::PackedVector(Box::new(elem), comps.len() as u32)
+                    } else {
+                        Ty::Vector(Box::new(elem), comps.len() as u32)
+                    };
                     let id = self.vector_shuffle(ctx, &vty, bid, bid, comps)?;
                     Ok(Val::R(id, vty))
                 }
@@ -4390,18 +4472,14 @@ impl Compiler {
             Place::Swizzle { base, comps, ty } => {
                 let b = self.load_place(ctx, base)?;
                 let (bid, bty) = self.as_rvalue(ctx, b)?;
-                let elem = match &bty {
-                    Ty::Vector(e, n) => {
-                        if comps.iter().any(|c| *c >= *n) {
+                let (elem, vec_len, _packed) = match bty.as_vector() {
+                    Some((e, n, packed)) => {
+                        if comps.iter().any(|c| *c >= n) {
                             return Err("swizzle component is out of range".into());
                         }
-                        (**e).clone()
+                        (e.clone(), n, packed)
                     }
                     _ => return Err("swizzle base is not a vector".into()),
-                };
-                let vec_len = match &bty {
-                    Ty::Vector(_, n) => *n,
-                    _ => unreachable!(),
                 };
                 let v = self.coerce(ctx, value, val_ty, ty)?;
                 if comps.len() as u32 == vec_len
@@ -4605,8 +4683,8 @@ fn is_numeric_scalar(ty: &Ty) -> bool {
 fn scalar_elem(ty: &Ty) -> Option<&Ty> {
     match ty {
         Ty::Int(_, _) | Ty::Float(_) => Some(ty),
-        Ty::Vector(e, _) => Some(e),
-        Ty::Matrix(e, _, _) => Some(e),
+        Ty::Vector(e, _) | Ty::PackedVector(e, _) => Some(e),
+        Ty::Matrix(e, _, _) | Ty::PackedMatrix(e, _, _) => Some(e),
         _ => None,
     }
 }
@@ -4614,7 +4692,9 @@ fn scalar_elem(ty: &Ty) -> Option<&Ty> {
 fn rebuild_with_scalar(ty: &Ty, s: &Ty) -> Option<Ty> {
     match ty {
         Ty::Vector(_, n) => Some(Ty::Vector(Box::new(s.clone()), *n)),
+        Ty::PackedVector(_, n) => Some(Ty::PackedVector(Box::new(s.clone()), *n)),
         Ty::Matrix(_, c, r) => Some(Ty::Matrix(Box::new(s.clone()), *c, *r)),
+        Ty::PackedMatrix(_, c, r) => Some(Ty::PackedMatrix(Box::new(s.clone()), *c, *r)),
         Ty::Int(..) | Ty::Float(_) => Some(s.clone()),
         _ => None,
     }
@@ -4643,7 +4723,12 @@ impl Compiler {
             (Ty::Float(_), Ty::Bool) => Some(5),
             (Ty::Int(_, _), Ty::Bool) => Some(5),
             (f, t) if is_numeric_scalar(f) && is_numeric_scalar(t) => Self::scalar_conv_cost(f, t),
-            (Ty::Vector(fe, fn_), Ty::Vector(te, tn)) if fn_ == tn => {
+            (Ty::Vector(fe, fn_), Ty::Vector(te, tn))
+            | (Ty::PackedVector(fe, fn_), Ty::PackedVector(te, tn))
+            | (Ty::Vector(fe, fn_), Ty::PackedVector(te, tn))
+            | (Ty::PackedVector(fe, fn_), Ty::Vector(te, tn))
+                if fn_ == tn =>
+            {
                 if is_numeric_scalar(fe) && is_numeric_scalar(te) {
                     Self::scalar_conv_cost(fe, te).map(|c| c + 1)
                 } else if matches!(**fe, Ty::Bool) && is_numeric_scalar(te) {
@@ -4654,7 +4739,12 @@ impl Compiler {
                     None
                 }
             }
-            (Ty::Matrix(fe, fc, fr), Ty::Matrix(te, tc, tr)) if fc == tc && fr == tr => {
+            (Ty::Matrix(fe, fc, fr), Ty::Matrix(te, tc, tr))
+            | (Ty::PackedMatrix(fe, fc, fr), Ty::PackedMatrix(te, tc, tr))
+            | (Ty::Matrix(fe, fc, fr), Ty::PackedMatrix(te, tc, tr))
+            | (Ty::PackedMatrix(fe, fc, fr), Ty::Matrix(te, tc, tr))
+                if fc == tc && fr == tr =>
+            {
                 if is_numeric_scalar(fe) && is_numeric_scalar(te) {
                     Self::scalar_conv_cost(fe, te).map(|c| c + 2)
                 } else {
@@ -5103,7 +5193,7 @@ impl Compiler {
                         Ok(Val::R(id, ct))
                     }
                     Ty::Vector(_, n) => {
-                        let matches_shape = matches!(&ct, Ty::Vector(_, m) if m == n);
+                        let matches_shape = matches!(&ct, Ty::Vector(_, m) | Ty::PackedVector(_, m) if *m == *n);
                         if !matches_shape {
                             return Err(
                                 "bool-vector ternary requires vector operands of the same width"
@@ -5461,7 +5551,7 @@ impl Compiler {
                     }
                     Ty::Int(_, false) => {
                         let zero = self.const_bits(&elem, 0)?;
-                        let zero_v = if matches!(ty, Ty::Vector(..)) {
+                        let zero_v = if matches!(ty, Ty::Vector(..) | Ty::PackedVector(..)) {
                             self.splat(ctx, zero, &ty)?
                         } else {
                             zero
@@ -5520,7 +5610,7 @@ impl Compiler {
                     return Err(format!("cannot increment {oty:?}"));
                 }
                 let one = self.one_of(&elem)?;
-                let one_v = if matches!(oty, Ty::Vector(..)) {
+                let one_v = if matches!(oty, Ty::Vector(..) | Ty::PackedVector(..)) {
                     self.splat(ctx, one, &oty)?
                 } else {
                     one
@@ -6078,7 +6168,7 @@ impl Compiler {
                 let out = self.coerce(ctx, id, &from, ty)?;
                 Ok(Val::R(out, ty.clone()))
             }
-            Ty::Vector(elem, n) => {
+            Ty::Vector(elem, n) | Ty::PackedVector(elem, n) => {
                 if args.len() == 1 {
                     let v = self.eval(ctx, &args[0])?;
                     let (id, from) = self.as_rvalue(ctx, v)?;
@@ -6098,9 +6188,9 @@ impl Compiler {
                     if is_numeric_scalar(&from) {
                         let s = self.coerce(ctx, id, &from, elem)?;
                         parts.push((s, (**elem).clone()));
-                    } else if let Ty::Vector(fe, fn_) = &from {
+                    } else if let Some((fe, fn_, _)) = from.as_vector() {
                         if is_numeric_scalar(fe) {
-                            let t = Ty::Vector(elem.clone(), *fn_);
+                            let t = Ty::Vector(elem.clone(), fn_);
                             let id2 = self.coerce(ctx, id, &from, &t)?;
                             parts.push((id2, t));
                         } else {
@@ -6113,7 +6203,7 @@ impl Compiler {
                 let total: u32 = parts
                     .iter()
                     .map(|(_, t)| match t {
-                        Ty::Vector(_, k) => *k,
+                        Ty::Vector(_, k) | Ty::PackedVector(_, k) => *k,
                         _ => 1,
                     })
                     .sum();
@@ -6126,7 +6216,7 @@ impl Compiler {
                 let out = self.composite_construct(ctx, ty, &ids)?;
                 Ok(Val::R(out, ty.clone()))
             }
-            Ty::Matrix(elem, cols, rows) => {
+            Ty::Matrix(elem, cols, rows) | Ty::PackedMatrix(elem, cols, rows) => {
                 let mut parts: Vec<(u32, Ty)> = Vec::new();
                 for a in args {
                     let v = self.eval(ctx, a)?;
@@ -6147,7 +6237,7 @@ impl Compiler {
                 if parts.len() == *cols as usize
                     && parts
                         .iter()
-                        .all(|(_, t)| matches!(t, Ty::Vector(_, k) if *k == *rows))
+                        .all(|(_, t)| matches!(t, Ty::Vector(_, k) | Ty::PackedVector(_, k) if *k == *rows))
                 {
                     let mut columns = Vec::new();
                     for (id, t) in &parts {
@@ -7443,7 +7533,7 @@ impl Compiler {
             "dot" => {
                 Self::arity(name, args, 2)?;
                 let (ids, ty) = self.common_args(ctx, args, 2)?;
-                if !matches!(ty, Ty::Vector(..)) {
+                if !matches!(ty, Ty::Vector(..) | Ty::PackedVector(..)) {
                     return Err("`dot` requires vector arguments".into());
                 }
                 if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
@@ -7457,7 +7547,7 @@ impl Compiler {
             "cross" => {
                 Self::arity(name, args, 2)?;
                 let (ids, ty) = self.common_args(ctx, args, 2)?;
-                if !matches!(&ty, Ty::Vector(_, 3)) || !matches!(scalar_elem(&ty), Some(Ty::Float(_)))
+                if !matches!(&ty, Ty::Vector(_, 3) | Ty::PackedVector(_, 3)) || !matches!(scalar_elem(&ty), Some(Ty::Float(_)))
                 {
                     return Err("`cross` requires 3-component floating-point vectors".into());
                 }
@@ -7588,7 +7678,7 @@ impl Compiler {
                     Ty::Bool => true,
                     Ty::Vector(e, n) => {
                         matches!(**e, Ty::Bool)
-                            && matches!(&ct, Ty::Vector(_, m) if m == n)
+                            && matches!(&ct, Ty::Vector(_, m) | Ty::PackedVector(_, m) if *m == *n)
                     }
                     _ => false,
                 };
@@ -7603,7 +7693,7 @@ impl Compiler {
             "all" | "any" => {
                 Self::arity(name, args, 1)?;
                 let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
-                if !matches!(&ty, Ty::Vector(e, _) if matches!(**e, Ty::Bool)) {
+                if !matches!(&ty, Ty::Vector(e, _) | Ty::PackedVector(e, _) if matches!(**e, Ty::Bool)) {
                     return Err(format!("`{name}` requires a bool vector"));
                 }
                 let tid = self.ty_id(&Ty::Bool)?;
@@ -8314,6 +8404,8 @@ fn builtin_name(attrs: &[Attr]) -> Option<&str> {
     const NAMES: &[&str] = &[
         "vertex_id",
         "instance_id",
+        "base_vertex",
+        "base_instance",
         "position",
         "front_facing",
         "point_coord",
@@ -9209,6 +9301,8 @@ impl Compiler {
         let (ty, bi, want) = match name {
             "vertex_id" => (uint, BI_VERTEX_INDEX, Stage::Vertex),
             "instance_id" => (uint, BI_INSTANCE_INDEX, Stage::Vertex),
+            "base_vertex" => (uint, BI_BASE_VERTEX, Stage::Vertex),
+            "base_instance" => (uint, BI_BASE_INSTANCE, Stage::Vertex),
             "position" => (vec4f, BI_FRAG_COORD, Stage::Fragment),
             "front_facing" => (Ty::Bool, BI_FRONT_FACING, Stage::Fragment),
             "point_coord" => (vec2f, BI_POINT_COORD, Stage::Fragment),
@@ -9244,6 +9338,7 @@ impl Compiler {
         match name {
             "sample_id" => self.capability(35), // SampleRateShading
             "primitive_id" => self.capability(2), // Geometry (required by SPIR-V BuiltIn PrimitiveId)
+            "base_vertex" | "base_instance" => self.capability(4427), // DrawParameters
             "thread_index_in_simdgroup"
             | "simdgroup_index_in_threadgroup"
             | "threads_per_simdgroup"

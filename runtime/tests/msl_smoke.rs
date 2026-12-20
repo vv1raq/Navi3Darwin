@@ -351,6 +351,30 @@ kernel void main0(device atomic_int* counter [[buffer(0)]], device int* out [[bu
     assert!(has_opcode(&w, 230));
     assert!(has_opcode(&w, 171)); // failure branch compares old vs expected
     assert!(r[0].stage == Stage::Kernel);
+
+    let src64 = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main64(device atomic_ulong* counter [[buffer(0)]],
+                   device ulong* out [[buffer(1)]],
+                   uint gid [[thread_position_in_grid]]) {
+    ulong old = atomic_fetch_add_explicit(counter, ulong(1), memory_order_relaxed);
+    ulong ex = atomic_exchange_explicit(counter, old + ulong(2), memory_order_acq_rel);
+    ulong expected = ex;
+    bool ok = atomic_compare_exchange_weak_explicit(counter, &expected, old, memory_order_seq_cst, memory_order_acquire);
+    atomic_store_explicit(counter, expected, memory_order_release);
+    ulong loaded = atomic_load_explicit(counter, memory_order_acquire);
+    out[gid] = loaded + ulong(ok);
+}
+"#;
+    let r = compile_source(src64).expect("compile 64-bit atomics");
+    let w = spirv_words(&r[0]);
+    for op in [227u32, 228, 229, 230, 234] {
+        assert!(has_opcode(&w, op), "expected SPIR-V opcode {op}");
+    }
+    // Int64Atomics capability = 12
+    assert!(has_opcode(&w, 17 /*OpCapability*/), "missing capability op");
+    assert!(w.windows(2).any(|p| p[0] == ((2u32 << 16) | 17) && p[1] == 12), "missing Int64Atomics capability");
 }
 
 #[test]

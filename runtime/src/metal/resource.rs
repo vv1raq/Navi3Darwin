@@ -194,7 +194,12 @@ pub fn texel_block(format: vk::Format) -> Option<(u32, u32, u64)> {
         || format == Format::R5G6B5_UNORM_PACK16
         || format == Format::B5G6R5_UNORM_PACK16
         || format == Format::A1R5G5B5_UNORM_PACK16
+        || format == Format::R5G5B5A1_UNORM_PACK16
         || format == Format::B5G5R5A1_UNORM_PACK16
+        || format == Format::A4R4G4B4_UNORM_PACK16
+        || format == Format::R4G4B4A4_UNORM_PACK16
+        || format == Format::B4G4R4A4_UNORM_PACK16
+        || format == Format::A4B4G4R4_UNORM_PACK16
     {
         2
     } else if format == Format::R32_UINT
@@ -212,15 +217,24 @@ pub fn texel_block(format: vk::Format) -> Option<(u32, u32, u64)> {
         || format == Format::R8G8B8A8_SINT
         || format == Format::B8G8R8A8_UNORM
         || format == Format::B8G8R8A8_SRGB
+        || format == Format::B8G8R8A8_SNORM
+        || format == Format::B8G8R8A8_UINT
+        || format == Format::B8G8R8A8_SINT
         || format == Format::A2B10G10R10_UNORM_PACK32
         || format == Format::A2B10G10R10_UINT_PACK32
+        || format == Format::A2B10G10R10_SNORM_PACK32
+        || format == Format::A2B10G10R10_SINT_PACK32
         || format == Format::B10G11R11_UFLOAT_PACK32
         || format == Format::E5B9G9R9_UFLOAT_PACK32
         || format == Format::A2R10G10B10_UNORM_PACK32
+        || format == Format::A2R10G10B10_UINT_PACK32
+        || format == Format::A2R10G10B10_SNORM_PACK32
+        || format == Format::A2R10G10B10_SINT_PACK32
         || format == Format::D16_UNORM
         || format == Format::D32_SFLOAT
         || format == Format::S8_UINT
         || format == Format::X8_D24_UNORM_PACK32
+        || format == Format::D24_UNORM_S8_UINT
     {
         4
     } else if format == Format::R32G32_UINT
@@ -231,7 +245,6 @@ pub fn texel_block(format: vk::Format) -> Option<(u32, u32, u64)> {
         || format == Format::R16G16B16A16_UINT
         || format == Format::R16G16B16A16_SINT
         || format == Format::R16G16B16A16_SFLOAT
-        || format == Format::D24_UNORM_S8_UINT
         || format == Format::D32_SFLOAT_S8_UINT
     {
         8
