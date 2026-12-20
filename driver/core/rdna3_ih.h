@@ -157,9 +157,6 @@ typedef struct {
     uint64_t storms;            /* process() calls that hit storm threshold */
     uint32_t last_vm_fault_status;  /* VM_L2_PROTECTION_FAULT_STATUS snapshot */
     uint32_t notify_dropped;    /* coalesced/dropped userspace notifications (backpressure) */
-    uint8_t  last_sdma_client;  /* RDNA3_IH_CLIENT_SDMA* of last SDMA IRQ */
-    uint8_t  last_mes_source;   /* source id of last MES IRQ */
-    uint16_t _pad2;
     /* Ring1 / retry diagnostics */
     uint64_t ring1_entries;     /* vectors consumed from ring1 */
     uint64_t ring1_overflows;   /* ring1 overflows */
@@ -174,6 +171,10 @@ typedef struct {
     uint32_t retry_cam_pending; /* outstanding retry CAM entries */
     uint32_t retry_cam_serviced;/* total serviced retry CAM entries */
     uint64_t last_timestamp;    /* last IH timestamp seen */
+    /* Internal-only diagnostics (not part of the shared ABI). */
+    uint8_t  last_sdma_client;  /* RDNA3_IH_CLIENT_SDMA* of last SDMA IRQ */
+    uint8_t  last_mes_source;   /* source id of last MES IRQ */
+    uint16_t _pad2;
 } rdna3_ih_stats_t;
 
 typedef struct {

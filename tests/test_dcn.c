@@ -549,10 +549,13 @@ int main(void)
     assert(sizeof(RDNA3DCNInfo) == sizeof(rdna3_dcn_info_t));
     assert(offsetof(RDNA3DCNInfo, base) == offsetof(rdna3_dcn_info_t, base));
     assert(offsetof(RDNA3DCNInfo, pipe) == offsetof(rdna3_dcn_info_t, pipe));
-    assert(sizeof(RDNA3IHStats) == 112);
+    assert(sizeof(RDNA3IHStats) == 160);
     assert(sizeof(rdna3_ih_stats_t) >= sizeof(RDNA3IHStats));
     assert(offsetof(RDNA3IHStats, batches) == offsetof(rdna3_ih_stats_t, batches));
     assert(offsetof(RDNA3IHStats, lastCpFaultSource) == offsetof(rdna3_ih_stats_t, last_cp_fault_source));
+    assert(offsetof(RDNA3IHStats, ring1Entries) == offsetof(rdna3_ih_stats_t, ring1_entries));
+    assert(offsetof(RDNA3IHStats, doorbellMode) == offsetof(rdna3_ih_stats_t, doorbell_mode));
+    assert(offsetof(RDNA3IHStats, lastTimestamp) == offsetof(rdna3_ih_stats_t, last_timestamp));
     test_probe();
     test_variants();
     test_errors();

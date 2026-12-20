@@ -398,6 +398,13 @@ static int mes_program_pipe(rdna3_core_t* c, rdna3_mes_t* mes, uint32_t pipe, ui
     return RDNA3_OK;
 }
 
+static int mes_build_set_hw_resources_for_ring(rdna3_core_t* c,
+                                                const rdna3_mes_t* mes,
+                                                uint64_t sch_ctx_iova,
+                                                uint64_t ring_iova,
+                                                uint32_t ring_size,
+                                                uint32_t packet[RDNA3_MES_API_FRAME_DWORDS]);
+
 int rdna3_mes_kiq_set_hw_resources(rdna3_core_t* c, rdna3_mes_t* mes)
 {
     uint32_t packet[RDNA3_MES_API_FRAME_DWORDS];

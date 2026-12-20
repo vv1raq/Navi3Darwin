@@ -379,6 +379,8 @@ int rdna3_ih_disable(rdna3_core_t* c, rdna3_ih_ring_t* ih)
     return RDNA3_OK;
 }
 
+static void ih_probe_doorbell(rdna3_core_t* c, rdna3_ih_ring_t* ih);
+
 int rdna3_ih_enable(rdna3_core_t* c, rdna3_ih_ring_t* ih)
 {
     if (!c || !ih || !ih->valid) return RDNA3_E_INVAL;
