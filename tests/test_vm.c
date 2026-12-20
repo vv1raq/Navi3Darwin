@@ -2,7 +2,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include "rdna3_vm.h"
+
+#ifdef _WIN32
+static void* taligned_alloc(size_t align, size_t size) { return _aligned_malloc(size, align); }
+static void taligned_free(void* p) { _aligned_free(p); }
+#else
+static void* taligned_alloc(size_t align, size_t size) { return aligned_alloc(align, size); }
+static void taligned_free(void* p) { free(p); }
+#endif
 
 static int live, fail_after = -1;
 
@@ -11,14 +22,14 @@ static int da(void* c, uint64_t size, void** op, uint64_t* iova)
     (void)c;
     if (fail_after == 0) return RDNA3_E_NOMEM;
     if (fail_after > 0) fail_after--;
-    void* p = aligned_alloc(4096, size);
+    void* p = taligned_alloc(4096, size);
     assert(p);
     memset(p, 0xA5, size);
     *op = p; *iova = (uint64_t)(uintptr_t)p & RDNA3_PTE_ADDR_MASK;
     live++;
     return 0;
 }
-static void df(void* c, void* op) { (void)c; free(op); live--; }
+static void df(void* c, void* op) { (void)c; taligned_free(op); live--; }
 static void* dc(void* c, void* op) { (void)c; return op; }
 
 static rdna3_core_t core;

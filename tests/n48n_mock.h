@@ -5,7 +5,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include "rdna3_n48n.h"
+
+#ifdef _WIN32
+static void* taligned_alloc(size_t align, size_t size) { return _aligned_malloc(size, align); }
+static void taligned_free(void* p) { _aligned_free(p); }
+#else
+static void* taligned_alloc(size_t align, size_t size) { return aligned_alloc(align, size); }
+static void taligned_free(void* p) { free(p); }
+#endif
 
 #define MMIO_DW (512 * 1024 / 4)
 #define GC_BASE 0x1260u
@@ -32,14 +43,14 @@ static int mw(void* c, uint8_t b, uint32_t o, uint32_t v) { (void)c; (void)b; re
 static int da(void* c, uint64_t size, void** op, uint64_t* iova)
 {
     (void)c;
-    void* p = aligned_alloc(4096, size);
+    void* p = taligned_alloc(4096, size);
     assert(p);
     *op = p; *iova = (uint64_t)(uintptr_t)p;
     assert(!(*iova & ~RDNA3_PTE_ADDR_MASK));
     live++;
     return 0;
 }
-static void df(void* c, void* op) { (void)c; free(op); live--; }
+static void df(void* c, void* op) { (void)c; taligned_free(op); live--; }
 static void* dc(void* c, void* op) { (void)c; return op; }
 static void dly(void* c, uint32_t ms) { (void)c; (void)ms; }
 
