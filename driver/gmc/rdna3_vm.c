@@ -1,4 +1,5 @@
 #include "rdna3_vm.h"
+#include "rdna3_coherency.h"
 #include <string.h>
 
 #define PTB_LEVEL   3u
@@ -97,9 +98,14 @@ int rdna3_vm_pt_init(rdna3_core_t* c, rdna3_vm_t* vm)
 {
     rdna3_table_t* root;
     if (!c || !vm || vm->used) return RDNA3_E_INVAL;
+    uint32_t gen = vm->generation;
     memset(vm, 0, sizeof(*vm));
+    vm->generation = gen;
     int rc = new_table(c, vm, 0, &root);
-    if (!rc) vm->used = 1;
+    if (!rc) {
+        vm->used = 1;
+        vm->va_limit = RDNA3_VA_LIMIT;
+    }
     return rc;
 }
 
@@ -107,13 +113,17 @@ void rdna3_vm_pt_fini(rdna3_core_t* c, rdna3_vm_t* vm)
 {
     if (!c || !vm) return;
     for (unsigned i = 0; i < vm->ntables; i++) rdna3_table_free(c, &vm->tables[i]);
+    uint32_t gen = vm->generation + 1;
     memset(vm, 0, sizeof(*vm));
+    vm->generation = gen; /* stale-handle protection */
 }
 
-static int range_ok(uint64_t va, uint64_t size)
+static int range_ok_vm(const rdna3_vm_t* vm, uint64_t va, uint64_t size)
 {
+    uint64_t limit = (vm && vm->va_limit) ? vm->va_limit : RDNA3_VA_LIMIT;
+    if (limit > RDNA3_VA_LIMIT) limit = RDNA3_VA_LIMIT;
     return size && !((va | size) & (RDNA3_GPU_PAGE_SIZE - 1)) && va >= RDNA3_VA_MIN &&
-           va < RDNA3_VA_LIMIT && size <= RDNA3_VA_LIMIT - va;
+           va < limit && size <= limit - va;
 }
 
 int rdna3_vm_pt_lookup(const rdna3_vm_t* vm, uint64_t va, uint64_t* pte)
@@ -152,10 +162,14 @@ static void rollback_tables(rdna3_core_t* c, rdna3_vm_t* vm, uint16_t old_ntable
 int rdna3_vm_pt_map(rdna3_core_t* c, rdna3_vm_t* vm, uint64_t va, uint64_t pa,
                     uint64_t size, uint32_t flags)
 {
-    if (!c || !vm || !vm->used || !range_ok(va, size)) return RDNA3_E_INVAL;
+    if (!c || !vm || !vm->used || !range_ok_vm(vm, va, size)) return RDNA3_E_INVAL;
     if ((pa & ~RDNA3_PTE_ADDR_MASK) || size - RDNA3_GPU_PAGE_SIZE > RDNA3_PTE_ADDR_MASK - pa)
         return RDNA3_E_INVAL;
     if (!(flags & (RDNA3_VM_READ | RDNA3_VM_WRITE | RDNA3_VM_EXEC | RDNA3_VM_PRT))) return RDNA3_E_INVAL;
+    if ((flags & RDNA3_VM_PRT) && (flags & RDNA3_VM_SYSTEM)) {
+        /* PRT is used for VRAM sparse mappings; system+PRT is not a supported combo here. */
+        return RDNA3_E_INVAL;
+    }
 
     /* A table holds at most 2 MB, so this also bounds the loops below. */
     if (size > (uint64_t)RDNA3_VM_MAX_TABLES * PTB_SPAN) return RDNA3_E_NOSPC;
@@ -198,19 +212,52 @@ int rdna3_vm_pt_map(rdna3_core_t* c, rdna3_vm_t* vm, uint64_t va, uint64_t pa,
         }
         ptb->cpu[idx_at(va + off, PTB_LEVEL)] = (pa + off) | bits;
     }
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    /* Page table writes (CPU_OWNED -> GPU_OWNED) must be visible before TLB flush. */
+    rdna3_dma_mb();
+    vm->mapped_pages += (size / RDNA3_GPU_PAGE_SIZE);
     return RDNA3_OK;
 }
 
 int rdna3_vm_pt_unmap(rdna3_vm_t* vm, uint64_t va, uint64_t size)
 {
     uint64_t pte;
-    if (!vm || !vm->used || !range_ok(va, size)) return RDNA3_E_INVAL;
+    if (!vm || !vm->used || !range_ok_vm(vm, va, size)) return RDNA3_E_INVAL;
     if (size > (uint64_t)RDNA3_VM_MAX_TABLES * PTB_SPAN) return RDNA3_E_NOENT;
     for (uint64_t off = 0; off < size; off += RDNA3_GPU_PAGE_SIZE)
         if (rdna3_vm_pt_lookup(vm, va + off, &pte)) return RDNA3_E_NOENT;
     for (uint64_t off = 0; off < size; off += RDNA3_GPU_PAGE_SIZE)
         find_ptb(vm, va + off)->cpu[idx_at(va + off, PTB_LEVEL)] = empty_entry(PTB_LEVEL);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    /* Publish cleared PTEs before TLB invalidation; caller must flush TLB. */
+    rdna3_dma_mb();
+    {
+        uint64_t pages = size / RDNA3_GPU_PAGE_SIZE;
+        vm->mapped_pages = (vm->mapped_pages >= pages) ? (vm->mapped_pages - pages) : 0;
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_vm_pt_ensure(rdna3_core_t* c, rdna3_vm_t* vm, uint64_t va, uint64_t size)
+{
+    if (!c || !vm || !vm->used || !range_ok_vm(vm, va, size)) return RDNA3_E_INVAL;
+    const uint16_t old_ntables = vm->ntables;
+    for (uint64_t off = 0; off < size; off += RDNA3_GPU_PAGE_SIZE) {
+        int rc = ensure_ptb(c, vm, va + off);
+        if (rc) {
+            rollback_tables(c, vm, old_ntables);
+            return rc;
+        }
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_vm_pt_count_mapped(const rdna3_vm_t* vm, uint64_t va, uint64_t size, uint64_t* count)
+{
+    uint64_t pte;
+    uint64_t n = 0;
+    if (!vm || !vm->used || !count || !range_ok_vm(vm, va, size)) return RDNA3_E_INVAL;
+    for (uint64_t off = 0; off < size; off += RDNA3_GPU_PAGE_SIZE) {
+        if (rdna3_vm_pt_lookup(vm, va + off, &pte) == RDNA3_OK) n++;
+    }
+    *count = n;
     return RDNA3_OK;
 }

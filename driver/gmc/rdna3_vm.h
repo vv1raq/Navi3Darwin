@@ -60,9 +60,24 @@ typedef struct {
 
 typedef struct {
     uint8_t       used;
+    uint8_t       reserved;                      /* 1 = VMID/context reserved, not handed out */
     uint16_t      ntables;                       /* tables[0] is the root */
+    uint32_t      generation;                    /* bumps on create/destroy to detect stale handles */
+    uint64_t      va_limit;                      /* soft limit (bytes), <= RDNA3_VA_LIMIT */
+    uint64_t      mapped_pages;                  /* number of mapped 4KB pages */
     rdna3_table_t tables[RDNA3_VM_MAX_TABLES];
 } rdna3_vm_t;
+
+typedef struct {
+    uint32_t vmid;
+    uint32_t generation;
+    uint64_t va;
+    uint64_t size;
+    uint32_t flags;
+    int      status; /* 0 = ok/unmapped, negative = error */
+} rdna3_vm_fault_t;
+
+typedef void (*rdna3_vm_fault_cb)(void* ctx, const rdna3_vm_fault_t* fault);
 
 /* Table allocation (zeroed CPU view is not assumed). Shared with the GART. */
 int  rdna3_table_alloc(rdna3_core_t* c, uint64_t size, rdna3_table_t* t);
@@ -80,6 +95,11 @@ int  rdna3_vm_pt_map(rdna3_core_t* c, rdna3_vm_t* vm, uint64_t va, uint64_t pa,
 int  rdna3_vm_pt_unmap(rdna3_vm_t* vm, uint64_t va, uint64_t size);
 /* Software walk: the PTE of va, RDNA3_E_NOENT if not mapped. */
 int  rdna3_vm_pt_lookup(const rdna3_vm_t* vm, uint64_t va, uint64_t* pte);
+/* Ensure page-table structures exist for [va, va+size). Does not create leaf mappings.
+ * Useful as VM "resize/grow" preparation before mapping sparse/resident ranges. */
+int  rdna3_vm_pt_ensure(rdna3_core_t* c, rdna3_vm_t* vm, uint64_t va, uint64_t size);
+/* Count mapped leaf PTEs in [va, va+size). Returns RDNA3_OK and writes *count. */
+int  rdna3_vm_pt_count_mapped(const rdna3_vm_t* vm, uint64_t va, uint64_t size, uint64_t* count);
 
 #ifdef __cplusplus
 }

@@ -91,8 +91,14 @@ int rdna3_vram_reserve(rdna3_vram_t* v, uint64_t offset, uint64_t size)
         if (end <= b->offset) break;
         if (offset >= b_end) continue;
         if (b->used) {
-            /* Already reserved/allocated; allow idempotent exact reserved match. */
+            /* Already reserved: allow idempotent exact/covered match. */
             if (b->reserved && offset >= b->offset && end <= b_end) return RDNA3_OK;
+            /* Allow pinning an existing exact allocation as reserved (e.g. scratch page
+             * selected via allocator). */
+            if (!b->reserved && offset == b->offset && end == b_end) {
+                b->reserved = 1;
+                return RDNA3_OK;
+            }
             return RDNA3_E_NOSPC;
         }
         /* Split free block around [offset,end). May need up to 2 inserts. */
@@ -128,37 +134,33 @@ int rdna3_vram_reserve(rdna3_vram_t* v, uint64_t offset, uint64_t size)
 
 int rdna3_vram_alloc(rdna3_vram_t* v, uint64_t size, uint64_t align, uint64_t* offset)
 {
-    return rdna3_vram_alloc_range(v, size, align, 0, offset);
+    return rdna3_vram_alloc_ex(v, size, align, RDNA3_VRAM_DOMAIN_ANY, RDNA3_VRAM_POLICY_BEST_FIT, offset);
 }
 
 int rdna3_vram_alloc_range(rdna3_vram_t* v, uint64_t size, uint64_t align, uint64_t limit, uint64_t* offset)
 {
+    /* Legacy: limit is an explicit upper bound (e.g. visible VRAM window). */
     if (!v || !v->ready || !offset) return RDNA3_E_INVAL;
-    if (!size) return RDNA3_E_INVAL;
-    if (!align) align = RDNA3_VRAM_PAGE;
-    if (!is_pow2(align) || align < RDNA3_VRAM_PAGE) return RDNA3_E_INVAL;
-    if (limit == 0 || limit > v->total) limit = v->total;
+    if (limit == 0 || limit >= v->total)
+        return rdna3_vram_alloc_ex(v, size, align, RDNA3_VRAM_DOMAIN_ANY, RDNA3_VRAM_POLICY_BEST_FIT, offset);
 
-    uint64_t asize;
-    int rc = align_up_u64(size, RDNA3_VRAM_PAGE, &asize);
-    if (rc) return rc;
-    if (!asize || asize > limit) return RDNA3_E_NOSPC;
+    uint64_t saved = v->visible;
+    v->visible = limit;
+    int rc = rdna3_vram_alloc_ex(v, size, align, RDNA3_VRAM_DOMAIN_VISIBLE, RDNA3_VRAM_POLICY_BEST_FIT, offset);
+    v->visible = saved;
+    return rc;
+}
 
-    /*
-     * Best-fit: pick the smallest free block that can satisfy the aligned request.
-     * This reduces fragmentation compared to first-fit. We also respect `limit`
-     * (visible VRAM window) by treating space above limit as unusable.
-     *
-     * To avoid metadata exhaustion, prefer candidates that require no/fewer splits
-     * when the block table is near capacity.
-     */
+static int vram_pick_candidate(const rdna3_vram_t* v, uint64_t asize, uint64_t align, uint64_t limit,
+                               rdna3_vram_policy_t policy, uint32_t* out_i, uint64_t* out_aoff)
+{
     int best = -1;
     uint64_t best_aoff = 0;
-    uint64_t best_tail = UINT64_MAX;
+    uint64_t best_key = (policy == RDNA3_VRAM_POLICY_TOP_DOWN) ? 0 : UINT64_MAX;
     uint32_t best_splits = 3;
 
     for (uint32_t i = 0; i < v->nblocks; i++) {
-        rdna3_vram_block_t* b = &v->block[i];
+        const rdna3_vram_block_t* b = &v->block[i];
         if (b->used) continue;
         if (b->offset >= limit) continue;
 
@@ -167,40 +169,85 @@ int rdna3_vram_alloc_range(rdna3_vram_t* v, uint64_t size, uint64_t align, uint6
         if (b_end > limit) b_end = limit;
         if (b_end <= b_start) continue;
 
-        uint64_t aoff;
-        rc = align_up_u64(b_start, align, &aoff);
+        uint64_t aoff = 0;
+        int rc = align_up_u64(b_start, align, &aoff);
         if (rc) continue;
         if (aoff < b_start || aoff >= b_end) continue;
         uint64_t tail = b_end - aoff;
         if (tail < asize) continue;
 
+        /* For top-down, place as high as possible within this free window. */
+        if (policy == RDNA3_VRAM_POLICY_TOP_DOWN) {
+            uint64_t top = (b_end - asize) & ~(align - 1);
+            if (top < b_start || top < aoff) continue;
+            aoff = top;
+            tail = b_end - aoff;
+            if (tail < asize) continue;
+        }
+
         uint32_t splits = 0;
         if (aoff > b_start) splits++;
         if (asize < (b_end - aoff)) splits++;
-        /* If we would need to split off space above limit too, account for it. */
         uint32_t splits_with_limit = splits + ((b->offset + b->size > limit) ? 1u : 0u);
-        if (v->nblocks + splits_with_limit > RDNA3_VRAM_MAX_BLOCKS) {
-            /* Can we still use this block without splitting above-limit tail by
-             * choosing a fit that consumes the whole in-limit area? no - the
-             * above-limit split is independent. Skip if it would overflow. */
-            continue;
-        }
+        if (v->nblocks + splits_with_limit > RDNA3_VRAM_MAX_BLOCKS) continue;
 
-        /* Prefer best-fit on tail waste; tie-break on fewer splits, then lower offset. */
-        uint64_t waste = tail - asize;
-        if (best < 0 || waste < best_tail ||
-            (waste == best_tail && splits_with_limit < best_splits) ||
-            (waste == best_tail && splits_with_limit == best_splits && aoff < best_aoff)) {
+        uint64_t waste = (b_end - aoff) - asize;
+        int take = 0;
+        if (best < 0) take = 1;
+        else if (policy == RDNA3_VRAM_POLICY_BOTTOM_UP) {
+            take = (aoff < best_aoff) || (aoff == best_aoff && waste < best_key);
+        } else if (policy == RDNA3_VRAM_POLICY_TOP_DOWN) {
+            take = (aoff > best_aoff) || (aoff == best_aoff && waste < best_key);
+        } else { /* BEST_FIT */
+            take = (waste < best_key) ||
+                   (waste == best_key && splits_with_limit < best_splits) ||
+                   (waste == best_key && splits_with_limit == best_splits && aoff < best_aoff);
+        }
+        if (take) {
             best = (int)i;
             best_aoff = aoff;
-            best_tail = waste;
+            best_key = (policy == RDNA3_VRAM_POLICY_BOTTOM_UP) ? waste : ((policy == RDNA3_VRAM_POLICY_TOP_DOWN) ? waste : waste);
             best_splits = splits_with_limit;
         }
     }
 
     if (best < 0) return RDNA3_E_NOSPC;
+    *out_i = (uint32_t)best;
+    *out_aoff = best_aoff;
+    return RDNA3_OK;
+}
 
-    uint32_t i = (uint32_t)best;
+int rdna3_vram_alloc_ex(rdna3_vram_t* v, uint64_t size, uint64_t align,
+                        rdna3_vram_domain_t domain, rdna3_vram_policy_t policy,
+                        uint64_t* offset)
+{
+    if (!v || !v->ready || !offset) return RDNA3_E_INVAL;
+    if (!size) return RDNA3_E_INVAL;
+    if (!align) align = RDNA3_VRAM_PAGE;
+    if (!is_pow2(align) || align < RDNA3_VRAM_PAGE) return RDNA3_E_INVAL;
+    if (policy != RDNA3_VRAM_POLICY_BEST_FIT && policy != RDNA3_VRAM_POLICY_BOTTOM_UP &&
+        policy != RDNA3_VRAM_POLICY_TOP_DOWN)
+        return RDNA3_E_INVAL;
+
+    uint64_t limit = v->total;
+    if (domain == RDNA3_VRAM_DOMAIN_VISIBLE) {
+        if (!v->visible) return RDNA3_E_NOSPC;
+        limit = v->visible;
+    } else if (domain != RDNA3_VRAM_DOMAIN_ANY) {
+        return RDNA3_E_INVAL;
+    }
+    if (limit > v->total) limit = v->total;
+
+    uint64_t asize;
+    int rc = align_up_u64(size, RDNA3_VRAM_PAGE, &asize);
+    if (rc) return rc;
+    if (!asize || asize > limit) return RDNA3_E_NOSPC;
+
+    uint32_t i = 0;
+    uint64_t best_aoff = 0;
+    rc = vram_pick_candidate(v, asize, align, limit, policy, &i, &best_aoff);
+    if (rc) return rc;
+
     rdna3_vram_block_t* b = &v->block[i];
 
     /* Split off the portion above limit if present (kept as free). */
@@ -262,6 +309,47 @@ int rdna3_vram_free(rdna3_vram_t* v, uint64_t offset, uint64_t size)
         }
     }
     return RDNA3_E_NOENT;
+}
+
+uint32_t rdna3_vram_defragment(rdna3_vram_t* v)
+{
+    uint32_t merged = 0;
+    if (!v || !v->ready) return 0;
+    for (uint32_t i = 0; i + 1 < v->nblocks; ) {
+        rdna3_vram_block_t* a = &v->block[i];
+        rdna3_vram_block_t* b = &v->block[i + 1];
+        if (!a->used && !b->used && a->offset + a->size == b->offset &&
+            UINT64_MAX - a->size >= b->size) {
+            a->size += b->size;
+            del_block(v, i + 1);
+            merged++;
+            continue; /* re-check same i against new neighbor */
+        }
+        i++;
+    }
+    return merged;
+}
+
+void rdna3_vram_get_stats(const rdna3_vram_t* v, rdna3_vram_stats_t* out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!v || !v->ready) return;
+    out->total = v->total;
+    out->visible = v->visible;
+    out->used_bytes = v->used_bytes;
+    out->free_bytes = (v->used_bytes <= v->total) ? (v->total - v->used_bytes) : 0;
+    out->alloc_count = v->alloc_count;
+    out->block_count = v->nblocks;
+    for (uint32_t i = 0; i < v->nblocks; i++) {
+        const rdna3_vram_block_t* b = &v->block[i];
+        if (!b->used) {
+            out->free_fragments++;
+            if (b->size > out->largest_free) out->largest_free = b->size;
+        } else if (b->reserved) {
+            out->reserved_count++;
+        }
+    }
 }
 
 /* ---- layout / reservation accounting ---- */

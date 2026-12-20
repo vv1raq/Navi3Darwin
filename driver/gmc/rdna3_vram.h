@@ -19,6 +19,29 @@ extern "C" {
 #define RDNA3_VRAM_MAX_BLOCKS  2048u
 #define RDNA3_VRAM_MAX_REGIONS 64u
 
+typedef enum {
+    RDNA3_VRAM_DOMAIN_ANY = 0,      /* any VRAM */
+    RDNA3_VRAM_DOMAIN_VISIBLE = 1,  /* BAR0-visible VRAM only (CPU/scanout) */
+} rdna3_vram_domain_t;
+
+typedef enum {
+    RDNA3_VRAM_POLICY_BEST_FIT = 0, /* smallest waste (default, less fragmentation) */
+    RDNA3_VRAM_POLICY_BOTTOM_UP = 1,/* lowest address first */
+    RDNA3_VRAM_POLICY_TOP_DOWN = 2, /* highest address first (within domain limit) */
+} rdna3_vram_policy_t;
+
+typedef struct {
+    uint64_t total;
+    uint64_t visible;
+    uint64_t used_bytes;
+    uint64_t free_bytes;
+    uint64_t largest_free;
+    uint32_t alloc_count;
+    uint32_t reserved_count;
+    uint32_t free_fragments;
+    uint32_t block_count;
+} rdna3_vram_stats_t;
+
 typedef struct {
     uint64_t offset;
     uint64_t size;
@@ -71,8 +94,17 @@ int  rdna3_vram_reserve(rdna3_vram_t* v, uint64_t offset, uint64_t size);
 int  rdna3_vram_alloc(rdna3_vram_t* v, uint64_t size, uint64_t align, uint64_t* offset);
 /* Allocate within [0, limit). limit==0 means no explicit limit (whole VRAM). */
 int  rdna3_vram_alloc_range(rdna3_vram_t* v, uint64_t size, uint64_t align, uint64_t limit, uint64_t* offset);
+/* Allocate with explicit domain/policy. Domain constrains to visible VRAM when requested.
+ * Policy controls placement (best-fit/bottom-up/top-down). */
+int  rdna3_vram_alloc_ex(rdna3_vram_t* v, uint64_t size, uint64_t align,
+                         rdna3_vram_domain_t domain, rdna3_vram_policy_t policy,
+                         uint64_t* offset);
 /* Free a previous allocation. Reserved ranges cannot be freed. */
 int  rdna3_vram_free(rdna3_vram_t* v, uint64_t offset, uint64_t size);
+/* Coalesce adjacent free blocks. Returns number of merged blocks (0 if none). */
+uint32_t rdna3_vram_defragment(rdna3_vram_t* v);
+/* Snapshot allocator stats/fragmentation counters. */
+void rdna3_vram_get_stats(const rdna3_vram_t* v, rdna3_vram_stats_t* out);
 void rdna3_vram_fini(rdna3_vram_t* v);
 
 static inline uint64_t rdna3_vram_free_bytes(const rdna3_vram_t* v)

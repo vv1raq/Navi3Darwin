@@ -1,6 +1,7 @@
 /* Rings (GFX, SDMA, IH) and the doorbell BAR (BAR2).
  * See rdna3_ring.h for the protocol. Plain C, no DriverKit dependencies. */
 #include "rdna3_ring.h"
+#include "rdna3_coherency.h"
 #include <string.h>
 
 static int ring_hw_ok(uint16_t hw_id)
@@ -193,6 +194,10 @@ static int ring_push(rdna3_core_t* c, RDNA3Ring* r, uint32_t idx, uint32_t param
     memcpy(&mem[off], &idx, sizeof(idx));
     uint32_t p = param;
     memcpy(&mem[off + 4], &p, sizeof(p));
+
+    /* Ring slot is in DMA system memory (CPU_OWNED -> GPU_OWNED for this slot).
+     * Ensure slot payload is visible before advancing/publishing wptr doorbell. */
+    rdna3_dma_sync_for_device();
 
     r->wptr++;    /* wptr/rptr are free-running counters; the slot index is wptr % nslots */
     /* publish through the doorbell: write the new wptr to the ring's
