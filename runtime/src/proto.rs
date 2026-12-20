@@ -422,6 +422,12 @@ pub struct IhStats {
     pub last_vm_fault_hub: u8,
     pub last_cp_fault_source: u8,
     pub _pad: [u8; 3],
+    pub sdma_irqs: u64,
+    pub mes_irqs: u64,
+    pub vm_fault_retries: u64,
+    pub storms: u64,
+    pub last_vm_fault_status: u32,
+    pub notify_dropped: u32,
 }
 
 pub fn ip_name(hw_id: u16) -> &'static str {
@@ -595,7 +601,7 @@ mod tests {
         assert_eq!(core::mem::align_of::<DcnPipe>(), 8);
         assert_eq!(core::mem::size_of::<DcnInfo>(), 16 + DCN_MAX_PIPES * 80);
         assert_eq!(core::mem::align_of::<DcnInfo>(), 8);
-        assert_eq!(core::mem::size_of::<IhStats>(), 72);
+        assert_eq!(core::mem::size_of::<IhStats>(), 112);
         assert_eq!(core::mem::align_of::<IhStats>(), 8);
         assert_eq!(core::mem::size_of::<DcnFlipStatus>(), 32);
         assert_eq!(core::mem::size_of::<DcnVblank>(), 24);

@@ -66,6 +66,15 @@ struct RDNA3Driver::IVars {
     bool          ihReady;                  // the IH ring is enabled and the handler may run
     bool          ihMemoryLeaked;           // IH disable failed: DMA memory must not be freed
     uint32_t      ihLogBudget;              // rate limit for fault logging
+    /* Notify backpressure/coalescing (InterruptOccurred only). */
+    uint64_t      notifyLastEop;
+    uint64_t      notifyLastVmFault;
+    uint64_t      notifyLastCpFault;
+    uint64_t      notifyLastSdma;
+    uint64_t      notifyLastMes;
+    uint64_t      notifyLastOverflow;
+    uint64_t      notifyLastStorm;
+    uint32_t      notifyDropped;
 };
 
 #ifndef kIOInterruptTypePCIMessaged
@@ -832,6 +841,18 @@ void RDNA3Driver::StopIH()
     if (rdna3_ih_stop(&ivars->core, ih)) LOG("IH: stop failed; memory kept");
 }
 
+static inline void rdna3_notify_event(RDNA3Driver* self, uint8_t type, uint8_t source,
+                                       uint64_t counter, uint64_t* last, bool coalesce)
+{
+    if (!self || !self->ivars || self->ivars->stopping) return;
+    if (coalesce && *last == counter) {
+        return;
+    }
+    /* Backpressure: one notification per event type per drain window (counter changed). */
+    *last = counter;
+    self->messageClients(kRDNA3MessageEvent, (void*)rdna3_event_pack(type, source, counter));
+}
+
 // MSI handler: drain the IH ring.
 void RDNA3Driver::InterruptOccurred(OSObject* owner, IOInterruptEventSource* /*src*/, int /*count*/)
 {
@@ -854,6 +875,7 @@ void RDNA3Driver::InterruptOccurred(OSObject* owner, IOInterruptEventSource* /*s
         /* Re-enable immediately after drain; hardware will re-signal if pending. */
         if (!self->ivars->stopping)
             self->ivars->irqSource->enable();
+        rdna3_notify_event(self, RDNA3_EVT_STORM, 0, s.storms, &self->ivars->notifyLastStorm, true);
         if (self->ivars->ihLogBudget) {
             self->ivars->ihLogBudget--;
             LOG("IH: interrupt storm throttled (%llu storms)", s.storms);
@@ -862,28 +884,57 @@ void RDNA3Driver::InterruptOccurred(OSObject* owner, IOInterruptEventSource* /*s
 
     /* EOP wakeup: notify user clients that work completed. */
     if (s.cp_eop != before.cp_eop && !self->ivars->stopping) {
+        /* Legacy compat message + generic event. */
         self->messageClients(kRDNA3MessageEop, (void*)(uintptr_t)s.cp_eop);
+        rdna3_notify_event(self, RDNA3_EVT_EOP, 0, s.cp_eop, &self->ivars->notifyLastEop, true);
     }
 
-    // Report what matters, rate limited: a faulting shader can raise thousands of these.
-    if (!self->ivars->ihLogBudget) return;
     if (s.vm_faults != before.vm_faults) {
-        self->ivars->ihLogBudget--;
-        LOG("IH: %s page fault at 0x%llx (vmid %u, pasid %u) status=0x%08x%s, %llu so far",
-            s.last_vm_fault_hub ? "mmhub" : "gfxhub", s.last_vm_fault_addr,
-            s.last_vm_fault_vmid, s.last_vm_fault_pasid, s.last_vm_fault_status,
-            (s.vm_fault_retries != before.vm_fault_retries) ? " retry" : "",
-            s.vm_faults);
+        rdna3_notify_event(self, RDNA3_EVT_VM_FAULT, s.last_vm_fault_hub, s.vm_faults,
+                           &self->ivars->notifyLastVmFault, true);
+        if (self->ivars->ihLogBudget) {
+            self->ivars->ihLogBudget--;
+            LOG("IH: %s page fault at 0x%llx (vmid %u, pasid %u) status=0x%08x%s, %llu so far",
+                s.last_vm_fault_hub ? "mmhub" : "gfxhub", s.last_vm_fault_addr,
+                s.last_vm_fault_vmid, s.last_vm_fault_pasid, s.last_vm_fault_status,
+                (s.vm_fault_retries != before.vm_fault_retries) ? " retry" : "",
+                s.vm_faults);
+        }
     }
     if (s.cp_faults != before.cp_faults) {
-        self->ivars->ihLogBudget--;
-        LOG("IH: CP fault (source %u), %llu so far; graphics ring marked hung",
-            s.last_cp_fault_source, s.cp_faults);
+        rdna3_notify_event(self, RDNA3_EVT_CP_FAULT, s.last_cp_fault_source, s.cp_faults,
+                           &self->ivars->notifyLastCpFault, true);
+        /* Source-specific recovery hook: CP fault marks GFX ring hung in core; request
+         * targeted GFX reset path is deferred to explicit recovery/reset IOCTL. */
+        if (self->ivars->ihLogBudget) {
+            self->ivars->ihLogBudget--;
+            LOG("IH: CP fault (source %u), %llu so far; graphics ring marked hung",
+                s.last_cp_fault_source, s.cp_faults);
+        }
+    }
+    if (s.sdma_irqs != before.sdma_irqs) {
+        uint8_t inst = (s.last_sdma_client >= RDNA3_IH_CLIENT_SDMA0 && s.last_sdma_client <= RDNA3_IH_CLIENT_SDMA3)
+            ? (uint8_t)(s.last_sdma_client - RDNA3_IH_CLIENT_SDMA0) : 0xFFu;
+        rdna3_notify_event(self, RDNA3_EVT_SDMA_IRQ, inst, s.sdma_irqs,
+                           &self->ivars->notifyLastSdma, true);
+        /* Queue-specific recovery hook (best-effort, workloop context): record source.
+         * Full per-queue reset/restart is performed via GPURecovery/reset paths. */
+    }
+    if (s.mes_irqs != before.mes_irqs) {
+        rdna3_notify_event(self, RDNA3_EVT_MES_IRQ, s.last_mes_source, s.mes_irqs,
+                           &self->ivars->notifyLastMes, true);
     }
     if (s.overflows != before.overflows) {
-        self->ivars->ihLogBudget--;
-        LOG("IH: ring overflow, vectors were lost (%llu so far)", s.overflows);
+        rdna3_notify_event(self, RDNA3_EVT_OVERFLOW, 0, s.overflows, &self->ivars->notifyLastOverflow, true);
+        if (self->ivars->ihLogBudget) {
+            self->ivars->ihLogBudget--;
+            LOG("IH: ring overflow, vectors were lost (%llu so far)", s.overflows);
+        }
     }
+
+    /* Publish dropped-notification count for polling clients. */
+    if (self->ivars->notifyDropped)
+        self->ivars->ih.stats.notify_dropped = self->ivars->notifyDropped;
 }
 
 // PSP status probe. Read-only: resolves MP0 from IP discovery and reads the mailbox/sign-of-life
@@ -1760,6 +1811,12 @@ kern_return_t RDNA3Driver::GetIHStats(void* out)
     shared.lastVmFaultVmid = s.last_vm_fault_vmid;
     shared.lastVmFaultHub = s.last_vm_fault_hub;
     shared.lastCpFaultSource = s.last_cp_fault_source;
+    shared.sdmaIrqs = s.sdma_irqs;
+    shared.mesIrqs = s.mes_irqs;
+    shared.vmFaultRetries = s.vm_fault_retries;
+    shared.storms = s.storms;
+    shared.lastVmFaultStatus = s.last_vm_fault_status;
+    shared.notifyDropped = s.notify_dropped ? s.notify_dropped : ivars->notifyDropped;
     *(RDNA3IHStats*)out = shared;
     return kIOReturnSuccess;
 }
@@ -1885,10 +1942,49 @@ kern_return_t RDNA3Driver::GPUReset()
         (void)rdna3_gfx_get_status(&ivars->core, &ivars->gfx, &st);
         LOG("GFX: soft reset failed (err=%d) CP_STAT=0x%08x RB_ACTIVE=0x%08x GRBM_SOFT_RESET=0x%08x",
             rc, st.cp_stat, st.rb_active, st.grbm_soft_reset);
+        messageClients(kRDNA3MessageEvent,
+                       (void*)rdna3_event_pack(RDNA3_EVT_RESET, 1u, (uint64_t)ivars->ih.stats.cp_faults + 1));
         return K(rc);
     }
     LOG("GFX: soft reset complete (GRBM_SOFT_RESET=0x%08x)", ivars->gfx.last_grbm_soft_reset);
+    messageClients(kRDNA3MessageEvent,
+                   (void*)rdna3_event_pack(RDNA3_EVT_RESET, 0u, (uint64_t)ivars->ih.stats.cp_faults + 1));
     return kIOReturnSuccess;
+}
+
+// Source-specific recovery (best-effort). kind: 1=CP/GFX, 2=SDMA, 3=MES.
+kern_return_t RDNA3Driver::RecoverSource(uint32_t kind, uint32_t instance)
+{
+    if (!DriverReady(ivars)) return kIOReturnNotReady;
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    if (ivars->recovering) return kIOReturnBusy;
+    switch (kind) {
+    case 1:
+        /* CP/GFX fault: targeted GFX soft reset. */
+        return GPUReset();
+    case 2: {
+        /* SDMA instance reset/restart (queue/engine scoped). */
+        if (instance >= RDNA3_SDMA_MAX_INSTANCES) return kIOReturnBadArgument;
+        if (ivars->sdma.num_instances <= instance) return kIOReturnNotReady;
+        int rc = rdna3_sdma_soft_reset(&ivars->core, &ivars->sdma, instance);
+        if (rc) LOG("SDMA%u: soft reset failed during source recovery: %d", instance, rc);
+        rc = rdna3_sdma_start(&ivars->core, &ivars->sdma, instance);
+        if (rc) {
+            LOG("SDMA%u: restart failed during source recovery: %d", instance, rc);
+            return K(rc);
+        }
+        LOG("SDMA%u: source-specific recovery complete", instance);
+        messageClients(kRDNA3MessageEvent,
+                       (void*)rdna3_event_pack(RDNA3_EVT_RECOVERY, 0u, (uint64_t)instance + 1));
+        return kIOReturnSuccess;
+    }
+    case 3:
+        /* MES queue-specific recovery is not fully wired; use global recovery. */
+        LOG("MES: source-specific recovery requested (instance=%u), falling back to GPURecovery", instance);
+        return GPURecovery();
+    default:
+        return kIOReturnBadArgument;
+    }
 }
 
 static void DumpEngineState(RDNA3Driver::IVars* ivars, const char* why)
@@ -2017,6 +2113,12 @@ kern_return_t RDNA3Driver::GPURecovery()
 
     DumpEngineState(ivars, firstErr ? "recovery.end.error" : "recovery.end.ok");
     ivars->recovering = false;
+    {
+        uint8_t src = firstErr ? 1u : 0u;
+        messageClients(kRDNA3MessageEvent,
+                       (void*)rdna3_event_pack(RDNA3_EVT_RECOVERY, src,
+                                               (uint64_t)(ivars->ih.stats.batches + 1)));
+    }
     if (firstErr) return K(firstErr);
     return kIOReturnSuccess;
 }

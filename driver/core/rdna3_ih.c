@@ -81,10 +81,13 @@ int rdna3_ih_decode(const uint8_t* data, uint32_t size, RDNA3IHEntry* out)
 
 #define CHICKEN_MC_SPACE_GPA    (1u << 4)
 
-/* VM_L2_PROTECTION_FAULT_STATUS (GC/GCVM, per hub) - dword offset in GC base (mmVM_L2_PROTECTION_FAULT_STATUS).
- * This is a best-effort W1C snapshot used for diagnostics/ack; availability depends on GC. */
+/* VM_L2_PROTECTION_FAULT_STATUS (per hub) - dword offsets in the hub's VM block.
+ * GFXHUB: GC (mmVM_L2_PROTECTION_FAULT_STATUS) in GC base.
+ * MMHUB:  MMHUB (mmMMVM_L2_PROTECTION_FAULT_STATUS) in MMHUB base.
+ * Offsets follow soc21/gfx11 register layout; read/clear is best-effort W1C. */
 #define GC_VM_L2_PROTECTION_FAULT_STATUS     0x00066Cu
-#define GC_VM_L2_PROTECTION_FAULT_STATUS_W1C 0xFFFFFFFFu
+#define MMHUB_VM_L2_PROTECTION_FAULT_STATUS  0x00066Cu
+#define VM_L2_PROTECTION_FAULT_STATUS_W1C    0xFFFFFFFFu
 
 /* NBIF (nbio_4_3_0): BIF_BX0 registers use register base index 2. */
 #define BIF_BX0_INTERRUPT_CNTL  0x00f1u
@@ -292,9 +295,13 @@ static int nbif_ih_control(rdna3_core_t* c, const rdna3_ih_ring_t* ih)
 static void ih_ring_doorbell(rdna3_core_t* c, uint32_t doorbell_index, uint32_t rptr)
 {
     if (!c || !doorbell_index) return;
-    /* Best-effort: write RPTR to BAR2 doorbell slot (byte offset = index*4). */
+    /* Best-effort: write RPTR to BAR2 doorbell slot (byte offset = index*4).
+     * MMIO RPTR is always published by the caller as the safe fallback path. */
     uint8_t bar = 0;
     if (rdna3_ring_find_doorbell_bar(c, &bar) != RDNA3_OK) return;
+    /* Validate mapping plausibly points at a doorbell BAR. */
+    if (c->doorbell_bar == 0xFF || c->doorbell_bar_size == 0) return;
+    if (c->doorbell_bar_size && (uint64_t)(doorbell_index * 4u + 8u) > c->doorbell_bar_size) return;
     (void)rdna3_bar_write64(c, bar, doorbell_index * 4u, (uint64_t)rptr);
 }
 
@@ -463,15 +470,21 @@ static void ih_cp_fault(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e)
 
 uint32_t rdna3_ih_read_l2_fault_status(rdna3_core_t* c, uint8_t hub)
 {
-    /* Best-effort: read/clear GC VM_L2_PROTECTION_FAULT_STATUS for the hub.
-     * hub 0 = GFXHUB (GC base), hub 1 = MMHUB (best-effort same reg index on GC VM path not mapped here).
-     * We only implement GC hub read/clear; MMHUB returns 0. */
+    /* Best-effort: read/clear VM_L2_PROTECTION_FAULT_STATUS for the reporting hub.
+     * hub 0 = GFXHUB (GC base), hub 1 = MMHUB (MMHUB base). */
     if (!c) return 0;
-    if (hub != 0) return 0;
-    const RDNA3IPEntry* gc = NULL;
-    if (rdna3_ip_find(c, RDNA3_HWID_GC, 0, &gc) != RDNA3_OK || !gc || gc->numBase == 0)
-        return 0;
-    uint32_t off = (gc->base[0] + GC_VM_L2_PROTECTION_FAULT_STATUS) * 4u;
+    const RDNA3IPEntry* ip = NULL;
+    uint32_t reg_off = 0;
+    if (hub == 0) {
+        if (rdna3_ip_find(c, RDNA3_HWID_GC, 0, &ip) != RDNA3_OK || !ip || ip->numBase == 0)
+            return 0;
+        reg_off = GC_VM_L2_PROTECTION_FAULT_STATUS;
+    } else {
+        if (rdna3_ip_find(c, RDNA3_HWID_MMHUB, 0, &ip) != RDNA3_OK || !ip || ip->numBase == 0)
+            return 0;
+        reg_off = MMHUB_VM_L2_PROTECTION_FAULT_STATUS;
+    }
+    uint32_t off = (ip->base[0] + reg_off) * 4u;
     uint32_t st = 0;
     if (rdna3_reg_read(c, off, &st) != RDNA3_OK) return 0;
     if (st) (void)rdna3_reg_write(c, off, st); /* W1C */
@@ -480,12 +493,16 @@ uint32_t rdna3_ih_read_l2_fault_status(rdna3_core_t* c, uint8_t hub)
 
 void rdna3_ih_ack_retry_fault(rdna3_core_t* c, const RDNA3IHEntry* e)
 {
-    /* Retry CAM ack: for retry page faults (ring1) we must write back/ack the fault so the
-     * hub can retry. The detailed CAM programming is hardware-specific; here we perform the
-     * minimal safe ack by clearing the L2 fault status and recording the retry. */
+    /* Retry CAM ack: for retry page faults (ring1) the hub must be told the fault was
+     * serviced so it can replay the translation. Full CAM entry read/writeback/replay is
+     * hardware-specific (VM_L2_PROTECTION_FAULT_CNTL/CAM registers per hub/ASIC) and needs
+     * HW validation. Minimal safe software action: clear the L2 fault status W1C for the
+     * reporting hub (idempotent) and record the retry. */
     if (!c || !e) return;
-    (void)e;
-    /* Status clear is handled by caller via rdna3_ih_read_l2_fault_status(). */
+    uint8_t hub = (e->client_id == RDNA3_IH_CLIENT_VMC) ? 1u : 0u;
+    (void)rdna3_ih_read_l2_fault_status(c, hub);
+    /* TODO(HW): read retry CAM index/address, service the faulting page mapping, then
+     * write CAM ack/replay bits for the selected hub. */
 }
 
 static void ih_vm_fault(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e)
@@ -508,16 +525,20 @@ static void ih_vm_fault(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e)
 
 static void ih_sdma(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e)
 {
-    (void)c; (void)e;
+    (void)c;
     rdna3_ih_ring_t* ih = (rdna3_ih_ring_t*)ctx;
     ih->stats.sdma_irqs++;
+    if (e) ih->stats.last_sdma_client = e->client_id;
+    /* Queue-specific recovery is handled by the driver layer; core records the source. */
 }
 
 static void ih_mes(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e)
 {
-    (void)c; (void)e;
+    (void)c;
     rdna3_ih_ring_t* ih = (rdna3_ih_ring_t*)ctx;
     ih->stats.mes_irqs++;
+    if (e) ih->stats.last_mes_source = e->source_id;
+    /* Queue-specific recovery is handled by the driver layer; core records the source. */
 }
 
 int rdna3_ih_install_default_handlers(rdna3_ih_ring_t* ih)

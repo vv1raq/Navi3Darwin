@@ -133,7 +133,10 @@ typedef struct {
     uint64_t vm_fault_retries;  /* retry page faults (ring1 / retry CAM path) */
     uint64_t storms;            /* process() calls that hit storm threshold */
     uint32_t last_vm_fault_status;  /* VM_L2_PROTECTION_FAULT_STATUS snapshot */
-    uint32_t _pad2;
+    uint32_t notify_dropped;    /* coalesced/dropped userspace notifications (backpressure) */
+    uint8_t  last_sdma_client;  /* RDNA3_IH_CLIENT_SDMA* of last SDMA IRQ */
+    uint8_t  last_mes_source;   /* source id of last MES IRQ */
+    uint16_t _pad2;
 } rdna3_ih_stats_t;
 
 typedef struct {

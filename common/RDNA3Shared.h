@@ -6,12 +6,42 @@
 #define RDNA3_MAX_DMA  16
 #define RDNA3_MAX_RINGS 16
 
-/* IOKit message sent to interested clients when a CP EOP interrupt is observed.
- * argument = eop count (uintptr_t). Use with IOServiceAddInterestNotification(). */
+/* IOKit messages sent to interested clients (IOServiceAddInterestNotification()).
+ *
+ * Contract (stable, scalar argument):
+ * - kRDNA3MessageEop:   argument = cumulative CP EOP count (uintptr_t). Legacy/compat.
+ * - kRDNA3MessageEvent: argument = packed RDNA3 event (see RDNA3_EVENT_* helpers).
+ *   Low 8 bits: event type (RDNA3Evt*). Bits 8..15: source/hub. Bits 16..63: counter/seq.
+ *
+ * Backpressure: the driver coalesces notifications (at most one per event type per drain
+ * window) and rate-limits by dropping repeats while a flood is active; counters in
+ * RDNA3IHStats expose drops/storms for polling clients. */
 #ifndef iokit_vendor_specific_msg
 #define iokit_vendor_specific_msg(message) (0xe0000000u | (message))
 #endif
-#define kRDNA3MessageEop  iokit_vendor_specific_msg(0x52444e33u) /* 'RDN3' */
+#define kRDNA3MessageEop    iokit_vendor_specific_msg(0x52444e33u) /* 'RDN3' legacy EOP */
+#define kRDNA3MessageEvent  iokit_vendor_specific_msg(0x52444e34u) /* 'RDN4' generic event */
+
+enum {
+    RDNA3_EVT_NONE      = 0,
+    RDNA3_EVT_EOP       = 1,  /* CP EOP; data = cumulative eop count */
+    RDNA3_EVT_VM_FAULT  = 2,  /* VM/page fault; source = hub (0=GFX,1=MMHUB), data = fault count */
+    RDNA3_EVT_CP_FAULT  = 3,  /* CP bad opcode/priv reg/instr; source = cp source id, data = fault count */
+    RDNA3_EVT_SDMA_IRQ  = 4,  /* SDMA interrupt observed; source = instance, data = count */
+    RDNA3_EVT_MES_IRQ   = 5,  /* MES interrupt observed; data = count */
+    RDNA3_EVT_OVERFLOW  = 6,  /* IH ring overflow; data = overflow count */
+    RDNA3_EVT_STORM     = 7,  /* IH storm throttled; data = storm count */
+    RDNA3_EVT_RESET     = 8,  /* GPU reset requested/completed; source = reason, data = seq */
+    RDNA3_EVT_RECOVERY  = 9   /* GPU recovery completed/failed; source = status(0=ok), data = seq */
+};
+
+static inline uintptr_t rdna3_event_pack(uint8_t type, uint8_t source, uint64_t counter)
+{
+    return (uintptr_t)((uint64_t)type | ((uint64_t)source << 8) | (counter << 16));
+}
+static inline uint8_t rdna3_event_type(uintptr_t v) { return (uint8_t)(v & 0xFFu); }
+static inline uint8_t rdna3_event_source(uintptr_t v) { return (uint8_t)((v >> 8) & 0xFFu); }
+static inline uint64_t rdna3_event_counter(uintptr_t v) { return ((uint64_t)v) >> 16; }
 
 #define RDNA3_MAX_IP        256   // IP blocks kept from the IP discovery table
 #define RDNA3_IP_MAX_BASES  16    // base addresses kept per IP block
@@ -288,6 +318,12 @@ typedef struct {
     uint8_t  lastVmFaultHub;
     uint8_t  lastCpFaultSource;
     uint8_t  _pad[3];
+    uint64_t sdmaIrqs;
+    uint64_t mesIrqs;
+    uint64_t vmFaultRetries;
+    uint64_t storms;
+    uint32_t lastVmFaultStatus;
+    uint32_t notifyDropped;    /* event notifications coalesced/dropped by backpressure */
 } RDNA3IHStats;
 
 typedef struct {

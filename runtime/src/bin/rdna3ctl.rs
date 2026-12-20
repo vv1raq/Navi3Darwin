@@ -309,12 +309,15 @@ fn print_dcn(d: &rdna3::proto::DcnInfo) {
 fn print_ih_stats(s: &rdna3::proto::IhStats) {
     println!("IH: batches {}, entries {}, unhandled {}, overflows {}",
              s.batches, s.entries, s.unhandled, s.overflows);
-    println!("  CP EOP {}, CP faults {} (last source {}), VM faults {}",
-             s.cp_eop, s.cp_faults, s.last_cp_fault_source, s.vm_faults);
+    println!("  CP EOP {}, CP faults {} (last source {}), VM faults {} (retries {})",
+             s.cp_eop, s.cp_faults, s.last_cp_fault_source, s.vm_faults, s.vm_fault_retries);
+    println!("  SDMA IRQs {}, MES IRQs {}, storms {}, notify dropped {}",
+             s.sdma_irqs, s.mes_irqs, s.storms, s.notify_dropped);
     if s.vm_faults != 0 {
-        println!("  last VM fault: addr 0x{:x}, vmid {}, pasid {}, hub {}",
+        println!("  last VM fault: addr 0x{:x}, vmid {}, pasid {}, hub {}, status 0x{:08x}",
                  s.last_vm_fault_addr, s.last_vm_fault_vmid, s.last_vm_fault_pasid,
-                 if s.last_vm_fault_hub != 0 { "mmhub" } else { "gfxhub" });
+                 if s.last_vm_fault_hub != 0 { "mmhub" } else { "gfxhub" },
+                 s.last_vm_fault_status);
     }
 }
 

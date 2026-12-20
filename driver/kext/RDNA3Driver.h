@@ -78,6 +78,7 @@ public:
     kern_return_t GetSdmaStatus(void* out);
     kern_return_t GPUReset();
     kern_return_t GPURecovery();
+    kern_return_t RecoverSource(uint32_t kind, uint32_t instance);
 
     // Serialization for user-client / N48N entry points.
     void Lock();

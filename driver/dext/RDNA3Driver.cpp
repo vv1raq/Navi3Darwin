@@ -1149,6 +1149,12 @@ kern_return_t RDNA3Driver::GetIHStats(void* out)
     shared.lastVmFaultVmid = s.last_vm_fault_vmid;
     shared.lastVmFaultHub = s.last_vm_fault_hub;
     shared.lastCpFaultSource = s.last_cp_fault_source;
+    shared.sdmaIrqs = s.sdma_irqs;
+    shared.mesIrqs = s.mes_irqs;
+    shared.vmFaultRetries = s.vm_fault_retries;
+    shared.storms = s.storms;
+    shared.lastVmFaultStatus = s.last_vm_fault_status;
+    shared.notifyDropped = s.notify_dropped;
     *(RDNA3IHStats*)out = shared;
     return kIOReturnSuccess;
 }
