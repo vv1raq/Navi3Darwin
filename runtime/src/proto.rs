@@ -1,12 +1,106 @@
 //! Must stay in sync with `common/RDNA3Shared.h`.
+//!
+//! # ABI / compatibility
+//! - Struct layouts are `#[repr(C)]` and validated by layout tests.
+//! - New fields must be appended; existing field offsets/sizes are stable.
+//! - Selectors are append-only. Unknown selectors must fail on the driver side.
+//! - Returned struct sizes may grow in future versions; callers should accept
+//!   `got >= expected_min` and treat unknown trailing bytes as reserved.
+
+pub const ABI_MAJOR: u16 = 1;
+pub const ABI_MINOR: u16 = 0;
 
 pub const MAX_BARS: usize = 6;
 pub const MAX_DMA: usize = 16;
 pub const MAX_IP: usize = 256;
 pub const IP_MAX_BASES: usize = 16;
+pub const MAX_RINGS: usize = 16;
 
 pub const IP_FLAG_64BIT_BASE: u32 = 1 << 0;
 pub const IP_FLAG_TRUNCATED: u32 = 1 << 1;
+
+// IOKit interest-notification messages (mirror RDNA3Shared.h). Kept here so
+// user-mode code can decode async notifications without hardcoding values.
+pub const MSG_EOP: u32 = 0xe000_0000u32 | 0x5244_4e33u32;   // iokit_vendor_specific_msg('RDN3')
+pub const MSG_EVENT: u32 = 0xe000_0000u32 | 0x5244_4e34u32; // iokit_vendor_specific_msg('RDN4')
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventType {
+    None = 0,
+    Eop = 1,
+    VmFault = 2,
+    CpFault = 3,
+    SdmaIrq = 4,
+    MesIrq = 5,
+    Overflow = 6,
+    Storm = 7,
+    Reset = 8,
+    Recovery = 9,
+}
+
+impl EventType {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Eop,
+            2 => Self::VmFault,
+            3 => Self::CpFault,
+            4 => Self::SdmaIrq,
+            5 => Self::MesIrq,
+            6 => Self::Overflow,
+            7 => Self::Storm,
+            8 => Self::Reset,
+            9 => Self::Recovery,
+            _ => Self::None,
+        }
+    }
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Eop => "eop",
+            Self::VmFault => "vm_fault",
+            Self::CpFault => "cp_fault",
+            Self::SdmaIrq => "sdma_irq",
+            Self::MesIrq => "mes_irq",
+            Self::Overflow => "overflow",
+            Self::Storm => "storm",
+            Self::Reset => "reset",
+            Self::Recovery => "recovery",
+        }
+    }
+}
+
+/// Packed event argument (mirrors `rdna3_event_pack` in RDNA3Shared.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedEvent {
+    pub ty: EventType,
+    pub source: u8,
+    pub counter: u64,
+}
+
+impl PackedEvent {
+    pub fn pack(self) -> u64 {
+        (self.ty as u64) | ((self.source as u64) << 8) | (self.counter << 16)
+    }
+    pub fn unpack(v: u64) -> Self {
+        Self {
+            ty: EventType::from_u8((v & 0xFF) as u8),
+            source: ((v >> 8) & 0xFF) as u8,
+            counter: v >> 16,
+        }
+    }
+}
+
+/// Validates that a returned struct size is usable for the expected ABI type.
+/// Accepts larger sizes for forward-compatible driver extensions.
+pub fn check_struct_size(name: &str, expected: usize, got: usize) -> Result<(), String> {
+    if got < expected {
+        return Err(format!(
+            "{name}: driver returned {got} bytes, but runtime expects at least {expected} bytes (ABI mismatch)"
+        ));
+    }
+    Ok(())
+}
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug)]
@@ -247,8 +341,6 @@ impl PspInfo {
     pub fn fw_loaded(&self) -> bool { self.flags & PSP_FLAG_FW_LOADED != 0 }
 }
 
-pub const MAX_RINGS: usize = 16;
-
 pub const RING_FLAG_DOORBELL: u32 = 1 << 0;
 pub const RING_FLAG_FENCED: u32 = 1 << 1;
 pub const RING_FLAG_HUNG: u32 = 1 << 2;
@@ -428,6 +520,109 @@ pub struct IhStats {
     pub storms: u64,
     pub last_vm_fault_status: u32,
     pub notify_dropped: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GfxStatus {
+    pub stage: u32,
+    pub fail_stage: u32,
+    pub error: i32,
+    pub cp_stat: u32,
+    pub rb_active: u32,
+    pub grbm_soft_reset: u32,
+    pub rlc_cntl: u32,
+    pub me_cntl: u32,
+    pub mec_cntl: u32,
+    pub rb_cntl: u32,
+    pub gfx_enabled: u32,
+    pub rlc_loaded: u32,
+    pub pfp_loaded: u32,
+    pub me_loaded: u32,
+    pub mec_loaded: u32,
+    pub ring_size: u32,
+    pub ring_gpu: u64,
+    pub wb_gpu: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MesStatus {
+    pub ready: u32,
+    pub booted: u32,
+    pub running: u32,
+    pub hw_resources_set: u32,
+    pub kiq_ready: u32,
+    pub kiq_booted: u32,
+    pub kiq_running: u32,
+    pub queue_count: u32,
+    pub ucode_version: u32,
+    pub data_version: u32,
+    pub ring_size: u32,
+    pub _pad: u32,
+    pub ring_iova: u64,
+    pub wptr: u64,
+    pub next_fence: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SdmaStatus {
+    pub num_instances: u32,
+    pub error: i32,
+    pub enabled: [u32; 2],
+    pub ring_size: [u32; 2],
+    pub ring_gpu: [u64; 2],
+    pub wb_gpu: [u64; 2],
+    pub wptr: [u32; 2],
+    pub status_reg: [u32; 2],
+    pub rb_cntl: [u32; 2],
+    pub f32_cntl: [u32; 2],
+}
+
+impl Selector {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Selector::GetInfo => "GetInfo",
+            Selector::ReadReg => "ReadReg",
+            Selector::AllocDma => "AllocDma",
+            Selector::FreeDma => "FreeDma",
+            Selector::GetIpSummary => "GetIpSummary",
+            Selector::GetIpEntry => "GetIpEntry",
+            Selector::GetSmuInfo => "GetSmuInfo",
+            Selector::GetGmcInfo => "GetGmcInfo",
+            Selector::GetPspInfo => "GetPspInfo",
+            Selector::LoadFirmware => "LoadFirmware",
+            Selector::LoadFirmwareVram => "LoadFirmwareVram",
+            Selector::GetRingInfo => "GetRingInfo",
+            Selector::AllocRing => "AllocRing",
+            Selector::FreeRing => "FreeRing",
+            Selector::BindRingVmid => "BindRingVmid",
+            Selector::LoadGcFirmware => "LoadGcFirmware",
+            Selector::MesMapQueue => "MesMapQueue",
+            Selector::MesRemoveQueue => "MesRemoveQueue",
+            Selector::Submit => "Submit",
+            Selector::GetRingHead => "GetRingHead",
+            Selector::GetDcnInfo => "GetDcnInfo",
+            Selector::DcnSetScanout => "DcnSetScanout",
+            Selector::GetIhStats => "GetIhStats",
+            Selector::GfxSmoke => "GfxSmoke",
+            Selector::GetGfxStatus => "GetGfxStatus",
+            Selector::GfxReset => "GfxReset",
+            Selector::SdmaSmoke => "SdmaSmoke",
+            Selector::GetMesStatus => "GetMesStatus",
+            Selector::GetSdmaStatus => "GetSdmaStatus",
+            Selector::DcnPageFlip => "DcnPageFlip",
+            Selector::DcnGetFlipStatus => "DcnGetFlipStatus",
+            Selector::DcnGetVblank => "DcnGetVblank",
+            Selector::DcnWaitVblank => "DcnWaitVblank",
+            Selector::DcnSetMode => "DcnSetMode",
+            Selector::DcnDisablePipe => "DcnDisablePipe",
+            Selector::DcnHpdRead => "DcnHpdRead",
+            Selector::DcnListOutputs => "DcnListOutputs",
+            Selector::DcnReadEdid => "DcnReadEdid",
+        }
+    }
 }
 
 pub fn ip_name(hw_id: u16) -> &'static str {
@@ -634,5 +829,58 @@ mod tests {
         assert_eq!(ip_name(11), "GC");
         assert_eq!(ip_name(255), "MP0");
         assert_eq!(ip_name(9999), "?");
+    }
+
+    #[test]
+    fn status_layouts_match_c() {
+        assert_eq!(core::mem::size_of::<GfxStatus>(), 80);
+        assert_eq!(core::mem::align_of::<GfxStatus>(), 8);
+        assert_eq!(core::mem::size_of::<MesStatus>(), 72);
+        assert_eq!(core::mem::align_of::<MesStatus>(), 8);
+        assert_eq!(core::mem::size_of::<SdmaStatus>(), 88);
+        assert_eq!(core::mem::align_of::<SdmaStatus>(), 8);
+    }
+
+    #[test]
+    fn selectors_match_c_extended() {
+        assert_eq!(Selector::GetGfxStatus as u32, 25);
+        assert_eq!(Selector::GfxReset as u32, 26);
+        assert_eq!(Selector::SdmaSmoke as u32, 27);
+        assert_eq!(Selector::GetMesStatus as u32, 28);
+        assert_eq!(Selector::GetSdmaStatus as u32, 29);
+        assert_eq!(Selector::name(Selector::GetGfxStatus), "GetGfxStatus");
+        assert_eq!(Selector::name(Selector::GfxReset), "GfxReset");
+    }
+
+    #[test]
+    fn event_pack_unpack_round_trip() {
+        let e = PackedEvent { ty: EventType::VmFault, source: 1, counter: 0x1122_3344_5566 };
+        let packed = e.pack();
+        let got = PackedEvent::unpack(packed);
+        assert_eq!(got.ty, EventType::VmFault);
+        assert_eq!(got.source, 1);
+        assert_eq!(got.counter, 0x1122_3344_5566);
+        assert_eq!(PackedEvent::unpack(0).ty, EventType::None);
+    }
+
+    #[test]
+    fn event_type_names() {
+        assert_eq!(EventType::Eop.name(), "eop");
+        assert_eq!(EventType::Reset.name(), "reset");
+        assert_eq!(EventType::from_u8(200), EventType::None);
+    }
+
+    #[test]
+    fn struct_size_check() {
+        assert!(check_struct_size("X", 16, 16).is_ok());
+        assert!(check_struct_size("X", 16, 32).is_ok()); // forward compat
+        assert!(check_struct_size("X", 16, 8).is_err());
+    }
+
+    #[test]
+    fn abi_constants_present() {
+        assert_eq!(ABI_MAJOR, 1);
+        assert_eq!(MSG_EOP, 0xe000_0000u32 | 0x5244_4e33u32);
+        assert_eq!(MSG_EVENT, 0xe000_0000u32 | 0x5244_4e34u32);
     }
 }

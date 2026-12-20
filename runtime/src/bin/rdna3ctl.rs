@@ -1,240 +1,319 @@
-﻿//! Smoke-test tool:  rdna3ctl [info | ip | smu | gmc | psp | dcn | ih | scanout <pipe> <mc> | fw <file.bin> [vram-offset] | fw-gc <type> <file.bin> | reg <hex-offset> | submit <ring> [count]]
+//! Smoke-test / bring-up tool for the RDNA3 dext.
+//!
+//! Safe defaults: destructive or hardware-triggering commands require explicit flags
+//! (`--bringup`, `--yes`). Read-only diagnostics are safe to run by default.
 
 #[cfg(target_os = "macos")]
 fn main() {
-    use rdna3::{cmdbuf::CommandBuffer, Device};
+    use rdna3::{cmdbuf::CommandBuffer, proto, trace, Device};
 
     let args: Vec<String> = std::env::args().collect();
+    let cmd = args.get(1).map(String::as_str).unwrap_or("info");
+
+    if matches!(cmd, "-h" | "--help" | "help") {
+        print_usage();
+        return;
+    }
+
+    // Commands that don't need the device.
+    if cmd == "dump-pm4" {
+        cmd_dump_pm4(&args);
+        return;
+    }
+
     let dev = match Device::open() {
         Ok(d) => d,
         Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
     };
 
-    if args.get(1).map(String::as_str) == Some("reg") {
-        let off = args.get(2).and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok());
-        match off {
-            Some(o) => match dev.read_reg(o) {
-                Ok(v) => println!("[0x{o:x}] = 0x{v:08x}"),
-                Err(e) => eprintln!("error: {e}"),
-            },
-            None => eprintln!("usage: rdna3ctl reg <hex-offset>"),
+    match cmd {
+        "info" => {
+            let info = dev.info().unwrap_or_else(die("GetInfo"));
+            println!("GPU {:04x}:{:04x} rev {:02x}, MMIO BAR {}", info.vendor_id, info.device_id, info.revision, info.mmio_bar_index);
+            for i in 0..rdna3::proto::MAX_BARS {
+                if info.bar_size[i] != 0 { println!("  BAR{i}: 0x{:x} bytes", info.bar_size[i]); }
+            }
+            let mut buf = dev.alloc_dma(64 * 1024).unwrap_or_else(die("alloc_dma"));
+            println!("DMA: IOVA=0x{:x}, {} bytes", buf.iova(), buf.len());
+            let mut cb = CommandBuffer::new();
+            cb.write_data(buf.iova() + 0x1000, &[0xDEAD_BEEF]).acquire_mem(0).pad_to(8);
+            let n = buf.upload(cb.as_dwords());
+            println!("uploaded {n} dwords of PM4");
         }
-        return;
-    }
-
-    if args.get(1).map(String::as_str) == Some("ip") {
-        match dev.ip_entries() {
-            Ok((s, entries)) => print_ip_table(&s, &entries),
-            Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
-        }
-        return;
-    }
-
-    if args.get(1).map(String::as_str) == Some("smu") {
-        match dev.smu_info() {
-            Ok(s) => print_smu(&s),
-            Err(e) => {
-                eprintln!("error: {e} (the SMU probe only runs in bring-up mode and needs IP discovery)");
-                std::process::exit(1);
+        "reg" => {
+            let off = args.get(2).and_then(|s| parse_u32(s));
+            match off {
+                Some(o) => match dev.read_reg(o) {
+                    Ok(v) => println!("[0x{o:x}] = 0x{v:08x}"),
+                    Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+                },
+                None => { eprintln!("usage: rdna3ctl reg <hex-offset>"); std::process::exit(2); }
             }
         }
-        return;
-    }
-
-    if args.get(1).map(String::as_str) == Some("gmc") {
-        match dev.gmc_info() {
-            Ok(g) => print_gmc(&g),
-            Err(e) => {
-                eprintln!("error: {e} (the GMC is only set up in bring-up mode and needs IP discovery)");
-                std::process::exit(1);
+        "ip" => {
+            let (s, entries) = dev.ip_entries().unwrap_or_else(die("GetIpSummary/GetIpEntry"));
+            print_ip_table(&s, &entries);
+        }
+        "smu" => print_smu(&dev.smu_info().unwrap_or_else(die("GetSmuInfo"))),
+        "gmc" => print_gmc(&dev.gmc_info().unwrap_or_else(die("GetGmcInfo"))),
+        "psp" => print_psp(&dev.psp_info().unwrap_or_else(die("GetPspInfo"))),
+        "dcn" => print_dcn(&dev.dcn_info().unwrap_or_else(die("GetDcnInfo"))),
+        "ih" => print_ih_stats(&dev.ih_stats().unwrap_or_else(die("GetIHStats"))),
+        "rings" | "queue-stats" => {
+            let sum = dev.ring_summary().unwrap_or_else(die("GetRingInfo"));
+            print_rings(&sum);
+        }
+        "gfx-status" => print_gfx_status(&dev.gfx_status().unwrap_or_else(die("GetGfxStatus"))),
+        "mes-status" => print_mes_status(&dev.mes_status().unwrap_or_else(die("GetMesStatus"))),
+        "sdma-status" => print_sdma_status(&dev.sdma_status().unwrap_or_else(die("GetSdmaStatus"))),
+        "reset" | "gfx-reset" => {
+            if !has_flag(&args, "--yes") {
+                eprintln!("refusing to reset GFX without --yes (safe default).");
+                eprintln!("usage: rdna3ctl reset --yes");
+                std::process::exit(2);
+            }
+            dev.gfx_reset().unwrap_or_else(die("GfxReset"));
+            println!("GFX/CP soft reset requested.");
+        }
+        "wait-ring" => {
+            let ring = args.get(2).and_then(|s| parse_u32(s));
+            let expected = args.get(3).and_then(|s| parse_u32(s));
+            let timeout_ms = args.get(4).and_then(|s| parse_u32(s)).unwrap_or(2000);
+            let (Some(ring), Some(expected)) = (ring, expected) else {
+                eprintln!("usage: rdna3ctl wait-ring <ring_index> <expected_head_dwords> [timeout_ms]");
+                std::process::exit(2);
+            };
+            match dev.wait_ring_head(ring, expected, timeout_ms) {
+                Ok(head) => println!("ring {ring} head={head} (expected >= {expected})"),
+                Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
             }
         }
-        return;
-    }
-
-    if args.get(1).map(String::as_str) == Some("psp") {
-        match dev.psp_info() {
-            Ok(p) => print_psp(&p),
-            Err(e) => {
-                eprintln!("error: {e} (the PSP probe needs IP discovery)");
-                std::process::exit(1);
+        "gfx-smoke" => {
+            if !has_flag(&args, "--bringup") {
+                eprintln!("usage: rdna3ctl gfx-smoke --bringup [timeout_ms]");
+                eprintln!("  Runs a minimal PM4 smoke on the real GFX ring (NOP + WRITE_DATA + RELEASE_MEM/EOP).");
+                eprintln!("  Requires explicit --bringup flag; bring-up mode must be enabled in the driver.");
+                std::process::exit(2);
+            }
+            let timeout_ms = arg_after_flag_u32(&args, "--timeout").unwrap_or_else(|| {
+                // compat: positional after --bringup
+                args.iter().skip(2).find(|a| *a != "--bringup").and_then(|s| s.parse().ok()).unwrap_or(2000)
+            });
+            match dev.gfx_smoke(timeout_ms) {
+                Ok(fence) => println!("GFX smoke OK (fence={fence}, timeout_ms={timeout_ms})"),
+                Err(e) => { eprintln!("error: gfx smoke failed: {e}"); std::process::exit(1); }
             }
         }
-        return;
-    }
-
-    if args.get(1).map(String::as_str) == Some("fw") {
-        let Some(path) = args.get(2) else {
-            eprintln!("usage: rdna3ctl fw <card-specific psp_*_sos.bin> [vram-offset]");
-            eprintln!("  with vram-offset (hex like 0x400000 or decimal) the payload is staged in");
-            eprintln!("  VRAM through BAR0; without it the dext uses a system DMA slot.");
-            std::process::exit(1);
-        };
-        let blob = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) => { eprintln!("error: cannot read {path}: {e}"); std::process::exit(1); }
-        };
-        let vram = match args.get(3) {
-            Some(s) => match parse_num(s) {
-                Some(v) => Some(v),
-                None => { eprintln!("error: bad VRAM offset '{s}'"); std::process::exit(1); }
-            },
-            None => None,
-        };
-        let result = match vram {
-            Some(off) => dev.load_sos_vram(&blob, off).map(|_| format!("VRAM offset 0x{off:x}")),
-            None => dev.load_sos(&blob).map(|_| "system DMA slot".to_string()),
-        };
-        match result {
-            Ok(where_) => println!("loaded {} bytes from {path} ({where_})", blob.len()),
-            Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+        "sdma-smoke" => {
+            if !has_flag(&args, "--bringup") {
+                eprintln!("usage: rdna3ctl sdma-smoke <instance> --bringup [timeout_ms]");
+                eprintln!("  Runs SDMA smoke on the selected instance. Requires --bringup.");
+                std::process::exit(2);
+            }
+            let instance = args.get(2).and_then(|s| parse_u32(s)).unwrap_or(0);
+            let timeout_ms = args.get(3).and_then(|s| if *s == "--bringup" { None } else { s.parse().ok() })
+                .or_else(|| args.get(4).and_then(|s| s.parse().ok()))
+                .unwrap_or(2000);
+            match dev.sdma_smoke(instance, timeout_ms) {
+                Ok(fence) => println!("SDMA smoke OK (instance={instance}, fence={fence}, timeout_ms={timeout_ms})"),
+                Err(e) => { eprintln!("error: sdma smoke failed: {e}"); std::process::exit(1); }
+            }
         }
-        if let Ok(p) = dev.psp_info() { print_psp(&p); }
-        return;
-    }
-
-    if args.get(1).map(String::as_str) == Some("fw-gc") {
-        let (Some(kind_arg), Some(path)) = (args.get(2), args.get(3)) else {
-            eprintln!("usage: rdna3ctl fw-gc <type> <file.bin>");
-            eprintln!("  type: rlc | pfp | me | mec | mes  (GC/MES firmware kind for selector 16)");
-            eprintln!("  Loads firmware through kRDNA3LoadGCFirmware (no userspace register writes).");
-            std::process::exit(1);
-        };
-        let kind = match rdna3::proto::FwKind::parse(kind_arg) {
-            Some(k) => k,
-            None => {
+        "fw" => {
+            let Some(path) = args.get(2) else {
+                eprintln!("usage: rdna3ctl fw <card-specific psp_*_sos.bin> [vram-offset]");
+                eprintln!("  with vram-offset (hex like 0x400000 or decimal) the payload is staged in");
+                eprintln!("  VRAM through BAR0; without it the dext uses a system DMA slot.");
+                std::process::exit(2);
+            };
+            let blob = std::fs::read(path).unwrap_or_else(|e| { eprintln!("error: cannot read {path}: {e}"); std::process::exit(1); });
+            let vram = args.get(3).map(|s| parse_u64(s).unwrap_or_else(|| { eprintln!("error: bad VRAM offset '{s}'"); std::process::exit(2); }));
+            let result = match vram {
+                Some(off) => dev.load_sos_vram(&blob, off).map(|_| format!("VRAM offset 0x{off:x}")),
+                None => dev.load_sos(&blob).map(|_| "system DMA slot".to_string()),
+            };
+            match result {
+                Ok(where_) => println!("loaded {} bytes from {path} ({where_})", blob.len()),
+                Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+            }
+            if let Ok(p) = dev.psp_info() { print_psp(&p); }
+        }
+        "fw-gc" => {
+            let (Some(kind_arg), Some(path)) = (args.get(2), args.get(3)) else {
+                eprintln!("usage: rdna3ctl fw-gc <type> <file.bin>");
+                eprintln!("  type: rlc | pfp | me | mec | mes  (GC/MES firmware kind for selector 16)");
+                eprintln!("  Loads firmware through kRDNA3LoadGCFirmware (no userspace register writes).");
+                std::process::exit(2);
+            };
+            let kind = proto::FwKind::parse(kind_arg).unwrap_or_else(|| {
                 eprintln!("error: unknown GC/MES firmware type '{kind_arg}'");
                 eprintln!("  expected one of: rlc, pfp, me, mec, mes");
-                std::process::exit(1);
+                std::process::exit(2);
+            });
+            if !kind.is_gc_or_mes() {
+                eprintln!("error: firmware type '{}' is not a GC/MES type for fw-gc", kind.name());
+                eprintln!("  expected one of: rlc, pfp, me, mec, mes (use `fw` for PSP SOS blobs)");
+                std::process::exit(2);
             }
-        };
-        if !kind.is_gc_or_mes() {
-            eprintln!("error: firmware type '{}' is not a GC/MES type for fw-gc", kind.name());
-            eprintln!("  expected one of: rlc, pfp, me, mec, mes");
-            eprintln!("  (use `fw` for PSP SOS blobs)");
-            std::process::exit(1);
+            let blob = std::fs::read(path).unwrap_or_else(|e| { eprintln!("error: cannot read {path}: {e}"); std::process::exit(1); });
+            dev.load_gc_firmware_blob(kind, &blob).unwrap_or_else(die("LoadGcFirmware"));
+            println!("loaded {} bytes of {} firmware from {path} (selector kRDNA3LoadGCFirmware/16)", blob.len(), kind.name());
         }
-        let blob = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) => { eprintln!("error: cannot read {path}: {e}"); std::process::exit(1); }
-        };
-        match dev.load_gc_firmware_blob(kind, &blob) {
-            Ok(_buf) => {
-                println!(
-                    "loaded {} bytes of {} firmware from {path} (selector kRDNA3LoadGCFirmware/16)",
-                    blob.len(),
-                    kind.name()
-                );
-            }
-            Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+        "scanout" => {
+            let pipe = args.get(2).and_then(|s| parse_u32(s));
+            let addr = args.get(3).and_then(|s| parse_u64(s));
+            let (Some(pipe), Some(addr)) = (pipe, addr) else {
+                eprintln!("usage: rdna3ctl scanout <pipe> <mc-address>");
+                std::process::exit(2);
+            };
+            dev.dcn_set_scanout(pipe, addr).unwrap_or_else(die("DcnSetScanout"));
+            println!("pipe {pipe} now scans out from 0x{addr:x}");
         }
-        return;
-    }
-
-    if args.get(1).map(String::as_str) == Some("dcn") {
-        match dev.dcn_info() {
-            Ok(d) => print_dcn(&d),
-            Err(e) => {
-                eprintln!("error: {e} (needs DCN 3.2.x and IP discovery)");
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-
-    if args.get(1).map(String::as_str) == Some("scanout") {
-        let pipe = args.get(2).and_then(|s| s.parse::<u32>().ok());
-        let addr = args.get(3).and_then(|s| parse_num(s));
-        let (Some(pipe), Some(addr)) = (pipe, addr) else {
-            eprintln!("usage: rdna3ctl scanout <pipe> <mc-address>");
-            std::process::exit(1);
-        };
-        match dev.dcn_set_scanout(pipe, addr) {
-            Ok(()) => println!("pipe {pipe} now scans out from 0x{addr:x}"),
-            Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
-        }
-        return;
-    }
-
-    if args.get(1).map(String::as_str) == Some("ih") {
-        match dev.ih_stats() {
-            Ok(s) => print_ih_stats(&s),
-            Err(e) => {
-                eprintln!("error: {e} (IH is only set up in bring-up mode)");
-                std::process::exit(1);
+        "submit" => {
+            let ring: u32 = args.get(2).and_then(|s| parse_u32(s)).unwrap_or_else(|| {
+                eprintln!("usage: rdna3ctl submit <ring_index> [--wait <expected_head> --timeout <ms>]");
+                std::process::exit(2);
+            });
+            let mut cb = CommandBuffer::new();
+            cb.write_data(0x1000, &[0xDEAD_BEEF]).pad_to(8).acquire_mem(0);
+            let dwords = cb.as_dwords();
+            let mut buf = dev.alloc_dma(dwords.len() * 4).unwrap_or_else(die("alloc_dma"));
+            buf.upload(dwords);
+            let slot = buf.slot();
+            dev.submit_pm4(ring, slot, dwords.len() as u32).unwrap_or_else(die("submit_pm4"));
+            println!("submitted {} dwords to ring {ring} (slot {slot})", dwords.len());
+            if let Some(expected) = arg_after_flag_u32(&args, "--wait") {
+                let timeout_ms = arg_after_flag_u32(&args, "--timeout").unwrap_or(2000);
+                match dev.wait_ring_head(ring, expected, timeout_ms) {
+                    Ok(head) => println!("ring {ring} head reached {head}"),
+                    Err(e) => { eprintln!("error: wait: {e}"); std::process::exit(1); }
+                }
             }
         }
-        return;
-    }
-
-    if args.get(1).map(String::as_str) == Some("gfx-smoke") {
-        let bringup = args.iter().any(|a| a == "--bringup");
-        if !bringup {
-            eprintln!("usage: rdna3ctl gfx-smoke --bringup [timeout_ms]");
-            eprintln!("  Runs a minimal PM4 smoke on the real GFX ring (NOP + WRITE_DATA + RELEASE_MEM/EOP).");
-            eprintln!("  Requires explicit --bringup flag; bring-up mode must be enabled in the driver.");
+        "dump" => {
+            // Diagnostic dump: collect safe read-only state.
+            let out_path = args.get(2).map(String::as_str);
+            let mut report = String::new();
+            report.push_str("# RDNA3 diagnostic dump\n");
+            report.push_str(&format!("abi: {}.{}\n", proto::ABI_MAJOR, proto::ABI_MINOR));
+            match dev.info() { Ok(v) => report.push_str(&format!("info: vendor={:04x} device={:04x} rev={:02x} mmio_bar={}\n", v.vendor_id, v.device_id, v.revision, v.mmio_bar_index)), Err(e) => report.push_str(&format!("info: error: {e}\n")) }
+            match dev.ip_summary() { Ok(s) => report.push_str(&format!("ip: total={} shown={} table_v={} vram_mb={} flags=0x{:x}\n", s.total_ips, s.num_ips, s.table_version, s.vram_size_mb, s.flags)), Err(e) => report.push_str(&format!("ip: error: {e}\n")) }
+            match dev.ring_summary() { Ok(r) => { report.push_str(&format!("rings: count={}\n", r.count)); for ring in r.rings.iter().take(r.count as usize) { report.push_str(&format!("  ring[{}]: used={} base=0x{:x} slots={} wptr={} rptr={} size={} flags=0x{:x} vmid={} iova=0x{:x}\n", ring.index, ring.used, ring.base, ring.nslots, ring.wptr, ring.rptr, ring.size, ring.flags, ring.vmid, ring.iova)); } }, Err(e) => report.push_str(&format!("rings: error: {e}\n")) }
+            match dev.gfx_status() { Ok(g) => report.push_str(&format!("gfx: stage={} fail={} err={} cp_stat=0x{:x} gfx_en={} rlc_loaded={} pfp={} me={} mec={} ring=0x{:x} wb=0x{:x}\n", g.stage, g.fail_stage, g.error, g.cp_stat, g.gfx_enabled, g.rlc_loaded, g.pfp_loaded, g.me_loaded, g.mec_loaded, g.ring_gpu, g.wb_gpu)), Err(e) => report.push_str(&format!("gfx: error: {e}\n")) }
+            match dev.sdma_status() { Ok(s) => report.push_str(&format!("sdma: instances={} err={} wptr={:?} status={:?}\n", s.num_instances, s.error, s.wptr, s.status_reg)), Err(e) => report.push_str(&format!("sdma: error: {e}\n")) }
+            match dev.mes_status() { Ok(m) => report.push_str(&format!("mes: ready={} booted={} running={} queue_count={} ucode={} data={} next_fence={}\n", m.ready, m.booted, m.running, m.queue_count, m.ucode_version, m.data_version, m.next_fence)), Err(e) => report.push_str(&format!("mes: error: {e}\n")) }
+            match dev.ih_stats() { Ok(s) => report.push_str(&format!("ih: batches={} entries={} unhandled={} overflow={} cp_eop={} cp_faults={} vm_faults={} storms={} dropped={}\n", s.batches, s.entries, s.unhandled, s.overflows, s.cp_eop, s.cp_faults, s.vm_faults, s.storms, s.notify_dropped)), Err(e) => report.push_str(&format!("ih: error: {e}\n")) }
+            if let Some(path) = out_path {
+                std::fs::write(path, &report).unwrap_or_else(|e| { eprintln!("error: cannot write {path}: {e}"); std::process::exit(1); });
+                println!("wrote dump to {path}");
+            } else {
+                print!("{report}");
+            }
+        }
+        _ => {
+            eprintln!("unknown command: {cmd}");
+            print_usage();
             std::process::exit(2);
         }
-        let timeout_ms: u32 = args.get(3).and_then(|s| s.parse().ok())
-            .or_else(|| args.get(2).and_then(|s| if s != "--bringup" { s.parse().ok() } else { None }))
-            .unwrap_or(2000);
-        match dev.gfx_smoke(timeout_ms) {
-            Ok(fence) => println!("GFX smoke OK (fence={fence}, timeout_ms={timeout_ms})"),
-            Err(e) => { eprintln!("error: gfx smoke failed: {e}"); std::process::exit(1); }
-        }
-        return;
     }
-
-    if args.get(1).map(String::as_str) == Some("submit") {
-        let Some(ring_s) = args.get(2) else {
-            eprintln!("usage: rdna3ctl submit <ring_index>");
-            std::process::exit(1);
-        };
-        let ring: u32 = match ring_s.parse() {
-            Ok(v) => v,
-            Err(_) => { eprintln!("error: bad ring index '{ring_s}'"); std::process::exit(1); }
-        };
-
-        // Minimal PM4: WRITE_DATA(0xDEADBEEF) + ACQUIRE_MEM, padded to 8 dwords.
-        let mut cb = CommandBuffer::new();
-        cb.write_data(0x1000, &[0xDEAD_BEEF]).pad_to(8).acquire_mem(0);
-        let dwords = cb.as_dwords();
-
-        let mut buf = match dev.alloc_dma(dwords.len() * 4) {
-            Ok(b) => b,
-            Err(e) => { eprintln!("error: alloc_dma: {e}"); std::process::exit(1); }
-        };
-        buf.upload(dwords);
-        let slot = buf.slot();
-
-        match dev.submit_pm4(ring, slot, dwords.len() as u32) {
-            Ok(()) => println!("submitted {} dwords to ring {ring} (slot {slot})", dwords.len()),
-            Err(e) => { eprintln!("error: submit_pm4: {e}"); std::process::exit(1); }
-        }
-        return;
-    }
-
-    let info = dev.info().expect("GetInfo");
-    println!("GPU {:04x}:{:04x} rev {:02x}, MMIO BAR {}", info.vendor_id, info.device_id, info.revision, info.mmio_bar_index);
-    for i in 0..rdna3::proto::MAX_BARS {
-        if info.bar_size[i] != 0 { println!("  BAR{i}: 0x{:x} bytes", info.bar_size[i]); }
-    }
-
-    let mut buf = dev.alloc_dma(64 * 1024).expect("alloc_dma");
-    println!("DMA: IOVA=0x{:x}, {} bytes", buf.iova(), buf.len());
-
-    let mut cb = CommandBuffer::new();
-    cb.write_data(buf.iova() + 0x1000, &[0xDEAD_BEEF]).acquire_mem(0).pad_to(8);
-    let n = buf.upload(cb.as_dwords());
-    println!("uploaded {n} dwords of PM4");
 }
 
 #[cfg(target_os = "macos")]
-fn parse_num(s: &str) -> Option<u64> {
-    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        Some(h) => u64::from_str_radix(h, 16).ok(),
-        None => s.parse().ok(),
+fn cmd_dump_pm4(args: &[String]) {
+    let Some(path) = args.get(2) else {
+        eprintln!("usage: rdna3ctl dump-pm4 <file.pm4|file.bin> [--text out.txt]");
+        std::process::exit(2);
+    };
+    let bytes = std::fs::read(path).unwrap_or_else(|e| { eprintln!("error: cannot read {path}: {e}"); std::process::exit(1); });
+    if bytes.len() % 4 != 0 {
+        eprintln!("warning: PM4 file size {} is not a multiple of 4 bytes", bytes.len());
     }
+    let mut dwords = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        dwords.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    println!("PM4: {} bytes, {} dwords", bytes.len(), dwords.len());
+    match rdna3::pm4::validate_pm4(&dwords) {
+        Ok(()) => println!("validation: OK"),
+        Err(e) => { println!("validation: ERROR: {e}"); }
+    }
+    // Print a small disassembly-like header summary.
+    let mut i = 0usize;
+    while i < dwords.len() {
+        let hdr = dwords[i];
+        let ty = hdr >> 30;
+        let count = ((hdr >> 16) & 0x3FFF) as usize + 1;
+        let op = ((hdr >> 8) & 0xFF) as u8;
+        println!("  [{i:04}] type={ty} op=0x{op:02x} body={count} hdr=0x{hdr:08x}");
+        i += 1 + count;
+        if i > dwords.len() { break; }
+    }
+    if let Some(out) = arg_after_flag(args, "--text") {
+        rdna3::trace::write_pm4_text_dump(out, &dwords).unwrap_or_else(|e| { eprintln!("error: cannot write {out}: {e}"); std::process::exit(1); });
+        println!("wrote text dump to {out}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn print_usage() {
+    eprintln!("rdna3ctl - RDNA3 dext diagnostics/bring-up tool");
+    eprintln!();
+    eprintln!("Usage:");
+    eprintln!("  rdna3ctl info                         Basic GPU + DMA smoke");
+    eprintln!("  rdna3ctl reg <hex-offset>             Read MMIO register (read-only)");
+    eprintln!("  rdna3ctl ip|smu|gmc|psp|dcn|ih        Read-only status blocks");
+    eprintln!("  rdna3ctl rings                        Queue/ring stats");
+    eprintln!("  rdna3ctl gfx-status|mes-status|sdma-status");
+    eprintln!("  rdna3ctl dump [out.txt]               Collect diagnostic snapshot");
+    eprintln!("  rdna3ctl dump-pm4 <file.bin> [--text out.txt]  Validate/dump PM4 blob");
+    eprintln!("  rdna3ctl wait-ring <ring> <head> [timeout_ms]");
+    eprintln!("  rdna3ctl submit <ring> [--wait <head> --timeout <ms>]");
+    eprintln!("  rdna3ctl fw <psp_sos.bin> [vram-offset]");
+    eprintln!("  rdna3ctl fw-gc <rlc|pfp|me|mec|mes> <file.bin>");
+    eprintln!("  rdna3ctl gfx-smoke --bringup [timeout_ms]       (destructive/hw)");
+    eprintln!("  rdna3ctl sdma-smoke <inst> --bringup [timeout_ms] (destructive/hw)");
+    eprintln!("  rdna3ctl reset --yes                  GFX/CP soft reset (destructive)");
+    eprintln!();
+    eprintln!("Safe defaults: destructive commands require --bringup or --yes.");
+    eprintln!("Tracing: set RDNA3_TRACE=/path/to/trace.jsonl to record submit/fw metadata.");
+}
+
+#[cfg(target_os = "macos")]
+fn has_flag(args: &[String], flag: &str) -> bool { args.iter().any(|a| a == flag) }
+
+#[cfg(target_os = "macos")]
+fn arg_after_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str())
+}
+
+#[cfg(target_os = "macos")]
+fn arg_after_flag_u32(args: &[String], flag: &str) -> Option<u32> {
+    arg_after_flag(args, flag).and_then(parse_u32)
+}
+
+#[cfg(target_os = "macos")]
+fn parse_u32(s: &str) -> Option<u32> {
+    let s = s.trim();
+    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(h, 16).ok()
+    } else {
+        s.parse().ok()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn parse_u64(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).ok()
+    } else {
+        s.parse().ok()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn die<T>(ctx: &'static str) -> impl FnOnce(rdna3::Error) -> T {
+    move |e| { eprintln!("error: {ctx}: {e}"); std::process::exit(1); }
 }
 
 #[cfg(target_os = "macos")]
@@ -321,8 +400,42 @@ fn print_ih_stats(s: &rdna3::proto::IhStats) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn print_rings(sum: &rdna3::proto::RingSummary) {
+    println!("Rings: {} (reported)", sum.count);
+    for r in sum.rings.iter().take(sum.count as usize) {
+        println!("  ring[{}]: used={} base=0x{:x} slots={} wptr={} rptr={} size={} doorbell_bar={} flags=0x{:x} vmid={} irq={} iova=0x{:x}",
+                 r.index, r.used, r.base, r.nslots, r.wptr, r.rptr, r.size, r.doorbell, r.flags, r.vmid, r.irq_index, r.iova);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn print_gfx_status(g: &rdna3::proto::GfxStatus) {
+    println!("GFX: stage={} fail_stage={} error={}", g.stage, g.fail_stage, g.error);
+    println!("  cp_stat=0x{:08x} rb_active=0x{:08x} grbm_soft_reset=0x{:08x}", g.cp_stat, g.rb_active, g.grbm_soft_reset);
+    println!("  rlc_cntl=0x{:08x} me_cntl=0x{:08x} mec_cntl=0x{:08x} rb_cntl=0x{:08x}", g.rlc_cntl, g.me_cntl, g.mec_cntl, g.rb_cntl);
+    println!("  enabled={} rlc_loaded={} pfp_loaded={} me_loaded={} mec_loaded={}", g.gfx_enabled, g.rlc_loaded, g.pfp_loaded, g.me_loaded, g.mec_loaded);
+    println!("  ring_size={} ring_gpu=0x{:x} wb_gpu=0x{:x}", g.ring_size, g.ring_gpu, g.wb_gpu);
+}
+
+#[cfg(target_os = "macos")]
+fn print_mes_status(m: &rdna3::proto::MesStatus) {
+    println!("MES: ready={} booted={} running={} hw_resources_set={}", m.ready, m.booted, m.running, m.hw_resources_set);
+    println!("  kiq: ready={} booted={} running={}", m.kiq_ready, m.kiq_booted, m.kiq_running);
+    println!("  queue_count={} ucode_version=0x{:x} data_version=0x{:x}", m.queue_count, m.ucode_version, m.data_version);
+    println!("  ring_size={} ring_iova=0x{:x} wptr={} next_fence={}", m.ring_size, m.ring_iova, m.wptr, m.next_fence);
+}
+
+#[cfg(target_os = "macos")]
+fn print_sdma_status(s: &rdna3::proto::SdmaStatus) {
+    println!("SDMA: instances={} error={}", s.num_instances, s.error);
+    for i in 0..(s.num_instances.min(2) as usize) {
+        println!("  sdma[{i}]: enabled={} ring_size={} ring_gpu=0x{:x} wb_gpu=0x{:x} wptr={} status=0x{:08x} rb_cntl=0x{:08x} f32_cntl=0x{:08x}",
+                 s.enabled[i], s.ring_size[i], s.ring_gpu[i], s.wb_gpu[i], s.wptr[i], s.status_reg[i], s.rb_cntl[i], s.f32_cntl[i]);
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 fn main() {
     eprintln!("rdna3ctl works only on macOS (IOKit).");
 }
-

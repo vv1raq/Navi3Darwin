@@ -10,6 +10,7 @@
 pub mod cmdbuf;
 pub mod pm4;
 pub mod proto;
+pub mod trace;
 #[cfg(feature = "accel")]
 pub mod shader;
 #[cfg(feature = "accel")]
@@ -22,4 +23,4 @@ mod sys;
 #[cfg(target_os = "macos")]
 pub mod device;
 #[cfg(target_os = "macos")]
-pub use device::{DmaBuffer, Device, Error};
+pub use device::{DmaBuffer, Device, DriverEvent, Error, EventSubscription, OpenOptions};
