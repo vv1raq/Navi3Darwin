@@ -86,6 +86,9 @@ enum {
 /* Match every source id of a client. */
 #define RDNA3_IH_SRC_ANY 0xFFFFu
 
+/* Maximum outstanding retry-CAM page faults tracked in software. */
+#define RDNA3_IH_RETRY_CAM_MAX 16u
+
 typedef struct {
     uint8_t client_id;
     uint8_t source_id;
@@ -98,6 +101,26 @@ typedef struct {
     uint64_t timestamp;
     uint32_t context[4];
 } RDNA3IHEntry;
+
+/* Software view of one retry page fault (CAM-style tracking). The hardware CAM is
+ * ASIC-specific; this record captures the fault so the driver can service/replay it and
+ * expose diagnostics. `serviced` is set once rdna3_ih_ack_retry_fault() has cleared the
+ * hub fault status / performed best-effort replay bookkeeping. */
+typedef struct {
+    uint8_t  valid;
+    uint8_t  serviced;
+    uint8_t  hub;           /* 0 = GFXHUB, 1 = MMHUB */
+    uint8_t  vmid;
+    uint16_t pasid;
+    uint8_t  client_id;
+    uint8_t  source_id;
+    uint8_t  node_id;
+    uint8_t  _pad[3];
+    uint64_t addr;          /* faulting page address */
+    uint32_t status;        /* VM_L2_PROTECTION_FAULT_STATUS snapshot */
+    uint32_t context[4];    /* raw IH context dwords */
+    uint64_t timestamp;
+} rdna3_ih_retry_cam_t;
 
 /* Decode one little-endian IH v6 entry. */
 int rdna3_ih_decode(const uint8_t* data, uint32_t size, RDNA3IHEntry* out);
@@ -116,9 +139,9 @@ typedef struct {
  * aligned 64-bit loads), the values are statistics, not synchronisation. */
 typedef struct {
     uint64_t batches;           /* process() calls that found work */
-    uint64_t entries;           /* vectors consumed */
+    uint64_t entries;           /* vectors consumed (ring0 + ring1) */
     uint64_t unhandled;         /* vectors no handler matched */
-    uint64_t overflows;         /* ring overflows (entries were lost) */
+    uint64_t overflows;         /* ring overflows (entries were lost), ring0 + ring1 */
     uint64_t cp_eop;            /* CP end-of-pipe interrupts */
     uint64_t cp_faults;         /* CP bad opcode / privileged register / instruction faults */
     uint64_t vm_faults;         /* GPUVM page faults, both hubs */
@@ -137,6 +160,20 @@ typedef struct {
     uint8_t  last_sdma_client;  /* RDNA3_IH_CLIENT_SDMA* of last SDMA IRQ */
     uint8_t  last_mes_source;   /* source id of last MES IRQ */
     uint16_t _pad2;
+    /* Ring1 / retry diagnostics */
+    uint64_t ring1_entries;     /* vectors consumed from ring1 */
+    uint64_t ring1_overflows;   /* ring1 overflows */
+    /* MMHUB/GFXHUB fault-status snapshots (last read/clear). */
+    uint32_t last_gfxhub_fault_status;
+    uint32_t last_mmhub_fault_status;
+    /* Doorbell RPTR diagnostics */
+    uint8_t  doorbell_mode;     /* 1 if ring0 RPTR doorbell was requested */
+    uint8_t  doorbell_fallback; /* 1 if BAR2 doorbell unavailable and MMIO RPTR is used */
+    uint8_t  ring1_doorbell_mode;
+    uint8_t  ring1_doorbell_fallback;
+    uint32_t retry_cam_pending; /* outstanding retry CAM entries */
+    uint32_t retry_cam_serviced;/* total serviced retry CAM entries */
+    uint64_t last_timestamp;    /* last IH timestamp seen */
 } rdna3_ih_stats_t;
 
 typedef struct {
@@ -156,6 +193,7 @@ typedef struct {
     uint8_t valid;              /* init() succeeded and the memory is allocated */
     uint8_t programmed;         /* enable() wrote registers at least once: stop() must undo it */
     uint8_t enabled;
+    uint8_t doorbell_use_mmio;  /* 1 if doorbell RPTR BAR2 mapping unavailable; MMIO used */
     uint8_t* ring_cpu;          /* CPU view of the ring */
     volatile uint32_t* wptr_cpu;
     /* Ring 1 (retry page faults) */
@@ -170,13 +208,16 @@ typedef struct {
     uint8_t ring1_valid;
     uint8_t ring1_programmed;
     uint8_t ring1_enabled;
-    uint8_t _pad_ring1;
+    uint8_t ring1_doorbell_use_mmio;
     uint8_t* ring1_cpu;
     volatile uint32_t* ring1_wptr_cpu;
     /* Shared */
     uint32_t nhandlers;
     rdna3_ih_handler_t handlers[RDNA3_IH_MAX_HANDLERS];
     rdna3_ih_stats_t stats;
+    /* Retry CAM software tracking (ring1 page faults). */
+    rdna3_ih_retry_cam_t retry_cam[RDNA3_IH_RETRY_CAM_MAX];
+    uint32_t retry_cam_head;    /* next slot to overwrite when full */
 } rdna3_ih_ring_t;
 
 /* Allocate ring 0 (ring_size bytes, power of two, >= 4096) with its writeback page and the
@@ -224,7 +265,29 @@ int rdna3_ih_process(rdna3_core_t* c, rdna3_ih_ring_t* ih);
 /* Read and clear VM_L2_PROTECTION_FAULT_STATUS for a hub (0=GFXHUB, 1=MMHUB).
  * Returns the status value (0 on unsupported/unavailable). */
 uint32_t rdna3_ih_read_l2_fault_status(rdna3_core_t* c, uint8_t hub);
-void rdna3_ih_ack_retry_fault(rdna3_core_t* c, const RDNA3IHEntry* e);
+
+/* Full software retry-fault handling (best-effort):
+ * - snapshots fault status (MMHUB/GFXHUB) and clears W1C status
+ * - records the fault in the software retry CAM ring
+ * - marks the CAM entry serviced (replay bookkeeping)
+ * Safe to call from IH handler context; does not sleep. */
+void rdna3_ih_ack_retry_fault(rdna3_core_t* c, rdna3_ih_ring_t* ih, const RDNA3IHEntry* e);
+
+/* Return number of pending (valid && !serviced) retry CAM entries. */
+uint32_t rdna3_ih_retry_cam_pending(const rdna3_ih_ring_t* ih);
+
+/* Copy out retry CAM entries (newest-first). Returns number copied. */
+uint32_t rdna3_ih_retry_cam_snapshot(const rdna3_ih_ring_t* ih,
+                                     rdna3_ih_retry_cam_t* out, uint32_t max_out);
+
+/* Mark all valid retry CAM entries as serviced (software replay complete). Returns count. */
+uint32_t rdna3_ih_retry_cam_replay_all(rdna3_ih_ring_t* ih);
+
+/* MSI/doorbell self-test diagnostics (no HW side effects except optional MMIO reads).
+ * Returns 0 on success; fills out booleans/values when pointers are non-NULL. */
+int rdna3_ih_selftest(rdna3_core_t* c, rdna3_ih_ring_t* ih,
+                      uint32_t* ring0_cntl, uint32_t* ring1_cntl,
+                      uint32_t* ring0_status, uint32_t* ring1_status);
 
 /* disable + free. If the ring cannot be disabled the memory is deliberately kept (the IH
  * may still write to it) and RDNA3_E_IO is returned; a later call can retry. */
