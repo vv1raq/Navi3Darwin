@@ -2493,7 +2493,9 @@ impl Parser {
         let _ = values;
         match ty {
             Ty::Vector(e, n) => Ty::Vector(Box::new(self.substitute_array_values(e, values)), *n),
+            Ty::PackedVector(e, n) => Ty::PackedVector(Box::new(self.substitute_array_values(e, values)), *n),
             Ty::Matrix(e, c, r) => Ty::Matrix(Box::new(self.substitute_array_values(e, values)), *c, *r),
+            Ty::PackedMatrix(e, c, r) => Ty::PackedMatrix(Box::new(self.substitute_array_values(e, values)), *c, *r),
             Ty::Array(e, n) => Ty::Array(Box::new(self.substitute_array_values(e, values)), *n),
             Ty::BufArray(e, n, s) => Ty::BufArray(Box::new(self.substitute_array_values(e, values)), *n, *s),
             Ty::RuntimeArray(e) => Ty::RuntimeArray(Box::new(self.substitute_array_values(e, values))),
@@ -4449,7 +4451,7 @@ impl Compiler {
             }
             Place::Buf(br) => {
                 if br.is_array {
-                    return Err("a buffer pointer must be indexed before it can be read".into());
+                    return Err("a buffer pointer must be indexed before it can be read".into()); // if you read this just know i fucked up with this..
                 }
                 let elem = br.elem.clone();
                 let ptr = self.buf_elem_ptr(ctx, br, &[], &elem)?;
@@ -4479,7 +4481,7 @@ impl Compiler {
                         }
                         (e.clone(), n, packed)
                     }
-                    _ => return Err("swizzle base is not a vector".into()),
+                    _ => return Err("swizzle base is not a vector".into()), //FUCK FUCK FUCK
                 };
                 let v = self.coerce(ctx, value, val_ty, ty)?;
                 if comps.len() as u32 == vec_len
@@ -4543,7 +4545,9 @@ impl Compiler {
 fn substitute_ty_static(ty: &Ty, subs: &HashMap<u32, Ty>) -> Ty {
     match ty {
         Ty::Vector(e, n) => Ty::Vector(Box::new(substitute_ty_static(e, subs)), *n),
+        Ty::PackedVector(e, n) => Ty::PackedVector(Box::new(substitute_ty_static(e, subs)), *n),
         Ty::Matrix(e, c, r) => Ty::Matrix(Box::new(substitute_ty_static(e, subs)), *c, *r),
+        Ty::PackedMatrix(e, c, r) => Ty::PackedMatrix(Box::new(substitute_ty_static(e, subs)), *c, *r),
         Ty::Array(e, n) => Ty::Array(Box::new(substitute_ty_static(e, subs)), *n),
         Ty::BufArray(e, n, s) => Ty::BufArray(Box::new(substitute_ty_static(e, subs)), *n, *s),
         Ty::RuntimeArray(e) => Ty::RuntimeArray(Box::new(substitute_ty_static(e, subs))),
@@ -4584,11 +4588,27 @@ fn deduce_template_type(param_ty: &Ty, arg_ty: &Ty, params: &[TemplateParam], su
             false
         }
         Ty::Vector(pe, pn) => match arg_ty {
-            Ty::Vector(ae, an) if pn == an => deduce_template_type(pe, ae, params, subs),
+            Ty::Vector(ae, an) | Ty::PackedVector(ae, an) if pn == an => {
+                deduce_template_type(pe, ae, params, subs)
+            }
+            _ => false,
+        },
+        Ty::PackedVector(pe, pn) => match arg_ty {
+            Ty::PackedVector(ae, an) | Ty::Vector(ae, an) if pn == an => {
+                deduce_template_type(pe, ae, params, subs)
+            }
             _ => false,
         },
         Ty::Matrix(pe, pc, pr) => match arg_ty {
-            Ty::Matrix(ae, ac, ar) if pc == ac && pr == ar => deduce_template_type(pe, ae, params, subs),
+            Ty::Matrix(ae, ac, ar) | Ty::PackedMatrix(ae, ac, ar) if pc == ac && pr == ar => {
+                deduce_template_type(pe, ae, params, subs)
+            }
+            _ => false,
+        },
+        Ty::PackedMatrix(pe, pc, pr) => match arg_ty {
+            Ty::PackedMatrix(ae, ac, ar) | Ty::Matrix(ae, ac, ar) if pc == ac && pr == ar => {
+                deduce_template_type(pe, ae, params, subs)
+            }
             _ => false,
         },
         Ty::Array(pe, pn) => match arg_ty {
@@ -4985,7 +5005,12 @@ impl Compiler {
             (f, t) if is_numeric_scalar(f) && is_numeric_scalar(t) => {
                 self.convert_scalar(ctx, id, f, t)
             }
-            (Ty::Vector(fe, fn_), Ty::Vector(te, tn)) if fn_ == tn => {
+            (Ty::Vector(fe, fn_), Ty::Vector(te, tn))
+            | (Ty::PackedVector(fe, fn_), Ty::PackedVector(te, tn))
+            | (Ty::Vector(fe, fn_), Ty::PackedVector(te, tn))
+            | (Ty::PackedVector(fe, fn_), Ty::Vector(te, tn))
+                if fn_ == tn =>
+            {
                 if is_numeric_scalar(fe) && is_numeric_scalar(te) {
                     self.convert_scalar(ctx, id, from, to)
                 } else if matches!(**fe, Ty::Bool) && is_numeric_scalar(te) {
@@ -5014,7 +5039,12 @@ impl Compiler {
                     Err(format!("cannot convert {from:?} to {to:?}"))
                 }
             }
-            (Ty::Matrix(fe, fc, fr), Ty::Matrix(te, tc, tr)) if fc == tc && fr == tr => {
+            (Ty::Matrix(fe, fc, fr), Ty::Matrix(te, tc, tr))
+            | (Ty::PackedMatrix(fe, fc, fr), Ty::PackedMatrix(te, tc, tr))
+            | (Ty::Matrix(fe, fc, fr), Ty::PackedMatrix(te, tc, tr))
+            | (Ty::PackedMatrix(fe, fc, fr), Ty::Matrix(te, tc, tr))
+                if fc == tc && fr == tr =>
+            {
                 if is_numeric_scalar(fe) && is_numeric_scalar(te) {
                     let fcol = Ty::Vector(fe.clone(), *fr);
                     let tcol = Ty::Vector(te.clone(), *tr);
@@ -5028,18 +5058,24 @@ impl Compiler {
                     Err(format!("cannot convert {from:?} to {to:?}"))
                 }
             }
-            (f, Ty::Vector(te, n)) if is_numeric_scalar(f) && is_numeric_scalar(te) => {
+            (f, Ty::Vector(te, n)) | (f, Ty::PackedVector(te, n))
+                if is_numeric_scalar(f) && is_numeric_scalar(te) =>
+            {
                 let s = self.convert_scalar(ctx, id, f, te)?;
                 let _ = n;
                 self.splat(ctx, s, to)
             }
-            (f, Ty::Matrix(te, _, _)) if is_numeric_scalar(f) && is_numeric_scalar(te) => {
+            (f, Ty::Matrix(te, _, _)) | (f, Ty::PackedMatrix(te, _, _))
+                if is_numeric_scalar(f) && is_numeric_scalar(te) =>
+            {
                 self.diagonal_matrix(ctx, id, f, to)
             }
-            (Ty::Bool, Ty::Vector(_, _)) => {
+            (Ty::Bool, Ty::Vector(_, _)) | (Ty::Bool, Ty::PackedVector(_, _)) => {
                 Err("cannot broadcast a bool to a vector".into())
             }
-            (Ty::Vector(fe, _), Ty::Bool) if matches!(**fe, Ty::Bool) => {
+            (Ty::Vector(fe, _), Ty::Bool) | (Ty::PackedVector(fe, _), Ty::Bool)
+                if matches!(**fe, Ty::Bool) =>
+            {
                 Err("cannot reduce a bool vector to a scalar".into())
             }
             _ => Err(format!("cannot convert {from:?} to {to:?}")),
@@ -5049,7 +5085,7 @@ impl Compiler {
     fn bit_width(ty: &Ty) -> Option<u32> {
         match ty {
             Ty::Int(w, _) | Ty::Float(w) => Some(*w),
-            Ty::Vector(e, n) => Self::bit_width(e).map(|w| w * n),
+            Ty::Vector(e, n) | Ty::PackedVector(e, n) => Self::bit_width(e).map(|w| w * n),
             _ => None,
         }
     }
@@ -5367,10 +5403,12 @@ impl Compiler {
                         sc,
                     })
                 }
-                Ty::Vector(e, n) => {
+                Ty::Vector(e, n) | Ty::PackedVector(e, n) => {
                     let comps = swizzle_comps(name, *n)?;
                     let nty = if comps.len() == 1 {
                         (**e).clone()
+                    } else if matches!(ty, Ty::PackedVector(..)) {
+                        Ty::PackedVector(e.clone(), comps.len() as u32)
                     } else {
                         Ty::Vector(e.clone(), comps.len() as u32)
                     };
@@ -5445,7 +5483,7 @@ impl Compiler {
                         sc,
                     })
                 }
-                Ty::Vector(e, _) => {
+                Ty::Vector(e, _) | Ty::PackedVector(e, _) => {
                     let ety = (**e).clone();
                     let np = self.access_chain(ctx, ptr, sc, &ety, &[idx])?;
                     Ok(Place::Ptr {
@@ -5456,6 +5494,15 @@ impl Compiler {
                 }
                 Ty::Matrix(e, _, rows) => {
                     let cty = Ty::Vector(e.clone(), *rows);
+                    let np = self.access_chain(ctx, ptr, sc, &cty, &[idx])?;
+                    Ok(Place::Ptr {
+                        ptr: np,
+                        ty: cty,
+                        sc,
+                    })
+                }
+                Ty::PackedMatrix(e, _, rows) => {
+                    let cty = Ty::PackedVector(e.clone(), *rows);
                     let np = self.access_chain(ctx, ptr, sc, &cty, &[idx])?;
                     Ok(Place::Ptr {
                         ptr: np,
@@ -5482,13 +5529,17 @@ impl Compiler {
                 let v = self.composite_extract(ctx, id, &fty, &[idx as u32])?;
                 Ok(Val::R(v, fty))
             }
-            Ty::Vector(e, n) => {
+            Ty::Vector(e, n) | Ty::PackedVector(e, n) => {
                 let comps = swizzle_comps(name, *n)?;
                 if comps.len() == 1 {
                     let v = self.composite_extract(ctx, id, e, &[comps[0]])?;
                     Ok(Val::R(v, (**e).clone()))
                 } else {
-                    let vty = Ty::Vector(e.clone(), comps.len() as u32);
+                    let vty = if matches!(ty, Ty::PackedVector(..)) {
+                        Ty::PackedVector(e.clone(), comps.len() as u32)
+                    } else {
+                        Ty::Vector(e.clone(), comps.len() as u32)
+                    };
                     let v = self.vector_shuffle(ctx, &vty, id, id, &comps)?;
                     Ok(Val::R(v, vty))
                 }
@@ -5506,7 +5557,7 @@ impl Compiler {
         idx: u32,
     ) -> Result<Val, String> {
         match ty {
-            Ty::Vector(e, _) => {
+            Ty::Vector(e, _) | Ty::PackedVector(e, _) => {
                 let tid = self.ty_id(e)?;
                 let out = self.id();
                 self.emit(ctx, 77, &[tid, out, id, idx]);
@@ -5524,6 +5575,14 @@ impl Compiler {
                     "dynamic indexing of a matrix value requires an lvalue".to_string()
                 })?;
                 let cty = Ty::Vector(e.clone(), *rows);
+                let v = self.composite_extract(ctx, id, &cty, &[l])?;
+                Ok(Val::R(v, cty))
+            }
+            Ty::PackedMatrix(e, _, rows) => {
+                let l = lit.ok_or_else(|| {
+                    "dynamic indexing of a matrix value requires an lvalue".to_string()
+                })?;
+                let cty = Ty::PackedVector(e.clone(), *rows);
                 let v = self.composite_extract(ctx, id, &cty, &[l])?;
                 Ok(Val::R(v, cty))
             }
@@ -6358,7 +6417,10 @@ impl Compiler {
                         }
                     };
                     let n = match ty {
-                        Ty::Array(_, n) | Ty::BufArray(_, n, _) | Ty::Vector(_, n) => n,
+                        Ty::Array(_, n)
+                        | Ty::BufArray(_, n, _)
+                        | Ty::Vector(_, n)
+                        | Ty::PackedVector(_, n) => n,
                         Ty::RuntimeArray(_) | Ty::BufRuntimeArray(..) => {
                             return Err(format!(
                                 "`.{name}()` is not valid on a runtime-sized array"
