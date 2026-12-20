@@ -1,0 +1,64 @@
+# Support Matrix
+
+This document is the canonical snapshot of what Navi3Darwin supports. Update it in the same PR/commit as any behavior change.
+
+**Status legend:** `supported` (implemented + host-tested), `bringup-gated` (implemented, requires `RDNA3Bringup`, not HW-validated), `partial` (incomplete), `planned`, `unsupported`.
+
+## GPUs (PCI IDs)
+
+| PCI ID | Family | Codename / example | Catalog | Status | Notes |
+|---|---|---|---|---|---|
+| `0x744C` | Navi 31 | RX 7900 XT/XTX class | `psp_13_0_0` / `smu_13_0_0` / `gc_11_0_0` / `sdma_6_0_0` / `vcn_4_0_0` | bringup-gated | No hardware validation. Trust `rdna3ctl ip`. |
+| `0x747E` | Navi 32 | RX 7800 XT (main target) | `psp_13_0_10` / `smu_13_0_10` / `gc_11_0_3` / `sdma_6_0_3` / `vcn_4_0_0` | bringup-gated | No hardware validation. Primary dev target. |
+| `0x7480` | Navi 33 | RX 7600/7700 class | `psp_13_0_7` / `smu_13_0_7` / `gc_11_0_2` / `sdma_6_0_2` / `vcn_4_0_4` | bringup-gated | No hardware validation. |
+| `0x7483` | Navi 33 | RX 7600M/variant | same as `0x7480` | bringup-gated | No hardware validation. |
+| other RDNA3 | - | - | none | unsupported | Add catalog entry + IP verification before use. |
+
+## Feature matrix
+
+| Area | Feature | Status | Gated by | HW validated | Notes |
+|---|---|---:|---|---:|---|
+| Core | PCI attach / BAR0 MMIO map / DMA alloc | supported | - | no | Host-tested via mock HAL. |
+| Core | IP discovery (v1/v2, table v2-v4) | supported | - | no | Read-only VRAM scan via MM_INDEX/DATA. |
+| Core | Read-only default (no HW writes) | supported | `RDNA3Bringup=false` | no | Default personality setting. |
+| PSP | SOS parse/CRC/catalog | supported | - | no | v1/v2/v2.3 headers; CRC32. |
+| PSP | SOS stage to VRAM + boot | bringup-gated | `RDNA3Bringup` | no | Needs safe VRAM offset; BAR0 window limit. |
+| SMU | v13 mailbox read-only probe | bringup-gated | `RDNA3Bringup` | no | No clock/power changes. |
+| GMC/VM | Aperture probe, GART, VMID 1..7, TLB flush | bringup-gated | `RDNA3Bringup` | no | Mock-tested only. |
+| GMC/VM | PRT/sparse mappings | partial | `RDNA3Bringup` | no | VM/N48N path; no HW validation. |
+| GMC/VM | VRAM allocator / visible-VRAM alloc | partial | `RDNA3Bringup` | no | Bounds checked; no display HW wiring. |
+| ReBAR | BAR0/ReBAR read/log | supported | - | no | |
+| ReBAR | Resize | bringup-gated | `RDNA3Bringup`+`RDNA3RebarResize` | no | Disabled by default; platform must support. |
+| Rings | GFX ring alloc/map/emit/doorbell | bringup-gated | `RDNA3Bringup` | no | CP must be started. |
+| GFX | RLC/PFP/ME/MEC load, CP start | bringup-gated | `RDNA3Bringup` | no | RS64 path; not HW-validated. |
+| GFX | Soft reset / recovery | bringup-gated | `RDNA3Bringup` | no | Engine reset only; microcode lost. |
+| SDMA | SDMA0 queue0 ring/fence/packets | partial | `RDNA3Bringup` | no | Host-tested; no HW copy proof. |
+| IH | MSI/workloop, ring0 drain/overflow, handlers | bringup-gated | `RDNA3Bringup` | no | Mock-tested; MSI untested. |
+| IH | Ring1 retry, doorbell RPTR, storm throttle | partial | `RDNA3Bringup` | no | Minimal ack/clear only. |
+| MES | Pipe0/KIQ boot, SET_HW_RESOURCES, ADD/REMOVE_QUEUE | partial | `RDNA3Bringup` | no | No scheduler MQD/VMID mask programming. |
+| DCN | Probe/readback (pipes/OTG/HUBP/HPD) | supported | - | no | Read-only. |
+| DCN | Scanout/page flip (lock+address+status) | bringup-gated | `RDNA3Bringup` | no | Linear safe path; tiled/DCC unknown-span. |
+| DCN | Modeset/DCCG/DMUB/AUX/EDID/link-train | bringup-gated | `RDNA3_DCN_BRINGUP_*` | no | Minimal/unverified. |
+| N48N | Hello/Query/Regs/BO/VA/Ctx/Submit/Wait/ImportHost | supported (core) | - | no | Host/mock tested. |
+| N48N | Scanout/WSI selectors (software tracked) | partial | - | no | No real DCN programming. |
+| N48N | DAL/mode/metal-nub/scanout inst2 | unsupported | - | - | Returns unsupported. |
+| Runtime | PM4 builder/proto/ABI layouts | supported | - | n/a | Unit tested. |
+| Runtime | MSL/AIR->SPIR-V translation (`accel`) | partial | feature `accel` | no | Subset compiler; spirv-val required. |
+| Runtime | Vulkan/RADV bridge (`accel`) | partial | feature `accel` | no | No AMD HW exercised. |
+| Metal plugin | ObjC plugin / CAMetalLayer/IOSurface path | partial | macOS SDK | no | Syntax-checked; not HW-validated. |
+| Security | User client cannot write regs | supported | - | n/a | WriteReg removed. |
+| Security | FW parse CRC/size/bounds checks | supported | - | n/a | Negative tests present. |
+
+## Known limitations (release blockers)
+
+- No validation on real RDNA 3 hardware (all core paths mock-tested only).
+- No signed/notarized distributable; KEXT loading requires local signing/policy.
+- No graphics/display output guarantee; DCN cold bring-up incomplete.
+- Mesa/RADV not built/run on macOS against this KEXT.
+- No stability guarantee; may hang/panic.
+
+## Update policy
+
+- Change this file whenever a feature moves between states.
+- Every row that becomes `supported` on hardware must include: date, card PCI ID, macOS version, log reference.
+- Do not mark HW-validated without a linked log/artifact from `docs/hw-validation-matrix.md`.

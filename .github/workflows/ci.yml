@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (C + Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang pkg-config
+
+      - name: C mock tests (gcc)
+        run: make test-c
+
+      - name: C mock tests (clang)
+        run: make clean && CC=clang make test-c
+
+      - name: C mock tests (ASan/UBSan)
+        run: |
+          make clean
+          make test-c CFLAGS="-std=c11 -Wall -Wextra -Werror -pthread -Icommon -Idriver/core -Idriver/smu -Idriver/gmc -Idriver/dcn -Idriver/native -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust tests
+        run: make test-rust
+
+      - name: Rust tests (accel feature only, no vulkan-soft dep required)
+        run: cd runtime && cargo test --features accel --no-run
+
+  macos:
+    name: macOS (C + Rust + Metal syntax)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: C mock tests
+        run: make test-c
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust tests
+        run: make test-rust
+
+      - name: Metal plugin syntax check
+        run: make test-metal-plugin
+
+      - name: Package dry-run (no signing)
+        run: ./tools/package-macos.sh --dry-run
+
+  windows:
+    name: Windows (C build sanity)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM (clang)
+        run: choco install llvm -y
+      - name: Build C tests with clang
+        shell: pwsh
+        run: |
+          $env:CC = "clang"
+          # Build each test individually (no make required); run where supported.
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          $inc = @('-Icommon','-Idriver/core','-Idriver/smu','-Idriver/gmc','-Idriver/dcn','-Idriver/native')
+          $core = @('driver/core/rdna3_core.c','driver/core/rdna3_ring.c')
+          $disc = $core + @('driver/core/rdna3_discovery.c')
+          $map = @{
+            'core'=$core; 'discovery'=$disc; 'smu'=($disc+@('driver/smu/rdna3_smu.c'));
+            'rebar'=($core+@('driver/core/rdna3_rebar.c'));
+            'vm'=@('driver/gmc/rdna3_vm.c'); 'vram'=@('driver/gmc/rdna3_vram.c');
+            'gmc'=($disc+@('driver/gmc/rdna3_vm.c','driver/gmc/rdna3_vram.c','driver/gmc/rdna3_gmc.c'));
+            'psp'=($disc+@('driver/gmc/rdna3_vram.c','driver/core/rdna3_psp.c','driver/core/rdna3_fw.c'));
+            'fw'=($disc+@('driver/gmc/rdna3_vram.c','driver/core/rdna3_psp.c','driver/core/rdna3_fw.c'));
+            'ring'=$core; 'ih'=($disc+@('driver/core/rdna3_ih.c'));
+            'gfx'=($disc+@('driver/core/rdna3_fw.c','driver/core/rdna3_gfx.c'));
+            'sdma'=($disc+@('driver/core/rdna3_fw.c','driver/core/rdna3_sdma.c'));
+            'mes'=($disc+@('driver/core/rdna3_fw.c','driver/gmc/rdna3_vm.c','driver/gmc/rdna3_vram.c','driver/gmc/rdna3_gmc.c','driver/core/rdna3_mes.c'));
+            'dcn'=($disc+@('driver/core/rdna3_fw.c','driver/gmc/rdna3_vram.c','driver/dcn/rdna3_dcn.c'));
+            'n48n'=($disc+@('driver/core/rdna3_fw.c','driver/gmc/rdna3_vm.c','driver/gmc/rdna3_vram.c','driver/gmc/rdna3_gmc.c','driver/dcn/rdna3_dcn.c','driver/native/rdna3_n48n.c'))
+          }
+          foreach ($k in $map.Keys) {
+            $src = @("tests/test_$k.c") + $map[$k]
+            $out = "build/test_$k.exe"
+            & clang -std=c11 -Wall -Wextra -Werror $inc $src -o $out
+            if ($LASTEXITCODE -ne 0) { throw "build failed: $k" }
+          }
+          # Run portable tests (skip ones needing pthread specifics if any fails)
+          foreach ($exe in Get-ChildItem build/test_*.exe) {
+            & $exe.FullName
+            if ($LASTEXITCODE -ne 0) { throw "test failed: $($exe.Name)" }
+          }
