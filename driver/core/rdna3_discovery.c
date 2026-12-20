@@ -52,18 +52,23 @@ int rdna3_discovery_parse(const uint8_t* bin, uint32_t len, RDNA3IPSummary* sum,
     if (bsize <= BH_SIZE + 2 || bsize > len) return RDNA3_E_DATA;
     if (sum_bytes(bin + BH_SIZE, bsize - BH_SIZE) != rd16(bin + BH_CHECKSUM)) return RDNA3_E_DATA;
 
-    /* table_list[0] is the IP discovery table. */
+    /* table_list[0] is the IP discovery table. v2/v3/v4 share the same
+     * num_tables + table_list layout (amdgpu_discovery.c). */
     uint32_t tl;
     if (vmaj == 0 || vmaj == 1) {
         tl = BH_V1_TABLES;
-    } else if (vmaj == 2) {
+    } else if (vmaj >= 2 && vmaj <= 4) {
         if (bsize < BH_V2_TABLES + TI_SIZE || rd16(bin + BH_V2_NUMTABLES) == 0) return RDNA3_E_DATA;
         tl = BH_V2_TABLES;
     } else {
         return RDNA3_E_DATA;
     }
     uint32_t toff = rd16(bin + tl + 0), tsum = rd16(bin + tl + 2);
+    uint32_t tsize_hint = rd16(bin + tl + 4);
     if (!toff || toff + IH_LEN > bsize) return RDNA3_E_DATA;
+    /* table_info.size is a hint; prefer the table's own header size, but reject
+     * a hint that points outside the binary. */
+    if (tsize_hint && toff + tsize_hint > bsize) return RDNA3_E_DATA;
 
     const uint8_t* ih = bin + toff;
     if (rd32(ih + IH_SIGNATURE) != RDNA3_DISCOVERY_TABLE_SIGNATURE) return RDNA3_E_DATA;
@@ -73,8 +78,9 @@ int rdna3_discovery_parse(const uint8_t* bin, uint32_t len, RDNA3IPSummary* sum,
 
     uint16_t tver = rd16(ih + IH_VERSION);
     uint16_t ndies = rd16(ih + IH_NUM_DIES);
-    if (ndies > IH_MAX_DIES) return RDNA3_E_DATA;
-    int b64 = (tver >= 4) && (ih[IH_FLAGS] & 1);       /* the flag only exists from v4 */
+    if (ndies == 0 || ndies > IH_MAX_DIES) return RDNA3_E_DATA;
+    /* v4 adds a 64-bit base-address flag at the end of the fixed header. */
+    int b64 = (tver >= 4) && (ih[IH_FLAGS] & 1);
 
     sum->binVerMajor = vmaj; sum->binVerMinor = vmin; sum->binarySize = bsize;
     sum->tableVersion = tver; sum->numDies = ndies;
@@ -142,7 +148,8 @@ int rdna3_discovery_load(rdna3_core_t* c, uint8_t* buf, uint32_t buf_size)
     if (c->mmio_bar == 0xFF) return RDNA3_E_NODEV;
     c->ip_valid = 0;
 
-    /* The IFWI can still be initialising right after power-up; wait for it (up to 2 s). */
+    /* The IFWI can still be initialising right after power-up; wait for it (up to 2 s).
+     * If the bit never sets we still try: some boards/bring-up states expose the TMR. */
     uint32_t msg = 0;
     for (int i = 0; i < 2000; i++) {
         if (rdna3_reg_read(c, RDNA3_REG_MP0_C2PMSG_33, &msg)) return RDNA3_E_IO;
@@ -150,32 +157,57 @@ int rdna3_discovery_load(rdna3_core_t* c, uint8_t* buf, uint32_t buf_size)
         if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
     }
 
-    uint32_t mb;
+    uint32_t mb = 0;
     int rc = rdna3_reg_read(c, RDNA3_REG_RCC_CONFIG_MEMSIZE, &mb);
     if (rc) return rc;
     if (mb == 0xFFFFFFFFu) return RDNA3_E_NODEV;     /* reads of all ones: the device is not responding */
-    if (mb == 0) return RDNA3_E_NOENT;               /* table lives in system memory: not supported */
 
-    uint64_t off = ((uint64_t)mb << 20) - RDNA3_DISCOVERY_TMR_OFFSET;
-    uint32_t size = RDNA3_DISCOVERY_TMR_SIZE;
+    /* Default location: last 64KB of VRAM (amdgpu). Board-specific deviation: some
+     * systems report memsize==0 or place the table elsewhere; fall back to PSP scratch. */
+    uint64_t off = 0;
+    uint32_t size = 0;
+    int used_scratch = 0;
+    if (mb != 0) {
+        off = ((uint64_t)mb << 20) - RDNA3_DISCOVERY_TMR_OFFSET;
+        uint8_t sig[4] = {0};
+        if ((rc = vram_read(c, off, sig, 4))) return rc;
+        if (rd32(sig) == RDNA3_DISCOVERY_BINARY_SIGNATURE) {
+            size = RDNA3_DISCOVERY_TMR_SIZE;
+        }
+    }
 
-    /* Default location first; if the signature is not there, ask the PSP scratch registers. */
-    uint8_t sig[4];
-    if ((rc = vram_read(c, off, sig, 4))) return rc;
-    if (rd32(sig) != RDNA3_DISCOVERY_BINARY_SIGNATURE) {
-        uint32_t lo, hi, sz;
+    if (size == 0) {
+        uint32_t lo = 0, hi = 0, sz = 0;
         if ((rc = rdna3_reg_read(c, RDNA3_REG_DRIVER_SCRATCH_2, &sz)) ||
             (rc = rdna3_reg_read(c, RDNA3_REG_DRIVER_SCRATCH_0, &lo)) ||
             (rc = rdna3_reg_read(c, RDNA3_REG_DRIVER_SCRATCH_1, &hi)))
             return rc;
         if (!sz) return RDNA3_E_NOENT;
-        if (sz > buf_size) return RDNA3_E_NOSPC;
         off = ((uint64_t)hi << 32) | lo;
-        size = (sz + 3) & ~3u;
+        size = sz;
+        used_scratch = 1;
     }
+
+    if (off & 3u) return RDNA3_E_DATA;
+    if (size < 16u) return RDNA3_E_DATA;
+    size = (size + 3u) & ~3u;
+    if (size > buf_size) return RDNA3_E_NOSPC;
 
     memset(buf, 0, buf_size);
     if ((rc = vram_read(c, off, buf, size))) return rc;
+
+    /* If the default TMR window was too small, read the real binary size. */
+    if (!used_scratch && rd32(buf) == RDNA3_DISCOVERY_BINARY_SIGNATURE) {
+        uint32_t real = rd16(buf + BH_SIZE);
+        if (real > size) {
+            uint32_t real_aligned = (real + 3u) & ~3u;
+            if (real_aligned > buf_size) return RDNA3_E_NOSPC;
+            if ((rc = vram_read(c, off + size, buf + size, real_aligned - size))) return rc;
+            size = real_aligned;
+        } else if (real >= 16u) {
+            size = (real + 3u) & ~3u;
+        }
+    }
 
     rc = rdna3_discovery_parse(buf, size, &c->ip_info, c->ip, RDNA3_MAX_IP);
     if (rc) return rc;

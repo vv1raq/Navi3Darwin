@@ -1,6 +1,7 @@
 #include "rdna3_sdma.h"
 #include "rdna3_discovery.h"
 #include "rdna3_ring.h"
+#include "rdna3_fw.h"
 #include <string.h>
 
 #define GC_REG_DW(dw) ((uint32_t)(dw) * 4u)
@@ -694,6 +695,68 @@ uint32_t* rdna3_sdma_pkt_gcr_req(uint32_t* p)
     *p++ = ((gcr_cntl >> 16) & 0x7u) | 0; /* limit_va_31_7=0 */
     *p++ = 0; /* vmid=0 */
     return p;
+}
+
+int rdna3_sdma_load_ucode(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                          const uint8_t* data, uint32_t len)
+{
+    if (!c || !sdma || !data) return RDNA3_E_INVAL;
+    if (instance >= sdma->num_instances || instance >= 2u) return RDNA3_E_INVAL;
+    if (!c->ip_valid || c->mmio_bar == 0xFF) return RDNA3_E_NOTREADY;
+
+    rdna3_fw_info_t info;
+    int rc = rdna3_fw_validate(RDNA3_FW_SDMA, data, len, &info);
+    if (rc) return rc;
+    if (info.ucode_size == 0 || info.ucode_offset > len || info.ucode_size > len - info.ucode_offset)
+        return RDNA3_E_DATA;
+
+    const uint8_t* ucode = data + info.ucode_offset;
+    uint32_t dwords = info.ucode_size / 4u;
+    if (dwords == 0) return RDNA3_E_DATA;
+
+    /* Halt the microengine before programming. */
+    uint32_t f32 = sdma_reg_off(sdma, instance, SDMA0_F32_CNTL);
+    uint32_t uaddr = sdma_reg_off(sdma, instance, SDMA0_UCODE_ADDR);
+    uint32_t udata = sdma_reg_off(sdma, instance, SDMA0_UCODE_DATA);
+
+    rc = sdma_rmw(c, f32, 0, (1u << SDMA_F32_CNTL_HALT_SHIFT));
+    if (rc) { sdma_note_err(sdma, rc); return rc; }
+
+    rc = sdma_write_reg(c, uaddr, 0);
+    if (rc) { sdma_note_err(sdma, rc); return rc; }
+
+    for (uint32_t i = 0; i < dwords; i++) {
+        uint32_t dw = (uint32_t)ucode[i * 4u + 0] |
+                      ((uint32_t)ucode[i * 4u + 1] << 8) |
+                      ((uint32_t)ucode[i * 4u + 2] << 16) |
+                      ((uint32_t)ucode[i * 4u + 3] << 24);
+        rc = sdma_write_reg(c, udata, dw);
+        if (rc) { sdma_note_err(sdma, rc); return rc; }
+    }
+
+    /* Unhalt so the engine can execute after ring start. */
+    rc = sdma_rmw(c, f32, (1u << SDMA_F32_CNTL_HALT_SHIFT), 0);
+    if (rc) { sdma_note_err(sdma, rc); return rc; }
+
+    sdma->last_error = RDNA3_OK;
+    return RDNA3_OK;
+}
+
+int rdna3_sdma_load_ucode_slot(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                               uint32_t slot, uint32_t blob_size)
+{
+    if (!c || !sdma) return RDNA3_E_INVAL;
+    if (slot >= RDNA3_MAX_DMA) return RDNA3_E_INVAL;
+    if (!c->dma[slot].used || c->dma[slot].size == 0) return RDNA3_E_NOENT;
+    if (blob_size == 0 || blob_size > c->dma[slot].size) return RDNA3_E_INVAL;
+    if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
+
+    void* opaque = NULL;
+    int rc = rdna3_dma_get(c, slot, &opaque);
+    if (rc) return rc;
+    uint8_t* base = c->hal.dma_cpu(c->hal.ctx, opaque);
+    if (!base) return RDNA3_E_NOMEM;
+    return rdna3_sdma_load_ucode(c, sdma, instance, base, blob_size);
 }
 
 int rdna3_sdma_read_rptr(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t* rptr_out)

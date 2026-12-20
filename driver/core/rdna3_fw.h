@@ -127,6 +127,22 @@ uint32_t rdna3_fw_required_mask(void);   /* bit per rdna3_fw_kind_t */
 int rdna3_fw_file_name(const rdna3_fw_catalog_t* cat, rdna3_fw_kind_t kind,
                        char* buf, uint32_t len);
 
+/* Build the linux-firmware file name from an explicit IP version (preferred when
+ * IP discovery is available). */
+int rdna3_fw_file_name_ver(const rdna3_fw_version_t* ver, rdna3_fw_kind_t kind,
+                           char* buf, uint32_t len);
+
+/* Return the catalog's expected IP version for `kind`. Returns RDNA3_E_INVAL /
+ * RDNA3_E_NOENT when unavailable. */
+int rdna3_fw_catalog_version(const rdna3_fw_catalog_t* cat, rdna3_fw_kind_t kind,
+                             rdna3_fw_version_t* out);
+
+/* Compare a discovered IP version against the catalog (fallback). Returns
+ * RDNA3_OK on match, RDNA3_E_DATA on mismatch, RDNA3_E_NOENT when the catalog
+ * has no expectation for the kind/device. */
+int rdna3_fw_catalog_check(const rdna3_fw_catalog_t* cat, rdna3_fw_kind_t kind,
+                           uint16_t major, uint16_t minor, uint16_t revision);
+
 /* RS64 CP firmware (gfx_firmware_header_v2_0): PFP, ME and MEC of GC 11. Separate
  * instruction and data segments; offsets are from the start of the file. */
 typedef struct {
@@ -157,6 +173,15 @@ int rdna3_fw_parse_rlc(const uint8_t* data, uint32_t len, rdna3_fw_rlc_t* out);
  * common firmware header and is independent of the PSP SOS container format. */
 int rdna3_fw_parse_ucode(const uint8_t* data, uint32_t len,
                          rdna3_fw_info_t* out);
+
+/* Validate a firmware blob for `kind`.
+ * - SOS: requires valid PSP SOS descriptor and CRC.
+ * - RLC: parses rlc_firmware_header_v2_x.
+ * - PFP/ME/MEC/MES: parses RS64/ucode header as appropriate.
+ * - SMU/SDMA/VCN: parses common header + ucode payload.
+ * Returns RDNA3_OK or a specific error. `out` may be NULL. */
+int rdna3_fw_validate(rdna3_fw_kind_t kind, const uint8_t* data, uint32_t len,
+                      rdna3_fw_info_t* out);
 
 #ifdef __cplusplus
 }

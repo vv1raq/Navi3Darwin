@@ -171,6 +171,72 @@ int rdna3_fw_parse_ucode(const uint8_t* data, uint32_t len,
     return RDNA3_OK;
 }
 
+int rdna3_fw_validate(rdna3_fw_kind_t kind, const uint8_t* data, uint32_t len,
+                      rdna3_fw_info_t* out)
+{
+    rdna3_fw_info_t local;
+    if (!out) out = &local;
+    memset(out, 0, sizeof(*out));
+
+    switch (kind) {
+        case RDNA3_FW_SOS:
+            return rdna3_fw_parse_sos(data, len, out);
+        case RDNA3_FW_RLC: {
+            rdna3_fw_rlc_t rlc;
+            int rc = rdna3_fw_parse_rlc(data, len, &rlc);
+            if (rc) return rc;
+            /* Also expose common header fields for diagnostics. */
+            return rdna3_fw_parse(data, len, out);
+        }
+        case RDNA3_FW_PFP:
+        case RDNA3_FW_ME:
+        case RDNA3_FW_MEC: {
+            rdna3_fw_rs64_t rs64;
+            int rc = rdna3_fw_parse_rs64(data, len, &rs64);
+            if (rc) return rc;
+            /* Do NOT use rdna3_fw_parse() for v2.0 RS64: it treats v2.0 as a PSP container. */
+            out->header_major = 2;
+            out->header_minor = 0;
+            out->ip_major = 11;
+            out->file_size = len;
+            out->ucode_feature_version = rs64.feature_version;
+            out->ucode_version = rs64.ucode_version;
+            out->ucode_offset = rs64.ucode_offset;
+            out->ucode_size = rs64.ucode_size;
+            out->crc32 = le32(data + 28);
+            out->crc32_computed = rdna3_fw_crc32(0, data + COMMON_HEADER_SIZE, len - COMMON_HEADER_SIZE);
+            out->crc_ok = out->crc32 != 0 && out->crc32 == out->crc32_computed;
+            return RDNA3_OK;
+        }
+        case RDNA3_FW_MES: {
+            /* MES can be delivered as RS64 (GC11) or as a common ucode image. */
+            rdna3_fw_rs64_t rs64;
+            int rc = rdna3_fw_parse_rs64(data, len, &rs64);
+            if (rc == RDNA3_OK) {
+                out->header_major = 2;
+                out->header_minor = 0;
+                out->ip_major = 11;
+                out->file_size = len;
+                out->ucode_feature_version = rs64.feature_version;
+                out->ucode_version = rs64.ucode_version;
+                out->ucode_offset = rs64.ucode_offset;
+                out->ucode_size = rs64.ucode_size;
+                out->crc32 = le32(data + 28);
+                out->crc32_computed = rdna3_fw_crc32(0, data + COMMON_HEADER_SIZE, len - COMMON_HEADER_SIZE);
+                out->crc_ok = out->crc32 != 0 && out->crc32 == out->crc32_computed;
+                return RDNA3_OK;
+            }
+            return rdna3_fw_parse_ucode(data, len, out);
+        }
+        case RDNA3_FW_SDMA:
+        case RDNA3_FW_SMU:
+        case RDNA3_FW_VCN:
+            return rdna3_fw_parse_ucode(data, len, out);
+        default:
+            return RDNA3_E_NOENT;
+    }
+}
+
 #define RS64_HEADER_SIZE 60u
 
 static int segment_ok(uint32_t off, uint32_t size, uint32_t len)
@@ -248,14 +314,24 @@ int rdna3_fw_parse_rlc(const uint8_t* data, uint32_t len, rdna3_fw_rlc_t* out)
 
 /* The default versions below are only a fallback: the dext builds the names from
  * the IP discovery table when it is available. Per amdgpu / linux-firmware:
- *   Navi31: GC 11.0.0, PSP/SMU 13.0.0,  SDMA 6.0.0, VCN 4.0.0
- *   Navi32: GC 11.0.3, PSP/SMU 13.0.10, SDMA 6.0.3, VCN 4.0.0
- *   Navi33: GC 11.0.2, PSP/SMU 13.0.7,  SDMA 6.0.2, VCN 4.0.4 */
+ *   Navi31 (gfx1100): GC 11.0.0, PSP/SMU 13.0.0,  SDMA 6.0.0, VCN 4.0.0
+ *   Navi32 (gfx1101): GC 11.0.3, PSP/SMU 13.0.10, SDMA 6.0.3, VCN 4.0.0
+ *   Navi33 (gfx1102): GC 11.0.2, PSP/SMU 13.0.7,  SDMA 6.0.2, VCN 4.0.4
+ *
+ * PCI IDs cover common SKUs; board-specific variants may share the same IP
+ * versions. Unknown SKUs should rely on discovery-derived versions. */
 static const rdna3_fw_catalog_t kCatalog[] = {
-    { AMD_VENDOR_ID, 0x744C, "navi31", { 13, 0, 0 }, { 13, 0, 0 }, { 11, 0, 0 }, { 6, 0, 0 }, { 4, 0, 0 } },
+    /* Navi 31 */
+    { AMD_VENDOR_ID, 0x7448, "navi31", { 13, 0, 0 },  { 13, 0, 0 },  { 11, 0, 0 }, { 6, 0, 0 }, { 4, 0, 0 } },
+    { AMD_VENDOR_ID, 0x744C, "navi31", { 13, 0, 0 },  { 13, 0, 0 },  { 11, 0, 0 }, { 6, 0, 0 }, { 4, 0, 0 } },
+    /* Navi 32 */
+    { AMD_VENDOR_ID, 0x7470, "navi32", { 13, 0, 10 }, { 13, 0, 10 }, { 11, 0, 3 }, { 6, 0, 3 }, { 4, 0, 0 } },
     { AMD_VENDOR_ID, 0x747E, "navi32", { 13, 0, 10 }, { 13, 0, 10 }, { 11, 0, 3 }, { 6, 0, 3 }, { 4, 0, 0 } },
-    { AMD_VENDOR_ID, 0x7480, "navi33", { 13, 0, 7 }, { 13, 0, 7 }, { 11, 0, 2 }, { 6, 0, 2 }, { 4, 0, 4 } },
-    { AMD_VENDOR_ID, 0x7483, "navi33", { 13, 0, 7 }, { 13, 0, 7 }, { 11, 0, 2 }, { 6, 0, 2 }, { 4, 0, 4 } },
+    /* Navi 33 */
+    { AMD_VENDOR_ID, 0x7480, "navi33", { 13, 0, 7 },  { 13, 0, 7 },  { 11, 0, 2 }, { 6, 0, 2 }, { 4, 0, 4 } },
+    { AMD_VENDOR_ID, 0x7481, "navi33", { 13, 0, 7 },  { 13, 0, 7 },  { 11, 0, 2 }, { 6, 0, 2 }, { 4, 0, 4 } },
+    { AMD_VENDOR_ID, 0x7483, "navi33", { 13, 0, 7 },  { 13, 0, 7 },  { 11, 0, 2 }, { 6, 0, 2 }, { 4, 0, 4 } },
+    { AMD_VENDOR_ID, 0x7489, "navi33", { 13, 0, 7 },  { 13, 0, 7 },  { 11, 0, 2 }, { 6, 0, 2 }, { 4, 0, 4 } },
 };
 
 const rdna3_fw_catalog_t* rdna3_fw_catalog_for(uint16_t vendor, uint16_t device)
@@ -287,39 +363,82 @@ uint32_t rdna3_fw_required_mask(void)
     return (1u << RDNA3_FW_KIND_COUNT) - 1u;
 }
 
+static int fw_catalog_version(const rdna3_fw_catalog_t* cat, rdna3_fw_kind_t kind,
+                               const rdna3_fw_version_t** out)
+{
+    if (!cat || !out) return RDNA3_E_INVAL;
+    switch (kind) {
+        case RDNA3_FW_SOS:  *out = &cat->psp;  return RDNA3_OK;
+        case RDNA3_FW_SMU:  *out = &cat->smu;  return RDNA3_OK;
+        case RDNA3_FW_SDMA: *out = &cat->sdma; return RDNA3_OK;
+        case RDNA3_FW_RLC:
+        case RDNA3_FW_MEC:
+        case RDNA3_FW_PFP:
+        case RDNA3_FW_ME:
+        case RDNA3_FW_MES:  *out = &cat->gc;   return RDNA3_OK;
+        case RDNA3_FW_VCN:  *out = &cat->vcn;  return RDNA3_OK;
+        default: return RDNA3_E_NOENT;
+    }
+}
+
+int rdna3_fw_catalog_version(const rdna3_fw_catalog_t* cat, rdna3_fw_kind_t kind,
+                             rdna3_fw_version_t* out)
+{
+    const rdna3_fw_version_t* v = NULL;
+    int rc = fw_catalog_version(cat, kind, &v);
+    if (rc) return rc;
+    if (!out) return RDNA3_E_INVAL;
+    *out = *v;
+    return RDNA3_OK;
+}
+
+int rdna3_fw_catalog_check(const rdna3_fw_catalog_t* cat, rdna3_fw_kind_t kind,
+                           uint16_t major, uint16_t minor, uint16_t revision)
+{
+    const rdna3_fw_version_t* v = NULL;
+    int rc = fw_catalog_version(cat, kind, &v);
+    if (rc) return rc;
+    if (v->major == major && v->minor == minor && v->revision == revision)
+        return RDNA3_OK;
+    return RDNA3_E_DATA;
+}
+
+static int fw_name_fmt(rdna3_fw_kind_t kind, const char** fmt)
+{
+    switch (kind) {
+        case RDNA3_FW_SOS:  *fmt = "psp_%u_%u_%u_sos.bin"; return RDNA3_OK;
+        case RDNA3_FW_SMU:  *fmt = "smu_%u_%u_%u.bin"; return RDNA3_OK;
+        case RDNA3_FW_SDMA: *fmt = "sdma_%u_%u_%u.bin"; return RDNA3_OK;
+        case RDNA3_FW_RLC:  *fmt = "gc_%u_%u_%u_rlc.bin"; return RDNA3_OK;
+        case RDNA3_FW_MEC:  *fmt = "gc_%u_%u_%u_mec.bin"; return RDNA3_OK;
+        case RDNA3_FW_PFP:  *fmt = "gc_%u_%u_%u_pfp.bin"; return RDNA3_OK;
+        case RDNA3_FW_ME:   *fmt = "gc_%u_%u_%u_me.bin"; return RDNA3_OK;
+        case RDNA3_FW_MES:  *fmt = "gc_%u_%u_%u_mes.bin"; return RDNA3_OK;
+        case RDNA3_FW_VCN:  *fmt = "vcn_%u_%u_%u.bin"; return RDNA3_OK;
+        default: return RDNA3_E_NOENT;
+    }
+}
+
+int rdna3_fw_file_name_ver(const rdna3_fw_version_t* ver, rdna3_fw_kind_t kind,
+                           char* buf, uint32_t len)
+{
+    if (!ver || !buf || !len) return RDNA3_E_INVAL;
+    const char* fmt = NULL;
+    int rc = fw_name_fmt(kind, &fmt);
+    if (rc) return rc;
+    int n = snprintf(buf, len, fmt, (unsigned)ver->major, (unsigned)ver->minor,
+                     (unsigned)ver->revision);
+    if (n < 0) return RDNA3_E_INVAL;
+    if ((uint32_t)n >= len) return RDNA3_E_NOSPC;
+    return RDNA3_OK;
+}
+
 int rdna3_fw_file_name(const rdna3_fw_catalog_t* cat, rdna3_fw_kind_t kind,
                        char* buf, uint32_t len)
 {
     if (!cat || !buf || !len) return RDNA3_E_INVAL;
-
-    const rdna3_fw_version_t* v;
-    const char* fmt;
-    switch (kind) {
-        case RDNA3_FW_SOS:
-            v = &cat->psp; fmt = "psp_%u_%u_%u_sos.bin"; break;
-        case RDNA3_FW_SMU:
-            v = &cat->smu; fmt = "smu_%u_%u_%u.bin"; break;
-        case RDNA3_FW_SDMA:
-            v = &cat->sdma; fmt = "sdma_%u_%u_%u.bin"; break;
-        case RDNA3_FW_RLC:
-            v = &cat->gc; fmt = "gc_%u_%u_%u_rlc.bin"; break;
-        case RDNA3_FW_MEC:
-            v = &cat->gc; fmt = "gc_%u_%u_%u_mec.bin"; break;
-        case RDNA3_FW_PFP:
-            v = &cat->gc; fmt = "gc_%u_%u_%u_pfp.bin"; break;
-        case RDNA3_FW_ME:
-            v = &cat->gc; fmt = "gc_%u_%u_%u_me.bin"; break;
-        case RDNA3_FW_MES:
-            v = &cat->gc; fmt = "gc_%u_%u_%u_mes.bin"; break;
-        case RDNA3_FW_VCN:
-            v = &cat->vcn; fmt = "vcn_%u_%u_%u.bin"; break;
-        default:
-            return RDNA3_E_NOENT;
-    }
-
-    int n = snprintf(buf, len, fmt, (unsigned)v->major, (unsigned)v->minor,
-                     (unsigned)v->revision);
-    if (n < 0) return RDNA3_E_INVAL;
-    if ((uint32_t)n >= len) return RDNA3_E_NOSPC;
-    return RDNA3_OK;
+    const rdna3_fw_version_t* v = NULL;
+    int rc = fw_catalog_version(cat, kind, &v);
+    if (rc) return rc;
+    return rdna3_fw_file_name_ver(v, kind, buf, len);
 }

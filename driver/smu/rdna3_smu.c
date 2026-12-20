@@ -41,22 +41,29 @@ int rdna3_smu_send(rdna3_core_t* c, uint32_t msg, uint32_t arg, uint32_t* out, u
 
     if (!c) return RDNA3_E_INVAL;
     if (resp_out) *resp_out = 0;
+    if (c->smu_busy) return RDNA3_E_BUSY;
     if ((rc = smu_resolve(c, &r))) return rc;
 
+    c->smu_busy = 1;
+
     /* The previous message must have been answered before a new one is posted. */
-    if ((rc = smu_wait(c, &r, &resp))) return rc;
+    if ((rc = smu_wait(c, &r, &resp))) goto out;
 
     /* Order matters: clear the response, set the argument, and post the message last. */
-    if ((rc = rdna3_reg_write(c, r.resp, 0))) return rc;
-    if ((rc = rdna3_reg_write(c, r.arg, arg))) return rc;
-    if ((rc = rdna3_reg_write(c, r.msg, msg))) return rc;
+    if ((rc = rdna3_reg_write(c, r.resp, 0))) goto out;
+    if ((rc = rdna3_reg_write(c, r.arg, arg))) goto out;
+    if ((rc = rdna3_reg_write(c, r.msg, msg))) goto out;
 
-    if ((rc = smu_wait(c, &r, &resp))) return rc;
+    if ((rc = smu_wait(c, &r, &resp))) goto out;
     if (resp_out) *resp_out = resp;
-    if (resp != RDNA3_SMU_RESP_OK) return RDNA3_E_REJECT;
+    if (resp != RDNA3_SMU_RESP_OK) { rc = RDNA3_E_REJECT; goto out; }
 
-    if (out && (rc = rdna3_reg_read(c, r.arg, out))) return rc;
-    return RDNA3_OK;
+    if (out) rc = rdna3_reg_read(c, r.arg, out);
+    else rc = RDNA3_OK;
+
+out:
+    c->smu_busy = 0;
+    return rc;
 }
 
 int rdna3_smu_probe(rdna3_core_t* c)

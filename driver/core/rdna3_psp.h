@@ -21,6 +21,7 @@
 
 #include <stdint.h>
 #include "rdna3_core.h"
+#include "rdna3_fw.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -72,6 +73,157 @@ int rdna3_psp_load_vram(rdna3_core_t* c, uint32_t slot, uint32_t blob_size,
 
 /* Read-only refresh of c->psp_info (PSP status plus C2PMSG_58 version). */
 void rdna3_psp_dump_status(rdna3_core_t* c);
+
+/* Pick a safe 1MB-aligned VRAM offset for SOS staging (VRAM offset, not MC addr).
+ * Scans upward from RDNA3_VRAM_RESERVED_PREFIX, skipping reserved/layout regions.
+ * Returns RDNA3_OK and writes *out_offset, or RDNA3_E_NOSPC. */
+int rdna3_psp_select_vram_offset(const rdna3_core_t* c, uint32_t size,
+                                 uint64_t* out_offset);
+
+/* Validate and load a firmware blob by kind from a DMA slot.
+ * SOS: boots via PSP (VRAM path when vram_offset != 0 and aperture is valid,
+ *      otherwise system-memory slot path).
+ * Other kinds: validates format only; actual hardware programming is done by
+ * the corresponding engine (GFX/MES/SDMA/VCN/SMU) and may require PSP ring
+ * commands not implemented in this bring-up driver. */
+int rdna3_psp_load_firmware(rdna3_core_t* c, rdna3_fw_kind_t kind,
+                            uint32_t slot, uint32_t blob_size,
+                            uint64_t vram_offset);
+
+/* ---------------- PSP GFX ring (MP0 v13, non-SRIOV) ----------------
+ * Based on amdgpu psp_v13_0.c + amdgpu_psp.c.
+ * Ring lives in GPU-visible memory; commands are submitted via C2PMSG. */
+#define RDNA3_MP0_SMN_C2PMSG_64  0x0080u /* ring doorbell / command */
+#define RDNA3_MP0_SMN_C2PMSG_67  0x0083u /* ring write pointer */
+#define RDNA3_MP0_SMN_C2PMSG_69  0x0085u /* ring base lo */
+#define RDNA3_MP0_SMN_C2PMSG_70  0x0086u /* ring base hi */
+#define RDNA3_MP0_SMN_C2PMSG_71  0x0087u /* ring size */
+
+#define RDNA3_PSP_RING_SIZE      0x1000u
+#define RDNA3_PSP_CMD_BUF_SIZE   0x1000u
+#define RDNA3_PSP_FENCE_BUF_SIZE 0x1000u
+#define RDNA3_PSP_TMR_SIZE       0x400000u
+#define RDNA3_PSP_TMR_ALIGN      0x100000u
+
+#define RDNA3_PSP_RING_TYPE_KM   2u
+#define RDNA3_PSP_GFX_FLAG_RESP  0x80000000u
+#define RDNA3_PSP_GFX_STATUS_MASK 0x0000FFFFu
+#define RDNA3_PSP_GFX_RESP_MASK  (RDNA3_PSP_GFX_FLAG_RESP | RDNA3_PSP_GFX_STATUS_MASK)
+
+enum {
+    RDNA3_GFX_CTRL_CMD_ID_DESTROY_RINGS = 0x00030000u,
+};
+
+enum {
+    RDNA3_GFX_CMD_ID_LOAD_TA     = 0x00000001u,
+    RDNA3_GFX_CMD_ID_UNLOAD_TA   = 0x00000002u,
+    RDNA3_GFX_CMD_ID_INVOKE_CMD  = 0x00000003u,
+    RDNA3_GFX_CMD_ID_SETUP_TMR   = 0x00000005u,
+    RDNA3_GFX_CMD_ID_LOAD_IP_FW  = 0x00000006u,
+    RDNA3_GFX_CMD_ID_DESTROY_TMR = 0x00000007u,
+    RDNA3_GFX_CMD_ID_SETUP_VMR   = 0x00000009u,
+    RDNA3_GFX_CMD_ID_AUTOLOAD_RLC= 0x00000021u,
+};
+
+enum {
+    RDNA3_GFX_FW_TYPE_CP_ME  = 1,
+    RDNA3_GFX_FW_TYPE_CP_PFP = 2,
+    RDNA3_GFX_FW_TYPE_CP_CE  = 3,
+    RDNA3_GFX_FW_TYPE_CP_MEC = 4,
+    RDNA3_GFX_FW_TYPE_RLC_G  = 8,
+    RDNA3_GFX_FW_TYPE_SDMA0  = 9,
+    RDNA3_GFX_FW_TYPE_SDMA1  = 10,
+    RDNA3_GFX_FW_TYPE_VCN    = 13,
+    RDNA3_GFX_FW_TYPE_SMU    = 18,
+    RDNA3_GFX_FW_TYPE_RLC_RESTORE_LIST_GPM_MEM  = 20,
+    RDNA3_GFX_FW_TYPE_RLC_RESTORE_LIST_SRM_MEM  = 21,
+    RDNA3_GFX_FW_TYPE_RLC_RESTORE_LIST_SRM_CNTL = 22,
+    RDNA3_GFX_FW_TYPE_RLC_P  = 25,
+    RDNA3_GFX_FW_TYPE_RLC_IRAM = 26,
+    RDNA3_GFX_FW_TYPE_SDMA0_JT = 31,
+    RDNA3_GFX_FW_TYPE_MAX
+};
+
+typedef struct {
+    uint32_t cmd_id;
+    uint32_t status;
+} rdna3_psp_gfx_resp_t;
+
+/* Minimal command payloads (layouts follow psp_gfx_if.h). */
+typedef struct {
+    uint32_t buf_phy_addr_lo;
+    uint32_t buf_phy_addr_hi;
+    uint32_t buf_size;
+    uint32_t tmr_flags;
+    uint32_t system_phy_addr_lo;
+    uint32_t system_phy_addr_hi;
+} rdna3_psp_cmd_setup_tmr_t;
+
+typedef struct {
+    uint32_t fw_phy_addr_lo;
+    uint32_t fw_phy_addr_hi;
+    uint32_t fw_size;
+    uint32_t fw_type;
+    uint32_t sub_prog;
+} rdna3_psp_cmd_load_ip_fw_t;
+
+typedef struct {
+    uint32_t cmd_id;
+    uint32_t cmd_id_resp;
+    uint32_t cmd_buf_addr_lo;
+    uint32_t cmd_buf_addr_hi;
+    uint32_t cmd_buf_len;
+    uint32_t reserved[3]; /* pad to offset 28 */
+    union {
+        rdna3_psp_cmd_setup_tmr_t setup_tmr;
+        rdna3_psp_cmd_load_ip_fw_t load_ip_fw;
+        uint8_t _pad[256];
+    } cmd; /* +28 */
+} rdna3_psp_gfx_cmd_t;
+
+/* Response is written by PSP into the same command buffer; status is at +864. */
+typedef struct {
+    uint32_t status;
+    uint32_t session_id;
+    uint32_t reserved[6];
+} rdna3_psp_gfx_resp_t_full;
+
+typedef struct {
+    uint8_t  initialized;
+    uint8_t  use_vram;     /* 1 when ring/cmd/fence/tmr are staged in VRAM BAR0 window */
+    uint8_t  _pad[2];
+    uint32_t ring_slot;
+    uint32_t cmd_slot;
+    uint32_t fence_slot;
+    uint32_t tmr_slot;
+    uint64_t ring_mc;
+    uint64_t cmd_mc;
+    uint64_t fence_mc;
+    uint64_t tmr_mc;
+    uint64_t ring_voff;    /* VRAM offsets when use_vram=1 */
+    uint64_t cmd_voff;
+    uint64_t fence_voff;
+    uint64_t tmr_voff;
+    uint32_t ring_size;
+    uint32_t fence_value;
+} rdna3_psp_ring_t;
+
+/* Initialize PSP KM ring (allocates DMA buffers, programs C2PMSG_64/69/70/71). */
+int rdna3_psp_ring_init(rdna3_core_t* c, rdna3_psp_ring_t* r);
+/* Destroy PSP KM ring and free DMA buffers. */
+int rdna3_psp_ring_destroy(rdna3_core_t* c, rdna3_psp_ring_t* r);
+/* Submit one GFX command through the ring and wait for fence/response. */
+int rdna3_psp_cmd_submit(rdna3_core_t* c, rdna3_psp_ring_t* r, const rdna3_psp_gfx_cmd_t* cmd);
+/* Setup TMR region (GFX_CMD_ID_SETUP_TMR). */
+int rdna3_psp_tmr_init(rdna3_core_t* c, rdna3_psp_ring_t* r);
+/* Load one firmware image via GFX_CMD_ID_LOAD_IP_FW. fw_mc is GPU MC address of the image. */
+int rdna3_psp_load_ip_fw(rdna3_core_t* c, rdna3_psp_ring_t* r,
+                         uint64_t fw_mc, uint32_t fw_size, uint32_t fw_type);
+
+/* High-level: ensure ring+TMR are ready, stage firmware into VRAM, and load via PSP. */
+int rdna3_psp_load_fw_vram(rdna3_core_t* c, rdna3_psp_ring_t* r,
+                           rdna3_fw_kind_t kind, uint32_t slot, uint32_t blob_size,
+                           uint64_t vram_offset);
 
 #ifdef __cplusplus
 }

@@ -23,6 +23,7 @@ extern "C" {
 #define RDNA3_E_REJECT (-9)   /* the device answered with an error (e.g. SMU command rejected) */
 #define RDNA3_E_UNSUPP (-10)  /* hardware / IP version not supported */
 #define RDNA3_E_NOTREADY (-11) /* a prerequisite is missing (e.g. ring has no VMID bound) */
+#define RDNA3_E_BUSY     (-12) /* resource busy / re-entrant mailbox use */
 
 #define AMD_VENDOR_ID  0x1002
 
@@ -87,6 +88,7 @@ typedef struct {
     RDNA3IPSummary   ip_info;
     RDNA3IPEntry     ip[RDNA3_MAX_IP];
     uint8_t          smu_valid;     /* set once the SMU v13 probe has succeeded */
+    uint8_t          smu_busy;      /* mailbox in-flight guard (single-threaded bring-up) */
     RDNA3SMUInfo     smu_info;
     uint8_t          psp_valid;     /* set once MP0 has been resolved through discovery */
     RDNA3PSPInfo     psp_info;

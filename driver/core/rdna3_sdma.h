@@ -129,6 +129,15 @@ int rdna3_sdma_smoke_ib(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
 int rdna3_sdma_wait_fence(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
                           uint64_t value, uint32_t timeout_ms);
 
+/* Load SDMA microcode from a common-header firmware image (sdma_*.bin).
+ * Direct hardware path: halts F32, writes UCODE_ADDR/DATA, then unhalts.
+ * Should be called before ring start. On some Navi3 setups SDMA FW is PSP-loaded;
+ * this path is for bring-up / when PSP loading is not available. */
+int rdna3_sdma_load_ucode(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                          const uint8_t* data, uint32_t len);
+int rdna3_sdma_load_ucode_slot(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                               uint32_t slot, uint32_t blob_size);
+
 #ifdef __cplusplus
 }
 #endif
