@@ -24,10 +24,13 @@ pub enum ShaderError {
 }
 
 /// Compile a Metal AIR input (textual LLVM IR or LLVM bitcode) to a SPIR-V 1.3
-/// module. `stage` is one of "vertex", "fragment" or "kernel" and must match
-/// the single `!air.<stage>` metadata declaration. The LLVM IR must be inside
-/// the strict subset described in `docs/DRIVER.md`; the emitted module is
-/// checked with `spirv-val` before it is returned.
+/// module. `stage` is one of "vertex", "fragment", "kernel", "object"/"task",
+/// "mesh", "tile", or a ray-tracing stage ("raygeneration"/"rgen",
+/// "intersection"/"rint", "anyhit"/"rahit", "closesthit"/"rchit", "miss"/"rmiss",
+/// "callable"/"rcall") and must match the single `!air.<stage>` metadata
+/// declaration. The LLVM IR must be inside the strict subset described in
+/// `docs/DRIVER.md`; the emitted module is checked with `spirv-val` before it
+/// is returned.
 pub fn compile(air_ir: &[u8], stage: &str, scratch: &Path)
     -> Result<Vec<u8>, ShaderError>
 {

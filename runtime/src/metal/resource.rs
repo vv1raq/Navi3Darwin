@@ -1624,6 +1624,15 @@ impl ShaderFunction {
             msl::Stage::Vertex => 0,
             msl::Stage::Fragment => 1,
             msl::Stage::Kernel => 2,
+            msl::Stage::Object => 3,
+            msl::Stage::Mesh => 4,
+            msl::Stage::Tile => 5,
+            msl::Stage::RayGeneration => 6,
+            msl::Stage::Intersection => 7,
+            msl::Stage::AnyHit => 8,
+            msl::Stage::ClosestHit => 9,
+            msl::Stage::Miss => 10,
+            msl::Stage::Callable => 11,
         }
     }
 
@@ -1634,6 +1643,15 @@ impl ShaderFunction {
             0 => msl::Stage::Vertex,
             1 => msl::Stage::Fragment,
             2 => msl::Stage::Kernel,
+            3 => msl::Stage::Object,
+            4 => msl::Stage::Mesh,
+            5 => msl::Stage::Tile,
+            6 => msl::Stage::RayGeneration,
+            7 => msl::Stage::Intersection,
+            8 => msl::Stage::AnyHit,
+            9 => msl::Stage::ClosestHit,
+            10 => msl::Stage::Miss,
+            11 => msl::Stage::Callable,
             _ => return Err(format!("invalid shader stage code {stage_code}")),
         };
         if spirv.len() % 4 != 0 {
@@ -1713,6 +1731,15 @@ pub fn shader_stage_flags(stage: u32) -> Result<vk::ShaderStageFlags, String> {
         0 => Ok(vk::ShaderStageFlags::VERTEX),
         1 => Ok(vk::ShaderStageFlags::FRAGMENT),
         2 => Ok(vk::ShaderStageFlags::COMPUTE),
+        3 => Ok(vk::ShaderStageFlags::from_raw(0x00000040)), // TASK_BIT_EXT
+        4 => Ok(vk::ShaderStageFlags::from_raw(0x00000080)), // MESH_BIT_EXT
+        5 => Ok(vk::ShaderStageFlags::COMPUTE),              // tile (compute-like)
+        6 => Ok(vk::ShaderStageFlags::from_raw(0x00000100)), // RAYGEN_BIT_KHR
+        7 => Ok(vk::ShaderStageFlags::from_raw(0x00001000)), // INTERSECTION_BIT_KHR
+        8 => Ok(vk::ShaderStageFlags::from_raw(0x00000200)), // ANY_HIT_BIT_KHR
+        9 => Ok(vk::ShaderStageFlags::from_raw(0x00000400)), // CLOSEST_HIT_BIT_KHR
+        10 => Ok(vk::ShaderStageFlags::from_raw(0x00000800)), // MISS_BIT_KHR
+        11 => Ok(vk::ShaderStageFlags::from_raw(0x00002000)), // CALLABLE_BIT_KHR
         other => Err(format!("invalid shader stage {other}")),
     }
 }
@@ -2420,8 +2447,8 @@ impl ComputePipeline {
         if device_ptr.is_null() {
             return Err("null Vulkan device".into());
         }
-        if function.compiled.stage != msl::Stage::Kernel {
-            return Err("compute pipeline requires a kernel function".into());
+        if !matches!(function.compiled.stage, msl::Stage::Kernel | msl::Stage::Tile) {
+            return Err("compute pipeline requires a kernel or tile function".into());
         }
         let device = unsafe { dev(device_ptr) };
         let d = device.device();

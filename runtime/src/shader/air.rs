@@ -13,6 +13,15 @@ pub enum Stage {
     Vertex,
     Fragment,
     Kernel,
+    Object,
+    Mesh,
+    Tile,
+    RayGeneration,
+    Intersection,
+    AnyHit,
+    ClosestHit,
+    Miss,
+    Callable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,10 +54,19 @@ pub fn parse(air_ir: &str, stage_hint: &str) -> Result<ParsedAir, String> {
     let hint = match stage_hint {
         "vertex" => Stage::Vertex,
         "fragment" => Stage::Fragment,
-        "kernel" => Stage::Kernel,
+        "kernel" | "compute" => Stage::Kernel,
+        "object" | "task" => Stage::Object,
+        "mesh" => Stage::Mesh,
+        "tile" => Stage::Tile,
+        "raygeneration" | "rgen" => Stage::RayGeneration,
+        "intersection" | "rint" => Stage::Intersection,
+        "anyhit" | "rahit" => Stage::AnyHit,
+        "closesthit" | "rchit" => Stage::ClosestHit,
+        "miss" | "rmiss" => Stage::Miss,
+        "callable" | "rcall" => Stage::Callable,
         other => {
             return Err(format!(
-                "unsupported shader stage '{other}' (expected vertex, fragment or kernel)"
+                "unsupported shader stage '{other}' (expected vertex, fragment, kernel, object, mesh, tile, raygeneration, intersection, anyhit, closesthit, miss, or callable)"
             ))
         }
     };
@@ -96,8 +114,8 @@ pub fn parse(air_ir: &str, stage_hint: &str) -> Result<ParsedAir, String> {
     let (entry_point, kernel_args) = match decl {
         StageDecl::Name(name) => (name, Vec::new()),
         StageDecl::Kernel { name, arg_refs } => {
-            if meta_stage != Stage::Kernel {
-                return Err("AIR argument metadata is only supported for kernel entry points".into());
+            if !matches!(meta_stage, Stage::Kernel | Stage::Tile | Stage::Object | Stage::Mesh) {
+                return Err("AIR argument metadata is only supported for compute-like entry points".into());
             }
             let mut args = Vec::new();
             for r in arg_refs {
@@ -120,8 +138,8 @@ pub fn parse(air_ir: &str, stage_hint: &str) -> Result<ParsedAir, String> {
         }
     };
 
-    if !kernel_args.is_empty() && meta_stage != Stage::Kernel {
-        return Err("AIR argument metadata is only supported for compute kernels".into());
+    if !kernel_args.is_empty() && !matches!(meta_stage, Stage::Kernel | Stage::Tile | Stage::Object | Stage::Mesh) {
+        return Err("AIR argument metadata is only supported for compute-like kernels".into());
     }
 
     Ok(ParsedAir {
@@ -150,6 +168,15 @@ fn parse_stage_metadata_line(line: &str) -> Result<Option<(Stage, StageDecl)>, S
         "!air.vertex" => Stage::Vertex,
         "!air.fragment" => Stage::Fragment,
         "!air.kernel" => Stage::Kernel,
+        "!air.object" => Stage::Object,
+        "!air.mesh" => Stage::Mesh,
+        "!air.tile" => Stage::Tile,
+        "!air.raygeneration" => Stage::RayGeneration,
+        "!air.intersection" => Stage::Intersection,
+        "!air.anyhit" => Stage::AnyHit,
+        "!air.closesthit" => Stage::ClosestHit,
+        "!air.miss" => Stage::Miss,
+        "!air.callable" => Stage::Callable,
         _ => return Ok(None), // unknown/auxiliary AIR metadata handled by caller
     };
     let rhs = rhs.trim();

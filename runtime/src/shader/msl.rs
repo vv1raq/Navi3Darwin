@@ -22,6 +22,24 @@ pub enum Stage {
     Vertex,
     Fragment,
     Kernel,
+    /// Metal object stage / Vulkan task stage (mesh pipeline).
+    Object,
+    /// Metal/Vulkan mesh stage.
+    Mesh,
+    /// Metal tile shader (imageblock/tile kernel) stage.
+    Tile,
+    /// Ray tracing ray generation stage.
+    RayGeneration,
+    /// Ray tracing intersection stage.
+    Intersection,
+    /// Ray tracing any-hit stage.
+    AnyHit,
+    /// Ray tracing closest-hit stage.
+    ClosestHit,
+    /// Ray tracing miss stage.
+    Miss,
+    /// Ray tracing callable stage.
+    Callable,
 }
 
 impl Stage {
@@ -30,7 +48,45 @@ impl Stage {
             Stage::Vertex => "vertex",
             Stage::Fragment => "fragment",
             Stage::Kernel => "kernel",
+            Stage::Object => "object",
+            Stage::Mesh => "mesh",
+            Stage::Tile => "tile",
+            Stage::RayGeneration => "raygeneration",
+            Stage::Intersection => "intersection",
+            Stage::AnyHit => "anyhit",
+            Stage::ClosestHit => "closesthit",
+            Stage::Miss => "miss",
+            Stage::Callable => "callable",
         }
+    }
+
+    fn execution_model(self) -> u32 {
+        match self {
+            Stage::Vertex => 0,         // Vertex
+            Stage::Fragment => 4,       // Fragment
+            Stage::Kernel => 5,         // GLCompute
+            Stage::Object => 5267,      // TaskEXT
+            Stage::Mesh => 5266,        // MeshEXT
+            Stage::Tile => 5,           // GLCompute (tile kernels use compute-like execution)
+            Stage::RayGeneration => 5313,
+            Stage::Intersection => 5314,
+            Stage::AnyHit => 5315,
+            Stage::ClosestHit => 5316,
+            Stage::Miss => 5317,
+            Stage::Callable => 5318,
+        }
+    }
+
+    fn is_ray_tracing(self) -> bool {
+        matches!(
+            self,
+            Stage::RayGeneration
+                | Stage::Intersection
+                | Stage::AnyHit
+                | Stage::ClosestHit
+                | Stage::Miss
+                | Stage::Callable
+        )
     }
 }
 
@@ -92,7 +148,7 @@ pub fn compile_entry(source: &str, entry_point: &str) -> Result<CompiledMsl, Str
             names.sort();
             names.dedup();
             if names.is_empty() {
-                format!("MSL error: entry point `{entry_point}` not found (source contains no vertex/fragment/kernel entry points)")
+                format!("MSL error: entry point `{entry_point}` not found (source contains no stage entry points)")
             } else {
                 format!("MSL error: entry point `{entry_point}` not found; available entry points: {}", names.join(", "))
             }
@@ -100,7 +156,7 @@ pub fn compile_entry(source: &str, entry_point: &str) -> Result<CompiledMsl, Str
     compile_module(module, idx).map_err(|e| format!("MSL compile error for `{entry_point}`: {e}"))
 }
 
-/// Compile every vertex/fragment/kernel entry function in source order.
+/// Compile every vertex/fragment/kernel/mesh/object/tile/ray-tracing entry function in source order.
 pub fn compile_source(source: &str) -> Result<Vec<CompiledMsl>, String> {
     let module = parse_module(source).map_err(|e| format!("MSL parse error: {e}"))?;
     let mut out = Vec::new();
@@ -111,7 +167,7 @@ pub fn compile_source(source: &str) -> Result<Vec<CompiledMsl>, String> {
         }
     }
     if out.is_empty() {
-        return Err("MSL parse error: source contains no vertex, fragment or kernel entry point".into());
+        return Err("MSL parse error: source contains no stage entry point".into());
     }
     Ok(out)
 }
@@ -1313,14 +1369,26 @@ impl Parser {
         loop {
             if let Tok::Ident(s) = self.peek().clone() {
                 match s.as_str() {
-                    "vertex" | "fragment" | "kernel" => {
+                    "vertex" | "fragment" | "kernel" | "object" | "mesh" | "tile"
+                    | "raygeneration" | "intersection" | "anyhit" | "closesthit" | "miss"
+                    | "callable" | "task" => {
                         let st = match s.as_str() {
                             "vertex" => Stage::Vertex,
                             "fragment" => Stage::Fragment,
+                            "kernel" => Stage::Kernel,
+                            "object" | "task" => Stage::Object,
+                            "mesh" => Stage::Mesh,
+                            "tile" => Stage::Tile,
+                            "raygeneration" => Stage::RayGeneration,
+                            "intersection" => Stage::Intersection,
+                            "anyhit" => Stage::AnyHit,
+                            "closesthit" => Stage::ClosestHit,
+                            "miss" => Stage::Miss,
+                            "callable" => Stage::Callable,
                             _ => Stage::Kernel,
                         };
                         if q.stage.is_some() {
-                            return self.err("conflicting stage qualifiers (only one of vertex/fragment/kernel is allowed)");
+                            return self.err("conflicting stage qualifiers (only one stage qualifier is allowed)");
                         }
                         q.stage = Some(st);
                         self.pos += 1;
@@ -9329,8 +9397,8 @@ impl Compiler {
         let vec2f = Ty::Vector(Box::new(Ty::Float(32)), 2);
         let uint = Ty::Int(32, false);
         if name == "threads_per_threadgroup" {
-            if self.stage != Stage::Kernel {
-                return Err("`threads_per_threadgroup` is only valid in a kernel".into());
+            if !matches!(self.stage, Stage::Kernel | Stage::Tile | Stage::Object | Stage::Mesh) {
+                return Err("`threads_per_threadgroup` is only valid in compute-like stages".into());
             }
             let x = self.const_u32(self.workgroup_size[0])?;
             let y = self.const_u32(self.workgroup_size[1])?;
@@ -9342,8 +9410,8 @@ impl Compiler {
             return Ok(());
         }
         if name == "threads_per_grid" {
-            if self.stage != Stage::Kernel {
-                return Err("`threads_per_grid` is only valid in a kernel".into());
+            if !matches!(self.stage, Stage::Kernel | Stage::Tile | Stage::Object | Stage::Mesh) {
+                return Err("`threads_per_grid` is only valid in compute-like stages".into());
             }
             let var_id = self.add_io_var(&vec3u, SC_INPUT)?;
             self.decorate(var_id, DEC_BUILTIN, &[BI_NUM_WORKGROUPS]);
@@ -9385,7 +9453,11 @@ impl Compiler {
             "simdgroups_per_threadgroup" => (uint, BI_NUM_SUBGROUPS, Stage::Kernel),
             _ => return Err(format!("unsupported builtin `{name}`")),
         };
-        if self.stage != want {
+        let stage_ok = match want {
+            Stage::Kernel => matches!(self.stage, Stage::Kernel | Stage::Tile | Stage::Object | Stage::Mesh),
+            _ => self.stage == want,
+        };
+        if !stage_ok {
             return Err(format!(
                 "builtin `{name}` is not valid in the {} stage",
                 self.stage.as_str()
@@ -9730,9 +9802,18 @@ impl Compiler {
                 }
                 _ => return Err("fragment entry has an unsupported return type".into()),
             },
-            Stage::Kernel => {
+            Stage::Kernel
+            | Stage::Tile
+            | Stage::Object
+            | Stage::Mesh
+            | Stage::RayGeneration
+            | Stage::Intersection
+            | Stage::AnyHit
+            | Stage::ClosestHit
+            | Stage::Miss
+            | Stage::Callable => {
                 if *ret != Ty::Void {
-                    return Err("kernel entry must return void".into());
+                    return Err(format!("{} entry must return void", self.stage.as_str()));
                 }
             }
         }
@@ -9745,8 +9826,8 @@ impl Compiler {
         value: Option<(u32, Ty)>,
     ) -> Result<(), String> {
         if ctx.outputs.is_empty() {
-            if value.is_some() && self.stage == Stage::Kernel {
-                return Err("kernel entry cannot return a value".into());
+            if value.is_some() && self.stage != Stage::Vertex && self.stage != Stage::Fragment {
+                return Err(format!("{} entry cannot return a value", self.stage.as_str()));
             }
             return Ok(());
         }
@@ -9987,19 +10068,33 @@ fn compile_module(module: Module, idx: usize) -> Result<CompiledMsl, String> {
         .get(idx)
         .ok_or_else(|| "internal: bad function index".to_string())?;
     if f.stage.is_none() {
-        return Err(format!("`{}` is not a vertex, fragment or kernel entry point", f.name));
+        return Err(format!("`{}` is not a stage entry point", f.name));
     }
     if f.body.is_none() {
         return Err(format!("entry point `{}` has no function body", f.name));
     }
-    if f.ret != Ty::Void && f.stage == Some(Stage::Kernel) {
-        return Err(format!("kernel entry `{}` must return void", f.name));
+    if f.ret != Ty::Void && matches!(f.stage, Some(Stage::Kernel | Stage::Tile | Stage::Object | Stage::Mesh | Stage::RayGeneration | Stage::Intersection | Stage::AnyHit | Stage::ClosestHit | Stage::Miss | Stage::Callable)) {
+        return Err(format!("{} entry `{}` must return void", f.stage.unwrap().as_str(), f.name));
     }
     let name = f.name.clone();
     let mut c = Compiler::new(module)?;
     c.compile_function(idx)?;
     let stage = c.stage;
     let fid = c.func_ids[idx];
+    match stage {
+        Stage::Object | Stage::Mesh => {
+            c.capability(5265); // MeshShadingEXT
+        }
+        Stage::RayGeneration
+        | Stage::Intersection
+        | Stage::AnyHit
+        | Stage::ClosestHit
+        | Stage::Miss
+        | Stage::Callable => {
+            c.capability(5353); // RayTracingKHR
+        }
+        Stage::Vertex | Stage::Fragment | Stage::Kernel | Stage::Tile => {}
+    }
 
     let enc = encode_str(&name);
     let mut entry = Vec::new();
@@ -10007,11 +10102,7 @@ fn compile_module(module: Module, idx: usize) -> Result<CompiledMsl, String> {
         15,
         3 + enc.len() as u32 + c.interface.len() as u32,
     ));
-    entry.push(match stage {
-        Stage::Vertex => 0u32,
-        Stage::Fragment => 4,
-        Stage::Kernel => 5,
-    });
+    entry.push(stage.execution_model());
     entry.push(fid);
     entry.extend(enc);
     entry.extend_from_slice(&c.interface);
@@ -10021,7 +10112,7 @@ fn compile_module(module: Module, idx: usize) -> Result<CompiledMsl, String> {
         Stage::Fragment => {
             modes.extend_from_slice(&[hdr(16, 3), fid, 7]); // OriginUpperLeft
         }
-        Stage::Kernel => {
+        Stage::Kernel | Stage::Tile => {
             modes.extend_from_slice(&[
                 hdr(16, 6),
                 fid,
@@ -10031,7 +10122,36 @@ fn compile_module(module: Module, idx: usize) -> Result<CompiledMsl, String> {
                 c.workgroup_size[2],
             ]);
         }
-        Stage::Vertex => {}
+        Stage::Mesh => {
+            // MeshEXT requires OutputVertices/OutputPrimitives/OutputTrianglesEXT modes
+            // when fully specified; we emit LocalSize as a safe default for compute-like
+            // setup and leave mesh-specific outputs to explicit mesh support.
+            modes.extend_from_slice(&[
+                hdr(16, 6),
+                fid,
+                17, // LocalSize
+                c.workgroup_size[0],
+                c.workgroup_size[1],
+                c.workgroup_size[2],
+            ]);
+        }
+        Stage::Object => {
+            modes.extend_from_slice(&[
+                hdr(16, 6),
+                fid,
+                17, // LocalSize
+                c.workgroup_size[0],
+                c.workgroup_size[1],
+                c.workgroup_size[2],
+            ]);
+        }
+        Stage::Vertex
+        | Stage::RayGeneration
+        | Stage::Intersection
+        | Stage::AnyHit
+        | Stage::ClosestHit
+        | Stage::Miss
+        | Stage::Callable => {}
     }
 
     let mut words = Vec::with_capacity(
@@ -10121,5 +10241,25 @@ fragment float4 fs_main(VOut in [[stage_in]]) {
         assert_eq!(r.len(), 2);
         assert_eq!(r[0].stage, Stage::Vertex);
         assert_eq!(r[1].stage, Stage::Fragment);
+    }
+
+    #[test]
+    fn recognizes_mesh_object_tile_and_raytracing_stages() {
+        let cases = [
+            ("object void obj_main() {}", Stage::Object),
+            ("mesh void mesh_main() {}", Stage::Mesh),
+            ("tile void tile_main() {}", Stage::Tile),
+            ("raygeneration void rg_main() {}", Stage::RayGeneration),
+            ("intersection void is_main() {}", Stage::Intersection),
+            ("anyhit void ah_main() {}", Stage::AnyHit),
+            ("closesthit void ch_main() {}", Stage::ClosestHit),
+            ("miss void ms_main() {}", Stage::Miss),
+            ("callable void cb_main() {}", Stage::Callable),
+        ];
+        for (src, want) in cases {
+            let r = compile_source(src).unwrap_or_else(|e| panic!("stage {} failed: {e}", want.as_str()));
+            assert_eq!(r.len(), 1);
+            assert_eq!(r[0].stage, want);
+        }
     }
 }

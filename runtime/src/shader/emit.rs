@@ -78,8 +78,8 @@ pub fn emit(parsed: &ParsedAir) -> Result<Vec<u8>, String> {
     let mut kernel_bindings: HashMap<String, KernelParamBinding> = HashMap::new();
     let mut interface: Vec<u32> = Vec::new();
     if !parsed.kernel_args.is_empty() {
-        if parsed.stage != Stage::Kernel {
-            return Err("AIR kernel argument metadata is only supported for compute kernels".into());
+        if !matches!(parsed.stage, Stage::Kernel | Stage::Tile | Stage::Object | Stage::Mesh) {
+            return Err("AIR kernel argument metadata is only supported for compute-like kernels".into());
         }
         if entry_fn.params.len() != parsed.kernel_args.len() {
             return Err(format!(
@@ -146,15 +146,42 @@ pub fn emit(parsed: &ParsedAir) -> Result<Vec<u8>, String> {
 
     let entry_id = e.func_ids[&parsed.entry_point];
     let exec = match parsed.stage {
-        Stage::Vertex => 0,
-        Stage::Fragment => 4,
-        Stage::Kernel => 5,
+        Stage::Vertex => 0,      // Vertex
+        Stage::Fragment => 4,    // Fragment
+        Stage::Kernel => 5,      // GLCompute
+        Stage::Object => 5267,   // TaskEXT
+        Stage::Mesh => 5266,     // MeshEXT
+        Stage::Tile => 5,        // GLCompute (tile-kernel style)
+        Stage::RayGeneration => 5313,
+        Stage::Intersection => 5314,
+        Stage::AnyHit => 5315,
+        Stage::ClosestHit => 5316,
+        Stage::Miss => 5317,
+        Stage::Callable => 5318,
     };
+    match parsed.stage {
+        Stage::Object | Stage::Mesh => e.capability(5265), // MeshShadingEXT
+        Stage::RayGeneration
+        | Stage::Intersection
+        | Stage::AnyHit
+        | Stage::ClosestHit
+        | Stage::Miss
+        | Stage::Callable => e.capability(5353), // RayTracingKHR
+        Stage::Vertex | Stage::Fragment | Stage::Kernel | Stage::Tile => {}
+    }
     e.entry_point(exec, &parsed.entry_point, entry_id, &interface);
     match parsed.stage {
         Stage::Fragment => e.execution_mode(entry_id, 7, &[]), // OriginUpperLeft
-        Stage::Kernel => e.execution_mode(entry_id, 17, &[1, 1, 1]), // LocalSize
-        Stage::Vertex => {}
+        Stage::Kernel | Stage::Tile | Stage::Object | Stage::Mesh => {
+            e.execution_mode(entry_id, 17, &[1, 1, 1]); // LocalSize
+        }
+        Stage::Vertex
+        | Stage::RayGeneration
+        | Stage::Intersection
+        | Stage::AnyHit
+        | Stage::ClosestHit
+        | Stage::Miss
+        | Stage::Callable => {}
     }
 
     e.kernel_bindings = kernel_bindings;
