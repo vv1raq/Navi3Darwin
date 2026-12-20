@@ -75,10 +75,15 @@ typedef struct {
     uint32_t mes_loaded;
     uint32_t gfx_enabled;
     uint32_t rlc_running;       /* RLC_CNTL.RLC_ENABLE_F32 set by us */
+    uint32_t rlc_csib_loaded;
     uint64_t wb_iova;          /* writeback page, bus address */
     uint64_t ring_gpu;         /* address the CP uses for the ring (GART); 0 = ring_iova */
     uint64_t wb_gpu;           /* address the CP uses for the writeback page; 0 = wb_iova */
     uint32_t doorbell_index;   /* dword index in BAR2; 0 = no doorbell */
+    uint32_t csib_dw;          /* clear-state buffer size in dwords */
+    uint64_t csib_gpu;         /* clear-state buffer GPU address */
+    uint32_t csib_slot;        /* DMA slot backing CSIB (0xFFFFFFFF = none) */
+    uint32_t csib_npages;
     rdna3_gfx_mapper_t mapper; /* set after rdna3_gfx_probe(); required for RS64 firmware */
     rdna3_gfx_fwbuf_t  rs64[RDNA3_GFX_RS64_BUFS];
 
@@ -179,9 +184,20 @@ int rdna3_gfx_read_fence(rdna3_core_t* c, rdna3_gfx_t* gfx, uint64_t* fence_out)
 /* Wait for the GFX WB fence to reach (or pass) `value`. */
 int rdna3_gfx_wait_fence(rdna3_core_t* c, rdna3_gfx_t* gfx, uint64_t value, uint32_t timeout_ms);
 
+/* Wait until CP has consumed all submitted ring dwords (rptr == wptr). */
+int rdna3_gfx_ring_wait_idle(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t* ring, uint32_t timeout_ms);
+/* Best-effort recovery: soft reset GFX/CP and mark ring as not ready.
+ * Caller must reload firmware and re-init/start ring before reuse. */
+int rdna3_gfx_ring_recover(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t* ring);
+
 /* Controlled MEC start (unhalt) after RS64 load. Safe no-op if already started.
  * This only unhals MEC; compute queue creation is handled by MES. */
 int rdna3_gfx_mec_start(rdna3_core_t* c, rdna3_gfx_t* gfx);
+
+/* Program RLC clear-state indirect buffer (CSIB) registers. */
+int rdna3_gfx_rlc_program_csib(rdna3_core_t* c, rdna3_gfx_t* gfx, uint64_t gpu_addr, uint32_t size_dw);
+/* Copy CSIB payload from a DMA slot into a pinned/mapped buffer and program RLC_CSIB_*. */
+int rdna3_gfx_load_csib(rdna3_core_t* c, rdna3_gfx_t* gfx, uint32_t dma_slot, uint32_t size_bytes);
 
 #ifdef __cplusplus
 }

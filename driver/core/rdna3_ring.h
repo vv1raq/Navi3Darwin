@@ -128,6 +128,9 @@ uint32_t rdna3_ring_flag_hw(rdna3_core_t* c, uint16_t hw_id, uint32_t flags);
  * The ring is removed from the ring table. */
 void rdna3_ring_destroy(rdna3_core_t* c, uint32_t index);
 
+/* Reset software pointers for an idle ring (no in-flight submits). */
+int rdna3_ring_reset(rdna3_core_t* c, uint32_t index);
+
 /* Destroy every ring (used on shutdown). */
 void rdna3_ring_destroy_all(rdna3_core_t* c);
 

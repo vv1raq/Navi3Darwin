@@ -283,6 +283,17 @@ static int rlc_segment(uint32_t len, uint32_t header,
     return RDNA3_OK;
 }
 
+static int rlc_segment_opt(uint32_t len, uint32_t header_min,
+                           uint32_t off, uint32_t size, rdna3_fw_segment_t* out)
+{
+    if (!size) { out->offset = 0; out->size = 0; return RDNA3_OK; }
+    if (off < header_min || (size & 3u) || off > len || size > len - off)
+        return RDNA3_E_DATA;
+    out->offset = off;
+    out->size = size;
+    return RDNA3_OK;
+}
+
 /* Like rdna3_fw_parse_rs64(): not built on rdna3_fw_parse(), which would read v2.0/v2.1
  * RLC headers as PSP containers. */
 int rdna3_fw_parse_rlc(const uint8_t* data, uint32_t len, rdna3_fw_rlc_t* out)
@@ -293,21 +304,66 @@ int rdna3_fw_parse_rlc(const uint8_t* data, uint32_t len, rdna3_fw_rlc_t* out)
     if (le16(data + 8) != 2) return RDNA3_E_UNSUPP;
     out->header_minor = le16(data + 10);
     out->ucode_version = le32(data + 16);
+    out->ucode_feature_version = le32(data + 32);
+    out->jt_offset = le32(data + 36);
+    out->jt_size = le32(data + 40);
 
     /* bytes of header needed for the fields read below */
-    uint32_t header = out->header_minor >= 3 ? 204u : out->header_minor == 2 ? 172u : 44u;
-    if (len < header || le32(data + 0) != len) return RDNA3_E_DATA;
+    uint32_t header = 44u;
+    if (out->header_minor >= 1) header = 72u;
+    if (out->header_minor >= 2) header = 172u;
+    if (out->header_minor >= 3) header = 204u;
+    if (out->header_minor >= 4) header = 260u; /* v2.4 adds tap delays */
+    if (len < (header < len ? header : COMMON_HEADER_SIZE) || le32(data + 0) != len) return RDNA3_E_DATA;
+    if (len < 44u) return RDNA3_E_DATA;
 
-    int rc = rlc_segment(len, header, le32(data + 24), le32(data + 20), &out->g);
-    if (!rc && out->header_minor >= 2) {
-        rc = rlc_segment(len, header, le32(data + 160), le32(data + 156), &out->iram);
-        if (!rc) rc = rlc_segment(len, header, le32(data + 168), le32(data + 164), &out->dram);
+    int rc = rlc_segment(len, 44u, le32(data + 24), le32(data + 20), &out->g);
+    if (rc) return rc;
+
+    /* v2.0+ save/restore list control + GPM */
+    if (len >= 60u) {
+        rc = rlc_segment_opt(len, 60u, le32(data + 48), le32(data + 44), &out->sr_cntl);
+        if (rc) return rc;
+        rc = rlc_segment_opt(len, 60u, le32(data + 56), le32(data + 52), &out->sr_gpm);
+        if (rc) return rc;
     }
-    if (!rc && out->header_minor == 3) {
-        rc = rlc_segment(len, header, le32(data + 184), le32(data + 180), &out->rlcp);
-        if (!rc) rc = rlc_segment(len, header, le32(data + 200), le32(data + 196), &out->rlcv);
+    /* v2.1+ SRM list */
+    if (out->header_minor >= 1 && len >= 68u) {
+        rc = rlc_segment_opt(len, 68u, le32(data + 64), le32(data + 60), &out->sr_srm);
+        if (rc) return rc;
     }
-    return rc;
+
+    if (out->header_minor >= 2) {
+        if (len < 172u) return RDNA3_E_DATA;
+        rc = rlc_segment(len, 172u, le32(data + 160), le32(data + 156), &out->iram);
+        if (rc) return rc;
+        rc = rlc_segment(len, 172u, le32(data + 168), le32(data + 164), &out->dram);
+        if (rc) return rc;
+    }
+    if (out->header_minor >= 3) {
+        if (len < 204u) return RDNA3_E_DATA;
+        rc = rlc_segment_opt(len, 204u, le32(data + 184), le32(data + 180), &out->rlcp);
+        if (rc) return rc;
+        rc = rlc_segment_opt(len, 204u, le32(data + 200), le32(data + 196), &out->rlcv);
+        if (rc) return rc;
+    }
+    if (out->header_minor >= 4) {
+        /* v2.4 tap delays (offsets/sizes at tail of header; best-effort parse). */
+        if (len >= 268u) {
+            (void)rlc_segment_opt(len, 268u, le32(data + 216), le32(data + 212), &out->global_tap_delays);
+            (void)rlc_segment_opt(len, 268u, le32(data + 224), le32(data + 220), &out->se0_tap_delays);
+            (void)rlc_segment_opt(len, 268u, le32(data + 232), le32(data + 228), &out->se1_tap_delays);
+            (void)rlc_segment_opt(len, 268u, le32(data + 240), le32(data + 236), &out->se2_tap_delays);
+            (void)rlc_segment_opt(len, 268u, le32(data + 248), le32(data + 244), &out->se3_tap_delays);
+            (void)rlc_segment_opt(len, 268u, le32(data + 256), le32(data + 252), &out->se0_se1_global_tap_delays);
+            (void)rlc_segment_opt(len, 268u, le32(data + 264), le32(data + 260), &out->se2_se3_global_tap_delays);
+        }
+    }
+
+    /* clear_state_size: for v2.x this is commonly exposed as jt_size in dwords for CSIB usage.
+     * Keep explicit field for loader. */
+    out->clear_state_size = out->jt_size;
+    return RDNA3_OK;
 }
 
 /* ---------- catalog ---------- */

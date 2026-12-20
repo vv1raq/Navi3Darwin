@@ -129,6 +129,11 @@ int rdna3_sdma_smoke_ib(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
 int rdna3_sdma_wait_fence(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
                           uint64_t value, uint32_t timeout_ms);
 
+/* Wait until SDMA ring is idle (rptr == wptr). */
+int rdna3_sdma_wait_idle(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t timeout_ms);
+/* Read/ack SDMA interrupt status (best-effort). Returns status value in *status_out. */
+int rdna3_sdma_irq_status(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t* status_out);
+
 /* Load SDMA microcode from a common-header firmware image (sdma_*.bin).
  * Direct hardware path: halts F32, writes UCODE_ADDR/DATA, then unhalts.
  * Should be called before ring start. On some Navi3 setups SDMA FW is PSP-loaded;

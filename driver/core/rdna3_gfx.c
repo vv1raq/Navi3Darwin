@@ -105,6 +105,17 @@
 #define GC_RLC_GPM_THREAD_ENABLE   0x4c45u
 #define GC_RLC_CGCG_CGLS_CTRL      0x4c49u
 #define GC_RLC_LX6_CNTL            0x4d80u
+/* Clear-state indirect buffer (GC 11). Size is in dwords. */
+#define GC_RLC_CSIB_ADDR_LO        0x4c5du
+#define GC_RLC_CSIB_ADDR_HI        0x4c5eu
+#define GC_RLC_CSIB_LENGTH         0x4c5fu
+/* Optional v2.4 tap delay programming registers (RLC internal RAM windows). */
+#define GC_RLC_GLOBAL_TAP_DELAYS_UCODE_ADDR  0x5b70u
+#define GC_RLC_GLOBAL_TAP_DELAYS_UCODE_DATA  0x5b71u
+#define GC_RLC_SE0_TAP_DELAYS_UCODE_ADDR     0x5b72u
+#define GC_RLC_SE0_TAP_DELAYS_UCODE_DATA     0x5b73u
+#define GC_RLC_SE1_TAP_DELAYS_UCODE_ADDR     0x5b74u
+#define GC_RLC_SE1_TAP_DELAYS_UCODE_DATA     0x5b75u
 
 #define RLC_CNTL_ENABLE_F32            0x00000001u
 #define RLC_PG_CNTL_SMU_HANDSHAKE_OFF  0x00800000u
@@ -229,6 +240,7 @@ int rdna3_gfx_probe(rdna3_core_t* c, rdna3_gfx_t* gfx)
     gfx->stage = RDNA3_GFX_STAGE_NONE;
     gfx->ring_slot = 0xFFFFFFFFu;
     gfx->ring_index = 0xFFFFFFFFu;
+    gfx->csib_slot = 0xFFFFFFFFu;
     gfx_clear_diag(gfx);
 
     int rc = rdna3_ip_find(c, RDNA3_HWID_GC, 0, &gc);
@@ -541,11 +553,93 @@ static int load_rs64(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_fw_kind_t kind,
 
 /* ---------- RLC ---------- */
 
+static void gfx_csib_release(rdna3_core_t* c, rdna3_gfx_t* gfx)
+{
+    if (!c || !gfx) return;
+    if (gfx->csib_gpu && gfx->csib_npages && gfx->mapper.unmap)
+        gfx->mapper.unmap(gfx->mapper.ctx, gfx->csib_gpu, gfx->csib_npages);
+    if (gfx->csib_slot < RDNA3_MAX_DMA) {
+        (void)rdna3_dma_unpin(c, gfx->csib_slot);
+        (void)rdna3_dma_free(c, gfx->csib_slot);
+    }
+    gfx->csib_slot = 0xFFFFFFFFu;
+    gfx->csib_gpu = 0;
+    gfx->csib_dw = 0;
+    gfx->csib_npages = 0;
+    gfx->rlc_csib_loaded = 0;
+}
+
+/* Program RLC clear-state indirect buffer registers. The buffer must remain valid
+ * while RLC/CP use it. `gpu_addr` is the GPU-visible address (GART/system). */
+int rdna3_gfx_rlc_program_csib(rdna3_core_t* c, rdna3_gfx_t* gfx, uint64_t gpu_addr, uint32_t size_dw)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
+    if (!gpu_addr || size_dw == 0) return RDNA3_E_INVAL;
+    int rc = gfx_write_reg(c, gc_reg1(gfx, GC_RLC_CSIB_ADDR_LO), (uint32_t)gpu_addr);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, rc);
+    rc = gfx_write_reg(c, gc_reg1(gfx, GC_RLC_CSIB_ADDR_HI), (uint32_t)(gpu_addr >> 32));
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, rc);
+    rc = gfx_write_reg(c, gc_reg1(gfx, GC_RLC_CSIB_LENGTH), size_dw);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, rc);
+    gfx->rlc_csib_loaded = 1;
+    return RDNA3_OK;
+}
+
+/* Stage a CSIB buffer from a DMA slot and program RLC_CSIB_* registers.
+ * The buffer is copied into a pinned/mapped DMA allocation owned by gfx. */
+int rdna3_gfx_load_csib(rdna3_core_t* c, rdna3_gfx_t* gfx, uint32_t dma_slot, uint32_t size_bytes)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    if (dma_slot >= RDNA3_MAX_DMA || !c->dma[dma_slot].used) return RDNA3_E_NOENT;
+    if (size_bytes == 0 || (size_bytes & 3u) || size_bytes > c->dma[dma_slot].size) return RDNA3_E_INVAL;
+    if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
+    if (!gfx->mapper.map || !gfx->mapper.unmap) return RDNA3_E_NOTREADY;
+
+    void* opaque = NULL;
+    int rc = rdna3_dma_get(c, dma_slot, &opaque);
+    if (rc) return rc;
+    uint8_t* src = (uint8_t*)c->hal.dma_cpu(c->hal.ctx, opaque);
+    if (!src) return RDNA3_E_UNSUPP;
+
+    gfx_csib_release(c, gfx);
+
+    uint64_t total = ((uint64_t)size_bytes + 0xFFFu) & ~0xFFFull;
+    uint32_t slot = 0;
+    uint64_t iova = 0, gpu = 0;
+    rc = rdna3_dma_alloc(c, total, &slot, &iova);
+    if (rc) return rc;
+    void* dst_opaque = NULL;
+    uint8_t* dst = NULL;
+    if (rdna3_dma_get(c, slot, &dst_opaque) == RDNA3_OK)
+        dst = (uint8_t*)c->hal.dma_cpu(c->hal.ctx, dst_opaque);
+    if (!dst) { rdna3_dma_free(c, slot); return RDNA3_E_UNSUPP; }
+    uint32_t npages = (uint32_t)(total >> 12);
+    rc = gfx->mapper.map(gfx->mapper.ctx, iova, npages, &gpu);
+    if (rc || !gpu) { rdna3_dma_free(c, slot); return rc ? rc : RDNA3_E_IO; }
+    if (rdna3_dma_pin(c, slot)) { gfx->mapper.unmap(gfx->mapper.ctx, gpu, npages); rdna3_dma_free(c, slot); return RDNA3_E_NOSPC; }
+    memset(dst, 0, (size_t)total);
+    memcpy(dst, src, size_bytes);
+    __sync_synchronize();
+
+    gfx->csib_slot = slot;
+    gfx->csib_gpu = gpu;
+    gfx->csib_dw = size_bytes / 4u;
+    gfx->csib_npages = npages;
+
+    return rdna3_gfx_rlc_program_csib(c, gfx, gfx->csib_gpu, gfx->csib_dw);
+}
+
 static int rlc_stop(rdna3_core_t* c, rdna3_gfx_t* gfx)
 {
+    /* Disable RLC and mask PG/CG so the engine is in a known state for (re)load. */
     int rc = rmw(c, gc_reg1(gfx, GC_RLC_CNTL), RLC_CNTL_ENABLE_F32, 0);
-    if (!rc) gfx->rlc_running = 0;
-    return rc;
+    if (rc) return rc;
+    gfx->rlc_running = 0;
+    /* Best-effort: clear PG/CG while stopped (safe for bring-up without GFXOFF). */
+    (void)gfx_write_reg(c, gc_reg1(gfx, GC_RLC_CGCG_CGLS_CTRL), 0);
+    (void)gfx_write_reg(c, gc_reg1(gfx, GC_RLC_PG_CNTL), 0);
+    return RDNA3_OK;
 }
 
 /* gfx_v11_0_rlc_load_microcode(): RLCG, then LX6 IRAM/DRAM (v2.2+), RLCP/RLCV (v2.3). */
@@ -577,6 +671,19 @@ static int rlc_load_images(rdna3_core_t* c, rdna3_gfx_t* gfx, const uint8_t* fil
         UCODE(GC_RLC_GPU_IOV_UCODE_ADDR, GC_RLC_GPU_IOV_UCODE_DATA, fw->rlcv, 0);
         TRY(gfx_write_reg(c, gc_reg1(gfx, GC_RLC_GPU_IOV_UCODE_ADDR), ver));
         TRY(rmw(c, gc_reg1(gfx, GC_RLC_GPU_IOV_F32_CNTL), 0, RLC_IOV_F32_ENABLE));
+    }
+    /* v2.4+ tap delays (best-effort; only when segments are present). */
+    if (fw->global_tap_delays.size) {
+        UCODE(GC_RLC_GLOBAL_TAP_DELAYS_UCODE_ADDR, GC_RLC_GLOBAL_TAP_DELAYS_UCODE_DATA,
+              fw->global_tap_delays, 0);
+    }
+    if (fw->se0_tap_delays.size) {
+        UCODE(GC_RLC_SE0_TAP_DELAYS_UCODE_ADDR, GC_RLC_SE0_TAP_DELAYS_UCODE_DATA,
+              fw->se0_tap_delays, 0);
+    }
+    if (fw->se1_tap_delays.size) {
+        UCODE(GC_RLC_SE1_TAP_DELAYS_UCODE_ADDR, GC_RLC_SE1_TAP_DELAYS_UCODE_DATA,
+              fw->se1_tap_delays, 0);
     }
     return RDNA3_OK;
 #undef UCODE
@@ -621,6 +728,13 @@ static int load_rlc(rdna3_core_t* c, rdna3_gfx_t* gfx, const uint8_t* file, uint
         gfx->last_rlc_cntl = v;
         return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, RDNA3_E_IO);
     }
+
+    /* Program CSIB if a clear-state buffer was staged earlier. */
+    if (gfx->csib_gpu && gfx->csib_dw) {
+        rc = rdna3_gfx_rlc_program_csib(c, gfx, gfx->csib_gpu, gfx->csib_dw);
+        if (rc) return rc;
+    }
+
     gfx->rlc_loaded = 1;
     gfx->stage = RDNA3_GFX_STAGE_PFP;
     gfx_clear_diag(gfx);
@@ -910,6 +1024,7 @@ int rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx)
     }
     for (uint32_t i = 0; i < RDNA3_GFX_RS64_BUFS; i++)
         rs64_release(c, gfx, i);
+    gfx_csib_release(c, gfx);
     gfx->pfp_loaded = gfx->me_loaded = gfx->mec_loaded = 0;
     gfx->rlc_loaded = 0;
     if (gfx->ring_slot < RDNA3_MAX_DMA) {
@@ -1027,6 +1142,7 @@ int rdna3_gfx_ring_emit(void* ctx, const uint32_t* dw, uint32_t ndw)
     rdna3_gfx_ring_t* r = (rdna3_gfx_ring_t*)ctx;
     if (!r || !r->core || !r->gfx || (!dw && ndw)) return RDNA3_E_INVAL;
     if (ndw == 0) return RDNA3_OK;
+    /* Basic packet-size sanity: non-zero, fits ring, dword-addressed. */
 
     rdna3_gfx_t* gfx = r->gfx;
     rdna3_core_t* c = r->core;
@@ -1079,6 +1195,32 @@ int rdna3_gfx_ring_emit(void* ctx, const uint32_t* dw, uint32_t ndw)
     r->wptr = new_wptr;
     return RDNA3_OK;
 }
+int rdna3_gfx_ring_wait_idle(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t* ring, uint32_t timeout_ms)
+{
+    if (!c || !gfx || !ring) return RDNA3_E_INVAL;
+    if (!c->hal.delay_ms) return RDNA3_E_UNSUPP;
+    uint8_t *ring_cpu = NULL, *wb_cpu = NULL;
+    int rc = gfx_ring_cpu(c, gfx, &ring_cpu, &wb_cpu);
+    if (rc) return rc;
+    for (uint32_t i = 0; i <= timeout_ms; i++) {
+        uint32_t rptr = *(volatile uint32_t*)(wb_cpu + RDNA3_GFX_WB_RPTR_OFF);
+        if (rptr == ring->wptr) return RDNA3_OK;
+        c->hal.delay_ms(c->hal.ctx, 1);
+    }
+    gfx->last_error = RDNA3_E_TIMEDOUT;
+    gfx->fail_stage = RDNA3_GFX_STAGE_READY;
+    gfx_snapshot(c, gfx);
+    return RDNA3_E_TIMEDOUT;
+}
+
+int rdna3_gfx_ring_recover(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t* ring)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    int rc = rdna3_gfx_soft_reset(c, gfx);
+    if (ring) ring->wptr = 0;
+    return rc;
+}
+
 /* ---- minimal PM4 smoke submit (GFX ring) ---- */
 
 #define GFX_PM4_PKT3(op, count) (0xC0000000u | (((uint32_t)(count) & 0x3FFFu) << 16) | (((uint32_t)(op) & 0xFFu) << 8))

@@ -387,6 +387,23 @@ uint32_t rdna3_ring_flag_hw(rdna3_core_t* c, uint16_t hw_id, uint32_t flags)
     return n;
 }
 
+int rdna3_ring_reset(rdna3_core_t* c, uint32_t index)
+{
+    if (!c) return RDNA3_E_INVAL;
+    RDNA3Ring* r = NULL;
+    int rc = ring_lookup(c, index, &r);
+    if (rc) return rc;
+    /* Only safe when no in-flight submits remain. */
+    for (uint32_t i = 0; i < r->nslots && i < RDNA3_RING_MAX_TRACKED; i++) {
+        if (c->ring_submit_live[index][i]) return RDNA3_E_BUSY;
+    }
+    r->wptr = 0;
+    r->rptr = 0;
+    c->ring_retired_seq[index] = 0;
+    r->flags &= ~(kRDNA3RingFlagHung | kRDNA3RingFlagFenced);
+    return RDNA3_OK;
+}
+
 void rdna3_ring_destroy(rdna3_core_t* c, uint32_t index)
 {
     if (!c || index >= c->nrings) return;

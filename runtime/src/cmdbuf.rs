@@ -28,6 +28,26 @@ impl CommandBuffer {
         pm4::indirect_buffer(&mut self.dw, addr, size_dw, vmid); self
     }
 
+    pub fn set_uconfig_reg(&mut self, reg: u32, vals: &[u32]) -> &mut Self {
+        pm4::set_uconfig_reg(&mut self.dw, reg, vals); self
+    }
+    pub fn context_control(&mut self, load_en: u32, shadow_en: u32) -> &mut Self {
+        pm4::context_control(&mut self.dw, load_en, shadow_en); self
+    }
+    pub fn pfp_sync_me(&mut self) -> &mut Self { pm4::pfp_sync_me(&mut self.dw); self }
+    pub fn dispatch_indirect(&mut self, addr: u64, initiator: u32) -> &mut Self {
+        pm4::dispatch_indirect(&mut self.dw, addr, initiator); self
+    }
+    pub fn event_write_eop(&mut self, event_index: u32, data_sel: u32, addr: u64, value: u64, int_sel: u32) -> &mut Self {
+        pm4::event_write_eop(&mut self.dw, event_index, data_sel, addr, value, int_sel); self
+    }
+    pub fn wait_reg_mem(&mut self, engine: u32, func: u32, addr: u64, ref_value: u32, mask: u32, poll_interval: u32) -> &mut Self {
+        pm4::wait_reg_mem(&mut self.dw, engine, func, addr, ref_value, mask, poll_interval); self
+    }
+    pub fn copy_data(&mut self, src_sel: u32, dst_sel: u32, src_addr: u64, dst_addr: u64) -> &mut Self {
+        pm4::copy_data(&mut self.dw, src_sel, dst_sel, src_addr, dst_addr); self
+    }
+
     /// Pad with NOPs so the length is a multiple of `align` dwords (IBs are usually 8-dword aligned).
     pub fn pad_to(&mut self, align: usize) -> &mut Self {
         assert!(align >= 2);
@@ -54,6 +74,11 @@ impl CommandBuffer {
     pub fn write_fence32(&mut self, addr: u64, value: u32) -> &mut Self {
         pm4::release_mem(&mut self.dw, addr, value as u64, 0x16, 1, 0, 2);
         self
+    }
+
+    /// Validate packet stream structure (headers/sizes/ranges).
+    pub fn validate(&self) -> Result<(), String> {
+        pm4::validate_pm4(&self.dw)
     }
 }
 

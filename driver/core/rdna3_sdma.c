@@ -807,6 +807,36 @@ int rdna3_sdma_wait_fence(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance
     return RDNA3_E_TIMEDOUT;
 }
 
+int rdna3_sdma_wait_idle(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t timeout_ms)
+{
+    if (!c || !sdma) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* r = sdma_ring_mut(sdma, instance);
+    if (!r) return RDNA3_E_NOENT;
+    if (!c->hal.delay_ms) return RDNA3_E_UNSUPP;
+    for (uint32_t i = 0; i <= timeout_ms; i++) {
+        uint32_t rptr = 0;
+        int rc = rdna3_sdma_read_rptr(c, sdma, instance, &rptr);
+        if (rc) return rc;
+        if (rptr == r->wptr) return RDNA3_OK;
+        c->hal.delay_ms(c->hal.ctx, 1);
+    }
+    sdma_note_err(sdma, RDNA3_E_TIMEDOUT);
+    return RDNA3_E_TIMEDOUT;
+}
+
+int rdna3_sdma_irq_status(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t* status_out)
+{
+    if (status_out) *status_out = 0;
+    if (!c || !sdma || !status_out) return RDNA3_E_INVAL;
+    if (instance >= sdma->num_instances) return RDNA3_E_NOENT;
+    uint32_t st = 0;
+    int rc = sdma_read_reg(c, sdma_reg_off(sdma, instance, SDMA0_STATUS_REG), &st);
+    if (rc) return rc;
+    *status_out = st;
+    sdma->last_status = st;
+    return RDNA3_OK;
+}
+
 int rdna3_sdma_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
                     uint64_t src_gpu, uint64_t dst_gpu, uint32_t bytes,
                     uint32_t timeout_ms, uint64_t* fence_out)

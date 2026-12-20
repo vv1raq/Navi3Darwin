@@ -157,12 +157,33 @@ typedef struct {
 int rdna3_fw_parse_rs64(const uint8_t* data, uint32_t len, rdna3_fw_rs64_t* out);
 
 /* RLC firmware (rlc_firmware_header_v2_x). Offsets are from the start of the file.
- * g: RLCG (all versions); iram/dram: v2.2+; rlcp/rlcv: v2.3 only. Absent = size 0. */
+ * g: RLCG (all versions).
+ * sr_*: save/restore list segments (v2.0+ / v2.1+).
+ * iram/dram: v2.2+.
+ * rlcp/rlcv: v2.3 only.
+ * global_tap_delays / se*_tap_delays / se*_global_tap_delays: v2.4+.
+ * Absent = size 0. */
 typedef struct { uint32_t offset, size; } rdna3_fw_segment_t;
 typedef struct {
     uint16_t header_minor;
     uint32_t ucode_version;
+    uint32_t ucode_feature_version;
+    uint32_t jt_offset;   /* dwords from ucode_offset (v2.0) */
+    uint32_t jt_size;     /* dwords */
+    uint32_t clear_state_size; /* dwords, v2.0+ (CSIB payload size in dwords) */
     rdna3_fw_segment_t g, iram, dram, rlcp, rlcv;
+    /* Save/restore lists (optional; present in v2.0/v2.1+ headers). */
+    rdna3_fw_segment_t sr_cntl;      /* save_restore_list_cntl */
+    rdna3_fw_segment_t sr_gpm;       /* save_restore_list_gpm */
+    rdna3_fw_segment_t sr_srm;       /* save_restore_list_srm (v2.1+) */
+    /* v2.4+ tap delays */
+    rdna3_fw_segment_t global_tap_delays;
+    rdna3_fw_segment_t se0_tap_delays;
+    rdna3_fw_segment_t se1_tap_delays;
+    rdna3_fw_segment_t se2_tap_delays;
+    rdna3_fw_segment_t se3_tap_delays;
+    rdna3_fw_segment_t se0_se1_global_tap_delays;
+    rdna3_fw_segment_t se2_se3_global_tap_delays;
 } rdna3_fw_rlc_t;
 
 /* Returns RDNA3_OK, RDNA3_E_INVAL, RDNA3_E_UNSUPP (not a v2.x header) or RDNA3_E_DATA. */
