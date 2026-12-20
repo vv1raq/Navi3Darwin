@@ -20,6 +20,22 @@ int rdna3_is_supported(uint16_t vendor, uint16_t device)
     return 0;
 }
 
+static int bar_is_mem(uint8_t type)
+{
+    /* 0 = memory space. Be permissive for unknown HALs but callers still prefer type==0. */
+    return type == 0;
+}
+
+static int bar_is_free(const uint8_t used[RDNA3_MAX_BARS], uint8_t i)
+{
+    return i < RDNA3_MAX_BARS && !used[i];
+}
+
+static void bar_mark_used(uint8_t used[RDNA3_MAX_BARS], uint8_t i)
+{
+    if (i < RDNA3_MAX_BARS) used[i] = 1;
+}
+
 int rdna3_core_init(rdna3_core_t* c, const rdna3_hal_t* h)
 {
     if (!c || !h || !h->cfg_read16 || !h->cfg_write16 || !h->bar_info ||
@@ -28,7 +44,110 @@ int rdna3_core_init(rdna3_core_t* c, const rdna3_hal_t* h)
     memset(c, 0, sizeof(*c));
     c->hal = *h;
     c->mmio_bar = 0xFF;
+    c->vram_bar = 0xFF;
+    c->doorbell_bar = 0xFF;
     return RDNA3_OK;
+}
+
+/* Classify MMIO/VRAM/doorbell BAR roles from c->info.bar*.
+ * This is defensive: real RDNA3 dGPUs use BAR0=VRAM, BAR2=doorbell(2MB), BAR5=MMIO regs.
+ * Non-standard layouts are handled by preferring role-specific constraints over position. */
+static int rdna3_core_classify_bars(rdna3_core_t* c)
+{
+    uint8_t used[RDNA3_MAX_BARS] = {0};
+    int vram_i = -1;
+    int mmio_i = -1;
+    int db_i = -1;
+
+    c->mmio_bar = 0xFF; c->mmio_size = 0;
+    c->vram_bar = 0xFF; c->vram_bar_size = 0;
+    c->doorbell_bar = 0xFF; c->doorbell_bar_size = 0;
+
+    /* VRAM aperture: largest memory BAR (>= 16 MB). Tie-break: lower BAR index (BAR0). */
+    for (uint8_t i = 0; i < RDNA3_MAX_BARS; i++) {
+        uint64_t sz = c->info.barSize[i];
+        if (!sz || !bar_is_mem(c->info.barType[i])) continue;
+        if (sz < (16ull << 20)) continue;
+        if (vram_i < 0 || sz > c->info.barSize[vram_i] ||
+            (sz == c->info.barSize[vram_i] && c->info.barIndex[i] < c->info.barIndex[vram_i]))
+            vram_i = i;
+    }
+    if (vram_i >= 0) {
+        c->vram_bar = c->info.barIndex[vram_i];
+        c->vram_bar_size = c->info.barSize[vram_i];
+        bar_mark_used(used, (uint8_t)vram_i);
+    }
+
+    /* MMIO registers: memory BAR in [128KB, 1MB], not VRAM. Prefer 256KB/512KB sizes and
+     * higher BAR index (RDNA3 uses BAR5) to avoid accidentally picking a small doorbell. */
+    for (uint8_t i = 0; i < RDNA3_MAX_BARS; i++) {
+        uint64_t sz = c->info.barSize[i];
+        if (!sz || !bar_is_free(used, i) || !bar_is_mem(c->info.barType[i])) continue;
+        if (sz < RDNA3_MMIO_MIN_SIZE || sz > RDNA3_MMIO_MAX_SIZE) continue;
+        if (mmio_i < 0) { mmio_i = i; continue; }
+        uint64_t best = c->info.barSize[mmio_i];
+        int cur_pref = (sz == (256ull << 10) || sz == (512ull << 10)) ? 2 : 1;
+        int best_pref = (best == (256ull << 10) || best == (512ull << 10)) ? 2 : 1;
+        if (cur_pref > best_pref ||
+            (cur_pref == best_pref && c->info.barIndex[i] > c->info.barIndex[mmio_i]))
+            mmio_i = i;
+    }
+    if (mmio_i >= 0) {
+        c->mmio_bar = c->info.barIndex[mmio_i];
+        c->mmio_size = c->info.barSize[mmio_i];
+        c->info.mmioBarIndex = c->mmio_bar;
+        bar_mark_used(used, (uint8_t)mmio_i);
+    }
+
+    /* Doorbell BAR: memory BAR not used by VRAM/MMIO. Prefer exact 2MB (Navi 3x dGPU),
+     * then 512KB/1MB as fallback for non-standard layouts. Never pick the VRAM BAR. */
+    for (uint8_t i = 0; i < RDNA3_MAX_BARS; i++) {
+        uint64_t sz = c->info.barSize[i];
+        if (!sz || !bar_is_free(used, i) || !bar_is_mem(c->info.barType[i])) continue;
+        /* doorbells are small BARs; ignore large apertures */
+        if (sz > (16ull << 20)) continue;
+        int cur_pref = 0;
+        if (sz == RDNA3_DOORBELL_BAR_SIZE) cur_pref = 3;      /* 2MB, canonical */
+        else if (sz == (512ull << 10)) cur_pref = 2;
+        else if (sz == (1ull << 20)) cur_pref = 1;
+        else continue;
+        if (db_i < 0) { db_i = i; continue; }
+        uint64_t best = c->info.barSize[db_i];
+        int best_pref = (best == RDNA3_DOORBELL_BAR_SIZE) ? 3 : (best == (512ull << 10) ? 2 : 1);
+        if (cur_pref > best_pref ||
+            (cur_pref == best_pref && c->info.barIndex[i] < c->info.barIndex[db_i]))
+            db_i = i;
+    }
+    if (db_i >= 0) {
+        c->doorbell_bar = c->info.barIndex[db_i];
+        c->doorbell_bar_size = c->info.barSize[db_i];
+    }
+
+    /* Final sanity checks: roles must not alias. */
+    if (c->mmio_bar != 0xFF && c->mmio_bar == c->doorbell_bar) {
+        c->doorbell_bar = 0xFF; c->doorbell_bar_size = 0;
+    }
+    if (c->mmio_bar != 0xFF && c->mmio_bar == c->vram_bar) {
+        /* pathological layout: refuse to treat VRAM aperture as MMIO regs */
+        c->mmio_bar = 0xFF; c->mmio_size = 0;
+    }
+    if (c->doorbell_bar != 0xFF && c->doorbell_bar == c->vram_bar) {
+        c->doorbell_bar = 0xFF; c->doorbell_bar_size = 0;
+    }
+
+    if (c->mmio_bar == 0xFF) return RDNA3_E_NOENT;
+    return RDNA3_OK;
+}
+
+int rdna3_core_refresh_bars(rdna3_core_t* c)
+{
+    if (!c || !c->hal.bar_info) return RDNA3_E_INVAL;
+    for (uint8_t i = 0; i < RDNA3_MAX_BARS; i++) {
+        uint8_t idx = 0, type = 0; uint64_t size = 0;
+        if (c->hal.bar_info(c->hal.ctx, i, &idx, &size, &type)) continue;
+        c->info.barIndex[i] = idx; c->info.barSize[i] = size; c->info.barType[i] = type;
+    }
+    return rdna3_core_classify_bars(c);
 }
 
 int rdna3_core_probe(rdna3_core_t* c)
@@ -46,18 +165,12 @@ int rdna3_core_probe(rdna3_core_t* c)
     cmd |= (CMD_MEM | CMD_MASTER);
     if (h->cfg_write16(h->ctx, CFG_COMMAND, cmd)) return RDNA3_E_IO;
 
-    int found = 0;
     for (uint8_t i = 0; i < RDNA3_MAX_BARS; i++) {
         uint8_t idx = 0, type = 0; uint64_t size = 0;
         if (h->bar_info(h->ctx, i, &idx, &size, &type)) continue;
         c->info.barIndex[i] = idx; c->info.barSize[i] = size; c->info.barType[i] = type;
-        if (!found && size >= RDNA3_MMIO_MIN_SIZE && size <= RDNA3_MMIO_MAX_SIZE) {
-            c->mmio_bar = idx; c->mmio_size = size; found = 1;
-        }
     }
-    if (!found) return RDNA3_E_NOENT;
-    c->info.mmioBarIndex = c->mmio_bar;
-    return RDNA3_OK;
+    return rdna3_core_classify_bars(c);
 }
 
 void rdna3_core_shutdown(rdna3_core_t* c)

@@ -154,26 +154,75 @@ static int hMmioWrite64(void* c, uint8_t bar, uint32_t o, uint64_t v)
     return 0;
 }
 
+static void InvalidateBarMap(RDNA3Driver::IVars* iv, uint8_t bar)
+{
+    if (!iv || bar >= 6) return;
+    if (iv->barMap[bar]) {
+        iv->barMap[bar]->release();
+        iv->barMap[bar] = nullptr;
+    }
+}
+
 static int hBarReassign(void* c, uint8_t bar, uint64_t size)
 {
     auto* iv = (RDNA3Driver::IVars*)c;
-    (void)size;
     /* Dangerous by default: BAR reassignment can break an active device mapping.
      * Only an explicit bring-up property enables this path. */
     OSBoolean* bringup = OSDynamicCast(OSBoolean, iv->pci->getProperty("RDNA3Bringup"));
     OSBoolean* allow = OSDynamicCast(OSBoolean, iv->pci->getProperty("RDNA3RebarResize"));
-    if (bringup != kOSBooleanTrue || allow != kOSBooleanTrue) return RDNA3_E_UNSUPP;
-    if (bar != 0) return RDNA3_E_UNSUPP;
+    if (bringup != kOSBooleanTrue || allow != kOSBooleanTrue) {
+        LOG("ReBAR: refused (set RDNA3Bringup=true and RDNA3RebarResize=true to gate)");
+        return RDNA3_E_UNSUPP;
+    }
+    if (bar != 0) {
+        LOG("ReBAR: unsupported BAR%u reassignment (only BAR0 is supported)", bar);
+        return RDNA3_E_UNSUPP;
+    }
+    if (size == 0 || (size & (size - 1)) != 0) {
+        LOG("ReBAR: invalid requested BAR0 size 0x%llx", size);
+        return RDNA3_E_INVAL;
+    }
 
-    /* Best-effort: re-affirm the current BAR0 base after size programming.
-     * This does not relocate the BAR; platform/firmware must have room. */
+    /* Core has already disabled memory decoding and programmed the new BAR size.
+     * DriverKit/macOS owns PCI bridge window assignment; this dext cannot safely
+     * relocate BARs. We only accept the resize when the platform-assigned base is
+     * still valid for the new size, then re-latch it and refresh our mapping. */
     uint32_t lo = iv->pci->configRead32(kIOPCIConfigBaseAddress0);
     uint32_t hi = iv->pci->configRead32(kIOPCIConfigBaseAddress1);
-    if ((lo & 0x6) == 0x4) { /* 64-bit memory BAR */
-        iv->pci->configWrite32(kIOPCIConfigBaseAddress1, hi);
+    const uint32_t lo_flags = lo & 0xFu;
+    const bool is_mem = (lo & 0x1u) == 0;
+    const bool is_64 = (lo & 0x6u) == 0x4u;
+    if (!is_mem || !is_64) {
+        LOG("ReBAR: BAR0 has unexpected type (lo=0x%08x); refusing to reassign", lo);
+        return RDNA3_E_UNSUPP;
     }
-    iv->pci->configWrite32(kIOPCIConfigBaseAddress0, lo);
-    return 0;
+
+    uint64_t base = ((uint64_t)hi << 32) | (uint64_t)(lo & ~0xFu);
+    if (base == 0) {
+        LOG("ReBAR: BAR0 base is not assigned by platform/firmware; cannot relocate from dext");
+        return RDNA3_E_IO;
+    }
+    if ((base & (size - 1)) != 0) {
+        LOG("ReBAR: BAR0 base 0x%llx is not aligned to requested size 0x%llx; "
+            "platform must reassign BARs (enable Above 4G/Resizable BAR in firmware)",
+            base, size);
+        return RDNA3_E_NOSPC;
+    }
+
+    /* Re-latch the assigned base (flags preserved) and invalidate stale mapping. */
+    iv->pci->configWrite32(kIOPCIConfigBaseAddress1, hi);
+    iv->pci->configWrite32(kIOPCIConfigBaseAddress0, (uint32_t)((base & 0xFFFFFFFFu) | lo_flags));
+    uint32_t lo_rb = iv->pci->configRead32(kIOPCIConfigBaseAddress0);
+    uint32_t hi_rb = iv->pci->configRead32(kIOPCIConfigBaseAddress1);
+    uint64_t base_rb = ((uint64_t)hi_rb << 32) | (uint64_t)(lo_rb & ~0xFu);
+    if (base_rb != base) {
+        LOG("ReBAR: BAR0 base readback mismatch (wrote 0x%llx, read 0x%llx)", base, base_rb);
+        return RDNA3_E_IO;
+    }
+
+    InvalidateBarMap(iv, bar);
+    LOG("ReBAR: BAR0 base 0x%llx re-latched for size 0x%llx; mapping invalidated", base, size);
+    return RDNA3_OK;
 }
 
 static int hDmaAlloc(void* c, uint64_t size, void** opaque, uint64_t* iova)
@@ -377,9 +426,11 @@ bool RDNA3Driver::start(IOService* provider)
         return false;
     }
     ivars->coreReady = true;
-    LOG("GPU %04x:%04x rev %02x, MMIO BAR %u",
-        ivars->core.info.vendorID, ivars->core.info.deviceID,
-        ivars->core.info.revision, ivars->core.mmio_bar);
+    LOG("GPU %04x:%04x rev %02x, MMIO BAR%u (%llu KB), VRAM BAR%u (%llu MB), doorbell BAR%u (%llu KB)",
+        ivars->core.info.vendorID, ivars->core.info.deviceID, ivars->core.info.revision,
+        ivars->core.mmio_bar, (unsigned long long)(ivars->core.mmio_size >> 10),
+        ivars->core.vram_bar, (unsigned long long)(ivars->core.vram_bar_size >> 20),
+        ivars->core.doorbell_bar, (unsigned long long)(ivars->core.doorbell_bar_size >> 10));
 
     rdna3_rebar_t rebar;
     if (!rdna3_rebar_query(&ivars->core, &rebar))
@@ -400,9 +451,23 @@ bool RDNA3Driver::start(IOService* provider)
             uint8_t best = rb.current_code;
             if (rdna3_rebar_best_code(&rb, want, &best) == RDNA3_OK) {
                 int rrc = rdna3_rebar_resize(&ivars->core, best);
-                LOG("BAR0 resize gated: want %llu MB code %u -> rc %d (now %llu MB)",
-                    want >> 20, best, rrc, ivars->core.info.barSize[0] >> 20);
+                if (rrc == RDNA3_OK) {
+                    /* Refresh BAR classification/mapping after a real size change. */
+                    InvalidateBarMap(ivars, 0);
+                    int rfr = rdna3_core_refresh_bars(&ivars->core);
+                    LOG("BAR0 resize: want %llu MB code %u -> rc %d (now %llu MB, refresh rc %d, vram_bar=%u doorbell_bar=%u mmio_bar=%u)",
+                        want >> 20, best, rrc, ivars->core.info.barSize[0] >> 20, rfr,
+                        ivars->core.vram_bar, ivars->core.doorbell_bar, ivars->core.mmio_bar);
+                } else {
+                    LOG("BAR0 resize: want %llu MB code %u -> rc %d (kept %llu MB). "
+                        "Enable Above 4G Decoding/Resizable BAR in firmware or ensure platform can reassign BAR0.",
+                        want >> 20, best, rrc, ivars->core.info.barSize[0] >> 20);
+                }
+            } else {
+                LOG("BAR0 resize: requested %llu MB not supported by device (supported mask 0x%x)", want >> 20, rb.supported);
             }
+        } else if (want) {
+            LOG("BAR0 resize: requested %llu MB but no resizable BAR0 capability/query failed", want >> 20);
         }
     }
 
@@ -944,14 +1009,20 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
         if (!rc) {
             uint8_t doorbellBar = 0;
             if (rdna3_ring_find_doorbell_bar(&ivars->core, &doorbellBar) != RDNA3_OK) {
-                LOG("MES: doorbell BAR not found");
+                LOG("MES: doorbell BAR not found (no usable BAR2/doorbell mapping; mmio_bar=%u vram_bar=%u)",
+                    ivars->core.mmio_bar, ivars->core.vram_bar);
                 rc = RDNA3_E_UNSUPP;
             } else {
+                LOG("MES: using doorbell BAR%u (size %llu KB) offsets mes=0x%x kiq=0x%x",
+                    doorbellBar, (unsigned long long)(ivars->core.doorbell_bar_size >> 10),
+                    RDNA3_MES_DOORBELL_OFFSET, RDNA3_MES_KIQ_DOORBELL_OFFSET);
                 rc = rdna3_mes_set_doorbell(&ivars->mes, doorbellBar,
                                             RDNA3_MES_DOORBELL_OFFSET);
                 if (!rc)
                     rc = rdna3_mes_set_kiq_doorbell(&ivars->mes, doorbellBar,
                                                     RDNA3_MES_KIQ_DOORBELL_OFFSET);
+                if (rc)
+                    LOG("MES: doorbell configuration failed on BAR%u: %d", doorbellBar, rc);
             }
         }
         if (!rc) {

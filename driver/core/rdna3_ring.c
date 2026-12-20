@@ -20,16 +20,39 @@ int rdna3_ring_find_ip(const rdna3_core_t* c)
     return -1;
 }
 
-/* The doorbell BAR is the one whose size is exactly 2 MB (BAR2 on Navi 3x). A ">=" test
- * would pick BAR0, the VRAM aperture, and doorbell writes would land in video memory. */
+/* The doorbell BAR is usually BAR2 (2 MB) on Navi 3x dGPUs. Prefer the classified BAR
+ * role from probe (handles non-standard layouts), then fall back to a size heuristic.
+ * Never return the MMIO register BAR or VRAM aperture as a doorbell BAR. */
 int rdna3_ring_find_doorbell_bar(const rdna3_core_t* c, uint8_t* bar_index)
 {
     if (!c || !bar_index) return RDNA3_E_INVAL;
+
+    if (c->doorbell_bar != 0xFF) {
+        /* Validate the classified doorbell BAR is still plausible. */
+        if (c->doorbell_bar == c->mmio_bar || c->doorbell_bar == c->vram_bar)
+            return RDNA3_E_UNSUPP;
+        if (c->doorbell_bar_size == 0) return RDNA3_E_UNSUPP;
+        *bar_index = c->doorbell_bar;
+        return RDNA3_OK;
+    }
+
+    /* Fallback heuristic (e.g. before classify, or unusual HAL): prefer canonical 2MB. */
     for (uint8_t i = 0; i < RDNA3_MAX_BARS; i++) {
-        if (c->info.barSize[i] == RDNA3_DOORBELL_BAR_SIZE) {
-            *bar_index = c->info.barIndex[i];
-            return RDNA3_OK;
-        }
+        uint64_t sz = c->info.barSize[i];
+        uint8_t idx = c->info.barIndex[i];
+        if (sz != RDNA3_DOORBELL_BAR_SIZE) continue;
+        if (idx == c->mmio_bar || idx == c->vram_bar) continue;
+        *bar_index = idx;
+        return RDNA3_OK;
+    }
+    /* Secondary fallback: small memory BAR not MMIO/VRAM (non-standard layout). */
+    for (uint8_t i = 0; i < RDNA3_MAX_BARS; i++) {
+        uint64_t sz = c->info.barSize[i];
+        uint8_t idx = c->info.barIndex[i];
+        if (sz != (512ull << 10) && sz != (1ull << 20)) continue;
+        if (idx == c->mmio_bar || idx == c->vram_bar) continue;
+        *bar_index = idx;
+        return RDNA3_OK;
     }
     return RDNA3_E_UNSUPP;
 }

@@ -78,6 +78,10 @@ typedef struct {
     RDNA3Info        info;
     uint8_t          mmio_bar;      /* 0xFF = not found */
     uint64_t         mmio_size;
+    uint8_t          vram_bar;      /* BAR index for VRAM aperture (usually BAR0), 0xFF = none */
+    uint64_t         vram_bar_size;
+    uint8_t          doorbell_bar;  /* BAR index for doorbell BAR (usually BAR2), 0xFF = none */
+    uint64_t         doorbell_bar_size;
     rdna3_dma_slot_t dma[RDNA3_MAX_DMA];
     uint8_t          ip_valid;      /* set once IP discovery has succeeded */
     RDNA3IPSummary   ip_info;
@@ -109,8 +113,12 @@ typedef struct {
 
 int  rdna3_is_supported(uint16_t vendor, uint16_t device);
 int  rdna3_core_init(rdna3_core_t* c, const rdna3_hal_t* hal);
-int  rdna3_core_probe(rdna3_core_t* c);      /* IDs, bus master enable, MMIO BAR lookup */
+int  rdna3_core_probe(rdna3_core_t* c);      /* IDs, bus master enable, BAR classification */
 void rdna3_core_shutdown(rdna3_core_t* c);   /* frees all DMA slots and rings */
+
+/* Re-read BAR info from HAL and classify MMIO/VRAM/doorbell roles.
+ * Safe to call after BAR resize/reassignment. */
+int  rdna3_core_refresh_bars(rdna3_core_t* c);
 
 /* 64-bit store to BAR `bar` at byte offset `off` (8-byte aligned). Uses hal.mmio_write64
  * if present; otherwise writes the high dword first and the low dword last, so the low

@@ -332,8 +332,9 @@ static int layout(rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_gmc_config_t* cfg
     if (i->fbEnd >= i->gartStart) return RDNA3_E_DATA;
     i->sysApertureLow = i->fbStart;
     i->sysApertureHigh = i->fbEnd;
-    i->visibleVramSize = c->info.barSize[0] < i->vramSize ? c->info.barSize[0] : i->vramSize;
-    if (c->info.barSize[0] >= i->vramSize) i->flags |= kRDNA3GMCFlagLargeBAR;
+    uint64_t bar0_visible = (c->vram_bar != 0xFF && c->vram_bar_size) ? c->vram_bar_size : c->info.barSize[0];
+    i->visibleVramSize = bar0_visible < i->vramSize ? bar0_visible : i->vramSize;
+    if (bar0_visible >= i->vramSize) i->flags |= kRDNA3GMCFlagLargeBAR;
     i->numVMIDs = RDNA3_VMID_COUNT;
     g->gart_pages = (uint32_t)(gart / RDNA3_GPU_PAGE_SIZE);
 
@@ -401,7 +402,7 @@ int rdna3_gmc_probe_aperture(rdna3_core_t* c)
     base &= FM(MC_VM_FB_LOCATION_BASE, FB_BASE);
 
     uint64_t vram = (uint64_t)c->ip_info.vramSizeMB << 20;
-    uint64_t visible = c->info.barSize[0];
+    uint64_t visible = (c->vram_bar != 0xFF && c->vram_bar_size) ? c->vram_bar_size : c->info.barSize[0];
     if (!vram) return RDNA3_E_DATA;
     if (visible > vram) visible = vram;
     if (!visible) return RDNA3_E_NOENT;

@@ -77,7 +77,8 @@ int rdna3_rebar_resize(rdna3_core_t* c, uint8_t code)
 {
     rdna3_rebar_t r;
     if (!c) return RDNA3_E_INVAL;
-    if (!c->hal.cfg_write32 || !c->hal.bar_reassign) return RDNA3_E_UNSUPP;
+    if (!c->hal.cfg_read16 || !c->hal.cfg_write16 || !c->hal.cfg_read32 || !c->hal.cfg_write32 || !c->hal.bar_reassign)
+        return RDNA3_E_UNSUPP;
     int rc = rdna3_rebar_query(c, &r);
     if (rc) return rc;
     if (code >= 28 || !(r.supported & (1u << code))) return RDNA3_E_INVAL;
@@ -91,11 +92,35 @@ int rdna3_rebar_resize(rdna3_core_t* c, uint8_t code)
     rc = set_size(c, ctrl_off, code);
     if (!rc) rc = c->hal.bar_reassign(c->hal.ctx, 0, 1ull << (20 + code));
     if (rc) {
-        /* Put the old size back and let the host place the BAR again. */
+        /* Put the old size back and let the host place the BAR again. Best-effort:
+         * the original resize failed, so the device is in a degraded state. */
         if (!set_size(c, ctrl_off, r.current_code))
             (void)c->hal.bar_reassign(c->hal.ctx, 0, 1ull << (20 + r.current_code));
     }
     if (c->hal.cfg_write16(c->hal.ctx, CFG_COMMAND, cmd) && !rc) rc = RDNA3_E_IO;
-    if (!rc) c->info.barSize[0] = 1ull << (20 + code);
+
+    if (!rc) {
+        /* Confirm the size actually took effect before trusting it. */
+        uint32_t ctrl = 0;
+        if (rd(c, ctrl_off, &ctrl) == RDNA3_OK && CTRL_SIZE(ctrl) != code)
+            rc = RDNA3_E_IO;
+    }
+    if (!rc) {
+        uint64_t want_size = 1ull << (20 + code);
+        /* Refresh BAR sizes/roles from the HAL. If the platform HAL cache is stale,
+         * force the programmed BAR0 size so downstream aperture math sees the new window. */
+        (void)rdna3_core_refresh_bars(c);
+        for (uint8_t i = 0; i < RDNA3_MAX_BARS; i++) {
+            if (c->info.barIndex[i] == 0) {
+                c->info.barSize[i] = want_size;
+                break;
+            }
+        }
+        /* Ensure the VRAM BAR (BAR0 on RDNA3) reflects the programmed size. */
+        if (c->vram_bar == 0xFF) c->vram_bar = 0;
+        if (c->vram_bar == 0) c->vram_bar_size = want_size;
+        /* Keep legacy field in sync (BAR0 slot). */
+        c->info.barSize[0] = want_size;
+    }
     return rc;
 }
