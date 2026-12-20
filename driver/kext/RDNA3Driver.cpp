@@ -712,8 +712,14 @@ bool RDNA3Driver::InitIH()
     }
 
     // 1. Find an interrupt vector. Try indices 0..N and pick the first that can be attached.
+    //    Optional property RDNA3IHInterruptIndex forces a specific index (HW verification).
     int index = -1;
-    for (int i = 0; i < (int)RDNA3_IH_MAX_MSI_INDEX; i++) {
+    int forcedIndex = -1;
+    OSNumber* forceProp = OSDynamicCast(OSNumber, ivars->pci->getProperty("RDNA3IHInterruptIndex"));
+    if (forceProp) forcedIndex = (int)forceProp->unsigned32BitValue();
+    const int first = (forcedIndex >= 0) ? forcedIndex : 0;
+    const int last  = (forcedIndex >= 0) ? forcedIndex : (int)RDNA3_IH_MAX_MSI_INDEX - 1;
+    for (int i = first; i <= last && i < (int)RDNA3_IH_MAX_MSI_INDEX; i++) {
         IOInterruptEventSource* test = IOInterruptEventSource::interruptEventSource(
             this,
             (IOInterruptEventSource::Action)&RDNA3Driver::InterruptOccurred,
@@ -728,12 +734,26 @@ bool RDNA3Driver::InitIH()
         LOG("IH: no interrupt vector on this device; interrupts disabled");
         return false;
     }
+    /* MSI/MSI-X verification is HW-dependent; we record the selected vector index.
+     * Delivery is verified by IH selftest counters/timestamps after enable. */
+    LOG("IH: selected interrupt index %d", index);
 
     // 2. Ring memory, dummy page, default handlers.
-    int rc = rdna3_ih_init(&ivars->core, &ivars->ih, RDNA3_IH_RING_SIZE, 0);
+    // Doorbell RPTR mode: opt-in (RDNA3IHUseDoorbell=true). Falls back to MMIO when BAR2 is
+    // not mapped/valid; core also verifies and records fallback.
+    uint32_t doorbell0 = 0;
+    uint32_t doorbell1 = 0;
+    OSBoolean* dbProp = OSDynamicCast(OSBoolean, ivars->pci->getProperty("RDNA3IHUseDoorbell"));
+    if (dbProp == kOSBooleanTrue) {
+        OSNumber* db0 = OSDynamicCast(OSNumber, ivars->pci->getProperty("RDNA3IHDoorbellIndex"));
+        OSNumber* db1 = OSDynamicCast(OSNumber, ivars->pci->getProperty("RDNA3IHRing1DoorbellIndex"));
+        doorbell0 = db0 ? db0->unsigned32BitValue() : 8u;
+        doorbell1 = db1 ? db1->unsigned32BitValue() : (doorbell0 ? doorbell0 + 1u : 0u);
+    }
+    int rc = rdna3_ih_init(&ivars->core, &ivars->ih, RDNA3_IH_RING_SIZE, doorbell0);
     if (rc) { LOG("IH: init failed: %d", rc); StopIH(); return false; }
     // Ring 1: retry page faults. Best-effort; failure is not fatal for ring 0.
-    int rc1 = rdna3_ih_init_ring1(&ivars->core, &ivars->ih, RDNA3_IH_RING_SIZE, 0);
+    int rc1 = rdna3_ih_init_ring1(&ivars->core, &ivars->ih, RDNA3_IH_RING_SIZE, doorbell1);
     if (rc1) LOG("IH: ring1 init skipped: %d", rc1);
     rc = rdna3_ih_install_default_handlers(&ivars->ih);
     if (rc) { LOG("IH: handler setup failed: %d", rc); StopIH(); return false; }
@@ -779,11 +799,17 @@ bool RDNA3Driver::InitIH()
     rc = rdna3_ih_enable(&ivars->core, &ivars->ih);
     if (rc) { LOG("IH: enable failed: %d", rc); StopIH(); return false; }
     ivars->ihReady = true;
-    LOG("IH: ring %u KB at %s 0x%llx, ring1 %s, interrupt index %d",
+
+    uint32_t cntl0 = 0, cntl1 = 0, st0 = 0, st1 = 0;
+    (void)rdna3_ih_selftest(&ivars->core, &ivars->ih, &cntl0, &cntl1, &st0, &st1);
+    LOG("IH: ring0 %u KB at %s 0x%llx (db=%u%s), ring1 %s %s (db=%u%s), irq=%d cntl0=0x%08x cntl1=0x%08x",
         ivars->ih.ring_size >> 10, ivars->ih.ring_gpu ? "GART" : "bus",
         rdna3_ih_ring_addr(&ivars->ih),
+        ivars->ih.doorbell_index, ivars->ih.doorbell_use_mmio ? "/mmio-fallback" : "",
         (ivars->ih.ring1_valid && ivars->ih.ring1_enabled) ? "on" : "off",
-        index);
+        ivars->ih.ring1_gpu ? "GART" : "bus",
+        ivars->ih.ring1_doorbell_index, ivars->ih.ring1_doorbell_use_mmio ? "/mmio-fallback" : "",
+        index, cntl0, cntl1);
     return true;
 }
 
@@ -846,9 +872,12 @@ static inline void rdna3_notify_event(RDNA3Driver* self, uint8_t type, uint8_t s
 {
     if (!self || !self->ivars || self->ivars->stopping) return;
     if (coalesce && *last == counter) {
+        if (self->ivars) self->ivars->notifyDropped++;
         return;
     }
-    /* Backpressure: one notification per event type per drain window (counter changed). */
+    /* Backpressure: one notification per event type per drain window (counter changed).
+     * During storms we still emit (counter changed) but the storm throttle in the
+     * interrupt handler limits drain frequency. */
     *last = counter;
     self->messageClients(kRDNA3MessageEvent, (void*)rdna3_event_pack(type, source, counter));
 }
@@ -1585,7 +1614,7 @@ kern_return_t RDNA3Driver::MesMapQueue(uint32_t type, uint32_t pipe, uint32_t qu
     q.wptr_iova = wptr;
     q.page_table_iova = pt;
     q.vmid = vmid;
-    int rc = rdna3_mes_add_queue(&ivars->core, &ivars->mes, &ivars->gmc, &q);
+    int rc = rdna3_mes_queue_map(&ivars->core, &ivars->mes, &ivars->gmc, &q, 0);
     return rc ? K(rc) : kIOReturnSuccess;
 }
 
@@ -1593,8 +1622,54 @@ kern_return_t RDNA3Driver::MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t
 {
     if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
-    int rc = rdna3_mes_remove_queue(&ivars->core, &ivars->mes,
+    int rc = rdna3_mes_queue_unmap(&ivars->core, &ivars->mes,
+                                   (rdna3_mes_queue_type_t)type, pipe, queue, 0);
+    if (!rc)
+        (void)rdna3_mes_queue_destroy(&ivars->core, &ivars->mes,
+                                      (rdna3_mes_queue_type_t)type, pipe, queue, 0);
+    else
+        rc = rdna3_mes_remove_queue(&ivars->core, &ivars->mes,
                                     (rdna3_mes_queue_type_t)type, pipe, queue);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::MesCreateQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                          uint32_t vmid, uint64_t owner)
+{
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    int rc = rdna3_mes_queue_create(&ivars->mes, (rdna3_mes_queue_type_t)type,
+                                    pipe, queue, vmid, owner);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::MesDestroyQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                           uint64_t owner)
+{
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    int rc = rdna3_mes_queue_destroy(&ivars->core, &ivars->mes,
+                                     (rdna3_mes_queue_type_t)type, pipe, queue, owner);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::MesSuspendQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                           uint64_t owner)
+{
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    int rc = rdna3_mes_queue_suspend(&ivars->core, &ivars->mes,
+                                     (rdna3_mes_queue_type_t)type, pipe, queue, owner);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::MesResumeQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                          uint64_t owner)
+{
+    if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    int rc = rdna3_mes_queue_resume(&ivars->core, &ivars->mes,
+                                    (rdna3_mes_queue_type_t)type, pipe, queue, owner);
     return rc ? K(rc) : kIOReturnSuccess;
 }
 
@@ -1817,6 +1892,17 @@ kern_return_t RDNA3Driver::GetIHStats(void* out)
     shared.storms = s.storms;
     shared.lastVmFaultStatus = s.last_vm_fault_status;
     shared.notifyDropped = s.notify_dropped ? s.notify_dropped : ivars->notifyDropped;
+    shared.ring1Entries = s.ring1_entries;
+    shared.ring1Overflows = s.ring1_overflows;
+    shared.lastGfxhubFaultStatus = s.last_gfxhub_fault_status;
+    shared.lastMmhubFaultStatus = s.last_mmhub_fault_status;
+    shared.doorbellMode = s.doorbell_mode;
+    shared.doorbellFallback = s.doorbell_fallback;
+    shared.ring1DoorbellMode = s.ring1_doorbell_mode;
+    shared.ring1DoorbellFallback = s.ring1_doorbell_fallback;
+    shared.retryCamPending = s.retry_cam_pending;
+    shared.retryCamServiced = s.retry_cam_serviced;
+    shared.lastTimestamp = s.last_timestamp;
     *(RDNA3IHStats*)out = shared;
     return kIOReturnSuccess;
 }
@@ -1896,6 +1982,9 @@ kern_return_t RDNA3Driver::GetMesStatus(void* out)
     (void)rdna3_mes_queue_count(&ivars->mes, &ms.queueCount);
     ms.ucodeVersion = ivars->mes.mes_ucode_version; ms.dataVersion = ivars->mes.mes_data_version;
     ms.ringSize = ivars->mes.mes_ring_size; ms.ringIova = ivars->mes.mes_ring_iova; ms.wptr = ivars->mes.mes_wptr; ms.nextFence = ivars->mes.next_fence;
+    ms.hwResources1Set = ivars->mes.hw_resources_1_set; ms.schedulingConfigSet = ivars->mes.scheduling_config_set;
+    ms.logEnabled = ivars->mes.log_enabled; ms.logSize = ivars->mes.log_size;
+    ms.kiqHwResourcesSet = ivars->mes.kiq_hw_resources_set; ms.schqInitialized = ivars->mes.schq_initialized;
     *(RDNA3MesStatus*)out = ms;
     return kIOReturnSuccess;
 }

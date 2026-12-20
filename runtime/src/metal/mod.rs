@@ -1038,7 +1038,12 @@ fn scan_embedded_bitcode(data: &[u8]) -> Vec<&[u8]> {
     while i + 4 <= data.len() {
         let is_bc = data[i] == 0x42 && data[i+1] == 0x43 && data[i+2] == 0xC0 && data[i+3] == 0xDE;
         let is_wrap = data[i] == 0xDE && data[i+1] == 0xC0 && data[i+2] == 0x17 && data[i+3] == 0x0B;
-        if is_bc || is_wrap { out.push(&data[i..]); i += 4; continue; }
+        if is_bc || is_wrap {
+            out.push(&data[i..]);
+            // Skip ahead by 4; also avoid pathological duplicates by preferring 4-byte aligned hits.
+            i += 4;
+            continue;
+        }
         i += 1;
     }
     out
@@ -1058,30 +1063,80 @@ fn try_compile_bitcode_blob(blob: &[u8]) -> Result<Box<ShaderLibrary>, String> {
                 by_name.insert(name, 0usize);
                 return Ok(Box::new(ShaderLibrary { functions: vec![Box::new(func)], by_name }));
             }
-            Err(e) => { last_err = format!("{e:?}"); }
+            Err(e) => { last_err = format!("stage={stage}: {e:?}"); }
         }
     }
-    Err(format!("embedded LLVM bitcode/AIR could not be compiled by Navi3 shader translator: {last_err}"))
+    Err(format!("embedded LLVM bitcode/AIR could not be compiled by Navi3 shader translator ({last_err})"))
+}
+
+fn fat_macho_slices(data: &[u8]) -> Vec<&[u8]> {
+    if data.len() < 8 { return Vec::new(); }
+    let magic = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let (is_fat, is_64) = match magic {
+        0xCAFEBABE | 0xBEBAFECA => (true, false),
+        0xCAFEBABF | 0xBFBAFECA => (true, true),
+        _ => (false, false),
+    };
+    if !is_fat { return Vec::new(); }
+    let nfat = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let mut out = Vec::new();
+    if is_64 {
+        let rec = 32usize;
+        for i in 0..nfat {
+            let off = 8 + i * rec;
+            if off + rec > data.len() { break; }
+            let offset = u64::from_be_bytes(data[off+8..off+16].try_into().unwrap()) as usize;
+            let size = u64::from_be_bytes(data[off+16..off+24].try_into().unwrap()) as usize;
+            if offset + size <= data.len() && size > 0 { out.push(&data[offset..offset+size]); }
+        }
+    } else {
+        let rec = 20usize;
+        for i in 0..nfat {
+            let off = 8 + i * rec;
+            if off + rec > data.len() { break; }
+            let offset = u32::from_be_bytes(data[off+8..off+12].try_into().unwrap()) as usize;
+            let size = u32::from_be_bytes(data[off+12..off+16].try_into().unwrap()) as usize;
+            if offset + size <= data.len() && size > 0 { out.push(&data[offset..offset+size]); }
+        }
+    }
+    out
 }
 
 fn try_load_apple_metallib(data: &[u8]) -> Result<Box<ShaderLibrary>, String> {
     let is_mtlb = data.len() >= 4 && &data[0..4] == b"MTLB";
-    let is_macho = data.len() >= 4 && (
-        u32::from_le_bytes([data[0],data[1],data[2],data[3]]) == 0xFEEDFACF ||
-        u32::from_le_bytes([data[0],data[1],data[2],data[3]]) == 0xFEEDFACE ||
-        u32::from_be_bytes([data[0],data[1],data[2],data[3]]) == 0xFEEDFACF ||
-        u32::from_be_bytes([data[0],data[1],data[2],data[3]]) == 0xFEEDFACE ||
-        u32::from_le_bytes([data[0],data[1],data[2],data[3]]) == 0xCAFEBABE ||
-        u32::from_be_bytes([data[0],data[1],data[2],data[3]]) == 0xCAFEBABE
-    );
+    let magic = if data.len() >= 4 { u32::from_le_bytes([data[0],data[1],data[2],data[3]]) } else { 0 };
+    let magic_be = if data.len() >= 4 { u32::from_be_bytes([data[0],data[1],data[2],data[3]]) } else { 0 };
+    let is_macho = matches!(magic, 0xFEEDFACF | 0xFEEDFACE | 0xCEFAEDFE | 0xCEFAEDFE)
+        || matches!(magic_be, 0xFEEDFACF | 0xFEEDFACE | 0xCAFEBABE | 0xBEBAFECA | 0xCAFEBABF | 0xBFBAFECA);
     if !is_mtlb && !is_macho { return Err("not an Apple metallib/Mach-O container".into()); }
-    let blobs = scan_embedded_bitcode(data);
+
+    // For fat/universal Mach-O, scan each slice as well as the whole file.
+    let mut candidates: Vec<&[u8]> = Vec::new();
+    candidates.push(data);
+    candidates.extend(fat_macho_slices(data));
+
     let mut last_err = String::new();
-    for blob in blobs {
-        match try_compile_bitcode_blob(blob) { Ok(lib) => return Ok(lib), Err(e) => last_err = e }
+    let mut blob_count = 0usize;
+    for cand in candidates {
+        let blobs = scan_embedded_bitcode(cand);
+        blob_count += blobs.len();
+        for blob in blobs {
+            match try_compile_bitcode_blob(blob) {
+                Ok(lib) => return Ok(lib),
+                Err(e) => last_err = e,
+            }
+        }
     }
-    let kind = if is_mtlb { "Apple metallib (MTLB)" } else { "Mach-O metallib" };
-    Err(format!("{kind} container detected ({} bytes) but no compilable embedded LLVM AIR bitcode blob was found. Supported by this backend: N3MSL UTF-8 source containers, N3SPV1 SPIR-V containers, raw LLVM bitcode/wrapper (AIR, requires llvm-dis+spirv-val), and Apple metallib containers only when they embed compilable LLVM AIR bitcode. Last error: {}", data.len(), if last_err.is_empty() { "none".into() } else { last_err }))
+    let kind = if is_mtlb { "Apple metallib (MTLB)" } else { "Mach-O/fat metallib" };
+    Err(format!(
+        "{kind} container detected ({} bytes) but no compilable embedded LLVM AIR bitcode blob was found (scanned {} bitcode candidate(s)). \
+Supported by this backend: N3MSL UTF-8 source containers, N3SPV1 SPIR-V containers, raw LLVM bitcode/wrapper (AIR, requires llvm-dis+spirv-val), \
+and Apple metallib containers only when they embed compilable LLVM AIR bitcode. \
+Extraction is best-effort (no full Mach-O section parser / no native Apple AIR bytecode translator). Last error: {}",
+        data.len(),
+        blob_count,
+        if last_err.is_empty() { "no LLVM bitcode magic (BC 0xC0DE / wrapper 0x0B17C0DE) found".into() } else { last_err }
+    ))
 }
 
 /// Load a binary shader library from a supported container.
@@ -2140,6 +2195,42 @@ pub unsafe extern "C" fn navi3_destroy_queue(queue_handle: *mut c_void) {
     if !queue_handle.is_null() {
         drop(Box::from_raw(queue_handle as *mut QueueHandle));
     }
+}
+
+/// Unified feature support contract for optional/unsupported backend features.
+/// 0=ray_tracing, 1=mesh_shaders, 2=tile_shaders, 3=iosurface_import,
+/// 4=argument_buffers_tier2, 5=indirect_command_buffers.
+#[no_mangle]
+pub extern "C" fn navi3_feature_supported(feature: u32) -> u32 {
+    match feature {
+        3 => cfg!(target_os = "macos") as u32, // implementation exists; runtime also requires VK_EXT_metal_objects
+        4 => 1, // Tier 2 argument-buffer materialization
+        5 => 1, // Vulkan indirect draw/dispatch encoding/execution path
+        _ => 0, // RT / mesh / native tile shaders are not fully implemented
+    }
+}
+
+/// Returns a stable status string for a feature (including unsupported reason).
+/// The returned value is the required byte count including NUL.
+/// # Safety
+/// `out` must be writable for `cap` bytes when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn navi3_feature_status(feature: u32, out: *mut i8, cap: usize) -> usize {
+    let msg = match feature {
+        0 => "ray tracing: unsupported (no VK_KHR_acceleration_structure/ray-query/RT pipeline integration in Navi3 backend; feature-gated off)",
+        1 => "mesh shaders: unsupported (no VK_EXT_mesh_shader pipeline creation/dispatch path in Navi3 backend; feature-gated off)",
+        2 => "tile shaders: unsupported as native Metal tile shaders (limited compute-emulation only for kernel-stage compatible entry points; no tile attachments/imageblocks/memory)",
+        3 => if cfg!(target_os = "macos") {
+            "IOSurface import/present: backend path implemented on macOS; zero-copy requires VK_EXT_metal_objects at runtime, otherwise CPU readback fallback is used"
+        } else {
+            "IOSurface import/present: unsupported on this platform (macOS + VK_EXT_metal_objects required for zero-copy)"
+        },
+        4 => "argument buffers: Tier 2 supported (CPU-side N3A2/Navi3ArgSlot decode and Vulkan binding materialization; full Metal argument-buffer ABI/descriptor indexing remains incomplete)",
+        5 => "indirect command buffers: partial support (CPU-side encoding + Vulkan indirect draw/dispatch; advanced ICB reset/optimization/inheritance features not fully implemented)",
+        _ => "unknown feature: unsupported",
+    };
+    write_errbuf(out, cap, msg);
+    msg.as_bytes().len() + 1
 }
 
 #[cfg(test)]

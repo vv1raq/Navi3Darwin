@@ -54,6 +54,14 @@ public:
                               uint32_t doorbell, uint64_t mqd, uint64_t wptr,
                               uint64_t pt, uint32_t vmid) LOCALONLY;
     kern_return_t MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t queue) LOCALONLY;
+    kern_return_t MesCreateQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                 uint32_t vmid, uint64_t owner) LOCALONLY;
+    kern_return_t MesDestroyQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                  uint64_t owner) LOCALONLY;
+    kern_return_t MesSuspendQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                  uint64_t owner) LOCALONLY;
+    kern_return_t MesResumeQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                 uint64_t owner) LOCALONLY;
     kern_return_t GetDCNInfo(void* out) LOCALONLY;
     kern_return_t DCNSetScanout(uint32_t pipe, uint64_t mcAddr) LOCALONLY;
     kern_return_t DCNPageFlip(uint32_t pipe, uint64_t mcAddr, uint32_t waitVblank, void* out) LOCALONLY;
@@ -74,6 +82,7 @@ public:
     kern_return_t GetSdmaStatus(void* out) LOCALONLY;
     kern_return_t GPUReset() LOCALONLY;
     kern_return_t GPURecovery() LOCALONLY;
+    kern_return_t RecoverSource(uint32_t kind, uint32_t instance) LOCALONLY;
 };
 
 #endif

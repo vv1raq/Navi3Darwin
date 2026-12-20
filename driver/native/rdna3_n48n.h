@@ -5,11 +5,18 @@
  * drive it through Mesa's own marshaller (ac_darwin_kext.c).
  *
  * Implemented selectors: Hello, QueryInfo, ReadRegs, BoCreate, BoFree, BoImportHost,
- * GemVa (map/unmap, incl. PRT/sparse flag), Ctx, Submit, WaitSeq, plus scanout/WSI
- * selectors (Query/Acquire/Register/Present/Status/Release) with software-tracked
- * state and optional DCN hook points. Host import requires an importer callback
- * (platform wires IOMemoryDescriptor; tests provide a mock) and validates alignment,
- * ownership/lifecycle and per-client caps.
+ * GemVa (map/unmap, incl. PRT/sparse flag), Ctx, Submit, WaitSeq, scanout/WSI
+ * (Query/Acquire/Register/Present/Status/Release) with software-tracked
+ * state and optional DCN hook points, and ScanoutX instance-2 selectors (22..26)
+ * as software-tracked state gated by an explicit capability flag.
+ * Host import requires an importer callback (platform wires IOMemoryDescriptor;
+ * tests provide a mock) and validates alignment, ownership/lifecycle and per-client
+ * caps (including scattered/non-contiguous page lists).
+ *
+ * DAL/mode-trial/metal-nub selectors (15..20) are handled as formally restricted in
+ * this portable core: they validate shape and return ABI-shaped DENIED/NOT_READY
+ * results (no DCN/SMU/DAL hardware sequencing here). Platform/kext code may replace
+ * these with real implementations.
  *
  * VRAM BOs use the GMC VRAM allocator when available; otherwise/system BOs use DMA.
  * Imported BOs are SYSTEM pages pinned by the importer and mapped per-page.
@@ -24,6 +31,7 @@
 #include "navi48_native_abi.h"
 #include "rdna3_gmc.h"
 #include "rdna3_dcn.h"
+#include "rdna3_mes.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,8 +48,9 @@ extern "C" {
 #define RDNA3_KR_NOT_READY        0xe00002d8u
 #define RDNA3_KR_ABORTED          0xe00002ebu
 #define RDNA3_KR_NOT_FOUND        0xe00002f0u
+#define RDNA3_KR_NOT_PRIVILEGED   0xe00002c1u
 
-#define RDNA3_N48N_ABI_MINOR      9u  /* portable core: ReadRegs, queues, strict validation, PRT/sparse, host import */
+#define RDNA3_N48N_ABI_MINOR      11u  /* portable core: ReadRegs, queues, strict validation, PRT/sparse, host import, scanout+scanoutX software state, shaped DAL/mode/nub restrictions */
 #define RDNA3_N48N_MAX_MAPS       8192u
 #define RDNA3_N48N_HEAP_CAP       (384ull << 20)  /* two heaps; together within RDNA3_VM_MAX_TABLES */
 #define RDNA3_N48N_MAX_BO         (256ull << 20)
@@ -52,6 +61,12 @@ extern "C" {
 #define RDNA3_N48N_PM4_MAX        (N48N_MAX_IBS * 16u + 4u * 8u + 16u)
 #define RDNA3_N48N_IMPORT_MAX_BO  N48N_IMPORT_MAX_BO
 #define RDNA3_N48N_IMPORT_CAP     N48N_IMPORT_CAP
+
+/* Client roles (portable model). Privileged/kernel-equivalent clients may access
+ * debug/scanout/control selectors. APP clients are restricted to a safe subset
+ * (Hello/QueryInfo/BoCreate/BoFree/GemVa/Ctx/Submit/WaitSeq/BoImportHost). */
+#define RDNA3_N48N_ROLE_PRIV      0u
+#define RDNA3_N48N_ROLE_APP       1u
 
 /* Optional serialization callbacks. NULL = caller serializes externally. */
 typedef struct {
@@ -140,6 +155,37 @@ typedef struct {
     uint32_t      dcn_wait_vblank; /* 1 = wait for flip/vblank on present */
 } rdna3_n48n_scan_t;
 
+/* Scanout instance 2 (M6 / ScanoutX, selectors 22..26). Software-tracked state;
+ * real DCN programming is platform-specific and can be wired similarly to scan. */
+typedef struct {
+    uint32_t acquired;
+    uint32_t front_slot;
+    uint32_t pending_slot;
+    uint32_t mode_valid;
+    uint32_t w, h, pitch_px, refresh_mhz;
+    uint64_t console_mc;
+    uint64_t plane_mc;
+    uint64_t presents;
+    uint64_t latched;
+    uint64_t replaced;
+    uint64_t repeats;
+    uint64_t vupdates;
+    uint64_t restores;
+    uint64_t restore_failures;
+    uint64_t write_refusals;
+    uint64_t write_failures;
+    uint64_t last_latch_frame;
+    uint64_t frame_base;
+    uint32_t slot_used[N48N_SCAN_MAX_SLOTS];
+    uint64_t slot_mc[N48N_SCAN_MAX_SLOTS];
+    uint64_t slot_bo[N48N_SCAN_MAX_SLOTS];
+    uint64_t slot_off[N48N_SCAN_MAX_SLOTS];
+    uint32_t slot_pitch[N48N_SCAN_MAX_SLOTS];
+    uint32_t slot_flags[N48N_SCAN_MAX_SLOTS];
+    uint32_t slot_presents[N48N_SCAN_MAX_SLOTS];
+    uint32_t slot_latches[N48N_SCAN_MAX_SLOTS];
+} rdna3_n48n_scanx_t;
+
 typedef struct {
     rdna3_core_t*     core;
     rdna3_gmc_t*      gmc;
@@ -158,9 +204,24 @@ typedef struct {
     rdna3_n48n_importer_t importer;  /* optional, for BO_IMPORT_HOST */
     rdna3_n48n_lock_t  mtx;           /* optional internal serializer */
     rdna3_n48n_scan_t scan;          /* scanout/WSI state (software-tracked) */
+    rdna3_n48n_scanx_t scanx;        /* scanout instance 2 state (software-tracked) */
+    uint32_t          role;          /* RDNA3_N48N_ROLE_* */
+    uint32_t          caps;          /* RDNA3_N48N_CAP_* */
+    uint32_t          metal_nub_published;
+    uint32_t          metal_nub_id;
+    uint32_t          mode_busy;
+    uint32_t          mode_latched;
+    uint32_t          m6_table_gen;
+    rdna3_mes_t*      mes;            /* optional MES scheduler */
+    uint64_t          mes_owner;      /* ownership tag for MES queues (0 => use vmid) */
     rdna3_n48n_bo_t   bo[N48N_MAX_BOS];
     rdna3_n48n_map_t  map[RDNA3_N48N_MAX_MAPS];
 } rdna3_n48n_t;
+
+/* Capability bits for portable-core feature gating. */
+#define RDNA3_N48N_CAP_SCANX      (1u << 0)  /* allow selectors 22..26 (software model) */
+#define RDNA3_N48N_CAP_MODE       (1u << 1)  /* platform provides real mode/DAL handling (not set in portable core) */
+#define RDNA3_N48N_CAP_METAL_NUB  (1u << 2)  /* allow metal nub publish/withdraw software state */
 
 /* `s` must be zeroed. Needs a ready GMC. ring may be NULL. Takes one VMID. */
 int rdna3_n48n_open(rdna3_n48n_t* s, rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_n48n_ring_t* ring);
@@ -169,6 +230,10 @@ void rdna3_n48n_set_lock(rdna3_n48n_t* s, const rdna3_n48n_lock_t* mtx);
 /* Register/replace a queue emitter for (ip_type, ip_instance, ring). May be called after open. */
 int rdna3_n48n_set_queue(rdna3_n48n_t* s, uint32_t ip_type, uint32_t ip_instance, uint32_t ring_id,
                          const rdna3_n48n_ring_t* q);
+
+/* Bind optional MES scheduler for queue lifecycle (create/map/unmap/destroy/suspend/resume).
+ * owner_tag identifies this client/process for ownership enforcement; 0 uses VMID-derived tag. */
+void rdna3_n48n_bind_mes(rdna3_n48n_t* s, rdna3_mes_t* mes, uint64_t owner_tag);
 
 /* Frees everything. If the GPU is still busy after 2 s, or a TLB flush fails, the
  * memory it may still reach is deliberately leaked and an error returned. */
@@ -192,6 +257,14 @@ void rdna3_n48n_scanout_set_mode(rdna3_n48n_t* s, uint32_t w, uint32_t h, uint32
  * Present programs a DCN page flip, Release restores console_mc. Pass core=NULL
  * to unbind. Must be called while serialized (same rules as other calls). */
 void rdna3_n48n_scanout_bind_dcn(rdna3_n48n_t* s, rdna3_core_t* core, uint32_t pipe, uint32_t wait_vblank);
+
+/* Configure scanout instance 2 (ScanoutX / selectors 22..26). */
+void rdna3_n48n_scanoutx_set_mode(rdna3_n48n_t* s, uint32_t w, uint32_t h, uint32_t pitch_px,
+                                  uint32_t refresh_mhz, uint64_t console_mc);
+/* Set client role (RDNA3_N48N_ROLE_*). */
+void rdna3_n48n_set_role(rdna3_n48n_t* s, uint32_t role);
+/* Enable/disable portable capability bits (RDNA3_N48N_CAP_*). */
+void rdna3_n48n_set_caps(rdna3_n48n_t* s, uint32_t caps);
 
 
 #ifdef __cplusplus

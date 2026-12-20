@@ -58,6 +58,14 @@ public:
                               uint32_t doorbell, uint64_t mqd, uint64_t wptr,
                               uint64_t pt, uint32_t vmid);
     kern_return_t MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t queue);
+    kern_return_t MesCreateQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                 uint32_t vmid, uint64_t owner);
+    kern_return_t MesDestroyQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                  uint64_t owner);
+    kern_return_t MesSuspendQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                  uint64_t owner);
+    kern_return_t MesResumeQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                 uint64_t owner);
     kern_return_t GetDCNInfo(void* out);
     kern_return_t DCNSetScanout(uint32_t pipe, uint64_t mcAddr);
     kern_return_t DCNPageFlip(uint32_t pipe, uint64_t mcAddr, uint32_t waitVblank, void* out);

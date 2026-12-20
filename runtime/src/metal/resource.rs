@@ -916,9 +916,13 @@ impl Texture {
             .map_err(|e| format!("vkEnumerateDeviceExtensionProperties: {e:?}"))?
             .iter()
             .any(|p| CStr::from_ptr(p.extension_name.as_ptr()) == ext_name);
-        if !supported { return Err("VK_EXT_metal_objects is not supported by the selected Vulkan device".into()); }
-        // We attempt image creation directly; if extension/feature is missing
-        // the Vulkan call will fail and caller can fall back to CPU readback.
+        if !supported {
+            return Err("VK_EXT_metal_objects is not supported by the selected Vulkan physical device; zero-copy IOSurface import unavailable (use CPU readback fallback)".into());
+        }
+        if !device.has_extension("VK_EXT_metal_objects") {
+            return Err("VK_EXT_metal_objects was not enabled on the Vulkan logical device; zero-copy IOSurface import unavailable (use CPU readback fallback)".into());
+        }
+        // We attempt image creation directly; if driver rejects IOSurface import the caller can fall back to CPU readback.
         let format = mtl_pixel_format(desc.pixel_format)?;
         let aspect = format_aspect(format);
         let mtl_type = desc.texture_type;
@@ -2447,8 +2451,20 @@ impl ComputePipeline {
         if device_ptr.is_null() {
             return Err("null Vulkan device".into());
         }
-        if !matches!(function.compiled.stage, msl::Stage::Kernel | msl::Stage::Tile) {
-            return Err("compute pipeline requires a kernel or tile function".into());
+        match function.compiled.stage {
+            msl::Stage::Kernel => {}
+            msl::Stage::Tile => {
+                // Native Metal tile shaders are not implemented as Vulkan subpass inputs/imageblocks.
+                // We accept tile-stage entry points only when lowered as compute-like kernels.
+            }
+            msl::Stage::Mesh | msl::Stage::Object => {
+                return Err("mesh/object shaders are unsupported by Navi3 compute pipeline backend (no VK_EXT_mesh_shader pipeline path)".into());
+            }
+            msl::Stage::RayGeneration | msl::Stage::Intersection | msl::Stage::AnyHit
+            | msl::Stage::ClosestHit | msl::Stage::Miss | msl::Stage::Callable => {
+                return Err("ray tracing shaders are unsupported by Navi3 compute pipeline backend (no VK_KHR_ray_tracing_pipeline/acceleration structure integration)".into());
+            }
+            _ => return Err("compute pipeline requires a kernel (or tile-emulated kernel) function".into()),
         }
         let device = unsafe { dev(device_ptr) };
         let d = device.device();

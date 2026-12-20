@@ -2,6 +2,16 @@
 #pragma once
 #include <stdint.h>
 
+// ABI versioning (append-only evolution).
+// - MAJOR bumps on incompatible layout/selector semantic changes.
+// - MINOR bumps on backward-compatible additions (new selectors/flags/fields appended).
+// - Existing selector IDs and struct field offsets/sizes must remain stable.
+// - Unknown selectors return kIOReturnUnsupported.
+// - Struct outputs may grow; callers must accept outputSize >= expected size.
+#define RDNA3_ABI_MAJOR 1
+#define RDNA3_ABI_MINOR 0
+#define RDNA3_ABI_VERSION ((RDNA3_ABI_MAJOR << 16) | RDNA3_ABI_MINOR)
+
 #define RDNA3_MAX_BARS 6
 #define RDNA3_MAX_DMA  16
 #define RDNA3_MAX_RINGS 16
@@ -71,6 +81,10 @@ enum RDNA3Selector {
     kRDNA3LoadGCFirmware, // in: scalar[0]=DMA slot, [1]=size, [2]=kind
     kRDNA3MesMapQueue,   // in: queue type, pipe, queue, doorbell, MQD IOVA, WPTR IOVA, PT IOVA, VMID (VMID must be a registered GMC GPUVM context; PT IOVA must match that VMID's root page table)
     kRDNA3MesRemoveQueue,// in: queue type, pipe, queue
+    kRDNA3MesCreateQueue,// in: scalar[0]=type,[1]=pipe,[2]=queue,[3]=vmid,[4]=owner_lo,[5]=owner_hi
+    kRDNA3MesDestroyQueue,// in: scalar[0]=type,[1]=pipe,[2]=queue,[3]=owner_lo,[4]=owner_hi
+    kRDNA3MesSuspendQueue,// in: scalar[0]=type,[1]=pipe,[2]=queue,[3]=owner_lo,[4]=owner_hi
+    kRDNA3MesResumeQueue, // in: scalar[0]=type,[1]=pipe,[2]=queue,[3]=owner_lo,[4]=owner_hi
     kRDNA3Submit,        // in: scalar[0]=ring index, [1]=DMA slot, [2]=dword count
     kRDNA3GetRingHead,   // in: scalar[0]=ring index; out: scalar[0]=wptr
     kRDNA3GetDCNInfo,    // out: struct RDNA3DCNInfo (read-only DCN 3.2 probe)
@@ -91,6 +105,9 @@ enum RDNA3Selector {
     kRDNA3DCNHpdRead,    // in: scalar[0]=hpd  out: struct RDNA3DCNHpd
     kRDNA3DCNListOutputs,// out: struct RDNA3DCNOutputs
     kRDNA3DCNReadEdid,   // in: scalar[0]=aux_inst  out: 128 bytes EDID
+    kRDNA3GPUReset,      // no args: targeted CP/GFX reset (bring-up only)
+    kRDNA3GPURecovery,   // no args: full recovery (bring-up only)
+    kRDNA3RecoverSource, // in: scalar[0]=kind (1=CP/GFX,2=SDMA,3=MES), scalar[1]=instance
     kRDNA3SelectorCount
 };
 
@@ -324,6 +341,18 @@ typedef struct {
     uint64_t storms;
     uint32_t lastVmFaultStatus;
     uint32_t notifyDropped;    /* event notifications coalesced/dropped by backpressure */
+    /* Extended diagnostics (ring1/retry CAM/doorbell). */
+    uint64_t ring1Entries;
+    uint64_t ring1Overflows;
+    uint32_t lastGfxhubFaultStatus;
+    uint32_t lastMmhubFaultStatus;
+    uint8_t  doorbellMode;
+    uint8_t  doorbellFallback;
+    uint8_t  ring1DoorbellMode;
+    uint8_t  ring1DoorbellFallback;
+    uint32_t retryCamPending;
+    uint32_t retryCamServiced;
+    uint64_t lastTimestamp;
 } RDNA3IHStats;
 
 typedef struct {
@@ -362,6 +391,14 @@ typedef struct {
     uint64_t ringIova;
     uint64_t wptr;
     uint64_t nextFence;
+    /* ABI 1.1+ MES lifecycle/status extensions */
+    uint32_t hwResources1Set;
+    uint32_t schedulingConfigSet;
+    uint32_t logEnabled;
+    uint32_t logSize;
+    uint32_t kiqHwResourcesSet;
+    uint32_t schqInitialized;
+    uint32_t reserved[2];
 } RDNA3MesStatus;
 
 typedef struct {

@@ -2,7 +2,8 @@
 //!
 //! This module intentionally uses the system Vulkan loader. It does not emulate
 //! a GPU: device creation succeeds only when the RADV ICD enumerates an AMD
-//! physical device. The native N48N kernel transport remains RADV's responsibility.
+//! physical device unless `create_any` is used for software ICD testing.
+//! The native N48N kernel transport remains RADV's responsibility.
 
 use ash::{vk, vk::Handle, Entry};
 use std::{ffi::{CStr, CString}, fmt, sync::Mutex};
@@ -11,20 +12,24 @@ use std::{ffi::{CStr, CString}, fmt, sync::Mutex};
 pub enum VulkanError {
     Loader(String),
     Vk(vk::Result),
+    VkContext { op: &'static str, result: vk::Result },
     NoDevice,
     NoAmdDevice,
     NoGraphicsQueue,
     Invalid(&'static str),
+    Unsupported(String),
 }
 impl fmt::Display for VulkanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Loader(s) => write!(f, "Vulkan loader: {s}"),
             Self::Vk(e) => write!(f, "Vulkan error: {e:?}"),
+            Self::VkContext { op, result } => write!(f, "{op}: {result:?}"),
             Self::NoDevice => write!(f, "Vulkan loader enumerated no physical devices"),
             Self::NoAmdDevice => write!(f, "RADV did not enumerate an AMD (0x1002) device"),
-            Self::NoGraphicsQueue => write!(f, "AMD Vulkan device has no graphics queue family"),
+            Self::NoGraphicsQueue => write!(f, "selected Vulkan device has no graphics queue family"),
             Self::Invalid(s) => write!(f, "{s}"),
+            Self::Unsupported(s) => write!(f, "unsupported: {s}"),
         }
     }
 }
@@ -42,6 +47,16 @@ pub struct VulkanDeviceInfo {
     pub queue_family: u32,
     pub queue_count: u32,
     pub memory_heaps: Vec<(u64, vk::MemoryHeapFlags)>,
+    pub enabled_extensions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VulkanFeatures {
+    pub portability_subset: bool,
+    pub metal_objects: bool,
+    pub timeline_semaphore: bool,
+    pub synchronization2: bool,
+    pub dynamic_rendering: bool,
 }
 
 /// Owns the Vulkan loader, instance and logical device. Drop order is device -> instance.
@@ -53,6 +68,8 @@ pub struct VulkanDevice {
     queue: vk::Queue,
     queue_family: u32,
     submit_lock: Mutex<()>,
+    memory: vk::PhysicalDeviceMemoryProperties,
+    features: VulkanFeatures,
     pub info: VulkanDeviceInfo,
 }
 unsafe impl Send for VulkanDevice {}
@@ -83,13 +100,29 @@ impl VulkanDevice {
             .engine_name(&engine_name)
             .engine_version(vk::make_api_version(0, 1, 0, 0))
             .api_version(vk::API_VERSION_1_1);
-        let instance_info = vk::InstanceCreateInfo::default().application_info(&app);
-        let instance = unsafe { entry.create_instance(&instance_info, None)? };
+        // Enable portability enumeration only when the loader/instance supports it.
+        let mut instance_exts: Vec<*const i8> = Vec::new();
+        let available_instance_exts = unsafe { entry.enumerate_instance_extension_properties(None) }
+            .unwrap_or_default();
+        let portability_enum = CStr::from_bytes_with_nul(b"VK_KHR_portability_enumeration\0").unwrap();
+        let has_portability_enum = available_instance_exts.iter().any(|e| unsafe {
+            CStr::from_ptr(e.extension_name.as_ptr()) == portability_enum
+        });
+        if has_portability_enum {
+            instance_exts.push(b"VK_KHR_portability_enumeration\0".as_ptr() as *const i8);
+        }
+        let mut instance_info = vk::InstanceCreateInfo::default().application_info(&app)
+            .enabled_extension_names(&instance_exts);
+        if has_portability_enum {
+            instance_info = instance_info.flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
+        }
+        let instance = unsafe { entry.create_instance(&instance_info, None) }
+            .map_err(|e| VulkanError::VkContext { op: "vkCreateInstance", result: e })?;
 
         let result = unsafe { instance.enumerate_physical_devices() };
         let physical_devices = match result {
             Ok(v) => v,
-            Err(e) => { unsafe { instance.destroy_instance(None) }; return Err(e.into()); }
+            Err(e) => { unsafe { instance.destroy_instance(None) }; return Err(VulkanError::VkContext { op: "vkEnumeratePhysicalDevices", result: e }); }
         };
         let mut candidates = Vec::new();
         for physical in physical_devices {
@@ -114,24 +147,76 @@ impl VulkanDevice {
         let priorities = [1.0f32];
         let queue_info = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family).queue_priorities(&priorities)];
-        let device_info = vk::DeviceCreateInfo::default().queue_create_infos(&queue_info);
+
+        // Negotiate optional device extensions.
+        let available_exts = unsafe { instance.enumerate_device_extension_properties(physical) }
+            .unwrap_or_default();
+        let has_ext = |name: &[u8]| available_exts.iter().any(|e| {
+            let s = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+            s.to_bytes() == &name[..name.len()-1]
+        });
+        let mut enabled_ext_names: Vec<&'static [u8]> = Vec::new();
+        let mut features = VulkanFeatures::default();
+        for (name, flag) in [
+            (b"VK_KHR_portability_subset\0".as_slice(), "portability_subset"),
+            (b"VK_EXT_metal_objects\0".as_slice(), "metal_objects"),
+            (b"VK_KHR_timeline_semaphore\0".as_slice(), "timeline_semaphore"),
+            (b"VK_KHR_synchronization2\0".as_slice(), "synchronization2"),
+            (b"VK_KHR_dynamic_rendering\0".as_slice(), "dynamic_rendering"),
+        ] {
+            if has_ext(name) {
+                enabled_ext_names.push(name);
+                match flag {
+                    "portability_subset" => features.portability_subset = true,
+                    "metal_objects" => features.metal_objects = true,
+                    "timeline_semaphore" => features.timeline_semaphore = true,
+                    "synchronization2" => features.synchronization2 = true,
+                    "dynamic_rendering" => features.dynamic_rendering = true,
+                    _ => {}
+                }
+            }
+        }
+        let enabled_ext_ptrs: Vec<*const i8> = enabled_ext_names.iter().map(|n| n.as_ptr() as *const i8).collect();
+        let mut device_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_info)
+            .enabled_extension_names(&enabled_ext_ptrs);
+        // Enable robust baseline features when available.
+        let supported = unsafe { instance.get_physical_device_features(physical) };
+        let mut enabled = vk::PhysicalDeviceFeatures::default();
+        if supported.sampler_anisotropy == vk::TRUE { enabled.sampler_anisotropy = vk::TRUE; }
+        if supported.fill_mode_non_solid == vk::TRUE { enabled.fill_mode_non_solid = vk::TRUE; }
+        if supported.wide_lines == vk::TRUE { enabled.wide_lines = vk::TRUE; }
+        if supported.independent_blend == vk::TRUE { enabled.independent_blend = vk::TRUE; }
+        if supported.vertex_pipeline_stores_and_atomics == vk::TRUE { enabled.vertex_pipeline_stores_and_atomics = vk::TRUE; }
+        if supported.fragment_stores_and_atomics == vk::TRUE { enabled.fragment_stores_and_atomics = vk::TRUE; }
+        if supported.image_cube_array == vk::TRUE { enabled.image_cube_array = vk::TRUE; }
+        if supported.multi_draw_indirect == vk::TRUE { enabled.multi_draw_indirect = vk::TRUE; }
+        if supported.draw_indirect_first_instance == vk::TRUE { enabled.draw_indirect_first_instance = vk::TRUE; }
+        if supported.geometry_shader == vk::TRUE { enabled.geometry_shader = vk::TRUE; }
+        if supported.tessellation_shader == vk::TRUE { enabled.tessellation_shader = vk::TRUE; }
+        device_info = device_info.enabled_features(&enabled);
+
         let device = match unsafe { instance.create_device(physical, &device_info, None) } {
             Ok(v) => v,
-            Err(e) => { unsafe { instance.destroy_instance(None) }; return Err(e.into()); }
+            Err(e) => { unsafe { instance.destroy_instance(None) }; return Err(VulkanError::VkContext { op: "vkCreateDevice", result: e }); }
         };
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy().into_owned();
-        let mem = unsafe { instance.get_physical_device_memory_properties(physical) };
-        let memory_heaps = mem.memory_heaps[..mem.memory_heap_count as usize]
+        let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
+        let memory_heaps = memory.memory_heaps[..memory.memory_heap_count as usize]
             .iter().map(|h| (h.size, h.flags)).collect();
+        let enabled_extensions = enabled_ext_names.iter()
+            .map(|n| unsafe { CStr::from_ptr(n.as_ptr() as *const i8) }.to_string_lossy().into_owned())
+            .collect();
         let info = VulkanDeviceInfo {
             name, vendor_id: props.vendor_id, device_id: props.device_id,
             device_type: props.device_type,
             api_version: props.api_version, driver_version: props.driver_version,
             queue_family, queue_count: family_props.queue_count, memory_heaps,
+            enabled_extensions,
         };
         Ok(Self { _entry: entry, instance, physical, device, queue, queue_family,
-                  submit_lock: Mutex::new(()), info })
+                  submit_lock: Mutex::new(()), memory, features, info })
     }
 
     /// Low-level Vulkan dispatch table for resource, descriptor and pipeline creation.
@@ -142,38 +227,67 @@ impl VulkanDevice {
     pub fn raw_queue(&self) -> vk::Queue { self.queue }
     pub fn physical_device(&self) -> vk::PhysicalDevice { self.physical }
     pub fn queue_family_index(&self) -> u32 { self.queue_family }
-    pub fn memory_properties(&self) -> vk::PhysicalDeviceMemoryProperties {
-        unsafe { self.instance.get_physical_device_memory_properties(self.physical) }
+    pub fn memory_properties(&self) -> vk::PhysicalDeviceMemoryProperties { self.memory }
+    pub fn enabled_extensions(&self) -> &[String] { &self.info.enabled_extensions }
+    pub fn has_extension(&self, name: &str) -> bool { self.info.enabled_extensions.iter().any(|e| e == name) }
+    pub fn features(&self) -> &VulkanFeatures { &self.features }
+
+    pub fn format_properties(&self, format: vk::Format) -> vk::FormatProperties {
+        unsafe { self.instance.get_physical_device_format_properties(self.physical, format) }
     }
 
-    /// Submit already-recorded Vulkan command buffers to the RADV graphics queue.
+    /// Submit already-recorded Vulkan command buffers to the graphics queue.
     pub fn submit(&self, command_buffers: &[vk::CommandBuffer], fence: vk::Fence) -> Result<(), VulkanError> {
         if command_buffers.is_empty() || command_buffers.iter().any(|c| *c == vk::CommandBuffer::null()) {
             return Err(VulkanError::Invalid("submit requires non-null command buffers"));
         }
         let _guard = self.submit_lock.lock().map_err(|_| VulkanError::Invalid("queue lock poisoned"))?;
         let submits = [vk::SubmitInfo::default().command_buffers(command_buffers)];
-        unsafe { self.device.queue_submit(self.queue, &submits, fence)?; }
+        unsafe { self.device.queue_submit(self.queue, &submits, fence) }
+            .map_err(|e| VulkanError::VkContext { op: "vkQueueSubmit", result: e })?;
         Ok(())
     }
 
     pub fn wait_idle(&self) -> Result<(), VulkanError> {
-        unsafe { self.device.device_wait_idle()?; }
-        Ok(())
+        unsafe { self.device.device_wait_idle() }
+            .map_err(|e| VulkanError::VkContext { op: "vkDeviceWaitIdle", result: e })
+    }
+
+    pub fn create_fence(&self, signaled: bool) -> Result<vk::Fence, VulkanError> {
+        let mut flags = vk::FenceCreateFlags::empty();
+        if signaled { flags |= vk::FenceCreateFlags::SIGNALED; }
+        let info = vk::FenceCreateInfo::default().flags(flags);
+        unsafe { self.device.create_fence(&info, None) }
+            .map_err(|e| VulkanError::VkContext { op: "vkCreateFence", result: e })
+    }
+    pub fn destroy_fence(&self, fence: vk::Fence) {
+        if fence != vk::Fence::null() { unsafe { self.device.destroy_fence(fence, None) }; }
+    }
+    pub fn wait_for_fences(&self, fences: &[vk::Fence], wait_all: bool, timeout_ns: u64) -> Result<(), VulkanError> {
+        if fences.is_empty() { return Ok(()); }
+        unsafe { self.device.wait_for_fences(fences, wait_all, timeout_ns) }
+            .map_err(|e| VulkanError::VkContext { op: "vkWaitForFences", result: e })
+    }
+    pub fn reset_fences(&self, fences: &[vk::Fence]) -> Result<(), VulkanError> {
+        if fences.is_empty() { return Ok(()); }
+        unsafe { self.device.reset_fences(fences) }
+            .map_err(|e| VulkanError::VkContext { op: "vkResetFences", result: e })
     }
 
     pub fn create_command_pool(&self) -> Result<vk::CommandPool, VulkanError> {
         let info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(self.queue_family)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        Ok(unsafe { self.device.create_command_pool(&info, None)? })
+        unsafe { self.device.create_command_pool(&info, None) }
+            .map_err(|e| VulkanError::VkContext { op: "vkCreateCommandPool", result: e })
     }
 
     pub fn allocate_primary(&self, pool: vk::CommandPool, count: u32) -> Result<Vec<vk::CommandBuffer>, VulkanError> {
         if count == 0 { return Err(VulkanError::Invalid("command buffer count must be non-zero")); }
         let info = vk::CommandBufferAllocateInfo::default().command_pool(pool)
             .level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(count);
-        Ok(unsafe { self.device.allocate_command_buffers(&info)? })
+        unsafe { self.device.allocate_command_buffers(&info) }
+            .map_err(|e| VulkanError::VkContext { op: "vkAllocateCommandBuffers", result: e })
     }
 
     pub fn free_command_buffers(&self, pool: vk::CommandPool, buffers: &[vk::CommandBuffer]) {
@@ -255,6 +369,7 @@ mod tests {
         assert!(VulkanError::NoDevice.to_string().contains("no physical devices"));
         assert!(VulkanError::NoAmdDevice.to_string().contains("AMD"));
         assert!(VulkanError::NoGraphicsQueue.to_string().contains("graphics"));
+        assert!(VulkanError::VkContext { op: "vkCreateDevice", result: vk::Result::ERROR_INITIALIZATION_FAILED }.to_string().contains("vkCreateDevice"));
     }
     #[test]
     fn rejects_empty_submit_without_hardware() {

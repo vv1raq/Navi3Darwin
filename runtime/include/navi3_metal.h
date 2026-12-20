@@ -316,6 +316,14 @@ void navi3_cmd_copy_texture_to_buffer(void *cmdbuf, void *src, uint32_t src_slic
 void navi3_cmd_generate_mipmaps(void *cmdbuf, void *texture);
 void navi3_cmd_present(void *cmdbuf, void *texture);
 
+/* Feature/capability status (unified contract for optional/unsupported features).
+ * feature: 0=ray_tracing, 1=mesh_shaders, 2=tile_shaders, 3=iosurface_import,
+ *          4=argument_buffers_tier2, 5=indirect_command_buffers
+ * Returns 1 when supported by this backend build/runtime, else 0. */
+uint32_t navi3_feature_supported(uint32_t feature);
+/* Copies a stable status string (including unsupported reason). Returns required bytes incl. NUL. */
+size_t navi3_feature_status(uint32_t feature, char *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

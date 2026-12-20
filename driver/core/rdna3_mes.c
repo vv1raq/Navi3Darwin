@@ -83,7 +83,7 @@ static int mes_ring_cpu_for(rdna3_core_t* c, uint32_t slot, uint32_t ring_size,
     return RDNA3_OK;
 }
 
-static int mes_ring_cpu(rdna3_core_t* c, rdna3_mes_t* mes,
+static int __attribute__((unused)) mes_ring_cpu(rdna3_core_t* c, rdna3_mes_t* mes,
                         uint8_t** ring, uint8_t** wb)
 {
     if (!mes) return RDNA3_E_INVAL;
@@ -398,6 +398,27 @@ static int mes_program_pipe(rdna3_core_t* c, rdna3_mes_t* mes, uint32_t pipe, ui
     return RDNA3_OK;
 }
 
+int rdna3_mes_kiq_set_hw_resources(rdna3_core_t* c, rdna3_mes_t* mes)
+{
+    uint32_t packet[RDNA3_MES_API_FRAME_DWORDS];
+    if (!c || !mes) return RDNA3_E_INVAL;
+    if (!mes->kiq_booted || !mes->kiq_running) return RDNA3_E_NOTREADY;
+    if (!mes->kiq_doorbell_configured || mes->kiq_ring_slot >= RDNA3_MAX_DMA)
+        return RDNA3_E_NOTREADY;
+
+    int rc = mes_build_set_hw_resources_for_ring(c, mes,
+                                                 mes->kiq_sch_ctx_iova ? mes->kiq_sch_ctx_iova : mes->mes_sch_ctx_iova,
+                                                 mes->kiq_ring_iova,
+                                                 mes->kiq_ring_size,
+                                                 packet);
+    if (rc) return rc;
+    /* SET_HW_RESOURCES api_status starts at dword 50 (MES v11, pack(4)). */
+    rc = rdna3_mes_kiq_submit(c, mes, packet, 50u);
+    if (rc) return rc;
+    mes->kiq_hw_resources_set = 1;
+    return RDNA3_OK;
+}
+
 int rdna3_mes_start(rdna3_core_t* c, rdna3_mes_t* mes)
 {
     uint32_t cntl = 0, minstret_before = 0, minstret_after = 0;
@@ -500,6 +521,19 @@ int rdna3_mes_start(rdna3_core_t* c, rdna3_mes_t* mes)
                 mes->kiq_running = 0;
                 mes->kiq_hw_resources_set = 0;
                 return rc;
+            }
+            if (want_kiq) {
+                rc = rdna3_mes_kiq_set_hw_resources(c, mes);
+                if (rc) {
+                    (void)mes_disable_engine(c, mes);
+                    mes->booted = 0;
+                    mes->running = 0;
+                    mes->hw_resources_set = 0;
+                    mes->kiq_booted = 0;
+                    mes->kiq_running = 0;
+                    mes->kiq_hw_resources_set = 0;
+                    return rc;
+                }
             }
             return RDNA3_OK;
         }
@@ -664,6 +698,101 @@ int rdna3_mes_read_log(const rdna3_core_t* c, const rdna3_mes_t* mes,
     return RDNA3_OK;
 }
 
+/* MES log buffer layout (defensive, MES v11 compatible):
+ *   header (32B): u32 first_free_entry_index, u32 wraparound_count,
+ *                 u64 reserved0, u64 reserved1, u64 reserved2
+ *   entries (32B each): u32 gpu_id/seq, u32 op, u64 timestamp, u64 context, u64 reserved
+ * Firmware may use slightly different field names; we parse conservatively. */
+typedef struct {
+    uint32_t first_free_entry_index;
+    uint32_t wraparound_count;
+    uint64_t rsv[3];
+} rdna3_mes_log_header_t;
+
+typedef struct {
+    uint32_t seqnum;
+    uint32_t operation;
+    uint64_t timestamp;
+    uint64_t context;
+    uint32_t result;
+    uint32_t reserved;
+} rdna3_mes_log_entry_raw_t;
+
+int rdna3_mes_log_drain(rdna3_core_t* c, rdna3_mes_t* mes,
+                        rdna3_mes_log_event_t* out, uint32_t max_events,
+                        uint32_t* out_count)
+{
+    if (out_count) *out_count = 0;
+    if (!c || !mes) return RDNA3_E_INVAL;
+    if (out_count && max_events && !out) return RDNA3_E_INVAL;
+    if (mes->log_slot >= RDNA3_MAX_DMA || !mes->log_iova || !mes->log_size)
+        return RDNA3_E_NOTREADY;
+    void* opaque = NULL;
+    int rc = rdna3_dma_get(c, mes->log_slot, &opaque);
+    if (rc) return rc;
+    if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
+    const uint8_t* cpu = (const uint8_t*)c->hal.dma_cpu(c->hal.ctx, opaque);
+    if (!cpu) return RDNA3_E_UNSUPP;
+    if (mes->log_size < sizeof(rdna3_mes_log_header_t) + sizeof(rdna3_mes_log_entry_raw_t))
+        return RDNA3_E_DATA;
+
+    const rdna3_mes_log_header_t* hdr = (const rdna3_mes_log_header_t*)cpu;
+    uint32_t entry_bytes = sizeof(rdna3_mes_log_entry_raw_t);
+    uint32_t avail_bytes = mes->log_size - (uint32_t)sizeof(*hdr);
+    uint32_t capacity = avail_bytes / entry_bytes;
+    if (!capacity) return RDNA3_OK;
+
+    uint32_t write_idx = hdr->first_free_entry_index;
+    /* Some firmware reports byte offset; handle both. */
+    if (write_idx >= capacity && write_idx >= mes->log_size) {
+        /* unknown format */
+        return RDNA3_OK;
+    }
+    if (write_idx >= capacity && (write_idx % entry_bytes) == 0) {
+        uint32_t as_entry = (write_idx - (uint32_t)sizeof(*hdr)) / entry_bytes;
+        if (as_entry < capacity) write_idx = as_entry;
+    }
+    if (write_idx > capacity) write_idx %= capacity;
+
+    uint32_t rptr = mes->log_rptr % capacity;
+    uint32_t produced = 0;
+    /* Drain at most one full ring worth to avoid infinite loops on corrupt data. */
+    for (uint32_t n = 0; n < capacity; n++) {
+        if (rptr == (write_idx % capacity)) break;
+        const rdna3_mes_log_entry_raw_t* e =
+            (const rdna3_mes_log_entry_raw_t*)(cpu + sizeof(*hdr) + (size_t)rptr * entry_bytes);
+        /* Skip empty slots (all-zero) */
+        int nonzero = e->seqnum || e->operation || e->timestamp || e->context || e->result;
+        if (nonzero) {
+            if (out && produced < max_events) {
+                out[produced].seqnum = e->seqnum;
+                out[produced].operation = e->operation;
+                out[produced].result = e->result;
+                out[produced].timestamp = e->timestamp;
+                out[produced].context = e->context;
+            }
+            produced++;
+        }
+        rptr = (rptr + 1u) % capacity;
+        mes->log_rptr = rptr;
+        if (out && max_events && produced >= max_events) break;
+    }
+    mes->log_seqnum = hdr->first_free_entry_index;
+    if (out_count) *out_count = produced < max_events ? produced : (max_events ? max_events : produced);
+    return RDNA3_OK;
+}
+
+int rdna3_mes_irq_handle(rdna3_core_t* c, rdna3_mes_t* mes)
+{
+    /* Async/interrupt-driven hook: best-effort drain to advance software cursor.
+     * Real event delivery is platform-specific (IH ring -> workqueue); this keeps
+     * the log buffer from appearing stuck and makes new entries visible to polling. */
+    if (!c || !mes) return RDNA3_E_INVAL;
+    if (!mes->log_enabled || mes->log_slot >= RDNA3_MAX_DMA)
+        return RDNA3_E_NOTREADY;
+    return rdna3_mes_log_drain(c, mes, NULL, 0, NULL);
+}
+
 int rdna3_mes_build_set_log_buffer(const rdna3_mes_t* mes,
                                    uint32_t packet[RDNA3_MES_API_FRAME_DWORDS])
 {
@@ -737,6 +866,19 @@ int rdna3_mes_set_scheduling_config(rdna3_core_t* c, rdna3_mes_t* mes)
     return RDNA3_OK;
 }
 
+int rdna3_mes_hw_resources_1_supported(const rdna3_mes_t* mes)
+{
+    if (!mes || !mes->ready) return 0;
+    /* MES v11 (GC 11.x) exposes SET_HW_RESOURCES_1 (opcode 19). Gate on a known
+     * MES ucode version/capability instead of probing by timeout. Version 0 means
+     * firmware header was not parsed/loaded properly. */
+    if (mes->mes_ucode_version == 0) return 0;
+    /* GC 11.0.x MES (v11) supports this packet; require the scheduler context
+     * (used by enable_mes_info_ctx) to be initialized for a meaningful submission. */
+    if (!mes->schq_initialized || !mes->schq_mqd_iova) return 0;
+    return 1;
+}
+
 int rdna3_mes_build_set_hw_resources_1(rdna3_core_t* c,
                                        const rdna3_mes_t* mes,
                                        uint32_t packet[RDNA3_MES_API_FRAME_DWORDS])
@@ -745,6 +887,8 @@ int rdna3_mes_build_set_hw_resources_1(rdna3_core_t* c,
     if (!mes->ready || mes->mes_ring_slot >= RDNA3_MAX_DMA ||
         !mes->doorbell_configured)
         return RDNA3_E_NOTREADY;
+    if (!rdna3_mes_hw_resources_1_supported(mes))
+        return RDNA3_E_UNSUPP;
     memset(packet, 0, RDNA3_MES_API_FRAME_DWORDS * sizeof(*packet));
     packet[0] = MES_HEADER(MES_SCH_API_SET_HW_RESOURCES_1);
     /* MESAPI_SET_HW_RESOURCES_1 layout:
@@ -763,7 +907,7 @@ int rdna3_mes_build_set_hw_resources_1(rdna3_core_t* c,
         packet[7] = 1u; /* enable_mes_info_ctx */
         put64(packet, 8, mes->schq_mqd_iova);
         packet[10] = mes->schq_mqd_size;
-        packet[11] = 0; /* mes_kiq_unmap_timeout default */
+        packet[11] = 100u; /* mes_kiq_unmap_timeout ms, conservative default */
     } else {
         packet[7] = 0;
     }
@@ -775,6 +919,8 @@ int rdna3_mes_set_hw_resources_1(rdna3_core_t* c, rdna3_mes_t* mes)
     uint32_t packet[RDNA3_MES_API_FRAME_DWORDS];
     if (!c || !mes) return RDNA3_E_INVAL;
     if (!mes->booted || !mes->running) return RDNA3_E_NOTREADY;
+    if (mes->hw_resources_1_set) return RDNA3_OK;
+    if (!rdna3_mes_hw_resources_1_supported(mes)) return RDNA3_E_UNSUPP;
     int rc = rdna3_mes_build_set_hw_resources_1(c, mes, packet);
     if (rc) return rc;
     rc = mes_submit_wait(c, mes, packet, 1u); /* api_status starts at dword 1 */
@@ -783,15 +929,17 @@ int rdna3_mes_set_hw_resources_1(rdna3_core_t* c, rdna3_mes_t* mes)
     return RDNA3_OK;
 }
 
-int rdna3_mes_build_set_hw_resources(rdna3_core_t* c,
-                                     const rdna3_mes_t* mes,
-                                     uint32_t packet[RDNA3_MES_API_FRAME_DWORDS])
+static int mes_build_set_hw_resources_for_ring(rdna3_core_t* c,
+                                                const rdna3_mes_t* mes,
+                                                uint64_t sch_ctx_iova,
+                                                uint64_t ring_iova,
+                                                uint32_t ring_size,
+                                                uint32_t packet[RDNA3_MES_API_FRAME_DWORDS])
 {
     if (!c || !mes || !packet) return RDNA3_E_INVAL;
-    if (!mes->ready || mes->mes_ring_slot >= RDNA3_MAX_DMA ||
-        !mes->doorbell_configured || !mes->mes_sch_ctx_iova)
+    if (!mes->ready || !sch_ctx_iova || !ring_iova || !ring_size)
         return RDNA3_E_NOTREADY;
-    if ((mes->mes_ring_iova & 0xFFFu) || (mes->mes_sch_ctx_iova & 0xFFFu))
+    if ((ring_iova & 0xFFFu) || (sch_ctx_iova & 0xFFFu))
         return RDNA3_E_INVAL;
 
     memset(packet, 0, RDNA3_MES_API_FRAME_DWORDS * sizeof(*packet));
@@ -803,8 +951,8 @@ int rdna3_mes_build_set_hw_resources(rdna3_core_t* c,
     packet[4] = mes->paging_vmid;
 
     /* Driver-owned DMA addresses only (ring/WB/scheduler context). */
-    put64(packet, 22, mes->mes_sch_ctx_iova);
-    put64(packet, 24, mes->mes_ring_iova + mes->mes_ring_size + RDNA3_MES_WB_RING_FENCE_OFF);
+    put64(packet, 22, sch_ctx_iova);
+    put64(packet, 24, ring_iova + ring_size + RDNA3_MES_WB_RING_FENCE_OFF);
 
     /* HW register bases from IP discovery (verified driver data). */
     uint32_t bases[8];
@@ -832,6 +980,20 @@ int rdna3_mes_build_set_hw_resources(rdna3_core_t* c,
         put64(packet, 58, mes->log_iova);
     }
     return RDNA3_OK;
+}
+
+int rdna3_mes_build_set_hw_resources(rdna3_core_t* c,
+                                     const rdna3_mes_t* mes,
+                                     uint32_t packet[RDNA3_MES_API_FRAME_DWORDS])
+{
+    if (!c || !mes || !packet) return RDNA3_E_INVAL;
+    if (mes->mes_ring_slot >= RDNA3_MAX_DMA || !mes->doorbell_configured)
+        return RDNA3_E_NOTREADY;
+    return mes_build_set_hw_resources_for_ring(c, mes,
+                                               mes->mes_sch_ctx_iova,
+                                               mes->mes_ring_iova,
+                                               mes->mes_ring_size,
+                                               packet);
 }
 
 int rdna3_mes_set_hw_resources(rdna3_core_t* c, rdna3_mes_t* mes)
@@ -880,7 +1042,7 @@ int rdna3_mes_build_add_queue(rdna3_mes_t* mes,
     return RDNA3_OK;
 }
 
-static int mes_find_queue(rdna3_mes_t* mes, rdna3_mes_queue_type_t type,
+static int mes_find_queue(const rdna3_mes_t* mes, rdna3_mes_queue_type_t type,
                           uint32_t pipe, uint32_t queue)
 {
     for (uint32_t i = 0; i < RDNA3_MES_MAX_QUEUES; i++)
@@ -890,28 +1052,43 @@ static int mes_find_queue(rdna3_mes_t* mes, rdna3_mes_queue_type_t type,
     return -1;
 }
 
-static int mes_submit_wait(rdna3_core_t* c, rdna3_mes_t* mes,
-                           uint32_t packet[RDNA3_MES_API_FRAME_DWORDS],
-                           uint32_t status_dword)
+static int mes_find_slot_any(const rdna3_mes_t* mes, rdna3_mes_queue_type_t type,
+                             uint32_t pipe, uint32_t queue)
 {
+    for (uint32_t i = 0; i < RDNA3_MES_MAX_QUEUES; i++)
+        if (mes->queues[i].state != RDNA3_MES_QSTATE_FREE &&
+            mes->queues[i].type == type && mes->queues[i].pipe == pipe && mes->queues[i].queue == queue)
+            return (int)i;
+    return -1;
+}
+
+static int mes_submit_wait_ring(rdna3_core_t* c, rdna3_mes_t* mes,
+                                uint32_t ring_slot, uint64_t ring_iova, uint32_t ring_size,
+                                uint64_t* wptr, uint64_t* next_fence,
+                                uint8_t doorbell_bar, uint32_t doorbell_offset,
+                                int running, int doorbell_configured,
+                                uint32_t packet[RDNA3_MES_API_FRAME_DWORDS],
+                                uint32_t status_dword)
+{
+    (void)mes;
     uint8_t *ring = NULL, *wb = NULL;
-    int rc = mes_ring_cpu(c, mes, &ring, &wb);
+    int rc = mes_ring_cpu_for(c, ring_slot, ring_size, &ring, &wb);
     if (rc) return rc;
-    if (!mes->running || !mes->doorbell_configured)
+    if (!running || !doorbell_configured)
         return RDNA3_E_NOTREADY;
 
     const uint32_t frame_dwords = RDNA3_MES_API_FRAME_DWORDS;
-    const uint32_t ring_dwords = mes->mes_ring_size / sizeof(uint32_t);
+    const uint32_t ring_dwords = ring_size / sizeof(uint32_t);
     /* MES v11 ring pointers are 64-bit dword counters (see amdgpu MES ring funcs). */
     uint64_t rptr = __atomic_load_n((volatile uint64_t*)(void*)(wb + RDNA3_MES_WB_RPTR_OFF),
                                     __ATOMIC_ACQUIRE);
-    if (mes->mes_wptr < rptr || mes->mes_wptr - rptr + frame_dwords * 2u > ring_dwords)
+    if (*wptr < rptr || *wptr - rptr + frame_dwords * 2u > ring_dwords)
         return RDNA3_E_NOSPC;
 
-    uint64_t api_fence_addr = mes->mes_ring_iova + mes->mes_ring_size + RDNA3_MES_WB_API_FENCE_OFF;
-    uint64_t ring_fence_addr = mes->mes_ring_iova + mes->mes_ring_size + RDNA3_MES_WB_RING_FENCE_OFF;
-    uint64_t fence = ++mes->next_fence;
-    if (!fence) fence = ++mes->next_fence;
+    uint64_t api_fence_addr = ring_iova + ring_size + RDNA3_MES_WB_API_FENCE_OFF;
+    uint64_t ring_fence_addr = ring_iova + ring_size + RDNA3_MES_WB_RING_FENCE_OFF;
+    uint64_t fence = ++(*next_fence);
+    if (!fence) fence = ++(*next_fence);
     __atomic_store_n((volatile uint64_t*)(void*)(wb + RDNA3_MES_WB_API_FENCE_OFF), 0,
                      __ATOMIC_RELEASE);
     __atomic_store_n((volatile uint64_t*)(void*)(wb + RDNA3_MES_WB_RING_FENCE_OFF), 0,
@@ -921,10 +1098,10 @@ static int mes_submit_wait(rdna3_core_t* c, rdna3_mes_t* mes,
     put64(packet, status_dword, api_fence_addr);
     put64(packet, status_dword + 2u, fence);
 
-    uint32_t first = (uint32_t)(mes->mes_wptr % ring_dwords);
+    uint32_t first = (uint32_t)(*wptr % ring_dwords);
     memcpy(ring + (size_t)first * sizeof(uint32_t), packet,
            frame_dwords * sizeof(uint32_t));
-    mes->mes_wptr += frame_dwords;
+    *wptr += frame_dwords;
 
     /* Query-scheduler-status is the ring retirement fence used by upstream amdgpu.
      * It must follow the API packet in the same ring submission. */
@@ -932,15 +1109,15 @@ static int mes_submit_wait(rdna3_core_t* c, rdna3_mes_t* mes,
     query[0] = MES_HEADER(MES_SCH_API_QUERY_SCHEDULER_STATUS);
     put64(query, 1u, ring_fence_addr);
     put64(query, 3u, fence);
-    uint32_t second = (uint32_t)(mes->mes_wptr % ring_dwords);
+    uint32_t second = (uint32_t)(*wptr % ring_dwords);
     memcpy(ring + (size_t)second * sizeof(uint32_t), query,
            frame_dwords * sizeof(uint32_t));
-    mes->mes_wptr += frame_dwords;
+    *wptr += frame_dwords;
 
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n((volatile uint64_t*)(void*)(wb + RDNA3_MES_WB_WPTR_OFF),
-                     mes->mes_wptr, __ATOMIC_RELEASE);
-    rc = rdna3_bar_write64(c, mes->doorbell_bar, mes->doorbell_offset, mes->mes_wptr);
+                     *wptr, __ATOMIC_RELEASE);
+    rc = rdna3_bar_write64(c, doorbell_bar, doorbell_offset, *wptr);
     if (rc) return rc;
 
     for (uint32_t elapsed = 0; elapsed <= MES_RING_TIMEOUT_MS; elapsed++) {
@@ -954,6 +1131,36 @@ static int mes_submit_wait(rdna3_core_t* c, rdna3_mes_t* mes,
         if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
     }
     return RDNA3_E_TIMEDOUT;
+}
+
+static int mes_submit_wait(rdna3_core_t* c, rdna3_mes_t* mes,
+                           uint32_t packet[RDNA3_MES_API_FRAME_DWORDS],
+                           uint32_t status_dword)
+{
+    if (!mes) return RDNA3_E_INVAL;
+    return mes_submit_wait_ring(c, mes,
+                                mes->mes_ring_slot, mes->mes_ring_iova, mes->mes_ring_size,
+                                &mes->mes_wptr, &mes->next_fence,
+                                mes->doorbell_bar, mes->doorbell_offset,
+                                mes->running, mes->doorbell_configured,
+                                packet, status_dword);
+}
+
+int rdna3_mes_kiq_submit(rdna3_core_t* c, rdna3_mes_t* mes,
+                         uint32_t packet[RDNA3_MES_API_FRAME_DWORDS],
+                         uint32_t status_dword)
+{
+    if (!c || !mes || !packet) return RDNA3_E_INVAL;
+    if (!mes->kiq_ready || mes->kiq_ring_slot >= RDNA3_MAX_DMA)
+        return RDNA3_E_NOTREADY;
+    if (!mes->kiq_booted || !mes->kiq_running)
+        return RDNA3_E_NOTREADY;
+    return mes_submit_wait_ring(c, mes,
+                                mes->kiq_ring_slot, mes->kiq_ring_iova, mes->kiq_ring_size,
+                                &mes->kiq_wptr, &mes->kiq_next_fence,
+                                mes->kiq_doorbell_bar, mes->kiq_doorbell_offset,
+                                mes->kiq_running, mes->kiq_doorbell_configured,
+                                packet, status_dword);
 }
 
 /* ---- untrusted queue parameters (they come from user space through MesMapQueue) ----
@@ -1055,6 +1262,9 @@ int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
     if (!mes->running) return RDNA3_E_NOTREADY;
     if (mes_find_queue(mes, q->queue_type, q->pipe_id, q->queue_id) >= 0)
         return RDNA3_E_REJECT;
+    /* Also reject if a lifecycle-reserved (CREATED) slot exists. */
+    if (mes_find_slot_any(mes, q->queue_type, q->pipe_id, q->queue_id) >= 0)
+        return RDNA3_E_REJECT;
     int free_slot = -1;
     for (uint32_t i = 0; i < RDNA3_MES_MAX_QUEUES; i++)
         if (!mes->queues[i].used) { free_slot = (int)i; break; }
@@ -1079,12 +1289,14 @@ int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
         return rc;
     }
     mes->queues[free_slot].used = 1;
+    mes->queues[free_slot].state = RDNA3_MES_QSTATE_MAPPED;
     mes->queues[free_slot].mqd_slot = (uint32_t)mqd_slot;
     mes->queues[free_slot].wptr_slot = (uint32_t)wptr_slot;
     mes->queues[free_slot].type = q->queue_type;
     mes->queues[free_slot].pipe = q->pipe_id;
     mes->queues[free_slot].queue = q->queue_id;
     mes->queues[free_slot].vmid = q->vmid;
+    mes->queues[free_slot].owner = 0;
     mes->queues[free_slot].doorbell_offset = q->doorbell_index;
     mes->queues[free_slot].page_table_iova = q->page_table_iova;
     mes->queues[free_slot].mqd_iova = q->mqd_iova;
@@ -1095,20 +1307,328 @@ int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
     return RDNA3_OK;
 }
 
+int rdna3_mes_remove_queue(rdna3_core_t* c, rdna3_mes_t* mes,
+                           rdna3_mes_queue_type_t type,
+                           uint32_t pipe, uint32_t queue);
+
+static int mes_queue_owned_by(const rdna3_mes_t* mes, int idx, uint64_t owner)
+{
+    if (idx < 0 || idx >= (int)RDNA3_MES_MAX_QUEUES) return 0;
+    if (owner == 0) return 1; /* kernel/internal */
+    return mes->queues[idx].owner == owner;
+}
+
+int rdna3_mes_queue_lookup(const rdna3_mes_t* mes,
+                           rdna3_mes_queue_type_t type,
+                           uint32_t pipe_id, uint32_t queue_id,
+                           uint32_t* out_vmid, uint64_t* out_owner,
+                           uint32_t* out_state)
+{
+    if (out_vmid) *out_vmid = 0;
+    if (out_owner) *out_owner = 0;
+    if (out_state) *out_state = RDNA3_MES_QSTATE_FREE;
+    if (!mes) return RDNA3_E_INVAL;
+    int idx = mes_find_queue(mes, type, pipe_id, queue_id);
+    if (idx < 0) {
+        /* Also look for created-but-not-mapped slots. */
+        for (uint32_t i = 0; i < RDNA3_MES_MAX_QUEUES; i++) {
+            if (mes->queues[i].state != RDNA3_MES_QSTATE_FREE &&
+                mes->queues[i].type == type && mes->queues[i].pipe == pipe_id &&
+                mes->queues[i].queue == queue_id) { idx = (int)i; break; }
+        }
+    }
+    if (idx < 0) return RDNA3_E_NOENT;
+    if (out_vmid) *out_vmid = mes->queues[idx].vmid;
+    if (out_owner) *out_owner = mes->queues[idx].owner;
+    if (out_state) *out_state = mes->queues[idx].state;
+    return RDNA3_OK;
+}
+
+int rdna3_mes_queue_create(rdna3_mes_t* mes, rdna3_mes_queue_type_t type,
+                           uint32_t pipe_id, uint32_t queue_id,
+                           uint32_t vmid, uint64_t owner)
+{
+    if (!mes) return RDNA3_E_INVAL;
+    if ((unsigned)type > RDNA3_MES_QUEUE_SDMA) return RDNA3_E_INVAL;
+    if (pipe_id >= RDNA3_MES_MAX_PIPES || queue_id >= RDNA3_MES_MAX_HW_QUEUES)
+        return RDNA3_E_INVAL;
+    if (vmid < RDNA3_VMID_FIRST || vmid >= RDNA3_VMID_FIRST + RDNA3_VMID_COUNT)
+        return RDNA3_E_INVAL;
+    if (mes_find_queue(mes, type, pipe_id, queue_id) >= 0)
+        return RDNA3_E_REJECT;
+    for (uint32_t i = 0; i < RDNA3_MES_MAX_QUEUES; i++) {
+        if (mes->queues[i].state != RDNA3_MES_QSTATE_FREE &&
+            mes->queues[i].type == type && mes->queues[i].pipe == pipe_id &&
+            mes->queues[i].queue == queue_id)
+            return RDNA3_E_REJECT;
+    }
+    int free_slot = -1;
+    for (uint32_t i = 0; i < RDNA3_MES_MAX_QUEUES; i++)
+        if (mes->queues[i].state == RDNA3_MES_QSTATE_FREE) { free_slot = (int)i; break; }
+    if (free_slot < 0) return RDNA3_E_NOSPC;
+    memset(&mes->queues[free_slot], 0, sizeof(mes->queues[free_slot]));
+    mes->queues[free_slot].state = RDNA3_MES_QSTATE_CREATED;
+    mes->queues[free_slot].used = 0;
+    mes->queues[free_slot].type = type;
+    mes->queues[free_slot].pipe = pipe_id;
+    mes->queues[free_slot].queue = queue_id;
+    mes->queues[free_slot].vmid = vmid;
+    mes->queues[free_slot].owner = owner;
+    return RDNA3_OK;
+}
+
+int rdna3_mes_queue_map(rdna3_core_t* c, rdna3_mes_t* mes,
+                        const rdna3_gmc_t* gmc,
+                        const rdna3_mes_queue_t* q, uint64_t owner)
+{
+    if (!c || !mes || !q) return RDNA3_E_INVAL;
+    int idx = mes_find_slot_any(mes, q->queue_type, q->pipe_id, q->queue_id);
+    if (idx >= 0) {
+        if (!mes_queue_owned_by(mes, idx, owner)) return RDNA3_E_REJECT;
+        if (mes->queues[idx].vmid != q->vmid) return RDNA3_E_REJECT;
+        if (mes->queues[idx].state == RDNA3_MES_QSTATE_MAPPED ||
+            mes->queues[idx].state == RDNA3_MES_QSTATE_SUSPENDED)
+            return RDNA3_E_REJECT;
+        /* CREATED slot: fall through to add_queue path by reusing slot. */
+    } else {
+        /* Implicit create for compatibility with simple callers. */
+        int rc = rdna3_mes_queue_create(mes, q->queue_type, q->pipe_id, q->queue_id, q->vmid, owner);
+        if (rc) return rc;
+        idx = mes_find_slot_any(mes, q->queue_type, q->pipe_id, q->queue_id);
+        if (idx < 0) return RDNA3_E_NOSPC;
+    }
+
+    /* Use existing add_queue validation+submission, but preserve owner/state. */
+    uint64_t saved_owner = mes->queues[idx].owner;
+    uint32_t saved_state = mes->queues[idx].state;
+    /* Mark slot free temporarily so add_queue's duplicate/slot logic works, then restore on failure. */
+    memset(&mes->queues[idx], 0, sizeof(mes->queues[idx]));
+    int rc = rdna3_mes_add_queue(c, mes, gmc, q);
+    if (rc) {
+        /* restore created slot */
+        memset(&mes->queues[idx], 0, sizeof(mes->queues[idx]));
+        mes->queues[idx].state = (uint8_t)saved_state;
+        mes->queues[idx].type = q->queue_type;
+        mes->queues[idx].pipe = q->pipe_id;
+        mes->queues[idx].queue = q->queue_id;
+        mes->queues[idx].vmid = q->vmid;
+        mes->queues[idx].owner = saved_owner;
+        return rc;
+    }
+    /* add_queue filled a free slot; find it and attach ownership. */
+    int mapped = mes_find_queue(mes, q->queue_type, q->pipe_id, q->queue_id);
+    if (mapped < 0) return RDNA3_E_IO;
+    mes->queues[mapped].owner = saved_owner;
+    mes->queues[mapped].state = RDNA3_MES_QSTATE_MAPPED;
+    /* If add_queue used a different slot than our reserved one, free the reserved one. */
+    if (mapped != idx && mes->queues[idx].state == RDNA3_MES_QSTATE_FREE) {
+        /* nothing */
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_mes_queue_unmap(rdna3_core_t* c, rdna3_mes_t* mes,
+                          rdna3_mes_queue_type_t type,
+                          uint32_t pipe_id, uint32_t queue_id,
+                          uint64_t owner)
+{
+    if (!c || !mes) return RDNA3_E_INVAL;
+    int idx = mes_find_slot_any(mes, type, pipe_id, queue_id);
+    if (idx < 0) return RDNA3_E_NOENT;
+    if (!mes_queue_owned_by(mes, idx, owner)) return RDNA3_E_REJECT;
+    if (mes->queues[idx].state == RDNA3_MES_QSTATE_CREATED) return RDNA3_E_NOTREADY;
+    if (mes->queues[idx].state != RDNA3_MES_QSTATE_MAPPED &&
+        mes->queues[idx].state != RDNA3_MES_QSTATE_SUSPENDED)
+        return RDNA3_E_NOTREADY;
+
+    uint32_t vmid = mes->queues[idx].vmid;
+    uint64_t own = mes->queues[idx].owner;
+    int rc = rdna3_mes_remove_queue(c, mes, type, pipe_id, queue_id);
+    if (rc) return rc;
+    /* remove_queue cleared the slot; restore as CREATED for possible remap/destroy. */
+    /* find a free slot to preserve lifecycle state */
+    idx = mes_find_slot_any(mes, type, pipe_id, queue_id);
+    if (idx < 0) {
+        for (uint32_t i = 0; i < RDNA3_MES_MAX_QUEUES; i++) {
+            if (mes->queues[i].state == RDNA3_MES_QSTATE_FREE) { idx = (int)i; break; }
+        }
+    }
+    if (idx >= 0) {
+        memset(&mes->queues[idx], 0, sizeof(mes->queues[idx]));
+        mes->queues[idx].state = RDNA3_MES_QSTATE_CREATED;
+        mes->queues[idx].type = type;
+        mes->queues[idx].pipe = pipe_id;
+        mes->queues[idx].queue = queue_id;
+        mes->queues[idx].vmid = vmid;
+        mes->queues[idx].owner = own;
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_mes_queue_destroy(rdna3_core_t* c, rdna3_mes_t* mes,
+                            rdna3_mes_queue_type_t type,
+                            uint32_t pipe_id, uint32_t queue_id,
+                            uint64_t owner)
+{
+    (void)c;
+    if (!mes) return RDNA3_E_INVAL;
+    int idx = mes_find_slot_any(mes, type, pipe_id, queue_id);
+    if (idx < 0) return RDNA3_E_NOENT;
+    if (!mes_queue_owned_by(mes, idx, owner)) return RDNA3_E_REJECT;
+    if (mes->queues[idx].state == RDNA3_MES_QSTATE_MAPPED ||
+        mes->queues[idx].state == RDNA3_MES_QSTATE_SUSPENDED)
+        return RDNA3_E_REJECT; /* must unmap first */
+    memset(&mes->queues[idx], 0, sizeof(mes->queues[idx]));
+    return RDNA3_OK;
+}
+
+static int mes_build_suspend_resume(rdna3_mes_t* mes, uint32_t opcode,
+                                    rdna3_mes_queue_type_t type,
+                                    uint32_t pipe_id, uint32_t queue_id,
+                                    uint32_t packet[RDNA3_MES_API_FRAME_DWORDS])
+{
+    int idx = mes_find_queue(mes, type, pipe_id, queue_id);
+    if (idx < 0) return RDNA3_E_NOENT;
+    memset(packet, 0, RDNA3_MES_API_FRAME_DWORDS * sizeof(*packet));
+    packet[0] = MES_HEADER(opcode);
+    /* Conservative layout based on MES v11 suspend/resume common fields:
+     * dword 1..4: api_status (filled by submit), dword 5: doorbell_offset,
+     * dword 6: pipe_id, dword 7: queue_id, dword 8: queue_type, dword 9: vmid. */
+    packet[5] = mes->queues[idx].doorbell_offset;
+    packet[6] = pipe_id;
+    packet[7] = queue_id;
+    packet[8] = (uint32_t)type;
+    packet[9] = mes->queues[idx].vmid;
+    return RDNA3_OK;
+}
+
+int rdna3_mes_queue_suspend(rdna3_core_t* c, rdna3_mes_t* mes,
+                            rdna3_mes_queue_type_t type,
+                            uint32_t pipe_id, uint32_t queue_id,
+                            uint64_t owner)
+{
+    uint32_t packet[RDNA3_MES_API_FRAME_DWORDS];
+    if (!c || !mes) return RDNA3_E_INVAL;
+    if (!mes->running) return RDNA3_E_NOTREADY;
+    int idx = mes_find_slot_any(mes, type, pipe_id, queue_id);
+    if (idx < 0) return RDNA3_E_NOENT;
+    if (!mes_queue_owned_by(mes, idx, owner)) return RDNA3_E_REJECT;
+    if (mes->queues[idx].state != RDNA3_MES_QSTATE_MAPPED) return RDNA3_E_NOTREADY;
+    int rc = mes_build_suspend_resume(mes, RDNA3_MES_SCH_API_SUSPEND, type, pipe_id, queue_id, packet);
+    if (rc) return rc;
+    rc = mes_submit_wait(c, mes, packet, 1u); /* api_status at dword 1 */
+    if (rc) return rc;
+    mes->queues[idx].state = RDNA3_MES_QSTATE_SUSPENDED;
+    return RDNA3_OK;
+}
+
+int rdna3_mes_queue_resume(rdna3_core_t* c, rdna3_mes_t* mes,
+                           rdna3_mes_queue_type_t type,
+                           uint32_t pipe_id, uint32_t queue_id,
+                           uint64_t owner)
+{
+    uint32_t packet[RDNA3_MES_API_FRAME_DWORDS];
+    if (!c || !mes) return RDNA3_E_INVAL;
+    if (!mes->running) return RDNA3_E_NOTREADY;
+    int idx = mes_find_slot_any(mes, type, pipe_id, queue_id);
+    if (idx < 0) return RDNA3_E_NOENT;
+    if (!mes_queue_owned_by(mes, idx, owner)) return RDNA3_E_REJECT;
+    if (mes->queues[idx].state != RDNA3_MES_QSTATE_SUSPENDED) return RDNA3_E_NOTREADY;
+    int rc = mes_build_suspend_resume(mes, RDNA3_MES_SCH_API_RESUME, type, pipe_id, queue_id, packet);
+    if (rc) return rc;
+    rc = mes_submit_wait(c, mes, packet, 1u); /* api_status at dword 1 */
+    if (rc) return rc;
+    mes->queues[idx].state = RDNA3_MES_QSTATE_MAPPED;
+    return RDNA3_OK;
+}
+
+int rdna3_mes_remove_queues_for_owner(rdna3_core_t* c, rdna3_mes_t* mes, uint64_t owner)
+{
+    if (!c || !mes) return RDNA3_E_INVAL;
+    if (owner == 0) return RDNA3_E_INVAL;
+    int found = 0;
+    for (uint32_t i = 0; i < RDNA3_MES_MAX_QUEUES; i++) {
+        if (mes->queues[i].state == RDNA3_MES_QSTATE_FREE) continue;
+        if (mes->queues[i].owner != owner) continue;
+        found = 1;
+        rdna3_mes_queue_type_t type = mes->queues[i].type;
+        uint32_t pipe = mes->queues[i].pipe;
+        uint32_t queue = mes->queues[i].queue;
+        if (mes->queues[i].state == RDNA3_MES_QSTATE_MAPPED ||
+            mes->queues[i].state == RDNA3_MES_QSTATE_SUSPENDED) {
+            if (mes->running) {
+                int rc = rdna3_mes_queue_unmap(c, mes, type, pipe, queue, owner);
+                if (rc) {
+                    /* If MES is unusable, force-local cleanup to avoid leaking state. */
+                    (void)rdna3_dma_unpin(c, mes->queues[i].mqd_slot);
+                    (void)rdna3_dma_unpin(c, mes->queues[i].wptr_slot);
+                    if (mes->queues[i].type == RDNA3_MES_QUEUE_GFX && mes->gfx_mapped) mes->gfx_mapped--;
+                    else if (mes->queues[i].type == RDNA3_MES_QUEUE_COMPUTE && mes->compute_mapped) mes->compute_mapped--;
+                    else if (mes->queues[i].type == RDNA3_MES_QUEUE_SDMA && mes->sdma_mapped) mes->sdma_mapped--;
+                    memset(&mes->queues[i], 0, sizeof(mes->queues[i]));
+                    continue;
+                }
+            } else {
+                /* MES stopped: hardware queue is gone; drop local bookkeeping. */
+                (void)rdna3_dma_unpin(c, mes->queues[i].mqd_slot);
+                (void)rdna3_dma_unpin(c, mes->queues[i].wptr_slot);
+                if (mes->queues[i].type == RDNA3_MES_QUEUE_GFX && mes->gfx_mapped) mes->gfx_mapped--;
+                else if (mes->queues[i].type == RDNA3_MES_QUEUE_COMPUTE && mes->compute_mapped) mes->compute_mapped--;
+                else if (mes->queues[i].type == RDNA3_MES_QUEUE_SDMA && mes->sdma_mapped) mes->sdma_mapped--;
+                memset(&mes->queues[i], 0, sizeof(mes->queues[i]));
+                continue;
+            }
+        }
+        /* CREATED or already cleaned */
+        (void)rdna3_mes_queue_destroy(c, mes, type, pipe, queue, owner);
+        /* If destroy failed because state changed, force clear. */
+        if (i < RDNA3_MES_MAX_QUEUES && mes->queues[i].owner == owner &&
+            mes->queues[i].state != RDNA3_MES_QSTATE_FREE)
+            memset(&mes->queues[i], 0, sizeof(mes->queues[i]));
+    }
+    return found ? RDNA3_OK : RDNA3_E_NOENT;
+}
+
 int rdna3_mes_remove_queues_for_vmid(rdna3_core_t* c, rdna3_mes_t* mes, uint32_t vmid)
 {
     if (!c || !mes) return RDNA3_E_INVAL;
     if (vmid < RDNA3_VMID_FIRST || vmid >= RDNA3_VMID_FIRST + RDNA3_VMID_COUNT)
         return RDNA3_E_INVAL;
     int found = 0;
-    int rc = RDNA3_OK;
     for (uint32_t i = 0; i < RDNA3_MES_MAX_QUEUES; i++) {
-        if (!mes->queues[i].used || mes->queues[i].vmid != vmid)
+        if (mes->queues[i].state == RDNA3_MES_QSTATE_FREE || mes->queues[i].vmid != vmid)
             continue;
         found = 1;
-        rc = rdna3_mes_remove_queue(c, mes, mes->queues[i].type,
-                                    mes->queues[i].pipe, mes->queues[i].queue);
-        if (rc) return rc;
+        uint64_t owner = mes->queues[i].owner;
+        rdna3_mes_queue_type_t type = mes->queues[i].type;
+        uint32_t pipe = mes->queues[i].pipe;
+        uint32_t queue = mes->queues[i].queue;
+        if (mes->queues[i].state == RDNA3_MES_QSTATE_MAPPED ||
+            mes->queues[i].state == RDNA3_MES_QSTATE_SUSPENDED) {
+            if (mes->running) {
+                int rc = rdna3_mes_queue_unmap(c, mes, type, pipe, queue, owner);
+                if (rc) {
+                    (void)rdna3_dma_unpin(c, mes->queues[i].mqd_slot);
+                    (void)rdna3_dma_unpin(c, mes->queues[i].wptr_slot);
+                    if (mes->queues[i].type == RDNA3_MES_QUEUE_GFX && mes->gfx_mapped) mes->gfx_mapped--;
+                    else if (mes->queues[i].type == RDNA3_MES_QUEUE_COMPUTE && mes->compute_mapped) mes->compute_mapped--;
+                    else if (mes->queues[i].type == RDNA3_MES_QUEUE_SDMA && mes->sdma_mapped) mes->sdma_mapped--;
+                    memset(&mes->queues[i], 0, sizeof(mes->queues[i]));
+                    continue;
+                }
+            } else {
+                (void)rdna3_dma_unpin(c, mes->queues[i].mqd_slot);
+                (void)rdna3_dma_unpin(c, mes->queues[i].wptr_slot);
+                if (mes->queues[i].type == RDNA3_MES_QUEUE_GFX && mes->gfx_mapped) mes->gfx_mapped--;
+                else if (mes->queues[i].type == RDNA3_MES_QUEUE_COMPUTE && mes->compute_mapped) mes->compute_mapped--;
+                else if (mes->queues[i].type == RDNA3_MES_QUEUE_SDMA && mes->sdma_mapped) mes->sdma_mapped--;
+                memset(&mes->queues[i], 0, sizeof(mes->queues[i]));
+                continue;
+            }
+        }
+        (void)rdna3_mes_queue_destroy(c, mes, type, pipe, queue, owner);
+        if (mes->queues[i].state != RDNA3_MES_QSTATE_FREE)
+            memset(&mes->queues[i], 0, sizeof(mes->queues[i]));
     }
     return found ? RDNA3_OK : RDNA3_E_NOENT;
 }
@@ -1118,7 +1638,7 @@ int rdna3_mes_queue_count(const rdna3_mes_t* mes, uint32_t* out)
     if (!mes || !out) return RDNA3_E_INVAL;
     uint32_t n = 0;
     for (uint32_t i = 0; i < RDNA3_MES_MAX_QUEUES; i++)
-        if (mes->queues[i].used) n++;
+        if (mes->queues[i].state != RDNA3_MES_QSTATE_FREE) n++;
     *out = n;
     return RDNA3_OK;
 }

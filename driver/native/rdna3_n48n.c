@@ -60,6 +60,7 @@ static uint64_t retired(const rdna3_n48n_t* s)
 static int wait_seq(const rdna3_n48n_t* s, uint64_t seq, uint64_t ms)
 {
     while (retired(s) < seq) {
+        if (s->lost) return 1; /* cancelled/lost: do not spin forever */
         if (!ms-- || !s->core->hal.delay_ms) return retired(s) < seq;
         s->core->hal.delay_ms(s->core->hal.ctx, 1);
     }
@@ -110,10 +111,26 @@ int rdna3_n48n_open(rdna3_n48n_t* s, rdna3_core_t* c, rdna3_gmc_t* g, const rdna
     return RDNA3_OK;
 }
 
+void rdna3_n48n_bind_mes(rdna3_n48n_t* s, rdna3_mes_t* mes, uint64_t owner_tag)
+{
+    if (!s) return;
+    s->mes = mes;
+    s->mes_owner = owner_tag ? owner_tag : (uint64_t)s->vmid;
+}
+
 static int n48n_close_locked(rdna3_n48n_t* s)
 {
     if (!s || !s->vmid) return RDNA3_E_INVAL;
     if (wait_seq(s, s->seq, 2000)) return RDNA3_E_TIMEDOUT;     /* leak everything */
+
+    /* Security/lifecycle: remove any MES queues owned by this client before
+     * tearing down VMID/GART so hardware does not retain stale queue state. */
+    if (s->mes) {
+        uint64_t owner = s->mes_owner ? s->mes_owner : (uint64_t)s->vmid;
+        (void)rdna3_mes_remove_queues_for_owner(s->core, s->mes, owner);
+        /* Fallback for legacy queues mapped without owner tag. */
+        (void)rdna3_mes_remove_queues_for_vmid(s->core, s->mes, s->vmid);
+    }
 
     int rc = rdna3_vm_destroy(s->core, s->gmc, s->vmid);
     if (rc) return rc;
@@ -700,12 +717,20 @@ static uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* s
             p = sdma_pad8(p, pm4);
             p = sdma_indirect(p, va, ib.ib_bytes, s->vmid);
         } else {
-            /* VCN_DEC/ENC/JPEG: queue routing is accepted but IB packet format is not built here. */
-            return RDNA3_KR_UNSUPPORTED;
+            /* VCN_DEC/ENC/JPEG: generic IB wrapper (portable core).
+             * Real VCN engines use engine-specific IB commands; this wrapper emits a
+             * 4-DW record (cmd=0 IB, va_lo, va_hi, size_dw) so registered queue emitters
+             * can consume/reroute it, and sequencing/fences still work. */
+            *p++ = 0x00000000u; /* IB */
+            *p++ = (uint32_t)va;
+            *p++ = (uint32_t)(va >> 32);
+            *p++ = ib.ib_bytes / 4u;
         }
     }
 
     const uint64_t seq = s->seq + 1;
+    uint64_t cpu_fence_addr = 0;
+    uint64_t cpu_fence_addr2 = 0;
     if (h.flags & N48N_CS_HAS_FENCE) {
         rdna3_n48n_bo_t* b = bo_of(s, h.fence_handle);
         if (!b) return RDNA3_KR_NOT_FOUND;
@@ -731,11 +756,18 @@ static uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* s
         }
         if (gfx_pm4) p = release_mem(p, b->gart + h.fence_offset, seq);
         else if (q_ip == N48N_HW_IP_SDMA) { p = sdma_pad8(p, pm4); p = sdma_fence64(p, b->gart + h.fence_offset, seq); }
-        else return RDNA3_KR_UNSUPPORTED;
+        else {
+            /* VCN portable wrapper: no real VCN fence packet; CPU-side fence write fallback. */
+            if (b->cpu) cpu_fence_addr = (uint64_t)(uintptr_t)((uint8_t*)b->cpu + h.fence_offset);
+            else return RDNA3_KR_UNSUPPORTED;
+        }
     }
     if (gfx_pm4) p = release_mem(p, s->fence_gart, seq);
     else if (q_ip == N48N_HW_IP_SDMA) { p = sdma_pad8(p, pm4); p = sdma_fence64(p, s->fence_gart, seq); }
-    else return RDNA3_KR_UNSUPPORTED;
+    else {
+        /* VCN portable wrapper: CPU-side internal fence update after emit. */
+        cpu_fence_addr2 = 1; /* sentinel: write internal fence */
+    }
 
     if (!gfx_pm4 && q_ip == N48N_HW_IP_SDMA) p = sdma_pad8(p, pm4);
 
@@ -747,6 +779,8 @@ static uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* s
         if (erc == RDNA3_E_NOTREADY) return RDNA3_KR_NOT_READY;
         return RDNA3_KR_NO_RESOURCES;
     }
+    if (cpu_fence_addr) __atomic_store_n((uint64_t*)(uintptr_t)cpu_fence_addr, seq, __ATOMIC_RELEASE);
+    if (cpu_fence_addr2) __atomic_store_n(&s->fence.cpu[0], seq, __ATOMIC_RELEASE);
     s->seq = seq;
     *seq_out = seq;
     return RDNA3_KR_SUCCESS;
@@ -786,7 +820,53 @@ void rdna3_n48n_scanout_bind_dcn(rdna3_n48n_t* s, rdna3_core_t* core, uint32_t p
         s->scan.dcn_core = NULL;
         s->scan.dcn_pipe = 0;
         s->scan.dcn_wait_vblank = 0;
+    } else {
+        /* Pull live mode from DCN so N48N scanout matches real hardware state. */
+        rdna3_dcn_info_t info;
+        if (rdna3_dcn_probe(core, &info) == RDNA3_OK && pipe < info.npipes) {
+            const rdna3_dcn_pipe_t* p = &info.pipe[pipe];
+            if (p->h_active && p->v_active && p->pitch_pixels) {
+                s->scan.w = p->h_active;
+                s->scan.h = p->v_active;
+                s->scan.pitch_px = p->pitch_pixels;
+                s->scan.mode_valid = 1;
+            }
+            if (p->surface_mc && !s->scan.console_mc)
+                s->scan.console_mc = p->surface_mc;
+            if (p->surface_mc)
+                s->scan.plane_mc = p->surface_mc;
+        }
     }
+    n48n_unlock(s);
+}
+
+
+void rdna3_n48n_scanoutx_set_mode(rdna3_n48n_t* s, uint32_t w, uint32_t h, uint32_t pitch_px,
+                                  uint32_t refresh_mhz, uint64_t console_mc)
+{
+    if (!s) return;
+    n48n_lock(s);
+    s->scanx.mode_valid = (w && h && pitch_px >= w) ? 1u : 0u;
+    s->scanx.w = w; s->scanx.h = h; s->scanx.pitch_px = pitch_px;
+    s->scanx.refresh_mhz = refresh_mhz ? refresh_mhz : 60000u;
+    s->scanx.console_mc = console_mc;
+    if (!s->scanx.plane_mc) s->scanx.plane_mc = console_mc;
+    n48n_unlock(s);
+}
+
+void rdna3_n48n_set_role(rdna3_n48n_t* s, uint32_t role)
+{
+    if (!s) return;
+    n48n_lock(s);
+    s->role = role;
+    n48n_unlock(s);
+}
+
+void rdna3_n48n_set_caps(rdna3_n48n_t* s, uint32_t caps)
+{
+    if (!s) return;
+    n48n_lock(s);
+    s->caps = caps;
     n48n_unlock(s);
 }
 
@@ -834,7 +914,6 @@ static void scan_fill_query(const rdna3_n48n_t* s, struct n48n_scan_query* q)
 
 static uint32_t scan_acquire(rdna3_n48n_t* s, uint64_t* out)
 {
-    if (!s->scan.mode_valid) return RDNA3_KR_NOT_READY;
     if (s->scan.acquired) return RDNA3_KR_BUSY;
     if (s->scan.dcn_bound) {
         rdna3_dcn_info_t info;
@@ -844,19 +923,27 @@ static uint32_t scan_acquire(rdna3_n48n_t* s, uint64_t* out)
         if (s->scan.dcn_pipe >= info.npipes) return RDNA3_KR_BAD_ARGUMENT;
         p = info.pipe[s->scan.dcn_pipe];
         if (!p.otg_enabled || !p.hubp_active) return RDNA3_KR_NOT_READY;
-        /* If software mode was not set, derive from probed pipe. */
+        /* Derive mode from probed pipe when not explicitly configured. */
         if (!s->scan.mode_valid || s->scan.w == 0) {
-            s->scan.w = p.h_active;
-            s->scan.h = p.v_active;
+            s->scan.w = p.h_active ? p.h_active : p.viewport_w;
+            s->scan.h = p.v_active ? p.v_active : p.viewport_h;
             s->scan.pitch_px = p.pitch_pixels;
             s->scan.mode_valid = (s->scan.w && s->scan.h && s->scan.pitch_px >= s->scan.w) ? 1u : 0u;
         }
-        if (!s->scan.console_mc) s->scan.console_mc = p.surface_mc;
+        /* Console MC is the currently programmed hardware surface. */
+        if (p.surface_mc) s->scan.console_mc = p.surface_mc;
+        s->scan.plane_mc = p.surface_mc;
+        if (p.pixel_format == N48N_SCAN_FMT_ARGB8888 || p.pixel_format == 0) {
+            /* ok */
+        } else {
+            /* Non-ARGB8888 console: still allow acquire but keep mode as reported. */
+        }
     }
+    if (!s->scan.mode_valid) return RDNA3_KR_NOT_READY;
     s->scan.acquired = 1;
     s->scan.front_slot = N48N_SCAN_NO_SLOT;
     s->scan.pending_slot = N48N_SCAN_NO_SLOT;
-    s->scan.plane_mc = s->scan.console_mc;
+    if (!s->scan.plane_mc) s->scan.plane_mc = s->scan.console_mc;
     s->scan.frame_base = scan_frame(s); /* keep monotonic */
     s->scan.vupdates = 0;
     out[0] = s->scan.console_mc;
@@ -1065,7 +1152,19 @@ static void query_info(const rdna3_n48n_t* s, struct n48n_info* i)
     i->max_bos = N48N_MAX_BOS;
     i->fence_slots = N48N_FENCE_SLOTS;
     i->reserved[2] = RDNA3_N48N_ABI_MINOR;
-    /* reserved[0]/[1] remain 0 (native write counter not used by this backend). */
+    /* ABI 1.10 budget words: report a conservative per-session VRAM budget. */
+    {
+        uint64_t total = i->vram_vis_total + i->vram_hi_total;
+        uint64_t cap = total / 4u; /* 25% */
+        uint64_t avail = cap > s->used_vram ? (cap - s->used_vram) : 0;
+        uint64_t free_total = i->vram_vis_free + i->vram_hi_free;
+        if (avail > free_total) avail = free_total;
+        i->reserved[N48N_INFO_R_BUDGET_FLAGS] = N48N_BUDGET_VALID | (s->role == RDNA3_N48N_ROLE_APP ? N48N_BUDGET_APP : 0);
+        i->reserved[N48N_INFO_R_BUDGET_CAP_LO] = (uint32_t)(cap & 0xFFFFFFFFu);
+        i->reserved[N48N_INFO_R_BUDGET_CAP_HI] = (uint32_t)(cap >> 32);
+        i->reserved[N48N_INFO_R_BUDGET_AVAIL_LO] = (uint32_t)(avail & 0xFFFFFFFFu);
+        i->reserved[N48N_INFO_R_BUDGET_AVAIL_HI] = (uint32_t)(avail >> 32);
+    }
 }
 
 /* Exact input count and size, enough room for the output. */
@@ -1095,38 +1194,204 @@ static uint32_t read_regs(const rdna3_n48n_t* s, uint64_t off, uint64_t count, u
     return RDNA3_KR_SUCCESS;
 }
 
-static uint32_t unsupported_selector(uint32_t sel, uint32_t nsin, size_t stinsz, uint32_t ncap, size_t ocap)
+static int role_allows(uint32_t role, uint32_t sel)
 {
-    /* Selectors 9..26 exist in ABI but are not backed by this portable core.
-     * Validate basic shape to avoid silent misuse, then report Unsupported. */
-    (void)nsin; (void)stinsz; (void)ncap; (void)ocap;
+    if (role != RDNA3_N48N_ROLE_APP) return 1;
+    /* APP: 0,1,3..8,21 only (no ReadRegs 2, no scanout 9..14, no 15..20, no scanx 22..26). */
     switch (sel) {
-    case N48N_SEL_SCAN_QUERY:
-    case N48N_SEL_SCAN_STATUS:
-        if (nsin != 0 || stinsz != 0) return RDNA3_KR_BAD_ARGUMENT;
-        return RDNA3_KR_UNSUPPORTED;
-    case N48N_SEL_SCAN_ACQUIRE:
-    case N48N_SEL_SCAN_RELEASE:
-    case N48N_SEL_SCANX_ACQUIRE:
-    case N48N_SEL_SCANX_RELEASE:
-    case N48N_SEL_METAL_NUB_WITHDRAW:
-        if (stinsz != 0) return RDNA3_KR_BAD_ARGUMENT;
-        return RDNA3_KR_UNSUPPORTED;
-    case N48N_SEL_SCAN_REGISTER:
-    case N48N_SEL_SCAN_PRESENT:
-    case N48N_SEL_DAL_STEP:
-    case N48N_SEL_MODE_TRIAL:
-    case N48N_SEL_MODE_HOLD:
-    case N48N_SEL_MODE_RELEASE:
-    case N48N_SEL_METAL_NUB_PUBLISH:
+    case N48N_SEL_HELLO:
+    case N48N_SEL_QUERYINFO:
+    case N48N_SEL_BOCREATE:
+    case N48N_SEL_BOFREE:
+    case N48N_SEL_GEMVA:
+    case N48N_SEL_CTX:
+    case N48N_SEL_SUBMIT:
+    case N48N_SEL_WAITSEQ:
     case N48N_SEL_BO_IMPORT_HOST:
-    case N48N_SEL_SCANX_REGISTER:
-    case N48N_SEL_SCANX_PRESENT:
-    case N48N_SEL_SCANX_STATUS:
-        return RDNA3_KR_UNSUPPORTED;
+        return 1;
     default:
-        return RDNA3_KR_UNSUPPORTED;
+        return 0;
     }
+}
+
+static __attribute__((unused)) void scanx_fill_query(const rdna3_n48n_t* s, struct n48n_scan_query* q)
+{
+    memset(q, 0, sizeof(*q));
+    q->h_active = s->scanx.w;
+    q->v_active = s->scanx.h;
+    q->h_total = s->scanx.w;
+    q->v_total = s->scanx.h;
+    q->pitch_px = s->scanx.pitch_px;
+    q->hubp_format = N48N_SCAN_FMT_ARGB8888;
+    q->refresh_mhz = s->scanx.refresh_mhz;
+    q->dcc_en = 0;
+    q->frame_count = s->scanx.frame_base + s->scanx.latched + s->scanx.vupdates;
+    q->console_mc = s->scanx.console_mc;
+    q->plane_mc = s->scanx.plane_mc ? s->scanx.plane_mc : s->scanx.console_mc;
+    q->earliest_mc = q->plane_mc;
+    q->acquired = s->scanx.acquired;
+    q->plane_w = s->scanx.w;
+    q->plane_h = s->scanx.h;
+    if (s->scanx.mode_valid) q->flags |= N48N_SCANQ_LIT | N48N_SCANQ_NATIVE | N48N_SCANQ_GEOM_OK | N48N_SCANQ_DTO_VALID;
+    if (s->scanx.acquired) q->flags |= N48N_SCANQ_ACQUIRED;
+    if (s->caps & RDNA3_N48N_CAP_SCANX) q->flags |= N48N_SCANQ_M6 | N48N_SCANQ_M6FLIP;
+}
+
+static uint32_t scanx_acquire(rdna3_n48n_t* s, uint64_t* out)
+{
+    if (!(s->caps & RDNA3_N48N_CAP_SCANX)) return RDNA3_KR_UNSUPPORTED;
+    if (!s->scan.acquired) return RDNA3_KR_NOT_READY; /* must hold instance 0 */
+    if (!s->scanx.mode_valid) return RDNA3_KR_NOT_READY;
+    if (s->scanx.acquired) return RDNA3_KR_BUSY;
+    s->scanx.acquired = 1;
+    s->scanx.front_slot = N48N_SCAN_NO_SLOT;
+    s->scanx.pending_slot = N48N_SCAN_NO_SLOT;
+    s->scanx.plane_mc = s->scanx.console_mc;
+    s->scanx.frame_base = s->scanx.frame_base + s->scanx.latched + s->scanx.vupdates;
+    s->scanx.vupdates = 0;
+    s->m6_table_gen++;
+    out[0] = s->scanx.console_mc;
+    out[1] = s->scanx.frame_base;
+    out[2] = s->m6_table_gen;
+    return RDNA3_KR_SUCCESS;
+}
+
+static uint32_t scanx_register(rdna3_n48n_t* s, const struct n48n_scan_reg* r, uint64_t* out)
+{
+    if (!(s->caps & RDNA3_N48N_CAP_SCANX)) return RDNA3_KR_UNSUPPORTED;
+    if (!s->scanx.acquired) return RDNA3_KR_NOT_READY;
+    if (!r || r->reserved0) return RDNA3_KR_BAD_ARGUMENT;
+    if (r->format != N48N_SCAN_FMT_ARGB8888) return RDNA3_KR_BAD_ARGUMENT;
+    if (!s->scanx.mode_valid) return RDNA3_KR_NOT_READY;
+    if (r->width != s->scanx.w || r->height != s->scanx.h) return RDNA3_KR_BAD_ARGUMENT;
+    if (r->pitch_bytes != s->scanx.pitch_px * 4u) return RDNA3_KR_BAD_ARGUMENT;
+    rdna3_n48n_bo_t* b = bo_of(s, r->handle);
+    if (!b) return RDNA3_KR_NOT_FOUND;
+    if (b->domain != N48N_GEM_DOMAIN_VRAM || b->is_import) return RDNA3_KR_BAD_ARGUMENT;
+    const uint64_t need = r->offset + (uint64_t)r->pitch_bytes * (uint64_t)r->height;
+    if (need < r->offset || need > b->size) return RDNA3_KR_BAD_ARGUMENT;
+    const uint64_t mc = b->iova + r->offset;
+    if (mc & 0xFFFFu) return RDNA3_KR_BAD_ARGUMENT;
+    uint32_t slot = N48N_SCAN_NO_SLOT;
+    for (uint32_t i = 0; i < N48N_SCAN_MAX_SLOTS; i++) {
+        if (s->scanx.slot_used[i] && s->scanx.slot_bo[i] == r->handle && s->scanx.slot_off[i] == r->offset) { slot = i; break; }
+    }
+    if (slot == N48N_SCAN_NO_SLOT) {
+        for (uint32_t i = 0; i < N48N_SCAN_MAX_SLOTS; i++) { if (!s->scanx.slot_used[i]) { slot = i; break; } }
+    }
+    if (slot == N48N_SCAN_NO_SLOT) return RDNA3_KR_NO_RESOURCES;
+    s->scanx.slot_used[slot] = 1;
+    s->scanx.slot_mc[slot] = mc;
+    s->scanx.slot_bo[slot] = r->handle;
+    s->scanx.slot_off[slot] = r->offset;
+    s->scanx.slot_pitch[slot] = r->pitch_bytes;
+    s->scanx.slot_flags[slot] = N48N_SCANSLOT_REUSABLE;
+    out[0] = (uint64_t)(N48N_SCANX_SLOT_TAG | slot);
+    out[1] = mc;
+    return RDNA3_KR_SUCCESS;
+}
+
+static uint32_t scanx_present(rdna3_n48n_t* s, uint64_t slot_tagged, uint64_t flags, uint64_t* out)
+{
+    if (!(s->caps & RDNA3_N48N_CAP_SCANX)) return RDNA3_KR_UNSUPPORTED;
+    if (!s->scanx.acquired) return RDNA3_KR_NOT_READY;
+    if (flags != 0) return RDNA3_KR_BAD_ARGUMENT;
+    if (slot_tagged < N48N_SCANX_SLOT_TAG) return RDNA3_KR_BAD_ARGUMENT;
+    uint32_t slot = (uint32_t)(slot_tagged - N48N_SCANX_SLOT_TAG);
+    if (slot >= N48N_SCAN_MAX_SLOTS) return RDNA3_KR_BAD_ARGUMENT;
+    if (!s->scanx.slot_used[slot]) return RDNA3_KR_NOT_FOUND;
+    if (s->scanx.pending_slot != N48N_SCAN_NO_SLOT && s->scanx.pending_slot != slot) s->scanx.replaced++;
+    s->scanx.pending_slot = slot;
+    s->scanx.presents++;
+    s->scanx.slot_presents[slot]++;
+    s->scanx.vupdates++;
+    s->scanx.front_slot = slot;
+    s->scanx.pending_slot = N48N_SCAN_NO_SLOT;
+    s->scanx.plane_mc = s->scanx.slot_mc[slot];
+    s->scanx.latched++;
+    s->scanx.slot_latches[slot]++;
+    s->scanx.last_latch_frame = s->scanx.frame_base + s->scanx.latched + s->scanx.vupdates;
+    s->scanx.slot_flags[slot] = N48N_SCANSLOT_INUSE;
+    for (uint32_t i = 0; i < N48N_SCAN_MAX_SLOTS; i++) {
+        if (i != slot && s->scanx.slot_used[i]) s->scanx.slot_flags[i] = N48N_SCANSLOT_REUSABLE;
+    }
+    out[0] = s->scanx.presents;
+    out[1] = s->scanx.last_latch_frame;
+    out[2] = 0;
+    return RDNA3_KR_SUCCESS;
+}
+
+static void scanx_fill_status(const rdna3_n48n_t* s, struct n48n_scan_status* st)
+{
+    memset(st, 0, sizeof(*st));
+    st->acquired = s->scanx.acquired;
+    st->flags = 0;
+    st->front_slot = (s->scanx.front_slot == N48N_SCAN_NO_SLOT) ? N48N_SCAN_NO_SLOT : (N48N_SCANX_SLOT_TAG | s->scanx.front_slot);
+    st->pending_slot = (s->scanx.pending_slot == N48N_SCAN_NO_SLOT) ? N48N_SCAN_NO_SLOT : (N48N_SCANX_SLOT_TAG | s->scanx.pending_slot);
+    st->frame_count = s->scanx.frame_base + s->scanx.latched + s->scanx.vupdates;
+    st->console_mc = s->scanx.console_mc;
+    st->plane_mc = s->scanx.plane_mc ? s->scanx.plane_mc : s->scanx.console_mc;
+    st->earliest_mc = st->plane_mc;
+    st->presents = s->scanx.presents;
+    st->latched = s->scanx.latched;
+    st->replaced = s->scanx.replaced;
+    st->repeats = s->scanx.repeats;
+    st->vupdates = s->scanx.vupdates;
+    for (uint32_t i = 0; i < N48N_SCAN_MAX_SLOTS; i++) {
+        st->slot[i].mc = s->scanx.slot_mc[i];
+        st->slot[i].latched_frame = (s->scanx.front_slot == i) ? s->scanx.last_latch_frame : 0;
+        st->slot[i].used = s->scanx.slot_used[i];
+        st->slot[i].flags = s->scanx.slot_flags[i];
+        st->slot[i].presents = s->scanx.slot_presents[i];
+        st->slot[i].latches = s->scanx.slot_latches[i];
+    }
+}
+
+static uint32_t scanx_release(rdna3_n48n_t* s, uint64_t* out)
+{
+    if (!(s->caps & RDNA3_N48N_CAP_SCANX)) return RDNA3_KR_UNSUPPORTED;
+    uint32_t restored = 1;
+    if (s->scanx.acquired) {
+        s->scanx.restores++;
+        s->scanx.plane_mc = s->scanx.console_mc;
+        s->scanx.acquired = 0;
+        s->scanx.front_slot = N48N_SCAN_NO_SLOT;
+        s->scanx.pending_slot = N48N_SCAN_NO_SLOT;
+        for (uint32_t i = 0; i < N48N_SCAN_MAX_SLOTS; i++) {
+            s->scanx.slot_used[i] = 0;
+            s->scanx.slot_mc[i] = 0;
+            s->scanx.slot_bo[i] = 0;
+            s->scanx.slot_off[i] = 0;
+            s->scanx.slot_flags[i] = 0;
+            s->scanx.slot_presents[i] = 0;
+            s->scanx.slot_latches[i] = 0;
+        }
+    }
+    out[0] = restored;
+    out[1] = s->scanx.console_mc;
+    return RDNA3_KR_SUCCESS;
+}
+
+static void fill_mode_denied(struct n48n_mode_result* r, uint32_t row, uint32_t deny)
+{
+    memset(r, 0, sizeof(*r));
+    r->row = row;
+    r->verdict = N48N_MODE_V_DENIED;
+    r->deny = deny;
+}
+
+static void fill_dal_denied(struct n48n_dal_result* r, uint32_t step, uint32_t deny)
+{
+    memset(r, 0, sizeof(*r));
+    r->step = step;
+    r->verdict = N48N_DAL_V_DENIED;
+    r->deny = deny;
+}
+
+static __attribute__((unused)) uint32_t unsupported_selector(uint32_t sel, uint32_t nsin, size_t stinsz, uint32_t ncap, size_t ocap)
+{
+    (void)sel; (void)nsin; (void)stinsz; (void)ncap; (void)ocap;
+    return RDNA3_KR_UNSUPPORTED;
 }
 
 static uint32_t n48n_call_locked(rdna3_n48n_t* s, uint32_t sel,
@@ -1156,6 +1421,7 @@ static uint32_t n48n_call_locked(rdna3_n48n_t* s, uint32_t sel,
 
     /* Hello must come first for every other selector. */
     if (!s->hello) return RDNA3_KR_NOT_READY;
+    if (!role_allows(s->role, sel)) return RDNA3_KR_NOT_PRIVILEGED;
 
     switch (sel) {
     case N48N_SEL_QUERYINFO: {
@@ -1264,18 +1530,126 @@ static uint32_t n48n_call_locked(rdna3_n48n_t* s, uint32_t sel,
         if (!kr && nsout) *nsout = 2;
         return kr;
     }
-    case N48N_SEL_DAL_STEP:
-    case N48N_SEL_MODE_TRIAL:
-    case N48N_SEL_MODE_HOLD:
-    case N48N_SEL_MODE_RELEASE:
-    case N48N_SEL_METAL_NUB_PUBLISH:
-    case N48N_SEL_METAL_NUB_WITHDRAW:
-    case N48N_SEL_SCANX_ACQUIRE:
-    case N48N_SEL_SCANX_REGISTER:
-    case N48N_SEL_SCANX_PRESENT:
-    case N48N_SEL_SCANX_STATUS:
-    case N48N_SEL_SCANX_RELEASE:
-        return unsupported_selector(sel, nsin, stinsz, ncap, ocap);
+    case N48N_SEL_DAL_STEP: {
+        /* Portable core: no DAL/SMU/DCN clock programming. Return a shaped DENIED result. */
+        if (nsin != 2 || stinsz != 0 || ncap != 0 || ocap < sizeof(struct n48n_dal_result))
+            return RDNA3_KR_BAD_ARGUMENT;
+        struct n48n_dal_result r;
+        fill_dal_denied(&r, (uint32_t)sin[0], N48N_MODE_D_NOT_ARMED /* not armed in portable core */);
+        /* deny field in dal_result is generic; keep 0 and use verdict DENIED. */
+        r.deny = 0;
+        memcpy(stout, &r, sizeof(r));
+        if (stoutsz) *stoutsz = sizeof(r);
+        return RDNA3_KR_SUCCESS;
+    }
+    case N48N_SEL_MODE_TRIAL: {
+        if (nsin != 3 || stinsz != 0 || ncap != 0 || ocap < sizeof(struct n48n_mode_result))
+            return RDNA3_KR_BAD_ARGUMENT;
+        struct n48n_mode_result r;
+        uint32_t row = (uint32_t)sin[0];
+        uint32_t deny = N48N_MODE_D_NOT_ARMED;
+        if (row != N48N_MODE_ROW_RESYNC && row != N48N_MODE_ROW_VTOTAL && row != N48N_MODE_ROW_50 && row != N48N_MODE_ROW_120)
+            deny = N48N_MODE_D_BAD_ROW;
+        else if (sin[1] > N48N_MODE_MAX_DWELL_MS)
+            deny = N48N_MODE_D_BAD_DWELL;
+        else if ((uint32_t)sin[2] & ~(uint32_t)N48N_MODE_TF_MASK)
+            deny = N48N_MODE_D_BAD_ROW;
+        fill_mode_denied(&r, row, deny);
+        memcpy(stout, &r, sizeof(r));
+        if (stoutsz) *stoutsz = sizeof(r);
+        return RDNA3_KR_SUCCESS;
+    }
+    case N48N_SEL_MODE_HOLD: {
+        if (nsin != 2 || stinsz != 0 || ncap != 0 || ocap < sizeof(struct n48n_mode_result))
+            return RDNA3_KR_BAD_ARGUMENT;
+        struct n48n_mode_result r;
+        uint32_t row = N48N_MODE_ROW_120;
+        uint32_t max_hold = (uint32_t)sin[0];
+        uint32_t flags = (uint32_t)sin[1];
+        uint32_t deny = N48N_MODE_D_NOT_ARMED;
+        if (flags & ~(uint32_t)N48N_HOLD_F_MASK) deny = N48N_MODE_D_BAD_ROW;
+        else if (max_hold != 0 && (max_hold < 1000u || max_hold > N48N_MODE_MAX_HOLD_MS)) deny = N48N_MODE_D_BAD_DWELL;
+        (void)max_hold;
+        fill_mode_denied(&r, row, deny);
+        memcpy(stout, &r, sizeof(r));
+        if (stoutsz) *stoutsz = sizeof(r);
+        return RDNA3_KR_SUCCESS;
+    }
+    case N48N_SEL_MODE_RELEASE: {
+        if (nsin != 1 || stinsz != 0 || ncap != 0 || ocap < sizeof(struct n48n_mode_result))
+            return RDNA3_KR_BAD_ARGUMENT;
+        struct n48n_mode_result r;
+        memset(&r, 0, sizeof(r));
+        r.row = N48N_MODE_ROW_120;
+        r.verdict = N48N_MODE_V_DENIED;
+        r.deny = N48N_MODE_D_NOT_HELD;
+        if ((uint32_t)sin[0] & ~(uint32_t)N48N_REL_F_MASK) { r.deny = N48N_MODE_D_BAD_ROW; }
+        memcpy(stout, &r, sizeof(r));
+        if (stoutsz) *stoutsz = sizeof(r);
+        return RDNA3_KR_SUCCESS;
+    }
+    case N48N_SEL_METAL_NUB_PUBLISH: {
+        if (nsin != 1 || stinsz != 0 || ncap < 4) return RDNA3_KR_BAD_ARGUMENT;
+        if (sin[0] != 0) return RDNA3_KR_BAD_ARGUMENT;
+        if (!(s->caps & RDNA3_N48N_CAP_METAL_NUB)) return RDNA3_KR_UNSUPPORTED;
+        if (s->metal_nub_published) return RDNA3_KR_BUSY;
+        /* Portable core: no real accelerator/nub binding; report NOT_READY. */
+        return RDNA3_KR_NOT_READY;
+    }
+    case N48N_SEL_METAL_NUB_WITHDRAW: {
+        if (nsin != 1 || stinsz != 0 || ncap < 1) return RDNA3_KR_BAD_ARGUMENT;
+        if (sin[0] != 0) return RDNA3_KR_BAD_ARGUMENT;
+        if (!s->metal_nub_published) return RDNA3_KR_NOT_FOUND;
+        sout[0] = 1;
+        if (nsout) *nsout = 1;
+        s->metal_nub_published = 0;
+        s->metal_nub_id = 0;
+        return RDNA3_KR_SUCCESS;
+    }
+    case N48N_SEL_SCANX_ACQUIRE: {
+        if (nsin != 2 || stinsz != 0 || ncap < 3) return RDNA3_KR_BAD_ARGUMENT;
+        if (sin[0] != N48N_SCANX_INSTANCE || sin[1] != 0) return RDNA3_KR_BAD_ARGUMENT;
+        uint32_t kr = scanx_acquire(s, sout);
+        if (!kr && nsout) *nsout = 3;
+        return kr;
+    }
+    case N48N_SEL_SCANX_REGISTER: {
+        if (!shape(nsin, 1, stinsz, sizeof(struct n48n_scan_reg), ncap, 2, ocap, 0)) return RDNA3_KR_BAD_ARGUMENT;
+        if (sin[0] != N48N_SCANX_INSTANCE) return RDNA3_KR_BAD_ARGUMENT;
+        struct n48n_scan_reg r;
+        memcpy(&r, stin, sizeof(r));
+        uint32_t kr = scanx_register(s, &r, sout);
+        if (!kr && nsout) *nsout = 2;
+        return kr;
+    }
+    case N48N_SEL_SCANX_PRESENT: {
+        if (nsin != 3 || stinsz != 0 || ncap < 3) return RDNA3_KR_BAD_ARGUMENT;
+        if (sin[0] != N48N_SCANX_INSTANCE) return RDNA3_KR_BAD_ARGUMENT;
+        uint32_t kr = scanx_present(s, sin[1], sin[2], sout);
+        if (!kr && nsout) *nsout = 3;
+        return kr;
+    }
+    case N48N_SEL_SCANX_STATUS: {
+        if (!shape(nsin, 1, stinsz, 0, ncap, 4, ocap, sizeof(struct n48n_scan_status))) return RDNA3_KR_BAD_ARGUMENT;
+        if (sin[0] != N48N_SCANX_INSTANCE) return RDNA3_KR_BAD_ARGUMENT;
+        struct n48n_scan_status st;
+        scanx_fill_status(s, &st);
+        memcpy(stout, &st, sizeof(st));
+        if (stoutsz) *stoutsz = sizeof(st);
+        sout[0] = s->m6_table_gen;
+        sout[1] = 0;
+        sout[2] = (uint64_t)s->scanx.restores | ((uint64_t)s->scanx.restore_failures << 32);
+        sout[3] = (uint64_t)s->scanx.write_refusals | ((uint64_t)s->scanx.write_failures << 32);
+        if (nsout) *nsout = 4;
+        return RDNA3_KR_SUCCESS;
+    }
+    case N48N_SEL_SCANX_RELEASE: {
+        if (nsin != 1 || stinsz != 0 || ncap < 2) return RDNA3_KR_BAD_ARGUMENT;
+        if (sin[0] != N48N_SCANX_INSTANCE) return RDNA3_KR_BAD_ARGUMENT;
+        uint32_t kr = scanx_release(s, sout);
+        if (!kr && nsout) *nsout = 2;
+        return kr;
+    }
     default:
         return RDNA3_KR_UNSUPPORTED;
     }

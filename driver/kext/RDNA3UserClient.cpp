@@ -222,6 +222,39 @@ static IOReturn sMesRemoveQueue(OSObject* target, void*, IOExternalMethodArgumen
                                         (uint32_t)a->scalarInput[2]);
 }
 
+static IOReturn sMesCreateQueue(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    return uc->driver()->MesCreateQueue((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1],
+                                        (uint32_t)a->scalarInput[2], (uint32_t)a->scalarInput[3],
+                                        (uint64_t)a->scalarInput[4]);
+}
+
+static IOReturn sMesDestroyQueue(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    return uc->driver()->MesDestroyQueue((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1],
+                                         (uint32_t)a->scalarInput[2], (uint64_t)a->scalarInput[3]);
+}
+
+static IOReturn sMesSuspendQueue(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    return uc->driver()->MesSuspendQueue((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1],
+                                         (uint32_t)a->scalarInput[2], (uint64_t)a->scalarInput[3]);
+}
+
+static IOReturn sMesResumeQueue(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    return uc->driver()->MesResumeQueue((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1],
+                                        (uint32_t)a->scalarInput[2], (uint64_t)a->scalarInput[3]);
+}
+
 static IOReturn sSubmit(OSObject* target, void*, IOExternalMethodArguments* a)
 {
     auto* uc = OSDynamicCast(RDNA3UserClient, target);
@@ -449,6 +482,27 @@ static IOReturn sDCNReadEdid(OSObject* target, void*, IOExternalMethodArguments*
     return kIOReturnSuccess;
 }
 
+static IOReturn sGPUReset(OSObject* target, void*, IOExternalMethodArguments*)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    return uc->driver()->GPUReset();
+}
+
+static IOReturn sGPURecovery(OSObject* target, void*, IOExternalMethodArguments*)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    return uc->driver()->GPURecovery();
+}
+
+static IOReturn sRecoverSource(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    return uc->driver()->RecoverSource((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1]);
+}
+
 // Kernel IOExternalMethodDispatch has 5 fields.
 #define RDNA3_METHOD(fn, scIn, stIn, scOut, stOut) \
     { (fn), (scIn), (stIn), (scOut), (stOut) }
@@ -473,6 +527,10 @@ static const IOExternalMethodDispatch kMethods[] = {
     /* kRDNA3LoadGCFirmware  */ RDNA3_METHOD(sLoadGCFirmware,   3, 0, 0, 0),
     /* kRDNA3MesMapQueue     */ RDNA3_METHOD(sMesMapQueue,      8, 0, 0, 0),
     /* kRDNA3MesRemoveQueue  */ RDNA3_METHOD(sMesRemoveQueue,   3, 0, 0, 0),
+    /* kRDNA3MesCreateQueue  */ RDNA3_METHOD(sMesCreateQueue,   5, 0, 0, 0),
+    /* kRDNA3MesDestroyQueue */ RDNA3_METHOD(sMesDestroyQueue,  4, 0, 0, 0),
+    /* kRDNA3MesSuspendQueue */ RDNA3_METHOD(sMesSuspendQueue,  4, 0, 0, 0),
+    /* kRDNA3MesResumeQueue  */ RDNA3_METHOD(sMesResumeQueue,   4, 0, 0, 0),
     /* kRDNA3Submit          */ RDNA3_METHOD(sSubmit,           3, 0, 0, 0),
     /* kRDNA3GetRingHead     */ RDNA3_METHOD(sGetRingHead,      1, 0, 1, 0),
     /* kRDNA3GetDCNInfo      */ RDNA3_METHOD(sGetDCNInfo,       0, 0, 0, sizeof(RDNA3DCNInfo)),
@@ -493,6 +551,9 @@ static const IOExternalMethodDispatch kMethods[] = {
     /* kRDNA3DCNHpdRead      */ RDNA3_METHOD(sDCNHpdRead,       1, 0, 0, sizeof(RDNA3DCNHpd)),
     /* kRDNA3DCNListOutputs  */ RDNA3_METHOD(sDCNListOutputs,   0, 0, 0, sizeof(RDNA3DCNOutputs)),
     /* kRDNA3DCNReadEdid     */ RDNA3_METHOD(sDCNReadEdid,      1, 0, 0, 128),
+    /* kRDNA3GPUReset        */ RDNA3_METHOD(sGPUReset,         0, 0, 0, 0),
+    /* kRDNA3GPURecovery     */ RDNA3_METHOD(sGPURecovery,      0, 0, 0, 0),
+    /* kRDNA3RecoverSource   */ RDNA3_METHOD(sRecoverSource,    2, 0, 0, 0),
 };
 
 static_assert(sizeof(kMethods) / sizeof(kMethods[0]) == kRDNA3SelectorCount,

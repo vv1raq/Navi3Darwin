@@ -539,15 +539,18 @@ impl<'a> Exec<'a> {
                     }
                     // Decode Tier 2 argument slots from host-visible buffer contents.
                     // Slot layout (32 bytes): u64 kind, u64 value(handle), u64 offset, u64 length
-                    // kind: 0=buffer, 1=texture, 2=sampler, 3=constant(bytes inline in value/offset/length)
+                    // kind: 0=buffer, 1=texture, 2=sampler, 3=constant bytes inline (no descriptor binding)
+                    //       0xFFFF_FFFF_FFFF_FFFF=end marker.
+                    // This is Navi3's Tier-2 materialization contract (not full Metal argument-buffer ABI).
                     unsafe {
                         let b = &*(*buffer);
                         let base = b.mapped as *const u8;
                         if base.is_null() {
-                            return Err("argument buffer must be host-visible/mapped for Tier 2 decoding".into());
+                            return Err("argument buffer must be host-visible/mapped for Tier 2 decoding (CPU-side materialization)".into());
                         }
                         let total = b.size as u64;
                         let mut off = *offset;
+                        if off > total { return Err(format!("argument buffer offset {off} is outside buffer size {total}")); }
                         let slot_size: u64 = 32;
                         // Read up to 256 slots max for safety.
                         for slot_idx in 0u32..256u32 {
@@ -558,10 +561,15 @@ impl<'a> Exec<'a> {
                             let kind = u64::from_le_bytes(raw[0..8].try_into().unwrap());
                             let value = u64::from_le_bytes(raw[8..16].try_into().unwrap());
                             let aoff = u64::from_le_bytes(raw[16..24].try_into().unwrap());
-                            let _alen = u64::from_le_bytes(raw[24..32].try_into().unwrap());
+                            let alen = u64::from_le_bytes(raw[24..32].try_into().unwrap());
                             match kind {
                                 0 => { // buffer
                                     if value != 0 {
+                                        if alen != 0 {
+                                            let end = aoff.checked_add(alen).ok_or_else(|| "argument buffer slot has overflowing buffer range".to_string())?;
+                                            let buf = &*(value as *mut Buffer);
+                                            if end > buf.size { return Err(format!("argument buffer slot {slot_idx} range [{aoff},{end}) exceeds buffer size {}", buf.size)); }
+                                        }
                                         self.bindings[*stage as usize].insert(slot_idx, Bound::Buffer(value as *mut Buffer, aoff));
                                     }
                                 }
@@ -575,11 +583,11 @@ impl<'a> Exec<'a> {
                                         self.bindings[*stage as usize].insert(slot_idx, Bound::Sampler(value as *mut Sampler));
                                     }
                                 }
-                                3 => { /* constant data inline - no descriptor binding needed */ }
+                                3 => { /* constant bytes inline: no descriptor binding materialized */ }
                                 0xFFFF_FFFF_FFFF_FFFF => break, // end marker
-                                _ => { /* unknown kind: stop decoding */ break; }
+                                _ => break, // unknown kind: stop decoding (forward-compatible)
                             }
-                            off += slot_size;
+                            off = off.checked_add(slot_size).ok_or_else(|| "argument buffer slot offset overflow".to_string())?;
                         }
                     }
                 }

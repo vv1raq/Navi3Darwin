@@ -456,9 +456,16 @@ bool RDNA3Driver::InitIH()
     rc = rdna3_ih_enable(&ivars->core, &ivars->ih);
     if (rc) { LOG("IH: enable failed: %d", rc); StopIH(); return false; }
     ivars->ihReady = true;
-    LOG("IH: ring %u KB at %s 0x%llx, MSI vector %u",
+    uint32_t cntl0 = 0, cntl1 = 0, st0 = 0, st1 = 0;
+    (void)rdna3_ih_selftest(&ivars->core, &ivars->ih, &cntl0, &cntl1, &st0, &st1);
+    LOG("IH: ring0 %u KB at %s 0x%llx (db=%u%s), ring1 %s %s (db=%u%s), MSI vec=%u cntl0=0x%08x cntl1=0x%08x",
         ivars->ih.ring_size >> 10, ivars->ih.ring_gpu ? "GART" : "bus",
-        rdna3_ih_ring_addr(&ivars->ih), index);
+        rdna3_ih_ring_addr(&ivars->ih),
+        ivars->ih.doorbell_index, ivars->ih.doorbell_use_mmio ? "/mmio-fallback" : "",
+        (ivars->ih.ring1_valid && ivars->ih.ring1_enabled) ? "on" : "off",
+        ivars->ih.ring1_gpu ? "GART" : "bus",
+        ivars->ih.ring1_doorbell_index, ivars->ih.ring1_doorbell_use_mmio ? "/mmio-fallback" : "",
+        index, cntl0, cntl1);
     return true;
 }
 
@@ -942,14 +949,54 @@ kern_return_t RDNA3Driver::MesMapQueue(uint32_t type, uint32_t pipe, uint32_t qu
     q.wptr_iova = wptr;
     q.page_table_iova = pt;
     q.vmid = vmid;
-    int rc = rdna3_mes_add_queue(&ivars->core, &ivars->mes, &ivars->gmc, &q);
+    /* owner=0: legacy/internal caller; ownership is enforced by new lifecycle API. */
+    int rc = rdna3_mes_queue_map(&ivars->core, &ivars->mes, &ivars->gmc, &q, 0);
     return rc ? K(rc) : kIOReturnSuccess;
 }
 
 kern_return_t RDNA3Driver::MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t queue)
 {
-    int rc = rdna3_mes_remove_queue(&ivars->core, &ivars->mes,
+    /* Unmap + destroy for legacy callers (owner=0 bypasses ownership check). */
+    int rc = rdna3_mes_queue_unmap(&ivars->core, &ivars->mes,
+                                   (rdna3_mes_queue_type_t)type, pipe, queue, 0);
+    if (!rc)
+        (void)rdna3_mes_queue_destroy(&ivars->core, &ivars->mes,
+                                      (rdna3_mes_queue_type_t)type, pipe, queue, 0);
+    else
+        rc = rdna3_mes_remove_queue(&ivars->core, &ivars->mes,
                                     (rdna3_mes_queue_type_t)type, pipe, queue);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::MesCreateQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                          uint32_t vmid, uint64_t owner)
+{
+    int rc = rdna3_mes_queue_create(&ivars->mes, (rdna3_mes_queue_type_t)type,
+                                    pipe, queue, vmid, owner);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::MesDestroyQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                           uint64_t owner)
+{
+    int rc = rdna3_mes_queue_destroy(&ivars->core, &ivars->mes,
+                                     (rdna3_mes_queue_type_t)type, pipe, queue, owner);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::MesSuspendQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                           uint64_t owner)
+{
+    int rc = rdna3_mes_queue_suspend(&ivars->core, &ivars->mes,
+                                     (rdna3_mes_queue_type_t)type, pipe, queue, owner);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::MesResumeQueue(uint32_t type, uint32_t pipe, uint32_t queue,
+                                          uint64_t owner)
+{
+    int rc = rdna3_mes_queue_resume(&ivars->core, &ivars->mes,
+                                    (rdna3_mes_queue_type_t)type, pipe, queue, owner);
     return rc ? K(rc) : kIOReturnSuccess;
 }
 
@@ -1155,6 +1202,17 @@ kern_return_t RDNA3Driver::GetIHStats(void* out)
     shared.storms = s.storms;
     shared.lastVmFaultStatus = s.last_vm_fault_status;
     shared.notifyDropped = s.notify_dropped;
+    shared.ring1Entries = s.ring1_entries;
+    shared.ring1Overflows = s.ring1_overflows;
+    shared.lastGfxhubFaultStatus = s.last_gfxhub_fault_status;
+    shared.lastMmhubFaultStatus = s.last_mmhub_fault_status;
+    shared.doorbellMode = s.doorbell_mode;
+    shared.doorbellFallback = s.doorbell_fallback;
+    shared.ring1DoorbellMode = s.ring1_doorbell_mode;
+    shared.ring1DoorbellFallback = s.ring1_doorbell_fallback;
+    shared.retryCamPending = s.retry_cam_pending;
+    shared.retryCamServiced = s.retry_cam_serviced;
+    shared.lastTimestamp = s.last_timestamp;
     *(RDNA3IHStats*)out = shared;
     return kIOReturnSuccess;
 }
@@ -1266,6 +1324,12 @@ kern_return_t RDNA3Driver::GetMesStatus(void* out)
     ms.ringIova = ivars->mes.mes_ring_iova;
     ms.wptr = ivars->mes.mes_wptr;
     ms.nextFence = ivars->mes.next_fence;
+    ms.hwResources1Set = ivars->mes.hw_resources_1_set;
+    ms.schedulingConfigSet = ivars->mes.scheduling_config_set;
+    ms.logEnabled = ivars->mes.log_enabled;
+    ms.logSize = ivars->mes.log_size;
+    ms.kiqHwResourcesSet = ivars->mes.kiq_hw_resources_set;
+    ms.schqInitialized = ivars->mes.schq_initialized;
     *(RDNA3MesStatus*)out = ms;
     return kIOReturnSuccess;
 }
@@ -1305,7 +1369,40 @@ kern_return_t RDNA3Driver::GPUReset()
         SetGfxMapper(ivars);
     }
     int rc = rdna3_gfx_soft_reset(&ivars->core, &ivars->gfx);
-    return rc ? K(rc) : kIOReturnSuccess;
+    if (rc) {
+        LOG("GFX: soft reset failed: %d", rc);
+        return K(rc);
+    }
+    LOG("GFX: soft reset complete");
+    return kIOReturnSuccess;
+}
+
+// Source-specific recovery (best-effort). kind: 1=CP/GFX, 2=SDMA, 3=MES.
+kern_return_t RDNA3Driver::RecoverSource(uint32_t kind, uint32_t instance)
+{
+    if (!BringupRequested()) return kIOReturnUnsupported;
+    switch (kind) {
+    case 1:
+        return GPUReset();
+    case 2: {
+        if (instance >= RDNA3_SDMA_MAX_INSTANCES) return kIOReturnBadArgument;
+        if (ivars->sdma.num_instances <= instance) return kIOReturnNotReady;
+        int rc = rdna3_sdma_soft_reset(&ivars->core, &ivars->sdma, instance);
+        if (rc) LOG("SDMA%u: soft reset failed during source recovery: %d", instance, rc);
+        rc = rdna3_sdma_start(&ivars->core, &ivars->sdma, instance);
+        if (rc) {
+            LOG("SDMA%u: restart failed during source recovery: %d", instance, rc);
+            return K(rc);
+        }
+        LOG("SDMA%u: source-specific recovery complete", instance);
+        return kIOReturnSuccess;
+    }
+    case 3:
+        LOG("MES: source-specific recovery requested (instance=%u), falling back to GPURecovery", instance);
+        return GPURecovery();
+    default:
+        return kIOReturnBadArgument;
+    }
 }
 
 // GPU recovery: after a reset the GMC and the rings must be rebuilt.

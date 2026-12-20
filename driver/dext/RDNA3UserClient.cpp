@@ -178,6 +178,31 @@ static kern_return_t sMesRemoveQueue(OSObject* t, void*, IOUserClientMethodArgum
                                 (uint32_t)a->scalarInput[2]);
 }
 
+static kern_return_t sMesCreateQueue(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->MesCreateQueue((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1],
+                                (uint32_t)a->scalarInput[2], (uint32_t)a->scalarInput[3],
+                                (uint64_t)a->scalarInput[4]);
+}
+
+static kern_return_t sMesDestroyQueue(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->MesDestroyQueue((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1],
+                                 (uint32_t)a->scalarInput[2], (uint64_t)a->scalarInput[3]);
+}
+
+static kern_return_t sMesSuspendQueue(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->MesSuspendQueue((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1],
+                                 (uint32_t)a->scalarInput[2], (uint64_t)a->scalarInput[3]);
+}
+
+static kern_return_t sMesResumeQueue(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->MesResumeQueue((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1],
+                                (uint32_t)a->scalarInput[2], (uint64_t)a->scalarInput[3]);
+}
+
 static kern_return_t sSubmit(OSObject* t, void*, IOUserClientMethodArguments* a)
 {
     return D(t)->Submit((uint32_t)a->scalarInput[0],
@@ -339,6 +364,12 @@ static kern_return_t sDCNReadEdid(OSObject* t, void*, IOUserClientMethodArgument
     if (ret == kIOReturnSuccess) { memcpy(a->structureOutput, edid, sizeof(edid)); a->structureOutputSize = sizeof(edid); }
     return ret;
 }
+static kern_return_t sGPUReset(OSObject* t, void*, IOUserClientMethodArguments*) { return D(t)->GPUReset(); }
+static kern_return_t sGPURecovery(OSObject* t, void*, IOUserClientMethodArguments*) { return D(t)->GPURecovery(); }
+static kern_return_t sRecoverSource(OSObject* t, void*, IOUserClientMethodArguments* a)
+{
+    return D(t)->RecoverSource((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1]);
+}
 
 static const IOUserClientMethodDispatch kMethods[] = {
     /* kRDNA3GetInfo         */ RDNA3_METHOD(sGetInfo,          0, 0, 0, sizeof(RDNA3Info)),
@@ -360,6 +391,10 @@ static const IOUserClientMethodDispatch kMethods[] = {
     /* kRDNA3LoadGCFirmware  */ RDNA3_METHOD(sLoadGCFirmware,   3, 0, 0, 0),
     /* kRDNA3MesMapQueue     */ RDNA3_METHOD(sMesMapQueue,      8, 0, 0, 0),
     /* kRDNA3MesRemoveQueue  */ RDNA3_METHOD(sMesRemoveQueue,   3, 0, 0, 0),
+    /* kRDNA3MesCreateQueue  */ RDNA3_METHOD(sMesCreateQueue,   5, 0, 0, 0),
+    /* kRDNA3MesDestroyQueue */ RDNA3_METHOD(sMesDestroyQueue,  4, 0, 0, 0),
+    /* kRDNA3MesSuspendQueue */ RDNA3_METHOD(sMesSuspendQueue,  4, 0, 0, 0),
+    /* kRDNA3MesResumeQueue  */ RDNA3_METHOD(sMesResumeQueue,   4, 0, 0, 0),
     /* kRDNA3Submit          */ RDNA3_METHOD(sSubmit,           3, 0, 0, 0),
     /* kRDNA3GetRingHead     */ RDNA3_METHOD(sGetRingHead,      1, 0, 1, 0),
     /* kRDNA3GetDCNInfo      */ RDNA3_METHOD(sGetDCNInfo,       0, 0, 0, sizeof(RDNA3DCNInfo)),
@@ -380,6 +415,9 @@ static const IOUserClientMethodDispatch kMethods[] = {
     /* kRDNA3DCNHpdRead      */ RDNA3_METHOD(sDCNHpdRead,       1, 0, 0, sizeof(RDNA3DCNHpd)),
     /* kRDNA3DCNListOutputs  */ RDNA3_METHOD(sDCNListOutputs,   0, 0, 0, sizeof(RDNA3DCNOutputs)),
     /* kRDNA3DCNReadEdid     */ RDNA3_METHOD(sDCNReadEdid,      1, 0, 0, 128),
+    /* kRDNA3GPUReset        */ RDNA3_METHOD(sGPUReset,         0, 0, 0, 0),
+    /* kRDNA3GPURecovery     */ RDNA3_METHOD(sGPURecovery,      0, 0, 0, 0),
+    /* kRDNA3RecoverSource   */ RDNA3_METHOD(sRecoverSource,    2, 0, 0, 0),
 };
 
 static_assert(sizeof(kMethods) / sizeof(kMethods[0]) == kRDNA3SelectorCount,
