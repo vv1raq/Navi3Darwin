@@ -56,7 +56,7 @@ IOReturn RDNA3NativeClient::externalMethod(uint32_t selector, IOExternalMethodAr
                                            IOExternalMethodDispatch* /*dispatch*/,
                                            OSObject* /*target*/, void* /*reference*/)
 {
-    if (!fSrv) return kIOReturnNotReady;
+    if (!fSrv || !fDriver) return kIOReturnNotReady;
 
     // Every input of this ABI is at most 4096 bytes, so it arrives inline.
     if (a->structureInputDescriptor) return kIOReturnBadArgument;
@@ -68,9 +68,11 @@ IOReturn RDNA3NativeClient::externalMethod(uint32_t selector, IOExternalMethodAr
                      ((a->structureOutputSize < sizeof(out)) ? (size_t)a->structureOutputSize : sizeof(out));
     uint32_t nout = a->scalarOutput ? a->scalarOutputCount : 0;
 
+    fDriver->Lock();
     uint32_t kr = rdna3_n48n_call(fSrv, selector,
                                   a->scalarInput, a->scalarInputCount, in, inSize,
                                   a->scalarOutput, &nout, out, &outSize);
+    fDriver->Unlock();
     if (kr != RDNA3_KR_SUCCESS) return (IOReturn)kr;
 
     a->scalarOutputCount = nout;
@@ -87,8 +89,11 @@ IOReturn RDNA3NativeClient::clientMemoryForType(UInt32 type, IOOptionBits* optio
                                                 IOMemoryDescriptor** memory)
 {
     if (!fSrv || !fDriver) return kIOReturnNotAttached;
+    fDriver->Lock();
     const rdna3_n48n_bo_t* bo = rdna3_n48n_bo(fSrv, type);
-    if (!bo) return kIOReturnNotFound;
-    if (options) *options = 0;
-    return fDriver->CopyNativeMemory(bo->opaque, memory);
+    void* opaque = bo ? bo->opaque : nullptr;
+    IOReturn ret = opaque ? fDriver->CopyNativeMemory(opaque, memory) : kIOReturnNotFound;
+    fDriver->Unlock();
+    if (ret == kIOReturnSuccess && options) *options = 0;
+    return ret;
 }

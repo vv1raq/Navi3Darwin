@@ -504,17 +504,26 @@ IOReturn RDNA3UserClient::externalMethod(uint32_t selector, IOExternalMethodArgu
 {
     if (selector >= kRDNA3SelectorCount || !kMethods[selector].function)
         return kIOReturnUnsupported;
-    return IOUserClient::externalMethod(selector, arguments,
+    RDNA3Driver* d = fDriver;
+    if (!d) return kIOReturnNotAttached;
+    d->Lock();
+    IOReturn ret = IOUserClient::externalMethod(selector, arguments,
                                         const_cast<IOExternalMethodDispatch*>(&kMethods[selector]),
                                         this, nullptr);
+    d->Unlock();
+    return ret;
 }
 
 IOReturn RDNA3UserClient::clientMemoryForType(UInt32 type, IOOptionBits* options,
                                               IOMemoryDescriptor** memory)
 {
-    if (!fDriver) return kIOReturnNotAttached;
+    RDNA3Driver* d = fDriver;
+    if (!d) return kIOReturnNotAttached;
     if (options) *options = 0;
-    return fDriver->CopyDMAMemory((uint32_t)type, memory);
+    d->Lock();
+    IOReturn ret = d->CopyDMAMemory((uint32_t)type, memory);
+    d->Unlock();
+    return ret;
 }
 
 

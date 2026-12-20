@@ -18,6 +18,7 @@ public:
     virtual void free() override;
     virtual bool start(IOService* provider) override;
     virtual void stop(IOService* provider) override;
+    virtual IOReturn setPowerState(unsigned long powerStateOrdinal, IOService* whatDevice) override;
     virtual IOReturn newUserClient(task_t owningTask, void* securityID, UInt32 type,
                                    OSDictionary* properties, IOUserClient** handler) override;
 
@@ -77,6 +78,10 @@ public:
     kern_return_t GetSdmaStatus(void* out);
     kern_return_t GPUReset();
     kern_return_t GPURecovery();
+
+    // Serialization for user-client / N48N entry points.
+    void Lock();
+    void Unlock();
 
 public:
     struct IVars;

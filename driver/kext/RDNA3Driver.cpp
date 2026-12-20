@@ -7,6 +7,8 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/OSAtomic.h>
 
 #include "RDNA3Driver.h"
@@ -41,10 +43,12 @@ struct RDNA3Driver::IVars {
     IOMemoryMap*  barMap[6];
     IOWorkLoop*   workLoop;
     IOInterruptEventSource* irqSource;
+    IOLock*       lock;                     // serializes driver state / userclient calls
     bool          opened;
     bool          started;                  // start() completed and service is live
     bool          stopping;                 // stop() in progress; reject new work
     bool          recovering;               // recovery/reset in progress
+    bool          suspended;                // power-managed sleep state
     bool          coreReady;                // rdna3_core_init/probe succeeded
     bool          ringsCreated;             // rdna3_ring_create_all succeeded
     rdna3_core_t  core;
@@ -269,7 +273,7 @@ static kern_return_t K(int rc)
 
 static inline bool DriverReady(RDNA3Driver::IVars* iv)
 {
-    return iv && iv->started && !iv->stopping;
+    return iv && iv->started && !iv->stopping && !iv->suspended;
 }
 
 static inline bool DriverBringupReady(RDNA3Driver::IVars* iv)
@@ -280,12 +284,27 @@ static inline bool DriverBringupReady(RDNA3Driver::IVars* iv)
 OSDefineMetaClassAndStructors(RDNA3Driver, IOService)
 
 // ---------- IOService ----------
+static void RDNA3Lock(void* ctx) { if (ctx) IOLockLock((IOLock*)ctx); }
+static void RDNA3Unlock(void* ctx) { if (ctx) IOLockUnlock((IOLock*)ctx); }
+
+static inline void DriverLock(RDNA3Driver::IVars* iv) { if (iv && iv->lock) IOLockLock(iv->lock); }
+static inline void DriverUnlock(RDNA3Driver::IVars* iv) { if (iv && iv->lock) IOLockUnlock(iv->lock); }
+
+void RDNA3Driver::Lock() { DriverLock(ivars); }
+void RDNA3Driver::Unlock() { DriverUnlock(ivars); }
+
 bool RDNA3Driver::init(OSDictionary* dict)
 {
     if (!IOService::init(dict)) return false;
     ivars = (IVars*)IOMallocZero(sizeof(IVars));
     if (!ivars) return false;
     memset(ivars, 0, sizeof(*ivars));
+    ivars->lock = IOLockAlloc();
+    if (!ivars->lock) {
+        IOFree(ivars, sizeof(IVars));
+        ivars = nullptr;
+        return false;
+    }
     ivars->gfx.ring_slot = 0xFFFFFFFFu;
     ivars->ihLogBudget = RDNA3_IH_LOG_BUDGET;
     ivars->mes.mes_fw_slot = 0xFFFFFFFFu;
@@ -297,6 +316,7 @@ bool RDNA3Driver::init(OSDictionary* dict)
 void RDNA3Driver::free()
 {
     if (ivars) {
+        if (ivars->lock) { IOLockFree(ivars->lock); ivars->lock = nullptr; }
         IOFree(ivars, sizeof(IVars));
         ivars = nullptr;
     }
@@ -420,6 +440,14 @@ bool RDNA3Driver::start(IOService* provider)
 
     // Firmware and queue initialization are driven by user-space uploads (kRDNA3LoadFirmware /
     // kRDNA3LoadFirmwareVram / kRDNA3LoadGCFirmware) once bring-up mode is enabled.
+    PMinit();
+    provider->joinPMtree(this);
+    static IOPMPowerState kPowerStates[] = {
+        { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
+    };
+    registerPowerDriver(this, kPowerStates, 2);
+
     ivars->started = true;
     registerService();
     return true;
@@ -1067,6 +1095,46 @@ void RDNA3Driver::InitGMC()
         (i.flags & kRDNA3GMCFlagLargeBAR) ? ", large BAR" : "", i.gartStart, i.gartEnd);
 }
 
+IOReturn RDNA3Driver::setPowerState(unsigned long powerStateOrdinal, IOService* /*whatDevice*/)
+{
+    if (!ivars) return IOPMAckImplied;
+
+    if (powerStateOrdinal == 0) {
+        DriverLock(ivars);
+        if (ivars->started && !ivars->stopping && !ivars->suspended) {
+            ivars->suspended = true;
+            if (ivars->coreReady) {
+                (void)rdna3_mes_stop(&ivars->core, &ivars->mes);
+                ivars->mes.running = 0; ivars->mes.booted = 0;
+                ivars->mes.kiq_running = 0; ivars->mes.kiq_booted = 0;
+                (void)rdna3_gfx_stop(&ivars->core, &ivars->gfx);
+                if (ivars->sdma.num_instances > 0)
+                    (void)rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
+            }
+            StopIH();
+            LOG("PM: suspended (engines halted, IH stopped; FW/CP reload required on wake)");
+        }
+        DriverUnlock(ivars);
+        return IOPMAckImplied;
+    }
+
+    DriverLock(ivars);
+    if (ivars->started && !ivars->stopping && ivars->suspended) {
+        ivars->suspended = false;
+        /* Re-arm IH after wake. Engines/firmware are not restarted automatically. */
+        if (ivars->ringsCreated && !ivars->ihMemoryLeaked) {
+            (void)InitIH();
+            if (ivars->ihReady) {
+                for (uint32_t i = 0; i < ivars->core.nrings; i++)
+                    (void)rdna3_ring_irq_attach(&ivars->core, i);
+            }
+        }
+        LOG("PM: resumed (IH rearmed; CP/MES/SDMA firmware reload may be required)");
+    }
+    DriverUnlock(ivars);
+    return IOPMAckImplied;
+}
+
 void RDNA3Driver::stop(IOService* provider)
 {
     if (!ivars) {
@@ -1080,6 +1148,7 @@ void RDNA3Driver::stop(IOService* provider)
 
     ivars->stopping = true;
     ivars->started = false;
+    DriverLock(ivars);
 
     /* Teardown is best-effort: a failed engine halt must not leave the driver half-stopped
      * (the system unloads the kext and releases its memory regardless). */
@@ -1168,6 +1237,8 @@ void RDNA3Driver::stop(IOService* provider)
         OSSafeReleaseNULL(ivars->pci);
     }
     OSSafeReleaseNULL(ivars->workLoop);
+    DriverUnlock(ivars);
+    PMstop();
     IOService::stop(provider);
 }
 
@@ -1640,6 +1711,7 @@ kern_return_t RDNA3Driver::GfxSmoke(uint32_t timeoutMs, uint64_t* fenceOut)
         (void)rdna3_gfx_get_status(&ivars->core, &ivars->gfx, &st);
         LOG("GFX smoke failed: rc=%d stage=%u fail=%u cp_stat=0x%x rb_active=0x%x rb_cntl=0x%x",
             rc, (unsigned)st.stage, (unsigned)st.fail_stage, st.cp_stat, st.rb_active, st.rb_cntl);
+        DumpEngineState(ivars, "gfx.smoke.fail");
         return K(rc);
     }
     *fenceOut = fence;
@@ -1748,6 +1820,21 @@ kern_return_t RDNA3Driver::GPUReset()
     return kIOReturnSuccess;
 }
 
+static void DumpEngineState(RDNA3Driver::IVars* ivars, const char* why)
+{
+    if (!ivars || !ivars->coreReady) return;
+    rdna3_gfx_status_t st = {};
+    (void)rdna3_gfx_get_status(&ivars->core, &ivars->gfx, &st);
+    LOG("DIAG(%s): CP_STAT=0x%08x RB_ACTIVE=0x%08x RB_CNTL=0x%08x GRBM_SOFT_RESET=0x%08x RLC_CNTL=0x%08x ME_CNTL=0x%08x MEC_CNTL=0x%08x",
+        why ? why : "?", st.cp_stat, st.rb_active, st.rb_cntl, st.grbm_soft_reset, st.rlc_cntl, st.me_cntl, st.mec_cntl);
+    if (ivars->ih.valid) {
+        const rdna3_ih_stats_t& s = ivars->ih.stats;
+        LOG("DIAG(%s): IH storms=%llu faults=%llu vm=%llu ovf=%llu eop=%llu last_vm=0x%llx vmid=%u pasid=%u hub=%u last_cp_src=%u",
+            why ? why : "?", s.storms, s.cp_faults, s.vm_faults, s.overflows, s.cp_eop,
+            s.last_vm_fault_addr, s.last_vm_fault_vmid, s.last_vm_fault_pasid, s.last_vm_fault_hub, s.last_cp_fault_source);
+    }
+}
+
 // GPU recovery: after a reset the GMC and the rings must be rebuilt.
 kern_return_t RDNA3Driver::GPURecovery()
 {
@@ -1757,6 +1844,7 @@ kern_return_t RDNA3Driver::GPURecovery()
     if (ivars->ihMemoryLeaked) return kIOReturnNotPermitted;
 
     ivars->recovering = true;
+    DumpEngineState(ivars, "recovery.begin");
 
     /* Best-effort halt: keep going to reach a consistent quiesced state. */
     int firstErr = RDNA3_OK;
@@ -1775,9 +1863,17 @@ kern_return_t RDNA3Driver::GPURecovery()
         LOG("GFX stop failed during recovery: %d", gfxRc);
         if (!firstErr) firstErr = gfxRc;
     }
+    /* Best-effort hard reset of hung CP/GFX block before rebuilding rings. */
+    if (!ivars->gfx.gc_base) (void)rdna3_gfx_probe(&ivars->core, &ivars->gfx);
+    if (ivars->gfx.gc_base) {
+        SetGfxMapper(ivars);
+        int rst = rdna3_gfx_soft_reset(&ivars->core, &ivars->gfx);
+        if (rst) LOG("GFX soft reset during recovery failed: %d", rst);
+    }
     if (ivars->sdma.num_instances > 0) {
         int sRc = rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
         if (sRc) LOG("SDMA stop failed during recovery: %d", sRc);
+        (void)rdna3_sdma_soft_reset(&ivars->core, &ivars->sdma, 0);
     }
 
     StopIH();
@@ -1848,6 +1944,7 @@ kern_return_t RDNA3Driver::GPURecovery()
             rdna3_ring_irq_attach(&ivars->core, i);
     }
 
+    DumpEngineState(ivars, firstErr ? "recovery.end.error" : "recovery.end.ok");
     ivars->recovering = false;
     if (firstErr) return K(firstErr);
     return kIOReturnSuccess;
