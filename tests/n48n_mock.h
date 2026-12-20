@@ -129,6 +129,7 @@ static void mock_setup(int with_ring)
     core.ip_valid = 1; core.ip_info.vramSizeMB = 16384;
     add_ip(RDNA3_HWID_GC, 11, GC_BASE, 0xA000);
     add_ip(RDNA3_HWID_MMHUB, 3, 0x1A000, 0x1A000);
+    regs[GC_BASE + rdna3_regs_gc_11_0_0[HR_MC_VM_FB_LOCATION_BASE].off] = 0x8000;
     regs[0x1A000 + rdna3_regs_mmhub_3_0_0[HR_MC_VM_FB_LOCATION_BASE].off] = 0x8000;
     regs[0x1A000 + rdna3_regs_mmhub_3_0_0[HR_MC_VM_FB_LOCATION_TOP].off] = 0x83FF;
     regs[GC_BASE + 0x13de] = 0x00000545;        /* any live value */

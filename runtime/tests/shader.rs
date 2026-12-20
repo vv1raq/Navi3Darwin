@@ -631,7 +631,7 @@ fn rejects_unsupported_air_metadata_and_stage() {
     let wrong = rdna3::shader::air::parse(FRAG, "vertex").unwrap_err();
     assert!(wrong.contains("declares") && wrong.contains("requested"));
 
-    let unknown = rdna3::shader::air::parse(FRAG, "compute").unwrap_err();
+    let unknown = rdna3::shader::air::parse(FRAG, "bogus").unwrap_err();
     assert!(unknown.contains("unsupported shader stage"));
 
     let missing = rdna3::shader::air::parse("define void @main() {\nentry:\n  ret void\n}", "fragment").unwrap_err();

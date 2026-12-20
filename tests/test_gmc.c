@@ -62,6 +62,8 @@ static void setup(uint8_t gc_rev, uint8_t mm_rev)
     add_ip(RDNA3_HWID_MMHUB, 3, mm_rev, 0x1A000, 0x1A000);
     /* what the firmware left: VRAM at 0x8000000000 */
     const rdna3_regdef_t* m = mm_rev == 2 ? rdna3_regs_mmhub_3_0_2 : rdna3_regs_mmhub_3_0_0;
+    const rdna3_regdef_t* gr = (gc_rev == 3) ? rdna3_regs_gc_11_0_3 : rdna3_regs_gc_11_0_0;
+    regs[0x1260 + gr[HR_MC_VM_FB_LOCATION_BASE].off] = 0x8000;
     regs[0x1A000 + m[HR_MC_VM_FB_LOCATION_BASE].off] = 0x8000;
     regs[0x1A000 + m[HR_MC_VM_FB_LOCATION_TOP].off] = 0x83FF;
 }
