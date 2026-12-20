@@ -111,7 +111,21 @@ static int da(void* c, uint64_t s, void** op, uint64_t* iova) {
     }
     return *op ? 0 : RDNA3_E_NOMEM;
 }
-static void df(void* c, void* op) { (void)c; if (op == g_last_dma) { g_last_dma = NULL; g_last_dma_size = 0; } free(op); }
+static void df(void* c, void* op) {
+    (void)c;
+    if (op == g_last_dma) { g_last_dma = NULL; g_last_dma_size = 0; }
+    for (uint32_t i = 0; i < g_ring_dma_count; i++) {
+        if (g_ring_dma[i] == (uint8_t*)op) {
+            g_ring_dma[i] = g_ring_dma[g_ring_dma_count - 1];
+            g_ring_dma_size[i] = g_ring_dma_size[g_ring_dma_count - 1];
+            g_ring_dma[g_ring_dma_count - 1] = NULL;
+            g_ring_dma_size[g_ring_dma_count - 1] = 0;
+            g_ring_dma_count--;
+            break;
+        }
+    }
+    free(op);
+}
 static void* dc(void* c, void* op) { (void)c; return op; }
 static void put32(uint8_t* p, uint32_t v) { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); p[2]=(uint8_t)(v>>16); p[3]=(uint8_t)(v>>24); }
 
