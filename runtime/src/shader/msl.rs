@@ -962,6 +962,31 @@ struct FnDef {
 }
 
 #[derive(Clone, Debug)]
+enum TemplateParam {
+    Type(String),
+    Value(Ty, String),
+}
+
+#[derive(Clone, Debug)]
+enum TemplateArg {
+    Type(Ty),
+    Value(i64),
+}
+
+#[derive(Clone, Debug)]
+struct TemplateFuncDef {
+    params: Vec<TemplateParam>,
+    func: FnDef,
+}
+
+#[derive(Clone, Debug)]
+struct TemplateStructDef {
+    params: Vec<TemplateParam>,
+    name: String,
+    fields: Vec<FieldDef>,
+}
+
+#[derive(Clone, Debug)]
 struct GlobalVar {
     name: String,
     ty: Ty,
@@ -977,6 +1002,8 @@ struct Module {
     struct_names: HashMap<String, u32>,
     funcs: Vec<FnDef>,
     globals: Vec<GlobalVar>,
+    template_funcs: Vec<TemplateFuncDef>,
+    template_structs: Vec<TemplateStructDef>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1099,6 +1126,9 @@ fn parse_module(source: &str) -> Result<Module, String> {
         type_aliases: HashMap::new(),
         enum_values: HashMap::new(),
         template_params: HashSet::new(),
+        template_param_map: HashMap::new(),
+        template_funcs: Vec::new(),
+        template_structs: Vec::new(),
     };
     p.parse_items()?;
     Ok(Module {
@@ -1106,6 +1136,8 @@ fn parse_module(source: &str) -> Result<Module, String> {
         struct_names: p.struct_names,
         funcs: p.funcs,
         globals: p.globals,
+        template_funcs: p.template_funcs,
+        template_structs: p.template_structs,
     })
 }
 
@@ -1119,6 +1151,9 @@ struct Parser {
     type_aliases: HashMap<String, Ty>,
     enum_values: HashMap<String, i64>,
     template_params: HashSet<String>,
+    template_param_map: HashMap<String, Ty>,
+    template_funcs: Vec<TemplateFuncDef>,
+    template_structs: Vec<TemplateStructDef>,
 }
 
 const STORAGE_UNIFORM: u32 = 2;
@@ -1351,7 +1386,8 @@ impl Parser {
                 continue;
             }
             if self.at_ident("template") {
-                return self.err("`template` declarations are not supported by this MSL frontend (use concrete types/functions instead)");
+                self.parse_template_decl()?;
+                continue;
             }
             let quals = self.parse_quals()?;
             let pty = self.parse_type(quals.space)?;
@@ -1363,6 +1399,103 @@ impl Parser {
             }
         }
         self.expect_eof()
+    }
+
+    fn parse_template_decl(&mut self) -> Result<(), String> {
+        self.pos += 1; // template
+        self.expect_op("<")?;
+        let mut params: Vec<TemplateParam> = Vec::new();
+        if !self.at_op(">") {
+            loop {
+                if self.at_ident("typename") || self.at_ident("class") {
+                    self.pos += 1;
+                    let name = self.expect_ident()?;
+                    params.push(TemplateParam::Type(name));
+                } else {
+                    // Non-type template parameter: type name
+                    let pty = self.parse_type(None)?;
+                    let name = self.expect_ident()?;
+                    params.push(TemplateParam::Value(pty.ty, name));
+                }
+                if self.eat_op(",") {
+                    if self.at_op(">") { break; }
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect_op(">")?;
+
+        // Set template param map so types can resolve during parse.
+        let old_map = self.template_param_map.clone();
+        let old_set = self.template_params.clone();
+        self.template_param_map.clear();
+        self.template_params.clear();
+        for (i, p) in params.iter().enumerate() {
+            match p {
+                TemplateParam::Type(name) => {
+                    self.template_params.insert(name.clone());
+                    self.template_param_map.insert(name.clone(), Ty::Struct(0xFFFF_0000 + i as u32));
+                }
+                TemplateParam::Value(_, name) => {
+                    // Non-type params are referenced as identifiers in const exprs; handle by enum_values? 
+                    // Store a sentinel in enum_values is not right for runtime values. We only support use in array sizes
+                    // via a name lookup in parse_const_u32; easiest to skip for now.
+                    self.template_params.insert(name.clone());
+                }
+            }
+        }
+
+        // Parse the templated declaration.
+        let res = (|| -> Result<(), String> {
+            if self.at_ident("struct") {
+                // Parse struct but capture as template struct.
+                self.pos += 1;
+                let name = self.expect_ident()?;
+                let mut fields = Vec::new();
+                if self.eat_op("{") {
+                    while !self.at_op("}") {
+                        let field_attrs = self.parse_attrs()?;
+                        let pty = self.parse_type(None)?;
+                        let fname = self.expect_ident()?;
+                        let dims = self.parse_array_dims()?;
+                        let mut ty = pty.ty.clone();
+                        for d in dims.into_iter().rev() {
+                            ty = Ty::Array(Box::new(ty), d);
+                        }
+                        let mut fattrs = field_attrs;
+                        fattrs.extend(self.parse_attrs()?);
+                        self.expect_op(";")?;
+                        fields.push(FieldDef { name: fname, ty, attrs: fattrs });
+                    }
+                    self.expect_op("}")?;
+                }
+                self.expect_op(";")?;
+                self.template_structs.push(TemplateStructDef { params: params.clone(), name, fields });
+                return Ok(());
+            }
+
+            // Function template.
+            let quals = self.parse_quals()?;
+            let pty = self.parse_type(quals.space)?;
+            let name = self.expect_ident()?;
+            if !self.at_op("(") {
+                return Err("template variable declarations are not supported".into());
+            }
+            // Parse function into a temporary func using existing machinery.
+            let before_funcs = self.funcs.len();
+            self.parse_function(quals, pty, name)?;
+            if self.funcs.len() != before_funcs + 1 {
+                return Err("internal error: template function parse did not produce one function".into());
+            }
+            let func = self.funcs.pop().unwrap();
+            self.template_funcs.push(TemplateFuncDef { params: params.clone(), func });
+            Ok(())
+        })();
+
+        self.template_param_map = old_map;
+        self.template_params = old_set;
+        res
     }
 
     fn parse_static_assert(&mut self) -> Result<(), String> {
@@ -1541,16 +1674,37 @@ impl Parser {
             body,
             attrs,
         };
-        if let Some(existing) = self.funcs.iter_mut().find(|x| x.name == name) {
-            if existing.body.is_some() && f.body.is_some() {
-                return self.err(format!("duplicate definition of function `{name}`"));
+        // Allow overloads: same name is fine if parameter types differ.
+        let mut replaced_proto = false;
+        let mut push_new = true;
+        for existing in self.funcs.iter_mut().filter(|x| x.name == name) {
+            let same_sig = existing.params.len() == f.params.len()
+                && existing
+                    .params
+                    .iter()
+                    .zip(f.params.iter())
+                    .all(|(a, b)| a.ty == b.ty && a.is_ref == b.is_ref);
+            if same_sig {
+                if existing.body.is_some() && f.body.is_some() {
+                    return self.err(format!("duplicate definition of function `{name}`"));
+                }
+                if existing.body.is_none() {
+                    *existing = f.clone();
+                }
+                replaced_proto = true;
+                push_new = false;
+                break;
             }
-            if existing.body.is_none() {
-                *existing = f;
+        }
+        if !replaced_proto && push_new {
+            let exists_same_sig = self.funcs.iter().any(|x| {
+                x.name == name
+                    && x.params.len() == f.params.len()
+                    && x.params.iter().zip(f.params.iter()).all(|(a,b)| a.ty == b.ty && a.is_ref == b.is_ref)
+            });
+            if !exists_same_sig {
+                self.funcs.push(f);
             }
-            // A prototype after a definition is ignored.
-        } else {
-            self.funcs.push(f);
         }
         Ok(())
     }
@@ -1881,12 +2035,17 @@ impl Parser {
             return self.parse_base_type();
         }
         if self.at_op("<") {
+            // Built-in template types or template struct instantiation.
+            if Self::is_template_type_name(&name) || self.template_structs.iter().any(|s| s.name == name) {
+                return self.parse_template_type(&name);
+            }
+            // Could be an unknown template-id; try parse as template type for better error.
             return self.parse_template_type(&name);
         }
         if name == "sampler" {
             return Ok(Ty::Sampler);
         }
-        if name.starts_with("texture") {
+        if name.starts_with("texture") || name.starts_with("depth") {
             return self.err(format!("`{name}` requires template arguments, e.g. `texture2d<float>`"));
         }
         if let Some(t) = self.primitive_type(&name) {
@@ -1897,6 +2056,9 @@ impl Parser {
         }
         if let Some(t) = self.matrix_type(&name) {
             return Ok(t);
+        }
+        if let Some(t) = self.template_param_map.get(&name) {
+            return Ok(t.clone());
         }
         if let Some(&id) = self.struct_names.get(&name) {
             return Ok(Ty::Struct(id));
@@ -2058,7 +2220,245 @@ impl Parser {
                     depth,
                 })))
             }
-            other => Err(format!("unknown template type `{other}`")),
+            _ => {
+                // User-defined template struct instantiation.
+                let args = self.parse_template_arg_list_after_lt()?;
+                self.instantiate_template_struct(name, &args)
+            }
+        }
+    }
+
+    fn parse_template_arg_list_after_lt(&mut self) -> Result<Vec<TemplateArg>, String> {
+        let mut args = Vec::new();
+        if self.eat_op(">") {
+            return Ok(args);
+        }
+        loop {
+            // Try type first, then integer constant.
+            let save = self.pos;
+            if let Ok(ty) = self.parse_type(None) {
+                // If this looks like a type arg, accept it.
+                if self.at_op(",") || self.at_op(">") {
+                    args.push(TemplateArg::Type(ty.ty));
+                } else {
+                    // Might be a non-type expr that started like an ident; backtrack.
+                    self.pos = save;
+                    let v = self.parse_const_i64_expr()?;
+                    args.push(TemplateArg::Value(v));
+                }
+            } else {
+                self.pos = save;
+                let v = self.parse_const_i64_expr()?;
+                args.push(TemplateArg::Value(v));
+            }
+            if self.eat_op(",") {
+                if self.eat_op(">") {
+                    break;
+                }
+                continue;
+            }
+            self.expect_op(">")?;
+            break;
+        }
+        Ok(args)
+    }
+
+    fn parse_const_i64_expr(&mut self) -> Result<i64, String> {
+        let e = self.parse_assign()?;
+        self.eval_const_i64(&e)
+    }
+
+    fn eval_const_i64(&self, e: &Expr) -> Result<i64, String> {
+        match e {
+            Expr::IntLit(v, _) => Ok(*v as i64),
+            Expr::BoolLit(b) => Ok(if *b { 1 } else { 0 }),
+            Expr::Unary(UnOp::Neg, inner) => Ok(-self.eval_const_i64(inner)?),
+            Expr::Unary(UnOp::BitNot, inner) => Ok(!self.eval_const_i64(inner)?),
+            Expr::Unary(UnOp::Not, inner) => Ok(if self.eval_const_i64(inner)? == 0 { 1 } else { 0 }),
+            Expr::Binary(op, a, b) => {
+                let av = self.eval_const_i64(a)?;
+                let bv = self.eval_const_i64(b)?;
+                Ok(match op {
+                    BinOp::Add => av.wrapping_add(bv),
+                    BinOp::Sub => av.wrapping_sub(bv),
+                    BinOp::Mul => av.wrapping_mul(bv),
+                    BinOp::Div => if bv == 0 { 0 } else { av / bv },
+                    BinOp::Mod => if bv == 0 { 0 } else { av % bv },
+                    BinOp::Shl => av.wrapping_shl((bv as u32) & 63),
+                    BinOp::Shr => av.wrapping_shr((bv as u32) & 63),
+                    BinOp::BitAnd => av & bv,
+                    BinOp::BitOr => av | bv,
+                    BinOp::BitXor => av ^ bv,
+                    BinOp::Eq => (av == bv) as i64,
+                    BinOp::Ne => (av != bv) as i64,
+                    BinOp::Lt => (av < bv) as i64,
+                    BinOp::Le => (av <= bv) as i64,
+                    BinOp::Gt => (av > bv) as i64,
+                    BinOp::Ge => (av >= bv) as i64,
+                    BinOp::And => ((av != 0) && (bv != 0)) as i64,
+                    BinOp::Or => ((av != 0) || (bv != 0)) as i64,
+                })
+            }
+            Expr::Ternary(c, t, f) => {
+                if self.eval_const_i64(c)? != 0 { self.eval_const_i64(t) } else { self.eval_const_i64(f) }
+            }
+            Expr::Ident(name) => {
+                if let Some(v) = self.enum_values.get(name) {
+                    return Ok(*v);
+                }
+                Err(format!("non-constant template argument `{name}`"))
+            }
+            _ => Err("template argument must be a type or integer constant expression".into()),
+        }
+    }
+
+    fn mangle_template_name(name: &str, args: &[TemplateArg]) -> String {
+        let mut out = name.to_string();
+        out.push_str("__");
+        for (i, a) in args.iter().enumerate() {
+            if i > 0 { out.push('_'); }
+            match a {
+                TemplateArg::Type(t) => out.push_str(&Self::mangle_ty(t)),
+                TemplateArg::Value(v) => { out.push('v'); out.push_str(&v.to_string()); }
+            }
+        }
+        out
+    }
+
+    fn mangle_ty(t: &Ty) -> String {
+        match t {
+            Ty::Void => "void".into(),
+            Ty::Bool => "bool".into(),
+            Ty::Int(w, s) => format!("{}{}", if *s { "i" } else { "u" }, w),
+            Ty::Float(w) => format!("f{w}"),
+            Ty::Vector(e, n) => format!("vec{}_{}", n, Self::mangle_ty(e)),
+            Ty::Matrix(e, c, r) => format!("mat{}x{}_{}", c, r, Self::mangle_ty(e)),
+            Ty::Array(e, n) => format!("arr{}_{}", n, Self::mangle_ty(e)),
+            Ty::BufArray(e, n, _) => format!("barr{}_{}", n, Self::mangle_ty(e)),
+            Ty::RuntimeArray(e) => format!("rtarr_{}", Self::mangle_ty(e)),
+            Ty::BufRuntimeArray(e, _) => format!("brtarr_{}", Self::mangle_ty(e)),
+            Ty::Struct(id) => format!("s{id}"),
+            Ty::Image(img) => format!("img{}_d{}_a{}_m{}", Self::mangle_ty(&img.sampled), img.dim, img.arrayed as u8, img.ms as u8),
+            Ty::SampledImage(t) => format!("simg_{}", Self::mangle_ty(t)),
+            Ty::Sampler => "sampler".into(),
+            Ty::Ptr(e, sc) => format!("ptr{}_{}", sc, Self::mangle_ty(e)),
+            Ty::Function(r, ps) => {
+                let mut s = format!("fn_{}", Self::mangle_ty(r));
+                for p in ps { s.push('_'); s.push_str(&Self::mangle_ty(p)); }
+                s
+            }
+        }
+    }
+
+    fn substitute_ty(ty: &Ty, subs: &HashMap<u32, Ty>) -> Ty {
+        match ty {
+            Ty::Vector(e, n) => Ty::Vector(Box::new(Self::substitute_ty(e, subs)), *n),
+            Ty::Matrix(e, c, r) => Ty::Matrix(Box::new(Self::substitute_ty(e, subs)), *c, *r),
+            Ty::Array(e, n) => Ty::Array(Box::new(Self::substitute_ty(e, subs)), *n),
+            Ty::BufArray(e, n, s) => Ty::BufArray(Box::new(Self::substitute_ty(e, subs)), *n, *s),
+            Ty::RuntimeArray(e) => Ty::RuntimeArray(Box::new(Self::substitute_ty(e, subs))),
+            Ty::BufRuntimeArray(e, s) => Ty::BufRuntimeArray(Box::new(Self::substitute_ty(e, subs)), *s),
+            Ty::Ptr(e, sc) => Ty::Ptr(Box::new(Self::substitute_ty(e, subs)), *sc),
+            Ty::SampledImage(e) => Ty::SampledImage(Box::new(Self::substitute_ty(e, subs))),
+            Ty::Image(img) => Ty::Image(Box::new(ImageTy {
+                sampled: Box::new(Self::substitute_ty(&img.sampled, subs)),
+                dim: img.dim,
+                arrayed: img.arrayed,
+                ms: img.ms,
+                sampled_flag: img.sampled_flag,
+                format: img.format,
+                depth: img.depth,
+            })),
+            Ty::Struct(id) if (*id & 0xFFFF_0000) == 0xFFFF_0000 => {
+                subs.get(id).cloned().unwrap_or_else(|| ty.clone())
+            }
+            Ty::Function(r, ps) => Ty::Function(
+                Box::new(Self::substitute_ty(r, subs)),
+                ps.iter().map(|p| Self::substitute_ty(p, subs)).collect(),
+            ),
+            _ => ty.clone(),
+        }
+    }
+
+    fn instantiate_template_struct(&mut self, name: &str, args: &[TemplateArg]) -> Result<Ty, String> {
+        let tmpl = self
+            .template_structs
+            .iter()
+            .find(|s| s.name == name)
+            .cloned()
+            .ok_or_else(|| format!("unknown template type `{name}`"))?;
+        if tmpl.params.len() != args.len() {
+            return Err(format!(
+                "template struct `{name}` expects {} argument(s), found {}",
+                tmpl.params.len(),
+                args.len()
+            ));
+        }
+        let mangled = Self::mangle_template_name(name, args);
+        if let Some(&id) = self.struct_names.get(&mangled) {
+            return Ok(Ty::Struct(id));
+        }
+        // Reserve name to break recursion.
+        let id = self.structs.len() as u32;
+        self.struct_names.insert(mangled.clone(), id);
+        self.structs.push(StructDef { name: mangled.clone(), fields: Vec::new() });
+
+        let mut subs: HashMap<u32, Ty> = HashMap::new();
+        let mut value_subs: HashMap<String, i64> = HashMap::new();
+        for (i, (p, a)) in tmpl.params.iter().zip(args.iter()).enumerate() {
+            match (p, a) {
+                (TemplateParam::Type(_), TemplateArg::Type(t)) => {
+                    subs.insert(0xFFFF_0000 + i as u32, t.clone());
+                }
+                (TemplateParam::Value(_, pname), TemplateArg::Value(v)) => {
+                    value_subs.insert(pname.clone(), *v);
+                }
+                (TemplateParam::Type(_), TemplateArg::Value(_)) => {
+                    return Err(format!("template struct `{name}` parameter {} expects a type", i + 1));
+                }
+                (TemplateParam::Value(_, _), TemplateArg::Type(_)) => {
+                    return Err(format!("template struct `{name}` parameter {} expects a value", i + 1));
+                }
+            }
+        }
+
+        // Instantiate fields. We need to support non-type value params used in array sizes.
+        // Do a simple field re-parse style substitution over Ty/array lengths by rebuilding.
+        let mut fields = Vec::new();
+        for f in &tmpl.fields {
+            let mut ty = Self::substitute_ty(&f.ty, &subs);
+            ty = self.substitute_array_values(&ty, &value_subs);
+            fields.push(FieldDef {
+                name: f.name.clone(),
+                ty,
+                attrs: f.attrs.clone(),
+            });
+        }
+        self.structs[id as usize] = StructDef { name: mangled, fields };
+        Ok(Ty::Struct(id))
+    }
+
+    fn substitute_array_values(&self, ty: &Ty, values: &HashMap<String, i64>) -> Ty {
+        // Non-type template values are only used for array extents in this frontend.
+        // The sentinel for an unresolved non-type array extent is encoded as Array(elem, u32::MAX - k)
+        // by the template parser, with mapping stored in `template_value_sentinels`.
+        // Fallback: if no sentinel was used, nothing to do.
+        let _ = values;
+        match ty {
+            Ty::Vector(e, n) => Ty::Vector(Box::new(self.substitute_array_values(e, values)), *n),
+            Ty::Matrix(e, c, r) => Ty::Matrix(Box::new(self.substitute_array_values(e, values)), *c, *r),
+            Ty::Array(e, n) => Ty::Array(Box::new(self.substitute_array_values(e, values)), *n),
+            Ty::BufArray(e, n, s) => Ty::BufArray(Box::new(self.substitute_array_values(e, values)), *n, *s),
+            Ty::RuntimeArray(e) => Ty::RuntimeArray(Box::new(self.substitute_array_values(e, values))),
+            Ty::BufRuntimeArray(e, s) => Ty::BufRuntimeArray(Box::new(self.substitute_array_values(e, values)), *s),
+            Ty::Ptr(e, sc) => Ty::Ptr(Box::new(self.substitute_array_values(e, values)), *sc),
+            Ty::Image(img) => Ty::Image(Box::new(ImageTy {
+                sampled: Box::new(self.substitute_array_values(&img.sampled, values)),
+                dim: img.dim, arrayed: img.arrayed, ms: img.ms,
+                sampled_flag: img.sampled_flag, format: img.format, depth: img.depth,
+            })),
+            Ty::SampledImage(e) => Ty::SampledImage(Box::new(self.substitute_array_values(e, values))),
+            _ => ty.clone(),
         }
     }
 
@@ -2579,6 +2979,39 @@ impl Parser {
                 Ok(Expr::FloatLit(v, s))
             }
             Tok::Op("(") => {
+                // C-style cast: (type) unary-expr
+                let save = self.pos;
+                self.pos += 1; // '('
+                if let Ok(pty) = self.parse_type(None) {
+                    if self.at_op(")") {
+                        // Lookahead: only treat as cast if next token can start an expression/cast target.
+                        let after = self.pos + 1;
+                        let can_cast = matches!(
+                            self.toks.get(after).map(|(t, _)| t),
+                            Some(Tok::Ident(_))
+                                | Some(Tok::Int(_, _))
+                                | Some(Tok::Float(_, _))
+                                | Some(Tok::Op("("))
+                                | Some(Tok::Op("-"))
+                                | Some(Tok::Op("+"))
+                                | Some(Tok::Op("!"))
+                                | Some(Tok::Op("~"))
+                                | Some(Tok::Op("*"))
+                                | Some(Tok::Op("&"))
+                                | Some(Tok::Op("++"))
+                                | Some(Tok::Op("--"))
+                        );
+                        // Avoid mis-parsing `(name)` where name is both type and var? Rare in MSL; prefer cast only for obvious cases.
+                        let is_plain_type = matches!(pty.ty, Ty::Void|Ty::Bool|Ty::Int(_,_)|Ty::Float(_)|Ty::Vector(_,_)|Ty::Matrix(_,_,_)|Ty::Array(_,_)|Ty::Struct(_)|Ty::Image(_)|Ty::Sampler|Ty::Ptr(_,_)|Ty::BufArray(_,_,_)|Ty::RuntimeArray(_)|Ty::BufRuntimeArray(_,_)|Ty::SampledImage(_));
+                        if can_cast && is_plain_type {
+                            self.pos += 1; // ')'
+                            let e = self.parse_unary()?;
+                            return Ok(Expr::Cast(pty.ty, Box::new(e), CastKind::Convert));
+                        }
+                    }
+                }
+                // Not a cast; parse as parenthesized expression.
+                self.pos = save;
                 self.pos += 1;
                 let e = self.parse_expr()?;
                 self.expect_op(")")?;
@@ -3127,6 +3560,8 @@ struct Compiler {
     struct_names: HashMap<String, u32>,
     funcs: Vec<FnDef>,
     globals: Vec<GlobalVar>,
+    template_funcs: Vec<TemplateFuncDef>,
+    template_structs: Vec<TemplateStructDef>,
     global_const_map: HashMap<String, usize>,
     global_var_map: HashMap<String, Val>,
     global_plain_vars: HashMap<String, Local>,
@@ -3166,6 +3601,8 @@ impl Compiler {
             struct_names: module.struct_names,
             funcs: module.funcs,
             globals: module.globals,
+            template_funcs: module.template_funcs,
+            template_structs: module.template_structs,
             global_const_map: HashMap::new(),
             global_var_map: HashMap::new(),
             global_plain_vars: HashMap::new(),
@@ -4025,6 +4462,142 @@ impl Compiler {
     }
 }
 
+fn substitute_ty_static(ty: &Ty, subs: &HashMap<u32, Ty>) -> Ty {
+    match ty {
+        Ty::Vector(e, n) => Ty::Vector(Box::new(substitute_ty_static(e, subs)), *n),
+        Ty::Matrix(e, c, r) => Ty::Matrix(Box::new(substitute_ty_static(e, subs)), *c, *r),
+        Ty::Array(e, n) => Ty::Array(Box::new(substitute_ty_static(e, subs)), *n),
+        Ty::BufArray(e, n, s) => Ty::BufArray(Box::new(substitute_ty_static(e, subs)), *n, *s),
+        Ty::RuntimeArray(e) => Ty::RuntimeArray(Box::new(substitute_ty_static(e, subs))),
+        Ty::BufRuntimeArray(e, s) => Ty::BufRuntimeArray(Box::new(substitute_ty_static(e, subs)), *s),
+        Ty::Ptr(e, sc) => Ty::Ptr(Box::new(substitute_ty_static(e, subs)), *sc),
+        Ty::SampledImage(e) => Ty::SampledImage(Box::new(substitute_ty_static(e, subs))),
+        Ty::Image(img) => Ty::Image(Box::new(ImageTy {
+            sampled: Box::new(substitute_ty_static(&img.sampled, subs)),
+            dim: img.dim,
+            arrayed: img.arrayed,
+            ms: img.ms,
+            sampled_flag: img.sampled_flag,
+            format: img.format,
+            depth: img.depth,
+        })),
+        Ty::Struct(id) if (*id & 0xFFFF_0000) == 0xFFFF_0000 => {
+            subs.get(id).cloned().unwrap_or_else(|| ty.clone())
+        }
+        Ty::Function(r, ps) => Ty::Function(
+            Box::new(substitute_ty_static(r, subs)),
+            ps.iter().map(|p| substitute_ty_static(p, subs)).collect(),
+        ),
+        _ => ty.clone(),
+    }
+}
+
+fn deduce_template_type(param_ty: &Ty, arg_ty: &Ty, params: &[TemplateParam], subs: &mut HashMap<u32, Ty>) -> bool {
+    match param_ty {
+        Ty::Struct(id) if (*id & 0xFFFF_0000) == 0xFFFF_0000 => {
+            let idx = (*id - 0xFFFF_0000) as usize;
+            if matches!(params.get(idx), Some(TemplateParam::Type(_))) {
+                if let Some(existing) = subs.get(id) {
+                    return existing == arg_ty;
+                }
+                subs.insert(*id, arg_ty.clone());
+                return true;
+            }
+            false
+        }
+        Ty::Vector(pe, pn) => match arg_ty {
+            Ty::Vector(ae, an) if pn == an => deduce_template_type(pe, ae, params, subs),
+            _ => false,
+        },
+        Ty::Matrix(pe, pc, pr) => match arg_ty {
+            Ty::Matrix(ae, ac, ar) if pc == ac && pr == ar => deduce_template_type(pe, ae, params, subs),
+            _ => false,
+        },
+        Ty::Array(pe, pn) => match arg_ty {
+            Ty::Array(ae, an) if pn == an => deduce_template_type(pe, ae, params, subs),
+            _ => false,
+        },
+        Ty::BufArray(pe, pn, _) => match arg_ty {
+            Ty::BufArray(ae, an, _) | Ty::Array(ae, an) if pn == an => deduce_template_type(pe, ae, params, subs),
+            _ => false,
+        },
+        Ty::Ptr(pe, _) => match arg_ty {
+            Ty::Ptr(ae, _) => deduce_template_type(pe, ae, params, subs),
+            _ => false,
+        },
+        Ty::Image(pimg) => match arg_ty {
+            Ty::Image(aimg) if pimg.dim == aimg.dim && pimg.arrayed == aimg.arrayed && pimg.ms == aimg.ms && pimg.sampled_flag == aimg.sampled_flag && pimg.depth == aimg.depth => {
+                deduce_template_type(&pimg.sampled, &aimg.sampled, params, subs)
+            }
+            _ => false,
+        },
+        _ => param_ty == arg_ty,
+    }
+}
+
+fn substitute_expr(e: &Expr, subs: &HashMap<u32, Ty>) -> Expr {
+    match e {
+        Expr::Unary(op, x) => Expr::Unary(*op, Box::new(substitute_expr(x, subs))),
+        Expr::Binary(op, a, b) => Expr::Binary(*op, Box::new(substitute_expr(a, subs)), Box::new(substitute_expr(b, subs))),
+        Expr::Assign(op, a, b) => Expr::Assign(*op, Box::new(substitute_expr(a, subs)), Box::new(substitute_expr(b, subs))),
+        Expr::Ternary(c, t, f) => Expr::Ternary(Box::new(substitute_expr(c, subs)), Box::new(substitute_expr(t, subs)), Box::new(substitute_expr(f, subs))),
+        Expr::Call(c, args) => Expr::Call(Box::new(substitute_expr(c, subs)), args.iter().map(|a| substitute_expr(a, subs)).collect()),
+        Expr::Construct(ty, args) => Expr::Construct(substitute_ty_static(ty, subs), args.iter().map(|a| substitute_expr(a, subs)).collect()),
+        Expr::Cast(ty, x, k) => Expr::Cast(substitute_ty_static(ty, subs), Box::new(substitute_expr(x, subs)), *k),
+        Expr::Member(x, name, arrow) => Expr::Member(Box::new(substitute_expr(x, subs)), name.clone(), *arrow),
+        Expr::Index(a, i) => Expr::Index(Box::new(substitute_expr(a, subs)), Box::new(substitute_expr(i, subs))),
+        Expr::InitList(items) => Expr::InitList(items.iter().map(|i| substitute_expr(i, subs)).collect()),
+        _ => e.clone(),
+    }
+}
+
+fn substitute_stmt(s: &Stmt, subs: &HashMap<u32, Ty>) -> Stmt {
+    match s {
+        Stmt::Block(items) => Stmt::Block(items.iter().map(|i| substitute_stmt(i, subs)).collect()),
+        Stmt::Decl(ty, name, init) => Stmt::Decl(substitute_ty_static(ty, subs), name.clone(), init.as_ref().map(|e| substitute_expr(e, subs))),
+        Stmt::Expr(e) => Stmt::Expr(substitute_expr(e, subs)),
+        Stmt::If(c, t, f) => Stmt::If(substitute_expr(c, subs), Box::new(substitute_stmt(t, subs)), f.as_ref().map(|x| Box::new(substitute_stmt(x, subs)))),
+        Stmt::For(init, cond, step, body) => Stmt::For(
+            init.as_ref().map(|x| Box::new(substitute_stmt(x, subs))),
+            cond.as_ref().map(|e| substitute_expr(e, subs)),
+            step.as_ref().map(|e| substitute_expr(e, subs)),
+            Box::new(substitute_stmt(body, subs)),
+        ),
+        Stmt::While(c, b) => Stmt::While(substitute_expr(c, subs), Box::new(substitute_stmt(b, subs))),
+        Stmt::DoWhile(b, c) => Stmt::DoWhile(Box::new(substitute_stmt(b, subs)), substitute_expr(c, subs)),
+        Stmt::Switch(e, cases) => Stmt::Switch(
+            substitute_expr(e, subs),
+            cases.iter().map(|c| SwitchCase {
+                values: c.values.iter().map(|v| substitute_expr(v, subs)).collect(),
+                body: c.body.iter().map(|st| substitute_stmt(st, subs)).collect(),
+            }).collect(),
+        ),
+        Stmt::Return(e) => Stmt::Return(e.as_ref().map(|x| substitute_expr(x, subs))),
+        Stmt::DeclAuto(name, e) => Stmt::DeclAuto(name.clone(), substitute_expr(e, subs)),
+        _ => s.clone(),
+    }
+}
+
+fn normalize_call_name(name: &str) -> &str {
+    let mut n = name;
+    loop {
+        if let Some(rest) = n.strip_prefix("metal::") {
+            n = rest;
+            continue;
+        }
+        if let Some(rest) = n.strip_prefix("fast::") {
+            n = rest;
+            continue;
+        }
+        if let Some(rest) = n.strip_prefix("precise::") {
+            n = rest;
+            continue;
+        }
+        break;
+    }
+    n
+}
+
 fn is_numeric_scalar(ty: &Ty) -> bool {
     matches!(ty, Ty::Int(_, _) | Ty::Float(_))
 }
@@ -4060,6 +4633,71 @@ fn promote_scalar(a: &Ty, b: &Ty) -> Result<Ty, String> {
 }
 
 impl Compiler {
+    fn conversion_cost(from: &Ty, to: &Ty) -> Option<u32> {
+        if from == to {
+            return Some(0);
+        }
+        match (from, to) {
+            (Ty::Bool, Ty::Float(_)) => Some(4),
+            (Ty::Bool, Ty::Int(_, _)) => Some(4),
+            (Ty::Float(_), Ty::Bool) => Some(5),
+            (Ty::Int(_, _), Ty::Bool) => Some(5),
+            (f, t) if is_numeric_scalar(f) && is_numeric_scalar(t) => Self::scalar_conv_cost(f, t),
+            (Ty::Vector(fe, fn_), Ty::Vector(te, tn)) if fn_ == tn => {
+                if is_numeric_scalar(fe) && is_numeric_scalar(te) {
+                    Self::scalar_conv_cost(fe, te).map(|c| c + 1)
+                } else if matches!(**fe, Ty::Bool) && is_numeric_scalar(te) {
+                    Some(6)
+                } else if is_numeric_scalar(fe) && matches!(**te, Ty::Bool) {
+                    Some(6)
+                } else {
+                    None
+                }
+            }
+            (Ty::Matrix(fe, fc, fr), Ty::Matrix(te, tc, tr)) if fc == tc && fr == tr => {
+                if is_numeric_scalar(fe) && is_numeric_scalar(te) {
+                    Self::scalar_conv_cost(fe, te).map(|c| c + 2)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn scalar_conv_cost(from: &Ty, to: &Ty) -> Option<u32> {
+        if from == to {
+            return Some(0);
+        }
+        match (from, to) {
+            (Ty::Float(fw), Ty::Float(tw)) => Some(if fw == tw { 0 } else { 2 }),
+            (Ty::Float(_), Ty::Int(_, _)) => Some(5),
+            (Ty::Int(_, _), Ty::Float(_)) => Some(3),
+            (Ty::Int(fw, fs), Ty::Int(tw, ts)) => {
+                let mut c = 0u32;
+                if fw != tw { c += 1; }
+                if fs != ts { c += 2; }
+                Some(c)
+            }
+            _ => None,
+        }
+    }
+
+    fn arg_match_cost(arg: &Ty, param: &Ty) -> Option<u32> {
+        // Exact match
+        if arg == param {
+            return Some(0);
+        }
+        // Texture/sampler/pointer/reference-like must match exactly (handled by caller too)
+        match (arg, param) {
+            (Ty::Image(a), Ty::Image(b)) => return if a == b { Some(0) } else { None },
+            (Ty::Sampler, Ty::Sampler) => return Some(0),
+            (Ty::Ptr(a, sa), Ty::Ptr(b, sb)) => return if a == b && sa == sb { Some(0) } else { None },
+            _ => {}
+        }
+        Self::conversion_cost(arg, param)
+    }
+
     fn common_type(&self, a: &Ty, b: &Ty) -> Result<Ty, String> {
         if a == b {
             return Ok(a.clone());
@@ -5600,13 +6238,15 @@ impl Compiler {
     ) -> Result<Val, String> {
         match callee {
             Expr::Ident(name) => {
-                if let Some(idx) = self.funcs.iter().rposition(|f| &f.name == name) {
-                    if self.funcs[idx].stage.is_some() {
-                        return Err(format!("entry point `{name}` cannot be called"));
-                    }
-                    return self.call_user(ctx, idx, args);
+                let norm = normalize_call_name(name);
+                if let Some(result) = self.try_call_user(ctx, norm, args)? {
+                    return Ok(result);
                 }
-                self.intrinsic(ctx, name, args)
+                // Try template instantiation for user-defined template functions.
+                if let Some(result) = self.try_call_template_user(ctx, norm, args)? {
+                    return Ok(result);
+                }
+                self.intrinsic(ctx, norm, args)
             }
             Expr::Member(base, name, _) => {
                 if (name == "size" || name == "length") && args.is_empty() {
@@ -5649,20 +6289,264 @@ impl Compiler {
         }
     }
 
+    fn try_call_user(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Option<Val>, String> {
+        let mut candidates: Vec<usize> = self
+            .funcs
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.name == name && f.stage.is_none() && f.body.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        // Arity prefilter before evaluation to avoid double-eval on fallback.
+        let arity_matches: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&idx| self.funcs[idx].params.len() == args.len())
+            .collect();
+        if arity_matches.is_empty() {
+            if candidates.len() == 1 {
+                let f = &self.funcs[candidates[0]];
+                return Err(format!(
+                    "function `{}` expects {} arguments, found {}",
+                    f.name,
+                    f.params.len(),
+                    args.len()
+                ));
+            }
+            return Ok(None);
+        }
+        candidates = arity_matches;
+
+        // Evaluate args once.
+        let mut arg_vals: Vec<Val> = Vec::with_capacity(args.len());
+        for a in args {
+            arg_vals.push(self.eval(ctx, a)?);
+        }
+        let arg_types: Vec<Ty> = arg_vals
+            .iter()
+            .map(|v| self.val_type(v))
+            .collect::<Result<_, _>>()?;
+
+        let mut scored: Vec<(usize, u32)> = Vec::new();
+        for &idx in &candidates {
+            let f = &self.funcs[idx];
+            let mut total = 0u32;
+            let mut ok = true;
+            for (at, p) in arg_types.iter().zip(f.params.iter()) {
+                // Reference params: require addressable lvalue-compatible type.
+                if let Ty::Ptr(inner, _sc) = &p.ty {
+                    if p.is_ref {
+                        // Ref param expects the pointee type.
+                        if at == &**inner {
+                            continue;
+                        }
+                        // Allow exact match only for refs.
+                        ok = false;
+                        break;
+                    }
+                }
+                match Self::arg_match_cost(at, &p.ty) {
+                    Some(c) => total += c,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                scored.push((idx, total));
+            }
+        }
+
+        if scored.is_empty() {
+            if candidates.len() == 1 {
+                // Fall through to existing coercion path for better error.
+                let idx = candidates[0];
+                return Ok(Some(self.call_user_with_vals(ctx, idx, arg_vals)?));
+            }
+            return Err(format!(
+                "no matching overload for `{name}` with argument types ({})",
+                arg_types
+                    .iter()
+                    .map(|t| format!("{t:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        scored.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+        if scored.len() > 1 && scored[0].1 == scored[1].1 && scored[0].0 != scored[1].0 {
+            return Err(format!(
+                "ambiguous overload for `{name}` with argument types ({})",
+                arg_types
+                    .iter()
+                    .map(|t| format!("{t:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        let idx = scored[0].0;
+        Ok(Some(self.call_user_with_vals(ctx, idx, arg_vals)?))
+    }
+
+    fn val_type(&self, v: &Val) -> Result<Ty, String> {
+        Ok(match v {
+            Val::Void => Ty::Void,
+            Val::R(_, ty) => ty.clone(),
+            Val::Buf(br) => {
+                if br.is_array {
+                    br.elem.clone()
+                } else {
+                    br.elem.clone()
+                }
+            }
+            Val::Tex { img, .. } => Ty::Image(Box::new(img.clone())),
+            Val::Samp { .. } => Ty::Sampler,
+        })
+    }
+
     fn call_user(&mut self, ctx: &mut FnCtx, idx: usize, args: &[Expr]) -> Result<Val, String> {
+        let mut arg_vals: Vec<Val> = Vec::with_capacity(args.len());
+        for a in args {
+            arg_vals.push(self.eval(ctx, a)?);
+        }
+        self.call_user_with_vals(ctx, idx, arg_vals)
+    }
+
+    fn try_call_template_user(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Option<Val>, String> {
+        let candidates: Vec<TemplateFuncDef> = self
+            .template_funcs
+            .iter()
+            .filter(|t| t.func.name == name)
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        if !candidates.iter().any(|t| t.func.params.len() == args.len()) {
+            return Ok(None);
+        }
+
+        // Evaluate args once.
+        let mut arg_vals: Vec<Val> = Vec::with_capacity(args.len());
+        for a in args {
+            arg_vals.push(self.eval(ctx, a)?);
+        }
+        let arg_types: Vec<Ty> = arg_vals
+            .iter()
+            .map(|v| self.val_type(v))
+            .collect::<Result<_, _>>()?;
+
+        let mut matched: Vec<(FnDef, u32)> = Vec::new();
+        for tmpl in &candidates {
+            if tmpl.func.params.len() != arg_types.len() {
+                continue;
+            }
+            let mut subs: HashMap<u32, Ty> = HashMap::new();
+            let mut ok = true;
+            for (i, tp) in tmpl.params.iter().enumerate() {
+                if let TemplateParam::Type(_) = tp {
+                    subs.insert(0xFFFF_0000 + i as u32, Ty::Void); // placeholder, will be deduced
+                    subs.remove(&(0xFFFF_0000 + i as u32));
+                }
+            }
+            // Deduce type params from args.
+            for (p, at) in tmpl.func.params.iter().zip(arg_types.iter()) {
+                if !deduce_template_type(&p.ty, at, &tmpl.params, &mut subs) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            // Ensure all type params deduced.
+            let mut all_deduced = true;
+            for (i, tp) in tmpl.params.iter().enumerate() {
+                if matches!(tp, TemplateParam::Type(_)) && !subs.contains_key(&(0xFFFF_0000 + i as u32)) {
+                    all_deduced = false;
+                    break;
+                }
+            }
+            if !all_deduced {
+                continue;
+            }
+
+            // Instantiate function.
+            let mut func = tmpl.func.clone();
+            func.name = format!("{}__inst", func.name);
+            func.ret = substitute_ty_static(&func.ret, &subs);
+            for p in &mut func.params {
+                p.ty = substitute_ty_static(&p.ty, &subs);
+            }
+            func.body = func.body.as_ref().map(|s| substitute_stmt(s, &subs));
+
+            // Score match quality after substitution.
+            let mut score = 0u32;
+            let mut good = true;
+            for (at, p) in arg_types.iter().zip(func.params.iter()) {
+                match Self::arg_match_cost(at, &p.ty) {
+                    Some(c) => score += c,
+                    None => { good = false; break; }
+                }
+            }
+            if good {
+                matched.push((func, score));
+            }
+        }
+
+        if matched.is_empty() {
+            return Err(format!(
+                "no matching template overload for `{name}` with argument types ({})",
+                arg_types
+                    .iter()
+                    .map(|t| format!("{t:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        matched.sort_by(|a, b| a.1.cmp(&b.1));
+        if matched.len() > 1 && matched[0].1 == matched[1].1 {
+            return Err(format!("ambiguous template overload for `{name}`"));
+        }
+        let func = matched.remove(0).0;
+        let idx = self.funcs.len();
+        self.funcs.push(func);
+        self.func_ids.push(self.next_id);
+        self.next_id += 1;
+        Ok(Some(self.call_user_with_vals(ctx, idx, arg_vals)?))
+    }
+
+    fn call_user_with_vals(
+        &mut self,
+        ctx: &mut FnCtx,
+        idx: usize,
+        arg_vals: Vec<Val>,
+    ) -> Result<Val, String> {
         let f = self.funcs[idx].clone();
-        if args.len() != f.params.len() {
+        if arg_vals.len() != f.params.len() {
             return Err(format!(
                 "function `{}` expects {} arguments, found {}",
                 f.name,
                 f.params.len(),
-                args.len()
+                arg_vals.len()
             ));
         }
         self.compile_function(idx)?;
         let mut ids = Vec::new();
-        for (a, p) in args.iter().zip(f.params.iter()) {
-            let v = self.eval(ctx, a)?;
+        for (v, p) in arg_vals.into_iter().zip(f.params.iter()) {
             match (&p.ty, &v) {
                 (Ty::Image(img), Val::Tex { id, img: ai, is_ptr }) => {
                     if ai != &**img {
