@@ -6,7 +6,7 @@ CORE := driver/core/rdna3_core.c driver/core/rdna3_ring.c
 DISC := driver/core/rdna3_discovery.c
 HDRS := $(wildcard common/*.h driver/*/*.h)
 
-TESTS := core discovery smu rebar vm vram gmc psp fw ring ih gfx sdma mes dcn n48n
+TESTS := core discovery smu rebar vm vram gmc psp fw ring ih gfx sdma mes dcn n48n fuzz_negative fault_recovery
 
 SRCS_core      := $(CORE)
 SRCS_discovery := $(CORE) $(DISC)
@@ -23,9 +23,12 @@ SRCS_gfx := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c
 SRCS_sdma := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_sdma.c
 SRCS_mes := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/core/rdna3_mes.c
 SRCS_dcn := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c
-SRCS_n48n := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/dcn/rdna3_dcn.c driver/native/rdna3_n48n.c
+SRCS_n48n := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_mes.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/dcn/rdna3_dcn.c driver/native/rdna3_n48n.c
 
-.PHONY: test test-c test-rust test-remu test-remu-build test-vulkan-soft zip clean
+SRCS_fuzz_negative := $(CORE) $(DISC) driver/core/rdna3_fw.c
+SRCS_fault_recovery := $(CORE)
+
+.PHONY: test test-c test-rust test-remu test-remu-build test-vulkan-soft test-negative package repro-build zip clean
 
 # Unified test workflow:
 #   test-c           C driver tests against the mock HAL/register layer (tests/)
@@ -97,6 +100,19 @@ test-vulkan-soft:
 
 test-rust:
 	cd runtime && REMU_LIB="$(abspath $(REMU_LIB))" cargo test && REMU_LIB="$(abspath $(REMU_LIB))" cargo test --features accel
+
+# Negative/fuzz-style and fault/recovery C tests (subset of test-c).
+test-negative: $(BUILD)/test_fuzz_negative $(BUILD)/test_fault_recovery
+	$(BUILD)/test_fuzz_negative
+	$(BUILD)/test_fault_recovery
+
+# Reproducible build + tests (records metadata under build/).
+repro-build:
+	./tools/build-repro.sh
+
+# macOS packaging (dry-run safe on any host).
+package:
+	./tools/package-macos.sh --dry-run
 
 # Syntax-check the Objective-C Metal plugin against the macOS SDK.
 # This does not link the Rust staticlib and does not require a GPU.
