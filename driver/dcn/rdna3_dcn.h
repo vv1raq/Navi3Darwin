@@ -223,6 +223,13 @@ int rdna3_dcn_disable_pipe(rdna3_core_t* c, uint32_t pipe, uint32_t bringup_flag
 /* HPD sense read (no writes). Register offsets are UNVERIFIED on hardware. */
 int rdna3_dcn_hpd_read(rdna3_core_t* c, uint32_t hpd_inst, rdna3_dcn_hpd_t* out);
 
+/* HPD interrupt control (bringup-gated, UNVERIFIED offsets). Enables/disables HPD
+ * sense/RX interrupts for polling/IRQ hybrid hotplug paths. */
+int rdna3_dcn_hpd_set_interrupt(rdna3_core_t* c, uint32_t hpd_inst, uint32_t enable, uint32_t bringup_flags);
+/* Ack/clear HPD interrupt status bits (write-1-to-clear style where applicable).
+ * Returns current status in status_out (may be NULL). UNVERIFIED. */
+int rdna3_dcn_hpd_ack(rdna3_core_t* c, uint32_t hpd_inst, uint32_t* status_out);
+
 /* Enumerate logical outputs (static mapping over HPD/AUX slots; no writes). */
 int rdna3_dcn_list_outputs(rdna3_core_t* c, rdna3_dcn_outputs_t* out);
 

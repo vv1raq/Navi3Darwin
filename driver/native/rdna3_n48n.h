@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include "navi48_native_abi.h"
 #include "rdna3_gmc.h"
+#include "rdna3_dcn.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -131,6 +132,12 @@ typedef struct {
     uint32_t slot_flags[N48N_SCAN_MAX_SLOTS];
     uint32_t slot_presents[N48N_SCAN_MAX_SLOTS];
     uint32_t slot_latches[N48N_SCAN_MAX_SLOTS];
+    /* Optional real DCN binding (item 5): when set, present/acquire/release
+     * program DCN hardware in addition to tracking software state. */
+    rdna3_core_t* dcn_core;
+    uint32_t      dcn_pipe;
+    uint32_t      dcn_bound;
+    uint32_t      dcn_wait_vblank; /* 1 = wait for flip/vblank on present */
 } rdna3_n48n_scan_t;
 
 typedef struct {
@@ -180,6 +187,11 @@ const rdna3_n48n_bo_t* rdna3_n48n_bo(const rdna3_n48n_t* s, uint64_t handle);
  * Query reports no lit/geom_ok mode and Acquire fails with NOT_READY. */
 void rdna3_n48n_scanout_set_mode(rdna3_n48n_t* s, uint32_t w, uint32_t h, uint32_t pitch_px,
                                  uint32_t refresh_mhz, uint64_t console_mc);
+
+/* Bind scanout to a real DCN pipe. When bound, Acquire validates pipe state,
+ * Present programs a DCN page flip, Release restores console_mc. Pass core=NULL
+ * to unbind. Must be called while serialized (same rules as other calls). */
+void rdna3_n48n_scanout_bind_dcn(rdna3_n48n_t* s, rdna3_core_t* core, uint32_t pipe, uint32_t wait_vblank);
 
 
 #ifdef __cplusplus

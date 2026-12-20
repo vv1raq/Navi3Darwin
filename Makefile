@@ -23,7 +23,7 @@ SRCS_gfx := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c
 SRCS_sdma := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_sdma.c
 SRCS_mes := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/core/rdna3_mes.c
 SRCS_dcn := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c
-SRCS_n48n := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/native/rdna3_n48n.c
+SRCS_n48n := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/dcn/rdna3_dcn.c driver/native/rdna3_n48n.c
 
 .PHONY: test test-c test-rust test-remu test-remu-build test-vulkan-soft zip clean
 

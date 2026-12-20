@@ -744,6 +744,37 @@ int rdna3_dcn_hpd_read(rdna3_core_t* c, uint32_t hpd_inst, rdna3_dcn_hpd_t* out)
     return RDNA3_OK;
 }
 
+int rdna3_dcn_hpd_set_interrupt(rdna3_core_t* c, uint32_t hpd_inst, uint32_t enable, uint32_t bringup_flags)
+{
+    dcn_loc_t l;
+    uint32_t ctl;
+    int rc;
+    if ((rc = check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_LINK))) return rc;
+    if (!c || hpd_inst >= RDNA3_DCN_MAX_HPD) return RDNA3_E_INVAL;
+    if ((rc = dcn_locate(c, &l))) return rc;
+    /* UNVERIFIED: use CONTROL as enable and INT_CONTROL as interrupt mask placeholder. */
+    if ((rc = rd(c, l.base, RDNA3_DCN_HPD_DC_HPD_CONTROL(hpd_inst), &ctl))) return rc;
+    if (enable) ctl |= RDNA3_DCN_M_DC_HPD_CONTROL__DC_HPD_EN;
+    else ctl &= ~RDNA3_DCN_M_DC_HPD_CONTROL__DC_HPD_EN;
+    if ((rc = wr(c, l.base, RDNA3_DCN_HPD_DC_HPD_CONTROL(hpd_inst), ctl))) return rc;
+    /* Best-effort interrupt mask programming; bit layout is UNVERIFIED. */
+    return wr(c, l.base, RDNA3_DCN_HPD_DC_HPD_INT_CONTROL(hpd_inst), enable ? 0x3u : 0u);
+}
+
+int rdna3_dcn_hpd_ack(rdna3_core_t* c, uint32_t hpd_inst, uint32_t* status_out)
+{
+    dcn_loc_t l;
+    uint32_t st = 0;
+    int rc;
+    if (!c || hpd_inst >= RDNA3_DCN_MAX_HPD) return RDNA3_E_INVAL;
+    if ((rc = dcn_locate(c, &l))) return rc;
+    if ((rc = rd(c, l.base, RDNA3_DCN_HPD_DC_HPD_INT_STATUS(hpd_inst), &st))) return rc;
+    /* Write-back-to-ack is a common DCN pattern; UNVERIFIED on this hardware. */
+    rc = wr(c, l.base, RDNA3_DCN_HPD_DC_HPD_INT_STATUS(hpd_inst), st);
+    if (status_out) *status_out = st;
+    return rc;
+}
+
 int rdna3_dcn_list_outputs(rdna3_core_t* c, rdna3_dcn_outputs_t* out)
 {
     rdna3_dcn_info_t info;
