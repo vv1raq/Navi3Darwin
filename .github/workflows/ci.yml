@@ -90,7 +90,7 @@ jobs:
             'sdma'=($disc+@('driver/core/rdna3_fw.c','driver/core/rdna3_sdma.c'));
             'mes'=($disc+@('driver/core/rdna3_fw.c','driver/gmc/rdna3_vm.c','driver/gmc/rdna3_vram.c','driver/gmc/rdna3_gmc.c','driver/core/rdna3_mes.c'));
             'dcn'=($disc+@('driver/core/rdna3_fw.c','driver/gmc/rdna3_vram.c','driver/dcn/rdna3_dcn.c'));
-            'n48n'=($disc+@('driver/core/rdna3_fw.c','driver/gmc/rdna3_vm.c','driver/gmc/rdna3_vram.c','driver/gmc/rdna3_gmc.c','driver/dcn/rdna3_dcn.c','driver/native/rdna3_n48n.c'))
+            'n48n'=($disc+@('driver/core/rdna3_fw.c','driver/core/rdna3_mes.c','driver/gmc/rdna3_vm.c','driver/gmc/rdna3_vram.c','driver/gmc/rdna3_gmc.c','driver/dcn/rdna3_dcn.c','driver/native/rdna3_n48n.c'))
           }
           foreach ($k in $map.Keys) {
             $src = @("tests/test_$k.c") + $map[$k]
