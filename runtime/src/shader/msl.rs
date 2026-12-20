@@ -135,30 +135,351 @@ struct Span {
     col: u32,
 }
 
-fn preprocess(src: &str) -> (String, HashMap<String, String>) {
-    let mut defs = HashMap::new();
+#[derive(Clone, Debug)]
+struct MacroDef {
+    params: Option<Vec<String>>,
+    body: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PpCond {
+    parent_active: bool,
+    active: bool,
+    taken: bool,
+}
+
+fn preprocess(src: &str) -> Result<(String, HashMap<String, MacroDef>), String> {
+    let mut defs: HashMap<String, MacroDef> = HashMap::new();
     let mut out = String::with_capacity(src.len());
-    for line in src.lines() {
-        let trimmed = line.trim_start();
+    let mut conds: Vec<PpCond> = Vec::new();
+    let mut line_no: u32 = 0;
+    let raw_lines: Vec<&str> = src.lines().collect();
+    let mut li = 0usize;
+    while li < raw_lines.len() {
+        line_no = li as u32 + 1;
+        // Join backslash-continued lines into one logical directive line while
+        // remembering how many physical lines to preserve for diagnostics.
+        let mut logical = raw_lines[li].to_string();
+        let mut consumed = 1usize;
+        while logical.trim_end().ends_with('\\') && li + consumed < raw_lines.len() {
+            let trimmed = logical.trim_end();
+            logical.truncate(trimmed.len() - 1);
+            logical.push_str(raw_lines[li + consumed]);
+            consumed += 1;
+        }
+        li += consumed;
+        let current_active = conds.last().map(|c| c.active).unwrap_or(true);
+        let trimmed = logical.trim_start();
         if let Some(rest) = trimmed.strip_prefix('#') {
             let rest = rest.trim_start();
-            if let Some(body) = rest.strip_prefix("define") {
-                let body = body.trim_start();
-                let mut it = body.splitn(2, char::is_whitespace);
-                let name = it.next().unwrap_or("").trim();
-                if !name.is_empty() && !name.contains('(') {
-                    let val = it.next().unwrap_or("").trim();
-                    defs.insert(name.to_string(), val.to_string());
+            let mut split = rest.splitn(2, |c: char| c.is_whitespace() || c == '(');
+            let directive = split.next().unwrap_or("");
+            let arg = rest[directive.len()..].trim_start();
+            match directive {
+                "define" => {
+                    if current_active {
+                        let mut it = arg.splitn(2, char::is_whitespace);
+                        let name_part = it.next().unwrap_or("").trim();
+                        if name_part.contains('(') {
+                            // Function-like macro: NAME(params...) body
+                            if let Some(lp) = name_part.find('(') {
+                                let name = &name_part[..lp];
+                                let after_name = &arg[name.len()..];
+                                let after_paren = after_name.trim_start();
+                                if let Some(open) = after_paren.find('(') {
+                                    let inside_start = open + 1;
+                                    if let Some(close_rel) = after_paren[inside_start..].find(')') {
+                                        let params_str = &after_paren[inside_start..inside_start + close_rel];
+                                        let body = after_paren[inside_start + close_rel + 1..].trim().to_string();
+                                        let params: Vec<String> = if params_str.trim().is_empty() {
+                                            Vec::new()
+                                        } else {
+                                            params_str.split(',').map(|p| p.trim().to_string()).collect()
+                                        };
+                                        if !name.is_empty() && params.iter().all(|p| !p.is_empty() && p != "...") {
+                                            defs.insert(name.to_string(), MacroDef { params: Some(params), body });
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !name_part.is_empty() {
+                            let val = it.next().unwrap_or("").trim().to_string();
+                            defs.insert(name_part.to_string(), MacroDef { params: None, body: val });
+                        }
+                    }
+                }
+                "undef" => {
+                    if current_active {
+                        let name = arg.split_whitespace().next().unwrap_or("");
+                        defs.remove(name);
+                    }
+                }
+                "ifdef" | "ifndef" => {
+                    let name = arg.split_whitespace().next().unwrap_or("");
+                    let is_def = defs.contains_key(name);
+                    let cond = if directive == "ifdef" { is_def } else { !is_def };
+                    let parent = current_active;
+                    conds.push(PpCond {
+                        parent_active: parent,
+                        active: parent && cond,
+                        taken: parent && cond,
+                    });
+                }
+                "if" => {
+                    let parent = current_active;
+                    let cond = if parent {
+                        pp_eval(arg, &defs).map_err(|e| format!("line {line_no}: #if: {e}"))? != 0
+                    } else {
+                        false
+                    };
+                    conds.push(PpCond {
+                        parent_active: parent,
+                        active: parent && cond,
+                        taken: parent && cond,
+                    });
+                }
+                "elif" => {
+                    let top = conds.last_mut().ok_or_else(|| {
+                        format!("line {line_no}: #elif without matching #if")
+                    })?;
+                    if top.parent_active && !top.taken {
+                        let cond = pp_eval(arg, &defs).map_err(|e| format!("line {line_no}: #elif: {e}"))? != 0;
+                        top.active = cond;
+                        top.taken = cond;
+                    } else {
+                        top.active = false;
+                    }
+                }
+                "else" => {
+                    let top = conds.last_mut().ok_or_else(|| {
+                        format!("line {line_no}: #else without matching #if")
+                    })?;
+                    top.active = top.parent_active && !top.taken;
+                    top.taken = true;
+                }
+                "endif" => {
+                    if conds.pop().is_none() {
+                        return Err(format!("line {line_no}: #endif without matching #if"));
+                    }
+                }
+                "error" => {
+                    if current_active {
+                        return Err(format!("line {line_no}: #error {arg}"));
+                    }
+                }
+                _ => {
+                    // #include, #pragma, #line, #warning, ... are tolerated.
                 }
             }
-            // Drop directives but preserve line numbers for diagnostics.
-            out.push('\n');
+            for _ in 0..consumed {
+                out.push('\n');
+            }
             continue;
         }
-        out.push_str(line);
-        out.push('\n');
+        if current_active {
+            out.push_str(&logical);
+        }
+        for _ in 0..consumed {
+            out.push('\n');
+        }
     }
-    (out, defs)
+    if !conds.is_empty() {
+        return Err(format!(
+            "unterminated #if/#ifdef block (missing #endif; started at or before line {})",
+            line_no
+        ));
+    }
+    Ok((out, defs))
+}
+
+/// Replace `defined(NAME)` / `defined NAME` before macro expansion so that
+/// defined symbols are not expanded to their values in #if expressions.
+fn replace_defined(expr: &str, defs: &HashMap<String, MacroDef>) -> String {
+    let b = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &expr[start..i];
+            if word == "defined" {
+                let mut j = i;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let paren = j < b.len() && b[j] == b'(';
+                if paren {
+                    j += 1;
+                    while j < b.len() && b[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                }
+                let ns = j;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                    j += 1;
+                }
+                let name = &expr[ns..j];
+                if paren {
+                    while j < b.len() && b[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < b.len() && b[j] == b')' {
+                        j += 1;
+                    }
+                }
+                out.push(if defs.contains_key(name) { '1' } else { '0' });
+                i = j;
+                continue;
+            }
+            out.push_str(word);
+        } else {
+            let ch = expr[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn pp_eval(expr: &str, defs: &HashMap<String, MacroDef>) -> Result<i64, String> {
+    let replaced = replace_defined(expr, defs);
+    let toks = lex(&replaced, defs, 0)?;
+    let mut p = PpParser { toks: &toks, pos: 0 };
+    let v = p.parse_expr()?;
+    // Allow trailing tokens to be empty; reject stray garbage.
+    if !matches!(p.peek(), Tok::Eof) {
+        return Err(format!("unexpected token {} in preprocessor expression", tok_desc(p.peek())));
+    }
+    Ok(v)
+}
+
+struct PpParser<'a> {
+    toks: &'a [(Tok, Span)],
+    pos: usize,
+}
+
+impl<'a> PpParser<'a> {
+    fn peek(&self) -> &Tok {
+        let i = self.pos.min(self.toks.len().saturating_sub(1));
+        &self.toks[i].0
+    }
+    fn eat_op(&mut self, s: &str) -> bool {
+        if matches!(self.peek(), Tok::Op(o) if *o == s) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn parse_expr(&mut self) -> Result<i64, String> {
+        self.parse_binary(0)
+    }
+    fn parse_binary(&mut self, level: usize) -> Result<i64, String> {
+        if level >= 10 {
+            return self.parse_unary();
+        }
+        let mut lhs = self.parse_binary(level + 1)?;
+        loop {
+            let op = match (level, self.peek()) {
+                (0, Tok::Op("||")) => "||",
+                (1, Tok::Op("&&")) => "&&",
+                (2, Tok::Op("|")) => "|",
+                (3, Tok::Op("^")) => "^",
+                (4, Tok::Op("&")) => "&",
+                (5, Tok::Op("==")) => "==",
+                (5, Tok::Op("!=")) => "!=",
+                (6, Tok::Op("<")) => "<",
+                (6, Tok::Op("<=")) => "<=",
+                (6, Tok::Op(">")) => ">",
+                (6, Tok::Op(">=")) => ">=",
+                (7, Tok::Op("<<")) => "<<",
+                (7, Tok::Op(">>")) => ">>",
+                (8, Tok::Op("+")) => "+",
+                (8, Tok::Op("-")) => "-",
+                (9, Tok::Op("*")) => "*",
+                (9, Tok::Op("/")) => "/",
+                (9, Tok::Op("%")) => "%",
+                _ => break,
+            };
+            self.pos += 1;
+            let rhs = self.parse_binary(level + 1)?;
+            lhs = match op {
+                "*" => lhs.wrapping_mul(rhs),
+                "/" => {
+                    if rhs == 0 { return Err("division by zero".into()); }
+                    lhs / rhs
+                }
+                "%" => {
+                    if rhs == 0 { return Err("modulo by zero".into()); }
+                    lhs % rhs
+                }
+                "+" => lhs.wrapping_add(rhs),
+                "-" => lhs.wrapping_sub(rhs),
+                "<<" => lhs.wrapping_shl((rhs & 63) as u32),
+                ">>" => lhs.wrapping_shr((rhs & 63) as u32),
+                "<" => (lhs < rhs) as i64,
+                "<=" => (lhs <= rhs) as i64,
+                ">" => (lhs > rhs) as i64,
+                ">=" => (lhs >= rhs) as i64,
+                "==" => (lhs == rhs) as i64,
+                "!=" => (lhs != rhs) as i64,
+                "&" => lhs & rhs,
+                "^" => lhs ^ rhs,
+                "|" => lhs | rhs,
+                "&&" => ((lhs != 0) && (rhs != 0)) as i64,
+                "||" => ((lhs != 0) || (rhs != 0)) as i64,
+                _ => unreachable!(),
+            };
+        }
+        Ok(lhs)
+    }
+    fn parse_unary(&mut self) -> Result<i64, String> {
+        if self.eat_op("-") {
+            return Ok(self.parse_unary()?.wrapping_neg());
+        }
+        if self.eat_op("+") {
+            return self.parse_unary();
+        }
+        if self.eat_op("!") {
+            return Ok(if self.parse_unary()? == 0 { 1 } else { 0 });
+        }
+        if self.eat_op("~") {
+            return Ok(!self.parse_unary()?);
+        }
+        self.parse_primary()
+    }
+    fn parse_primary(&mut self) -> Result<i64, String> {
+        if self.eat_op("(") {
+            let v = self.parse_expr()?;
+            if !self.eat_op(")") {
+                return Err("expected `)`".into());
+            }
+            return Ok(v);
+        }
+        match self.peek().clone() {
+            Tok::Int(v, _) => {
+                self.pos += 1;
+                Ok(v as i64)
+            }
+            Tok::Float(v, _) => {
+                self.pos += 1;
+                Ok(v as i64)
+            }
+            Tok::Ident(name) => {
+                self.pos += 1;
+                Ok(match name.as_str() {
+                    "true" => 1,
+                    "false" => 0,
+                    _ => 0,
+                })
+            }
+            other => Err(format!("unexpected token {} in #if expression", tok_desc(&other))),
+        }
+    }
 }
 
 fn line_col(src: &str, offset: usize) -> Span {
@@ -178,8 +499,90 @@ fn line_col(src: &str, offset: usize) -> Span {
     Span { line, col }
 }
 
-fn lex(src: &str, defs: &HashMap<String, String>, depth: u32) -> Result<Vec<(Tok, Span)>, String> {
-    if depth > 16 {
+fn parse_macro_invocation(src: &str, after_name: usize) -> Option<(Vec<String>, usize)> {
+    let b = src.as_bytes();
+    let mut i = after_name;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= b.len() || b[i] != b'(' {
+        return None;
+    }
+    i += 1;
+    let mut args = Vec::new();
+    let mut depth = 0i32;
+    let mut start = i;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' || c == b'\'' {
+            let quote = c;
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if c == b')' && depth == 0 {
+                    let text = src[start..i].trim();
+                    if !(text.is_empty() && args.is_empty()) {
+                        args.push(text.to_string());
+                    }
+                    return Some((args, i + 1));
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                args.push(src[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn substitute_macro_body(body: &str, params: &[String], args: &[String]) -> String {
+    let b = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &body[start..i];
+            if let Some(pos) = params.iter().position(|p| p == word) {
+                if let Some(a) = args.get(pos) {
+                    out.push_str(a);
+                    continue;
+                }
+            }
+            out.push_str(word);
+        } else {
+            let ch = body[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn lex(src: &str, defs: &HashMap<String, MacroDef>, depth: u32) -> Result<Vec<(Tok, Span)>, String> {
+    if depth > 32 {
         return Err("macro expansion is too deep (possible recursive #define)".into());
     }
     let b = src.as_bytes();
@@ -216,14 +619,39 @@ fn lex(src: &str, defs: &HashMap<String, String>, depth: u32) -> Result<Vec<(Tok
                 i += 1;
             }
             let word = &src[start..i];
-            if let Some(body) = defs.get(word) {
-                let mut expanded = lex(body, defs, depth + 1)
-                    .map_err(|e| format!("while expanding macro `{word}` at {}:{}: {e}", span.line, span.col))?;
-                // Attribute expanded tokens to the invocation site for diagnostics.
-                for (_, sp) in &mut expanded {
-                    *sp = span;
+            if let Some(mdef) = defs.get(word).cloned() {
+                let expanded_src: Option<(String, usize)> = match &mdef.params {
+                    Some(params) => {
+                        if let Some((args, next_i)) = parse_macro_invocation(src, i) {
+                            if args.len() != params.len() {
+                                return Err(format!(
+                                    "macro `{word}` at {}:{} expects {} argument(s), found {}",
+                                    span.line, span.col, params.len(), args.len()
+                                ));
+                            }
+                            Some((substitute_macro_body(&mdef.body, params, &args), next_i))
+                        } else {
+                            None
+                        }
+                    }
+                    None => Some((mdef.body.clone(), i)),
+                };
+                if let Some((body, next_i)) = expanded_src {
+                    let mut expanded = lex(&body, defs, depth + 1)
+                        .map_err(|e| format!("while expanding macro `{word}` at {}:{}: {e}", span.line, span.col))?;
+                    // Strip the synthetic EOF emitted by the nested lexer.
+                    if matches!(expanded.last().map(|x| &x.0), Some(Tok::Eof)) {
+                        expanded.pop();
+                    }
+                    // Attribute expanded tokens to the invocation site for diagnostics.
+                    for (_, sp) in &mut expanded {
+                        *sp = span;
+                    }
+                    out.extend(expanded);
+                    i = next_i;
+                    continue;
                 }
-                out.extend(expanded);
+                out.push((Tok::Ident(word.to_string()), span));
             } else {
                 out.push((Tok::Ident(word.to_string()), span));
             }
@@ -249,11 +677,42 @@ fn lex(src: &str, defs: &HashMap<String, String>, depth: u32) -> Result<Vec<(Tok
         // Char literal
         if c == b'\'' {
             i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' && i + 1 < b.len() { i += 2; continue; }
-                if b[i] == b'\'' { i += 1; break; }
+            let val: u64 = if i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    let esc = b[i + 1];
+                    i += 2;
+                    match esc {
+                        b'n' => b'\n' as u64,
+                        b't' => b'\t' as u64,
+                        b'r' => b'\r' as u64,
+                        b'0' => 0,
+                        b'\\' => b'\\' as u64,
+                        b'\'' => b'\'' as u64,
+                        b'"' => b'"' as u64,
+                        b'x' => {
+                            let s = i;
+                            while i < b.len() && b[i].is_ascii_hexdigit() && i - s < 2 {
+                                i += 1;
+                            }
+                            u64::from_str_radix(&src[s..i], 16).unwrap_or(0)
+                        }
+                        other => other as u64,
+                    }
+                } else {
+                    let ch = src[i..].chars().next().unwrap_or('\0');
+                    i += ch.len_utf8();
+                    ch as u64
+                }
+            } else {
+                0
+            };
+            while i < b.len() && b[i] != b'\'' {
                 i += 1;
             }
+            if i < b.len() {
+                i += 1;
+            }
+            out.push((Tok::Int(val, None), span));
             continue;
         }
         let (op, len) = match_op(&src[i..]);
@@ -619,6 +1078,7 @@ enum Stmt {
     Continue,
     Return(Option<Expr>),
     Discard,
+    DeclAuto(String, Expr),
     Empty,
 }
 
@@ -627,7 +1087,7 @@ enum Stmt {
 // ---------------------------------------------------------------------------
 
 fn parse_module(source: &str) -> Result<Module, String> {
-    let (clean, defs) = preprocess(source);
+    let (clean, defs) = preprocess(source)?;
     let toks = lex(&clean, &defs, 0)?;
     let mut p = Parser {
         toks,
@@ -637,6 +1097,8 @@ fn parse_module(source: &str) -> Result<Module, String> {
         funcs: Vec::new(),
         globals: Vec::new(),
         type_aliases: HashMap::new(),
+        enum_values: HashMap::new(),
+        template_params: HashSet::new(),
     };
     p.parse_items()?;
     Ok(Module {
@@ -655,6 +1117,8 @@ struct Parser {
     funcs: Vec<FnDef>,
     globals: Vec<GlobalVar>,
     type_aliases: HashMap<String, Ty>,
+    enum_values: HashMap<String, i64>,
+    template_params: HashSet<String>,
 }
 
 const STORAGE_UNIFORM: u32 = 2;
@@ -840,6 +1304,14 @@ impl Parser {
             if self.eat_op(";") {
                 continue;
             }
+            if self.at_ident("static_assert") {
+                self.parse_static_assert()?;
+                continue;
+            }
+            if self.at_ident("enum") {
+                self.parse_enum()?;
+                continue;
+            }
             if self.at_ident("struct") {
                 self.parse_struct()?;
                 continue;
@@ -891,6 +1363,84 @@ impl Parser {
             }
         }
         self.expect_eof()
+    }
+
+    fn parse_static_assert(&mut self) -> Result<(), String> {
+        let sp = self.peek_span();
+        self.pos += 1; // static_assert
+        self.expect_op("(")?;
+        let cond = self.parse_const_i64()?;
+        if cond == 0 {
+            return self.err_here(sp, "static_assert failed");
+        }
+        if self.eat_op(",") {
+            // Skip the optional message expression (strings are not tokenized).
+            let mut depth = 0i32;
+            while !matches!(self.peek(), Tok::Eof) {
+                if self.at_op("(") || self.at_op("[") || self.at_op("{") {
+                    depth += 1;
+                } else if self.at_op(")") || self.at_op("]") || self.at_op("}") {
+                    if depth == 0 && self.at_op(")") {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                self.pos += 1;
+            }
+        }
+        self.expect_op(")")?;
+        self.expect_op(";")?;
+        Ok(())
+    }
+
+    fn parse_enum(&mut self) -> Result<(), String> {
+        self.pos += 1; // enum
+        let is_scoped = self.at_ident("class") || self.at_ident("struct");
+        if is_scoped {
+            self.pos += 1;
+        }
+        let ename = match self.peek().clone() {
+            Tok::Ident(_) if !self.at_ident("enum") => Some(self.expect_ident()?),
+            _ => None,
+        };
+        if self.eat_op(":") {
+            // Optional underlying type.
+            let _ = self.parse_type(None)?;
+        }
+        self.expect_op("{")?;
+        let mut next_val: i64 = 0;
+        while !self.at_op("}") {
+            if matches!(self.peek(), Tok::Eof) {
+                return self.err("unterminated enum (missing `}`)");
+            }
+            let vname = self.expect_ident()?;
+            let val = if self.eat_op("=") {
+                self.parse_const_i64()?
+            } else {
+                next_val
+            };
+            next_val = val.wrapping_add(1);
+            if let Some(en) = &ename {
+                self.enum_values.insert(format!("{en}::{vname}"), val);
+            }
+            if !is_scoped {
+                self.enum_values.insert(vname.clone(), val);
+            }
+            if self.eat_op(",") {
+                if self.at_op("}") {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        self.expect_op("}")?;
+        let _ = self.eat_op(";");
+        if let Some(en) = ename {
+            // Accept the enum name as a type in declarations (represented as int).
+            self.type_aliases.insert(en, Ty::Int(32, true));
+        }
+        Ok(())
     }
 
     fn parse_struct(&mut self) -> Result<(), String> {
@@ -1099,61 +1649,202 @@ impl Parser {
     }
 
     fn parse_const_expr(&mut self) -> Result<i64, String> {
-        fn parse_term(p: &mut Parser) -> Result<i64, String> {
-            if p.eat_op("(") {
-                let v = parse_sum(p)?;
-                p.expect_op(")")?;
-                return Ok(v);
-            }
-            if p.eat_op("-") {
-                return Ok(-parse_term(p)?);
-            }
-            match p.peek().clone() {
-                Tok::Int(v, _) => {
-                    p.pos += 1;
-                    i64::try_from(v).map_err(|_| format!("integer literal {v} is too large"))
-                }
-                other => Err(format!(
-                    "expected constant integer expression, found {}",
-                    tok_desc(&other)
-                )),
-            }
-        }
-        fn parse_prod(p: &mut Parser) -> Result<i64, String> {
-            let mut v = parse_term(p)?;
-            loop {
-                if p.eat_op("*") {
-                    v = v.checked_mul(parse_term(p)?).ok_or("constant expression overflow")?;
-                } else if p.eat_op("/") {
-                    let d = parse_term(p)?;
-                    if d == 0 {
-                        return Err("division by zero in constant expression".into());
-                    }
-                    v /= d;
-                } else {
-                    break;
-                }
-            }
-            Ok(v)
-        }
-        fn parse_sum(p: &mut Parser) -> Result<i64, String> {
-            let mut v = parse_prod(p)?;
-            loop {
-                if p.eat_op("+") {
-                    v = v.checked_add(parse_prod(p)?).ok_or("constant expression overflow")?;
-                } else if p.eat_op("-") {
-                    v = v.checked_sub(parse_prod(p)?).ok_or("constant expression overflow")?;
-                } else {
-                    break;
-                }
-            }
-            Ok(v)
-        }
-        let v = parse_sum(self)?;
+        let v = self.parse_const_i64()?;
         if v < 0 {
             return Err(format!("negative size {v} is not allowed"));
         }
         Ok(v)
+    }
+
+    fn parse_const_i64(&mut self) -> Result<i64, String> {
+        self.parse_const_binary(0)
+    }
+
+    fn eval_const_expr_i64(&self, e: &Expr, depth: u32) -> Result<i64, String> {
+        if depth > 32 {
+            return Err("constant expression is too deep".into());
+        }
+        match e {
+            Expr::IntLit(v, _) => i64::try_from(*v).or_else(|_| Ok(*v as i64)),
+            Expr::BoolLit(v) => Ok(if *v { 1 } else { 0 }),
+            Expr::Ident(name) => {
+                if name == "true" { return Ok(1); }
+                if name == "false" { return Ok(0); }
+                if let Some(v) = memory_order_value(name) { return Ok(v); }
+                if let Some(&v) = self.enum_values.get(name) { return Ok(v); }
+                if let Some(g) = self.globals.iter().find(|g| g.name == *name && g.is_const) {
+                    if let Some(init) = &g.init {
+                        return self.eval_const_expr_i64(init, depth + 1);
+                    }
+                }
+                Err(format!("expected constant integer expression, found identifier `{name}`"))
+            }
+            Expr::Unary(op, inner) => {
+                let v = self.eval_const_expr_i64(inner, depth + 1)?;
+                Ok(match op {
+                    UnOp::Neg => v.wrapping_neg(),
+                    UnOp::Plus => v,
+                    UnOp::Not => if v == 0 { 1 } else { 0 },
+                    UnOp::BitNot => !v,
+                    _ => return Err("unsupported operator in constant expression".into()),
+                })
+            }
+            Expr::Binary(op, a, b) => {
+                let l = self.eval_const_expr_i64(a, depth + 1)?;
+                let r = self.eval_const_expr_i64(b, depth + 1)?;
+                Ok(match op {
+                    BinOp::Add => l.wrapping_add(r),
+                    BinOp::Sub => l.wrapping_sub(r),
+                    BinOp::Mul => l.wrapping_mul(r),
+                    BinOp::Div => { if r == 0 { return Err("division by zero in constant expression".into()); } l / r }
+                    BinOp::Mod => { if r == 0 { return Err("modulo by zero in constant expression".into()); } l % r }
+                    BinOp::Shl => l.wrapping_shl((r & 63) as u32),
+                    BinOp::Shr => l.wrapping_shr((r & 63) as u32),
+                    BinOp::Lt => (l < r) as i64,
+                    BinOp::Le => (l <= r) as i64,
+                    BinOp::Gt => (l > r) as i64,
+                    BinOp::Ge => (l >= r) as i64,
+                    BinOp::Eq => (l == r) as i64,
+                    BinOp::Ne => (l != r) as i64,
+                    BinOp::BitAnd => l & r,
+                    BinOp::BitXor => l ^ r,
+                    BinOp::BitOr => l | r,
+                    BinOp::And => ((l != 0) && (r != 0)) as i64,
+                    BinOp::Or => ((l != 0) || (r != 0)) as i64,
+                })
+            }
+            Expr::Cast(_, inner, _) => self.eval_const_expr_i64(inner, depth + 1),
+            Expr::Construct(_, args) if args.len() == 1 => self.eval_const_expr_i64(&args[0], depth + 1),
+            _ => Err("expected constant integer expression".into()),
+        }
+    }
+
+    fn parse_const_binary(&mut self, level: usize) -> Result<i64, String> {
+        if level >= 10 {
+            return self.parse_const_unary();
+        }
+        let mut lhs = self.parse_const_binary(level + 1)?;
+        loop {
+            let op = match (level, self.peek()) {
+                (0, Tok::Op("||")) => "||",
+                (1, Tok::Op("&&")) => "&&",
+                (2, Tok::Op("|")) => "|",
+                (3, Tok::Op("^")) => "^",
+                (4, Tok::Op("&")) => "&",
+                (5, Tok::Op("==")) => "==",
+                (5, Tok::Op("!=")) => "!=",
+                (6, Tok::Op("<")) => "<",
+                (6, Tok::Op("<=")) => "<=",
+                (6, Tok::Op(">")) => ">",
+                (6, Tok::Op(">=")) => ">=",
+                (7, Tok::Op("<<")) => "<<",
+                (7, Tok::Op(">>")) => ">>",
+                (8, Tok::Op("+")) => "+",
+                (8, Tok::Op("-")) => "-",
+                (9, Tok::Op("*")) => "*",
+                (9, Tok::Op("/")) => "/",
+                (9, Tok::Op("%")) => "%",
+                _ => break,
+            };
+            self.pos += 1;
+            let rhs = self.parse_const_binary(level + 1)?;
+            lhs = match op {
+                "||" => i64::from(lhs != 0 || rhs != 0),
+                "&&" => i64::from(lhs != 0 && rhs != 0),
+                "|" => lhs | rhs,
+                "^" => lhs ^ rhs,
+                "&" => lhs & rhs,
+                "==" => i64::from(lhs == rhs),
+                "!=" => i64::from(lhs != rhs),
+                "<" => i64::from(lhs < rhs),
+                "<=" => i64::from(lhs <= rhs),
+                ">" => i64::from(lhs > rhs),
+                ">=" => i64::from(lhs >= rhs),
+                "<<" => lhs.wrapping_shl((rhs & 63) as u32),
+                ">>" => lhs.wrapping_shr((rhs & 63) as u32),
+                "+" => lhs.checked_add(rhs).ok_or("constant expression overflow")?,
+                "-" => lhs.checked_sub(rhs).ok_or("constant expression overflow")?,
+                "*" => lhs.checked_mul(rhs).ok_or("constant expression overflow")?,
+                "/" => {
+                    if rhs == 0 {
+                        return Err("division by zero in constant expression".into());
+                    }
+                    lhs.wrapping_div(rhs)
+                }
+                "%" => {
+                    if rhs == 0 {
+                        return Err("modulo by zero in constant expression".into());
+                    }
+                    lhs.wrapping_rem(rhs)
+                }
+                _ => unreachable!(),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_const_unary(&mut self) -> Result<i64, String> {
+        if self.eat_op("-") {
+            return Ok(self.parse_const_unary()?.wrapping_neg());
+        }
+        if self.eat_op("+") {
+            return self.parse_const_unary();
+        }
+        if self.eat_op("!") {
+            return Ok(i64::from(self.parse_const_unary()? == 0));
+        }
+        if self.eat_op("~") {
+            return Ok(!self.parse_const_unary()?);
+        }
+        if self.at_op("(") {
+            self.pos += 1;
+            let v = self.parse_const_i64()?;
+            self.expect_op(")")?;
+            return Ok(v);
+        }
+        match self.peek().clone() {
+            Tok::Int(v, _) => {
+                self.pos += 1;
+                i64::try_from(v).map_err(|_| format!("integer literal {v} is too large"))
+            }
+            Tok::Ident(name) => {
+                if name == "true" {
+                    self.pos += 1;
+                    return Ok(1);
+                }
+                if name == "false" {
+                    self.pos += 1;
+                    return Ok(0);
+                }
+                if name == "sizeof" || name == "alignof" {
+                    let is_align = name == "alignof";
+                    self.pos += 1;
+                    self.expect_op("(")?;
+                    let _ = self.parse_quals()?;
+                    let ty = self.parse_type(None)?.ty;
+                    self.expect_op(")")?;
+                    let (size, align) = msl_type_size_align(&ty, &self.structs)?;
+                    return Ok(i64::from(if is_align { align } else { size }));
+                }
+                if let Some(&v) = self.enum_values.get(&name) {
+                    self.pos += 1;
+                    return Ok(v);
+                }
+                if let Some(g) = self.globals.iter().find(|g| g.name == name && g.is_const).cloned() {
+                    if let Some(init) = g.init {
+                        let v = self.eval_const_expr_i64(&init, 0)
+                            .map_err(|e| format!("while evaluating constant `{name}`: {e}"))?;
+                        self.pos += 1;
+                        return Ok(v);
+                    }
+                }
+                self.err(format!("expected constant integer expression, found identifier `{name}`"))
+            }
+            other => self.err(format!(
+                "expected constant integer expression, found {}",
+                tok_desc(&other)
+            )),
+        }
     }
 
     fn parse_type(&mut self, prefix_space: Option<u32>) -> Result<ParsedType, String> {
@@ -1228,6 +1919,8 @@ impl Parser {
             | "uintptr_t" => Ty::Int(32, false),
             "long" | "int64_t" => Ty::Int(64, true),
             "ulong" | "uint64_t" => Ty::Int(64, false),
+            "atomic_int" => Ty::Int(32, true),
+            "atomic_uint" => Ty::Int(32, false),
             _ => return None,
         })
     }
@@ -1304,6 +1997,16 @@ impl Parser {
                     return Err(format!("matrix shape {cols}x{rows} is not supported"));
                 }
                 Ok(Ty::Matrix(Box::new(elem), cols, rows))
+            }
+            "atomic" => {
+                let elem = self.parse_type(None)?.ty;
+                self.expect_op(">")?;
+                match elem {
+                    Ty::Int(32, _) => Ok(elem),
+                    other => Err(format!(
+                        "atomic<{other:?}> is not supported (only 32-bit integer atomics are supported)"
+                    )),
+                }
             }
             _ if name.starts_with("texture") || name.starts_with("depth") => {
                 let (dim, arrayed, ms, depth, default_sampled) = match name {
@@ -1490,6 +2193,9 @@ impl Parser {
             if q.stage.is_some() {
                 return false;
             }
+            if self.at_ident("auto") {
+                return true;
+            }
             if self.parse_type(q.space).is_err() {
                 return false;
             }
@@ -1503,6 +2209,27 @@ impl Parser {
         let q = self.parse_quals()?;
         if q.stage.is_some() {
             return self.err("stage qualifier is not valid inside a function");
+        }
+        if self.at_ident("auto") {
+            self.pos += 1;
+            let mut decls = Vec::new();
+            loop {
+                let name = self.expect_ident()?;
+                if !self.eat_op("=") {
+                    return self.err("`auto` declaration requires an initializer");
+                }
+                let init = self.parse_assign()?;
+                decls.push(Stmt::DeclAuto(name, init));
+                if self.eat_op(",") {
+                    continue;
+                }
+                break;
+            }
+            self.expect_op(";")?;
+            if decls.len() == 1 {
+                return Ok(decls.pop().unwrap());
+            }
+            return Ok(Stmt::Block(decls));
         }
         let pty = self.parse_type(q.space)?;
         if pty.ty == Ty::Void {
@@ -1552,19 +2279,16 @@ impl Parser {
             return Ok(Stmt::Empty);
         }
         if self.at_ident("static_assert") {
-            // static_assert(expr) or static_assert(expr, "msg");
-            self.pos += 1;
-            self.expect_op("(")?;
-            // consume balanced parens
-            let mut depth = 1i32;
-            while depth > 0 && !matches!(self.peek(), Tok::Eof) {
-                if self.at_op("(") { depth += 1; }
-                if self.at_op(")") { depth -= 1; if depth == 0 { break; } }
-                self.pos += 1;
-            }
-            self.expect_op(")")?;
-            self.expect_op(";")?;
+            self.parse_static_assert()?;
             return Ok(Stmt::Empty);
+        }
+        if self.at_ident("enum") {
+            self.parse_enum()?;
+            return Ok(Stmt::Empty);
+        }
+        if self.eat_ident_kw("discard") {
+            self.expect_op(";")?;
+            return Ok(Stmt::Discard);
         }
         if self.at_ident("using") {
             // local using alias: using X = Y;
@@ -1886,8 +2610,9 @@ impl Parser {
     }
 
     fn is_template_type_name(name: &str) -> bool {
-        matches!(name, "vec" | "array" | "matrix")
+        matches!(name, "vec" | "array" | "matrix" | "atomic")
             || name.starts_with("texture")
+            || name.starts_with("depth")
     }
 
     fn looks_like_ctor_name(&self, name: &str) -> bool {
@@ -1910,6 +2635,21 @@ impl Parser {
         }
         if name == "false" {
             return Ok(Expr::BoolLit(false));
+        }
+        if name == "sizeof" || name == "alignof" {
+            let is_align = name == "alignof";
+            self.expect_op("(")?;
+            let _ = self.parse_quals()?;
+            let ty = self.parse_type(None)?.ty;
+            self.expect_op(")")?;
+            let (size, align) = msl_type_size_align(&ty, &self.structs)?;
+            return Ok(const_int_expr(i64::from(if is_align { align } else { size })));
+        }
+        if let Some(&v) = self.enum_values.get(&name) {
+            return Ok(const_int_expr(v));
+        }
+        if let Some(v) = memory_order_value(&name) {
+            return Ok(const_int_expr(v));
         }
         if name == "metal" && self.eat_op("::") {
             let next = self.expect_ident()?;
@@ -1940,7 +2680,17 @@ impl Parser {
                 "mem_flags::mem_device" => return Ok(Expr::IntLit(2, None)),
                 "mem_flags::mem_texture" => return Ok(Expr::IntLit(4, None)),
                 "mem_flags::mem_threadgroup_imageblock" => return Ok(Expr::IntLit(8, None)),
+                "component::x" => return Ok(Expr::IntLit(0, None)),
+                "component::y" => return Ok(Expr::IntLit(1, None)),
+                "component::z" => return Ok(Expr::IntLit(2, None)),
+                "component::w" => return Ok(Expr::IntLit(3, None)),
                 _ => {}
+            }
+            if let Some(&v) = self.enum_values.get(&scoped) {
+                return Ok(const_int_expr(v));
+            }
+            if let Some(v) = memory_order_value(&scoped) {
+                return Ok(const_int_expr(v));
             }
             // Strip fast::/precise:: namespace for function names
             if let Some(rest) = scoped.strip_prefix("fast::") {
@@ -2021,6 +2771,79 @@ impl Parser {
     }
 }
 
+fn const_int_expr(v: i64) -> Expr {
+    if v < 0 {
+        Expr::Unary(UnOp::Neg, Box::new(Expr::IntLit(v.unsigned_abs(), None)))
+    } else {
+        Expr::IntLit(v as u64, None)
+    }
+}
+
+fn memory_order_value(name: &str) -> Option<i64> {
+    let short = name.rsplit("::").next().unwrap_or(name);
+    let short = short.strip_prefix("memory_order_").unwrap_or(short);
+    Some(match short {
+        "relaxed" => 0,
+        "consume" => 1,
+        "acquire" => 2,
+        "release" => 3,
+        "acq_rel" => 4,
+        "seq_cst" => 5,
+        _ => return None,
+    })
+}
+
+/// Natural (non-buffer) size/alignment used by `sizeof` and `alignof`.
+fn msl_type_size_align(ty: &Ty, structs: &[StructDef]) -> Result<(u32, u32), String> {
+    fn rec(ty: &Ty, structs: &[StructDef], depth: u32) -> Result<(u32, u32), String> {
+        if depth > 32 {
+            return Err("recursive type in sizeof/alignof".into());
+        }
+        match ty {
+            Ty::Bool => Ok((1, 1)),
+            Ty::Int(w, _) | Ty::Float(w) => {
+                let b = (*w / 8).max(1);
+                Ok((b, b))
+            }
+            Ty::Vector(elem, n) => {
+                let (es, _) = rec(elem, structs, depth + 1)?;
+                if *n == 2 {
+                    Ok((es * 2, es * 2))
+                } else {
+                    Ok((es * 4, es * 4))
+                }
+            }
+            Ty::Matrix(elem, cols, rows) => {
+                let col = Ty::Vector(elem.clone(), *rows);
+                let (cs, ca) = rec(&col, structs, depth + 1)?;
+                let stride = round_up(cs, ca);
+                Ok((cols.checked_mul(stride).ok_or("size overflow")?, ca))
+            }
+            Ty::Array(elem, n) | Ty::BufArray(elem, n, _) => {
+                let (es, ea) = rec(elem, structs, depth + 1)?;
+                let stride = round_up(es, ea);
+                Ok((n.checked_mul(stride).ok_or("size overflow")?, ea))
+            }
+            Ty::Struct(sid) => {
+                let def = structs
+                    .get(*sid as usize)
+                    .ok_or_else(|| "internal: bad struct id".to_string())?;
+                let mut offset = 0u32;
+                let mut max_align = 1u32;
+                for f in &def.fields {
+                    let (fs, fa) = rec(&f.ty, structs, depth + 1)?;
+                    offset = round_up(offset, fa);
+                    offset = offset.checked_add(fs).ok_or("struct size overflow")?;
+                    max_align = max_align.max(fa);
+                }
+                Ok((round_up(offset, max_align), max_align))
+            }
+            other => Err(format!("sizeof/alignof is not available for {other:?}")),
+        }
+    }
+    rec(ty, structs, 0)
+}
+
 fn split_vec_name(name: &str) -> Option<(&str, u32)> {
     let bytes = name.as_bytes();
     if bytes.is_empty() {
@@ -2081,7 +2904,10 @@ const DEC_COL_MAJOR: u32 = 5;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_MATRIX_STRIDE: u32 = 7;
 const DEC_BUILTIN: u32 = 11;
+const DEC_NO_PERSPECTIVE: u32 = 13;
 const DEC_FLAT: u32 = 14;
+const DEC_CENTROID: u32 = 16;
+const DEC_SAMPLE: u32 = 17;
 const DEC_LOCATION: u32 = 30;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
@@ -2090,15 +2916,24 @@ const DEC_OFFSET: u32 = 35;
 // Built-ins.
 const BI_POSITION: u32 = 0;
 const BI_POINT_SIZE: u32 = 1;
+const BI_CLIP_DISTANCE: u32 = 3;
+const BI_CULL_DISTANCE: u32 = 4;
+const BI_PRIMITIVE_ID: u32 = 7;
 const BI_FRAG_COORD: u32 = 15;
 const BI_POINT_COORD: u32 = 16;
 const BI_FRONT_FACING: u32 = 17;
+const BI_SAMPLE_ID: u32 = 18;
+const BI_SAMPLE_MASK: u32 = 20;
 const BI_FRAG_DEPTH: u32 = 22;
 const BI_NUM_WORKGROUPS: u32 = 24;
 const BI_WORKGROUP_ID: u32 = 26;
 const BI_LOCAL_INVOCATION_ID: u32 = 27;
 const BI_GLOBAL_INVOCATION_ID: u32 = 28;
 const BI_LOCAL_INVOCATION_INDEX: u32 = 29;
+const BI_SUBGROUP_SIZE: u32 = 36;
+const BI_NUM_SUBGROUPS: u32 = 38;
+const BI_SUBGROUP_ID: u32 = 40;
+const BI_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 const BI_VERTEX_INDEX: u32 = 42;
 const BI_INSTANCE_INDEX: u32 = 43;
 
@@ -2140,12 +2975,18 @@ const GLSL_FMIX: u32 = 46;
 const GLSL_STEP: u32 = 48;
 const GLSL_SMOOTH_STEP: u32 = 49;
 const GLSL_FMA: u32 = 50;
+const GLSL_DETERMINANT: u32 = 33;
+const GLSL_MATRIX_INVERSE: u32 = 34;
 const GLSL_LENGTH: u32 = 66;
 const GLSL_DISTANCE: u32 = 67;
 const GLSL_CROSS: u32 = 68;
 const GLSL_NORMALIZE: u32 = 69;
+const GLSL_FACE_FORWARD: u32 = 70;
 const GLSL_REFLECT: u32 = 71;
 const GLSL_REFRACT: u32 = 72;
+const GLSL_FIND_ILSB: u32 = 73;
+const GLSL_FIND_SMSB: u32 = 74;
+const GLSL_FIND_UMSB: u32 = 75;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Layout {
@@ -2500,18 +3341,32 @@ impl Compiler {
                 }
                 if img.sampled_flag == 2 && img.format == 0 {
                     // Storage images with Unknown format.
-                    self.capability(24); // StorageImageReadWithoutFormat
-                    self.capability(25); // StorageImageWriteWithoutFormat
+                    self.capability(55); // StorageImageReadWithoutFormat
+                    self.capability(56); // StorageImageWriteWithoutFormat
                 }
-                if img.ms {
-                    self.capability(17); // ImageMSArray? not exactly; ImageQuery covers some. Safe to add.
+                if img.sampled_flag == 2 && img.ms {
+                    self.capability(27); // StorageImageMultisample
+                }
+                if img.arrayed && img.ms {
+                    self.capability(48); // ImageMSArray
                 }
                 if img.arrayed && img.dim == 3 {
-                    self.capability(34); // SampledCubeArray
+                    self.capability(45); // SampledCubeArray
+                    self.capability(34); // ImageCubeArray
                 }
-                if img.arrayed && img.dim == 1 && img.ms {
-                    // 2D MS array
-                    self.capability(18); // ImageMSArray
+                if img.dim == 0 {
+                    if img.sampled_flag == 1 {
+                        self.capability(43); // Sampled1D
+                    } else if img.sampled_flag == 2 {
+                        self.capability(44); // Image1D
+                    }
+                }
+                if img.dim == 5 {
+                    if img.sampled_flag == 1 {
+                        self.capability(46); // SampledBuffer
+                    } else if img.sampled_flag == 2 {
+                        self.capability(47); // ImageBuffer
+                    }
                 }
                 let s = self.ty_id(&img.sampled)?;
                 let mut ops = vec![
@@ -4753,7 +5608,43 @@ impl Compiler {
                 }
                 self.intrinsic(ctx, name, args)
             }
-            Expr::Member(base, name, _) => self.texture_call(ctx, base, name, args),
+            Expr::Member(base, name, _) => {
+                if (name == "size" || name == "length") && args.is_empty() {
+                    let v = self.eval(ctx, base)?;
+                    let ty = match v {
+                        Val::R(_, ty) => ty,
+                        Val::Buf(br) => {
+                            if br.is_array {
+                                return Err(format!(
+                                    "`.{name}()` cannot be applied to a pointer or buffer reference"
+                                ));
+                            }
+                            br.elem
+                        }
+                        _ => {
+                            return Err(format!(
+                                "`.{name}()` requires an array or vector value"
+                            ))
+                        }
+                    };
+                    let n = match ty {
+                        Ty::Array(_, n) | Ty::BufArray(_, n, _) | Ty::Vector(_, n) => n,
+                        Ty::RuntimeArray(_) | Ty::BufRuntimeArray(..) => {
+                            return Err(format!(
+                                "`.{name}()` is not valid on a runtime-sized array"
+                            ))
+                        }
+                        other => {
+                            return Err(format!(
+                                "`.{name}()` requires an array or vector, found {other:?}"
+                            ))
+                        }
+                    };
+                    let id = self.const_u32(n)?;
+                    return Ok(Val::R(id, Ty::Int(32, false)));
+                }
+                self.texture_call(ctx, base, name, args)
+            }
             _ => Err("unsupported call target".into()),
         }
     }
@@ -4896,7 +5787,523 @@ impl Compiler {
         Ok(Val::R(id, ty))
     }
 
+    fn bitcast_as(&mut self, ctx: &mut FnCtx, id: u32, to: &Ty) -> Result<u32, String> {
+        let tid = self.ty_id(to)?;
+        let out = self.id();
+        self.emit(ctx, 124, &[tid, out, id]);
+        Ok(out)
+    }
+
+    fn atomic_pointer_arg(
+        &mut self,
+        ctx: &mut FnCtx,
+        args: &[Expr],
+        i: usize,
+        fname: &str,
+    ) -> Result<(u32, Ty, u32), String> {
+        let e = args
+            .get(i)
+            .ok_or_else(|| format!("missing argument {} for `{fname}`", i + 1))?;
+        let v = self.eval(ctx, e)?;
+        match v {
+            Val::R(id, Ty::Ptr(pointee, sc)) => Ok((id, *pointee, sc)),
+            Val::Buf(br) => {
+                if !br.is_array {
+                    return Err(format!(
+                        "argument {} of `{fname}` must be a pointer to an atomic value",
+                        i + 1
+                    ));
+                }
+                let elem = br.elem.clone();
+                let ptr = self.buf_elem_ptr(ctx, &br, &[], &elem)?;
+                Ok((ptr, elem, br.sc))
+            }
+            _ => Err(format!(
+                "argument {} of `{fname}` must be a pointer to an atomic value",
+                i + 1
+            )),
+        }
+    }
+
+    fn atomic_check_pointee(&mut self, pointee: &Ty, fname: &str) -> Result<(), String> {
+        let bits = match pointee {
+            Ty::Int(bits, _) => *bits,
+            _ => {
+                return Err(format!(
+                    "`{fname}` requires a pointer to a scalar atomic integer, found {pointee:?}"
+                ))
+            }
+        };
+        if bits != 32 && bits != 64 {
+            return Err(format!(
+                "`{fname}` supports 32-bit or 64-bit atomic integers, found {bits}-bit"
+            ));
+        }
+        if bits == 64 {
+            self.capability(12); // Int64Atomics
+        }
+        Ok(())
+    }
+
+    fn atomic_order_arg(
+        &mut self,
+        args: &[Expr],
+        i: usize,
+        fname: &str,
+    ) -> Result<u32, String> {
+        let e = args
+            .get(i)
+            .ok_or_else(|| format!("missing memory order argument {} for `{fname}`", i + 1))?;
+        let v = self.const_case_i64(e).map_err(|_| {
+            format!("memory order argument of `{fname}` must be a compile-time constant")
+        })?;
+        if !(0..=5).contains(&v) {
+            return Err(format!(
+                "`{fname}` has invalid memory order value {v} (expected 0..=5)"
+            ));
+        }
+        Ok(v as u32)
+    }
+
+    fn atomic_order_semantics(order: u32) -> u32 {
+        match order {
+            0 => 0,          // relaxed
+            1 | 2 => 0x2,    // consume / acquire
+            3 => 0x4,        // release
+            4 => 0x8,        // acq_rel
+            _ => 0x10,       // seq_cst
+        }
+    }
+
+    fn atomic_scope_and_class(sc: u32) -> (u32, u32) {
+        if sc == SC_WORKGROUP {
+            (2, 0x100) // Workgroup scope, WorkgroupMemory
+        } else {
+            (1, 0x200) // Device scope, CrossWorkgroupMemory
+        }
+    }
+
+    fn atomic_value_arg(
+        &mut self,
+        ctx: &mut FnCtx,
+        args: &[Expr],
+        i: usize,
+        pointee: &Ty,
+        fname: &str,
+    ) -> Result<u32, String> {
+        let (id, ty) = self.eval_arg_r(ctx, args, i)?;
+        if !matches!(ty, Ty::Int(_, _)) {
+            return Err(format!(
+                "argument {} of `{fname}` must be an integer, found {ty:?}",
+                i + 1
+            ));
+        }
+        self.coerce(ctx, id, &ty, pointee)
+    }
+
+    fn atomic_intrinsic(&mut self, ctx: &mut FnCtx, name: &str, args: &[Expr]) -> Result<Val, String> {
+        if name == "atomic_thread_fence" {
+            Self::arity(name, args, 1)?;
+            let order = self.atomic_order_arg(args, 0, name)?;
+            let sem = Self::atomic_order_semantics(order) | 0x200;
+            let scope = self.const_u32(1)?; // Device
+            let sem_id = self.const_u32(sem)?;
+            self.emit(ctx, 225, &[scope, sem_id]); // OpMemoryBarrier
+            return Ok(Val::Void);
+        }
+        if name == "atomic_init" {
+            Self::arity(name, args, 2)?;
+            let (ptr, pointee, _sc) = self.atomic_pointer_arg(ctx, args, 0, name)?;
+            self.atomic_check_pointee(&pointee, name)?;
+            let value = self.atomic_value_arg(ctx, args, 1, &pointee, name)?;
+            self.store(ctx, ptr, value);
+            return Ok(Val::Void);
+        }
+        let explicit = name.ends_with("_explicit");
+        let base = name.strip_suffix("_explicit").unwrap_or(name);
+        let default_order = 5u32; // seq_cst
+        match base {
+            "atomic_load" => {
+                let expected_args = if explicit { 2 } else { 1 };
+                Self::arity(name, args, expected_args)?;
+                let (ptr, pointee, sc) = self.atomic_pointer_arg(ctx, args, 0, name)?;
+                self.atomic_check_pointee(&pointee, name)?;
+                let order = if explicit {
+                    self.atomic_order_arg(args, 1, name)?
+                } else {
+                    default_order
+                };
+                if matches!(order, 3 | 4) {
+                    return Err(format!(
+                        "`{name}` cannot use a release memory order"
+                    ));
+                }
+                let (scope, class) = Self::atomic_scope_and_class(sc);
+                let scope_id = self.const_u32(scope)?;
+                let sem_id = self.const_u32(Self::atomic_order_semantics(order) | class)?;
+                let tid = self.ty_id(&pointee)?;
+                let out = self.id();
+                self.emit(ctx, 227, &[tid, out, ptr, scope_id, sem_id]);
+                Ok(Val::R(out, pointee))
+            }
+            "atomic_store" => {
+                let expected_args = if explicit { 3 } else { 2 };
+                Self::arity(name, args, expected_args)?;
+                let (ptr, pointee, sc) = self.atomic_pointer_arg(ctx, args, 0, name)?;
+                self.atomic_check_pointee(&pointee, name)?;
+                let value = self.atomic_value_arg(ctx, args, 1, &pointee, name)?;
+                let order = if explicit {
+                    self.atomic_order_arg(args, 2, name)?
+                } else {
+                    default_order
+                };
+                if matches!(order, 1 | 2 | 4) {
+                    return Err(format!(
+                        "`{name}` cannot use an acquire/acq_rel memory order"
+                    ));
+                }
+                let (scope, class) = Self::atomic_scope_and_class(sc);
+                let scope_id = self.const_u32(scope)?;
+                let sem_id = self.const_u32(Self::atomic_order_semantics(order) | class)?;
+                self.emit(ctx, 228, &[ptr, scope_id, sem_id, value]);
+                Ok(Val::Void)
+            }
+            "atomic_exchange" => {
+                let expected_args = if explicit { 3 } else { 2 };
+                Self::arity(name, args, expected_args)?;
+                let (ptr, pointee, sc) = self.atomic_pointer_arg(ctx, args, 0, name)?;
+                self.atomic_check_pointee(&pointee, name)?;
+                let value = self.atomic_value_arg(ctx, args, 1, &pointee, name)?;
+                let order = if explicit {
+                    self.atomic_order_arg(args, 2, name)?
+                } else {
+                    default_order
+                };
+                let (scope, class) = Self::atomic_scope_and_class(sc);
+                let scope_id = self.const_u32(scope)?;
+                let sem_id = self.const_u32(Self::atomic_order_semantics(order) | class)?;
+                let tid = self.ty_id(&pointee)?;
+                let out = self.id();
+                self.emit(
+                    ctx,
+                    229,
+                    &[tid, out, ptr, scope_id, sem_id, value],
+                );
+                Ok(Val::R(out, pointee))
+            }
+            "atomic_compare_exchange_weak" | "atomic_compare_exchange_strong" => {
+                if explicit {
+                    if args.len() != 4 && args.len() != 5 {
+                        return Err(format!(
+                            "`{name}` expects 4 or 5 arguments, found {}",
+                            args.len()
+                        ));
+                    }
+                } else {
+                    Self::arity(name, args, 3)?;
+                }
+                let (ptr, pointee, sc) = self.atomic_pointer_arg(ctx, args, 0, name)?;
+                self.atomic_check_pointee(&pointee, name)?;
+                let (exp_ptr, exp_ty, _exp_sc) = self.atomic_pointer_arg(ctx, args, 1, name)?;
+                if exp_ty != pointee {
+                    return Err(format!(
+                        "`{name}` expected-pointer type {exp_ty:?} does not match atomic value type {pointee:?}"
+                    ));
+                }
+                let comparator = self.load(ctx, exp_ptr, &pointee)?;
+                let desired = self.atomic_value_arg(ctx, args, 2, &pointee, name)?;
+                let (success_order, failure_order) = if explicit {
+                    let s = self.atomic_order_arg(args, 3, name)?;
+                    let f = if args.len() == 5 {
+                        self.atomic_order_arg(args, 4, name)?
+                    } else {
+                        s
+                    };
+                    (s, f)
+                } else {
+                    (default_order, default_order)
+                };
+                let success_bits = Self::atomic_order_semantics(success_order);
+                let mut failure_bits = match failure_order {
+                    0 => 0,
+                    1 | 2 | 3 | 4 => 0x2,
+                    _ => 0x10,
+                };
+                // Failure semantics must not contain Release/AcquireRelease and
+                // must not be stronger than the success semantics.
+                let success_can_acquire = matches!(success_bits, 0x2 | 0x8 | 0x10);
+                if failure_bits != 0 && !success_can_acquire {
+                    failure_bits = 0;
+                }
+                if failure_bits == 0x10 && success_bits != 0x10 {
+                    failure_bits = 0x2;
+                }
+                let (scope, class) = Self::atomic_scope_and_class(sc);
+                let scope_id = self.const_u32(scope)?;
+                let equal_sem = self.const_u32(success_bits | class)?;
+                let unequal_sem = self.const_u32(failure_bits | class)?;
+                let tid = self.ty_id(&pointee)?;
+                let out = self.id();
+                self.emit(
+                    ctx,
+                    230,
+                    &[
+                        tid, out, ptr, scope_id, equal_sem, unequal_sem, desired, comparator,
+                    ],
+                );
+                // On failure (old != expected), write the old value back to *expected.
+                let bool_tid = self.ty_id(&Ty::Bool)?;
+                let neq = self.id();
+                self.emit(ctx, 171, &[bool_tid, neq, out, comparator]); // OpINotEqual
+                let fail = self.new_block(ctx);
+                let merge = self.new_block(ctx);
+                let merge_label = ctx.blocks[merge].label;
+                let fail_label = ctx.blocks[fail].label;
+                self.emit(ctx, 247, &[merge_label, 0]); // OpSelectionMerge
+                self.emit_branch_cond(ctx, neq, fail_label, merge_label);
+                self.switch_block(ctx, fail);
+                self.store(ctx, exp_ptr, out);
+                self.emit_branch(ctx, merge_label);
+                self.switch_block(ctx, merge);
+                Ok(Val::R(out, pointee))
+            }
+            "atomic_fetch_add" | "atomic_fetch_sub" | "atomic_fetch_and"
+            | "atomic_fetch_or" | "atomic_fetch_xor" | "atomic_fetch_min"
+            | "atomic_fetch_max" => {
+                let expected_args = if explicit { 3 } else { 2 };
+                Self::arity(name, args, expected_args)?;
+                let (ptr, pointee, sc) = self.atomic_pointer_arg(ctx, args, 0, name)?;
+                self.atomic_check_pointee(&pointee, name)?;
+                let value = self.atomic_value_arg(ctx, args, 1, &pointee, name)?;
+                let order = if explicit {
+                    self.atomic_order_arg(args, 2, name)?
+                } else {
+                    default_order
+                };
+                let signed = matches!(pointee, Ty::Int(_, true));
+                let opcode = match base {
+                    "atomic_fetch_add" => 234,
+                    "atomic_fetch_sub" => 235,
+                    "atomic_fetch_and" => 240,
+                    "atomic_fetch_or" => 241,
+                    "atomic_fetch_xor" => 242,
+                    "atomic_fetch_min" => if signed { 236 } else { 237 },
+                    _ => if signed { 238 } else { 239 },
+                };
+                let (scope, class) = Self::atomic_scope_and_class(sc);
+                let scope_id = self.const_u32(scope)?;
+                let sem_id = self.const_u32(Self::atomic_order_semantics(order) | class)?;
+                let tid = self.ty_id(&pointee)?;
+                let out = self.id();
+                self.emit(
+                    ctx,
+                    opcode,
+                    &[tid, out, ptr, scope_id, sem_id, value],
+                );
+                Ok(Val::R(out, pointee))
+            }
+            _ => Err(format!("unsupported atomic intrinsic `{name}`")),
+        }
+    }
+
+    fn simd_scope(&mut self) -> Result<u32, String> {
+        self.capability(61); // GroupNonUniform
+        self.const_u32(3) // Subgroup
+    }
+
+    fn simd_group_operand_opcode(elem: &Ty, kind: &str) -> Result<u32, String> {
+        let op = match (kind, elem) {
+            ("add", Ty::Float(_)) => 350,
+            ("add", Ty::Int(..)) => 349,
+            ("mul", Ty::Float(_)) => 352,
+            ("mul", Ty::Int(..)) => 351,
+            ("min", Ty::Float(_)) => 355,
+            ("min", Ty::Int(_, true)) => 353,
+            ("min", Ty::Int(_, false)) => 354,
+            ("max", Ty::Float(_)) => 358,
+            ("max", Ty::Int(_, true)) => 356,
+            ("max", Ty::Int(_, false)) => 357,
+            ("and", Ty::Bool) => 362,
+            ("and", Ty::Int(..)) => 359,
+            ("or", Ty::Bool) => 363,
+            ("or", Ty::Int(..)) => 360,
+            ("xor", Ty::Bool) => 364,
+            ("xor", Ty::Int(..)) => 361,
+            _ => {
+                return Err(format!(
+                    "SIMD-group operation `{kind}` is not defined for {elem:?}"
+                ))
+            }
+        };
+        Ok(op)
+    }
+
+    fn simd_intrinsic(&mut self, ctx: &mut FnCtx, name: &str, args: &[Expr]) -> Result<Val, String> {
+        // Determine the operation kind and group operation for arithmetic/bitwise forms.
+        let (kind, group_op) = if let Some(rest) = name.strip_prefix("simd_prefix_inclusive_") {
+            let mapped = match rest {
+                "sum" => "add",
+                "product" => "mul",
+                other => other,
+            };
+            (mapped, 1u32) // InclusiveScan
+        } else if let Some(rest) = name.strip_prefix("simd_prefix_exclusive_") {
+            let mapped = match rest {
+                "sum" => "add",
+                "product" => "mul",
+                other => other,
+            };
+            (mapped, 2u32) // ExclusiveScan
+        } else if let Some(rest) = name.strip_prefix("simd_") {
+            if matches!(
+                rest,
+                "all" | "any" | "broadcast" | "broadcast_first" | "shuffle" | "shuffle_xor"
+                    | "shuffle_up" | "shuffle_down" | "is_first" | "is_last" | "ballot"
+            ) {
+                ("", 0)
+            } else {
+                let mapped = match rest {
+                    "sum" => "add",
+                    "product" => "mul",
+                    other => other,
+                };
+                (mapped, 0u32) // Reduce
+            }
+        } else {
+            ("", 0)
+        };
+        match name {
+            "simd_all" | "simd_any" => {
+                Self::arity(name, args, 1)?;
+                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if ty != Ty::Bool {
+                    return Err(format!("`{name}` requires a scalar bool argument"));
+                }
+                self.capability(62); // GroupNonUniformVote
+                let scope = self.simd_scope()?;
+                let tid = self.ty_id(&Ty::Bool)?;
+                let out = self.id();
+                let opcode = if name == "simd_all" { 334 } else { 335 };
+                self.emit(ctx, opcode, &[tid, out, scope, id]);
+                Ok(Val::R(out, Ty::Bool))
+            }
+            "simd_is_first" | "simd_is_last" => {
+                Self::arity(name, args, 0)?;
+                if name == "simd_is_last" {
+                    return Err("`simd_is_last` is not supported by this MSL frontend".into());
+                }
+                let scope = self.simd_scope()?;
+                let tid = self.ty_id(&Ty::Bool)?;
+                let out = self.id();
+                self.emit(ctx, 333, &[tid, out, scope]); // OpGroupNonUniformElect
+                Ok(Val::R(out, Ty::Bool))
+            }
+            "simd_ballot" => {
+                Self::arity(name, args, 1)?;
+                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if ty != Ty::Bool {
+                    return Err("`simd_ballot` requires a scalar bool argument".into());
+                }
+                self.capability(64); // GroupNonUniformBallot
+                let scope = self.simd_scope()?;
+                let res_ty = Ty::Vector(Box::new(Ty::Int(32, false)), 4);
+                let tid = self.ty_id(&res_ty)?;
+                let out = self.id();
+                self.emit(ctx, 339, &[tid, out, scope, id]);
+                Ok(Val::R(out, res_ty))
+            }
+            "simd_broadcast" | "simd_broadcast_first" => {
+                let broadcast = name == "simd_broadcast";
+                Self::arity(name, args, if broadcast { 2 } else { 1 })?;
+                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if matches!(
+                    ty,
+                    Ty::Void | Ty::Ptr(..) | Ty::Image(_) | Ty::SampledImage(_) | Ty::Sampler
+                        | Ty::Struct(_) | Ty::Array(..) | Ty::Matrix(..)
+                ) {
+                    return Err(format!("invalid value type {ty:?} for `{name}`"));
+                }
+                self.capability(64); // GroupNonUniformBallot
+                let scope = self.simd_scope()?;
+                let tid = self.ty_id(&ty)?;
+                let out = self.id();
+                if broadcast {
+                    let (lane, lty) = self.eval_arg_r(ctx, args, 1)?;
+                    if !matches!(lty, Ty::Int(_, _)) {
+                        return Err("`simd_broadcast` lane must be an integer".into());
+                    }
+                    let lane = self.coerce(ctx, lane, &lty, &Ty::Int(32, false))?;
+                    self.emit(ctx, 337, &[tid, out, scope, id, lane]);
+                } else {
+                    self.emit(ctx, 338, &[tid, out, scope, id]);
+                }
+                Ok(Val::R(out, ty))
+            }
+            "simd_shuffle" | "simd_shuffle_xor" | "simd_shuffle_up" | "simd_shuffle_down" => {
+                Self::arity(name, args, 2)?;
+                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if matches!(
+                    ty,
+                    Ty::Void | Ty::Ptr(..) | Ty::Image(_) | Ty::SampledImage(_) | Ty::Sampler
+                        | Ty::Struct(_) | Ty::Array(..) | Ty::Matrix(..)
+                ) {
+                    return Err(format!("invalid value type {ty:?} for `{name}`"));
+                }
+                let (lane, lty) = self.eval_arg_r(ctx, args, 1)?;
+                if !matches!(lty, Ty::Int(_, _)) {
+                    return Err(format!("`{name}` lane/delta must be an integer"));
+                }
+                let lane = self.coerce(ctx, lane, &lty, &Ty::Int(32, false))?;
+                let (opcode, cap) = match name {
+                    "simd_shuffle" => (345, 65),
+                    "simd_shuffle_xor" => (346, 65),
+                    "simd_shuffle_up" => (347, 66),
+                    _ => (348, 66),
+                };
+                self.capability(cap);
+                let scope = self.simd_scope()?;
+                let tid = self.ty_id(&ty)?;
+                let out = self.id();
+                self.emit(ctx, opcode, &[tid, out, scope, id, lane]);
+                Ok(Val::R(out, ty))
+            }
+            "simd_sum" | "simd_product" | "simd_min" | "simd_max" | "simd_and"
+            | "simd_or" | "simd_xor" | "simd_prefix_inclusive_sum"
+            | "simd_prefix_inclusive_product" | "simd_prefix_exclusive_sum"
+            | "simd_prefix_exclusive_product" | "simd_prefix_inclusive_min"
+            | "simd_prefix_inclusive_max" | "simd_prefix_exclusive_min"
+            | "simd_prefix_exclusive_max" | "simd_prefix_inclusive_and"
+            | "simd_prefix_inclusive_or" | "simd_prefix_inclusive_xor"
+            | "simd_prefix_exclusive_and" | "simd_prefix_exclusive_or"
+            | "simd_prefix_exclusive_xor" => {
+                Self::arity(name, args, 1)?;
+                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                let elem = scalar_elem(&ty)
+                    .cloned()
+                    .ok_or_else(|| format!("`{name}` requires a scalar or vector argument"))?;
+                if !matches!(elem, Ty::Int(..) | Ty::Float(_) | Ty::Bool) {
+                    return Err(format!("`{name}` requires an integer, float or bool argument"));
+                }
+                let opcode = Self::simd_group_operand_opcode(&elem, kind)?;
+                self.capability(63); // GroupNonUniformArithmetic
+                let scope = self.simd_scope()?;
+                let op_id = self.const_u32(group_op)?;
+                let tid = self.ty_id(&ty)?;
+                let out = self.id();
+                self.emit(ctx, opcode, &[tid, out, scope, op_id, id]);
+                Ok(Val::R(out, ty))
+            }
+            _ => Err(format!("unsupported SIMD-group intrinsic `{name}`")),
+        }
+    }
+
     fn intrinsic(&mut self, ctx: &mut FnCtx, name: &str, args: &[Expr]) -> Result<Val, String> {
+        if name.starts_with("atomic_") {
+            return self.atomic_intrinsic(ctx, name, args);
+        }
+        if name.starts_with("simd_") {
+            return self.simd_intrinsic(ctx, name, args);
+        }
         match name {
             "discard_fragment" => {
                 Self::arity(name, args, 0)?;
@@ -4906,30 +6313,54 @@ impl Compiler {
             }
             "threadgroup_barrier" | "simdgroup_barrier" => {
                 // MSL: threadgroup_barrier(mem_flags::mem_threadgroup|mem_device|...)
-                // Accept 0 or 1 arg. Map to OpControlBarrier.
                 if args.len() > 1 {
-                    return Err(format!("`{name}` expects 0 or 1 argument(s), found {}", args.len()));
+                    return Err(format!(
+                        "`{name}` expects 0 or 1 argument(s), found {}",
+                        args.len()
+                    ));
                 }
-                let flags = if args.len() == 1 {
-                    let (v, ty) = self.eval_arg_r(ctx, args, 0)?;
-                    let v = self.coerce(ctx, v, &ty, &Ty::Int(32, false))?;
-                    // We can only handle constant-known flags in this simple backend; try best-effort.
-                    // If it's a constant, extract it; otherwise default to threadgroup.
-                    // For now, just use threadgroup scope/semantics as safe default when dynamic.
-                    Some(v)
+                let flags: i64 = if args.len() == 1 {
+                    self.const_case_i64(&args[0]).map_err(|_| {
+                        format!("`{name}` memory flags must be a compile-time constant")
+                    })?
                 } else {
-                    None
+                    // Metal requires a memory-flags argument; default to threadgroup.
+                    1
                 };
-                // Execution scope = Workgroup (2)
-                let exec = self.const_u32(2)?; // Workgroup
-                // Memory scope = Workgroup (2)
-                let mem_scope = self.const_u32(2)?; // Workgroup
-                // Semantics: AcquireRelease(8) | WorkgroupMemory(256) = 264; include DeviceMemory(512) when device flag present.
-                // Without constant folding of flags, assume threadgroup|device safe default (776).
-                let semantics_bits: u32 = 264; // AcquireRelease|WorkgroupMemory
-                let sem = self.const_u32(semantics_bits)?;
-                let _ = flags; // flags currently mapped to mem_flags constants; conservative semantics used.
-                self.emit(ctx, 224, &[exec, mem_scope, sem]); // OpControlBarrier
+                if flags & !0xF != 0 {
+                    return Err(format!(
+                        "`{name}` has unsupported memory flags value {flags}"
+                    ));
+                }
+                let is_simd = name == "simdgroup_barrier";
+                if is_simd {
+                    self.capability(61); // GroupNonUniform (Subgroup execution scope)
+                }
+                let exec_scope: u32 = if is_simd { 3 } else { 2 }; // Subgroup / Workgroup
+                let mem_scope: u32 = if flags & 0xE != 0 {
+                    1 // Device
+                } else if is_simd {
+                    3 // Subgroup
+                } else {
+                    2 // Workgroup
+                };
+                let mut semantics: u32 = 0;
+                if flags != 0 {
+                    semantics |= 8; // AcquireRelease
+                    if flags & 0x1 != 0 {
+                        semantics |= 0x100; // WorkgroupMemory
+                    }
+                    if flags & 0xE != 0 {
+                        semantics |= 0x200; // CrossWorkgroupMemory
+                    }
+                    if is_simd {
+                        semantics |= 0x80; // SubgroupMemory
+                    }
+                }
+                let exec = self.const_u32(exec_scope)?;
+                let mem_scope_id = self.const_u32(mem_scope)?;
+                let sem = self.const_u32(semantics)?;
+                self.emit(ctx, 224, &[exec, mem_scope_id, sem]); // OpControlBarrier
                 Ok(Val::Void)
             }
             "abs" | "fabs" => {
@@ -5073,35 +6504,26 @@ impl Compiler {
                 if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`fwidth` requires a floating-point argument".into()); }
                 let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 209, &[tid, out, id]); Ok(Val::R(out, ty))
             }
-            "dfdx_coarse" => {
-                Self::arity(name, args, 1)?; let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
-                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`dfdx_coarse` requires a floating-point argument".into()); }
-                let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 210, &[tid, out, id]); Ok(Val::R(out, ty))
-            }
-            "dfdy_coarse" => {
-                Self::arity(name, args, 1)?; let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
-                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`dfdy_coarse` requires a floating-point argument".into()); }
-                let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 211, &[tid, out, id]); Ok(Val::R(out, ty))
-            }
-            "fwidth_coarse" => {
-                Self::arity(name, args, 1)?; let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
-                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`fwidth_coarse` requires a floating-point argument".into()); }
-                let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 212, &[tid, out, id]); Ok(Val::R(out, ty))
-            }
-            "dfdx_fine" => {
-                Self::arity(name, args, 1)?; let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
-                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`dfdx_fine` requires a floating-point argument".into()); }
-                let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 213, &[tid, out, id]); Ok(Val::R(out, ty))
-            }
-            "dfdy_fine" => {
-                Self::arity(name, args, 1)?; let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
-                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`dfdy_fine` requires a floating-point argument".into()); }
-                let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 214, &[tid, out, id]); Ok(Val::R(out, ty))
-            }
-            "fwidth_fine" => {
-                Self::arity(name, args, 1)?; let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
-                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) { return Err("`fwidth_fine` requires a floating-point argument".into()); }
-                let tid = self.ty_id(&ty)?; let out = self.id(); self.emit(ctx, 215, &[tid, out, id]); Ok(Val::R(out, ty))
+            "dfdx_coarse" | "dfdy_coarse" | "fwidth_coarse" | "dfdx_fine" | "dfdy_fine"
+            | "fwidth_fine" => {
+                Self::arity(name, args, 1)?;
+                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
+                    return Err(format!("`{name}` requires a floating-point argument"));
+                }
+                self.capability(51); // DerivativeControl
+                let opcode = match name {
+                    "dfdx_fine" => 210,
+                    "dfdy_fine" => 211,
+                    "fwidth_fine" => 212,
+                    "dfdx_coarse" => 213,
+                    "dfdy_coarse" => 214,
+                    _ => 215,
+                };
+                let tid = self.ty_id(&ty)?;
+                let out = self.id();
+                self.emit(ctx, opcode, &[tid, out, id]);
+                Ok(Val::R(out, ty))
             }
             "fmod" => {
                 Self::arity(name, args, 2)?;
@@ -5186,6 +6608,54 @@ impl Compiler {
                 let eta = self.coerce(ctx, eta, &ety, &Ty::Float(32))?;
                 let id = self.glsl_inst(ctx, GLSL_REFRACT, &ty, &[ids[0], ids[1], eta])?;
                 Ok(Val::R(id, ty))
+            }
+            "faceforward" => {
+                Self::arity(name, args, 3)?;
+                let (ids, ty) = self.common_args(ctx, args, 3)?;
+                if !matches!(scalar_elem(&ty), Some(Ty::Float(_))) {
+                    return Err("`faceforward` requires floating-point arguments".into());
+                }
+                let id = self.glsl_inst(ctx, GLSL_FACE_FORWARD, &ty, &[ids[0], ids[1], ids[2]])?;
+                Ok(Val::R(id, ty))
+            }
+            "transpose" => {
+                Self::arity(name, args, 1)?;
+                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                let (elem, cols, rows) = match &ty {
+                    Ty::Matrix(e, c, r) => ((**e).clone(), *c, *r),
+                    _ => return Err("`transpose` requires a matrix argument".into()),
+                };
+                let out_ty = Ty::Matrix(Box::new(elem), rows, cols);
+                let tid = self.ty_id(&out_ty)?;
+                let out = self.id();
+                self.emit(ctx, 84, &[tid, out, id]); // OpTranspose
+                Ok(Val::R(out, out_ty))
+            }
+            "determinant" => {
+                Self::arity(name, args, 1)?;
+                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                let ok = match &ty {
+                    Ty::Matrix(e, c, r) => matches!(**e, Ty::Float(_)) && c == r,
+                    _ => false,
+                };
+                if !ok {
+                    return Err("`determinant` requires a square floating-point matrix".into());
+                }
+                let out = self.glsl_inst(ctx, GLSL_DETERMINANT, &Ty::Float(32), &[id])?;
+                Ok(Val::R(out, Ty::Float(32)))
+            }
+            "inverse" | "matrix_inverse" => {
+                Self::arity(name, args, 1)?;
+                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                let ok = match &ty {
+                    Ty::Matrix(e, c, r) => matches!(**e, Ty::Float(_)) && c == r,
+                    _ => false,
+                };
+                if !ok {
+                    return Err(format!("`{name}` requires a square floating-point matrix"));
+                }
+                let out = self.glsl_inst(ctx, GLSL_MATRIX_INVERSE, &ty, &[id])?;
+                Ok(Val::R(out, ty))
             }
             "sign" => {
                 Self::arity(name, args, 1)?;
@@ -5312,28 +6782,246 @@ impl Compiler {
                 self.emit(ctx, 204, &[tid, id, ids[0]]); // OpBitReverse
                 Ok(Val::R(id, ty))
             }
-            "clz" => {
+            "clz" | "ctz" => {
                 Self::arity(name, args, 1)?;
-                let (_ids, ty) = self.common_args(ctx, args, 1)?;
-                match scalar_elem(&ty) {
-                    Some(Ty::Int(_, _)) => {}
-                    _ => return Err("`clz` requires an integer argument".into()),
-                }
-                // OpControlBarrier et al not needed; use GLSL.std.450 FindUMsb? No.
-                // Fallback: SPIR-V has no direct clz core op except via ext; keep unsupported with clear msg.
-                Err("`clz` is not supported by this MSL frontend (no portable SPIR-V 1.3 mapping in current backend)".into())
-            }
-            "ctz" => {
-                Self::arity(name, args, 1)?;
-                let (_ids, ty) = self.common_args(ctx, args, 1)?;
-                match scalar_elem(&ty) {
-                    Some(Ty::Int(_, _)) => {}
-                    _ => return Err("`ctz` requires an integer argument".into()),
-                }
-                Err("`ctz` is not supported by this MSL frontend (no portable SPIR-V 1.3 mapping in current backend)".into())
+                let (ids, ty) = self.common_args(ctx, args, 1)?;
+                let elem = scalar_elem(&ty)
+                    .cloned()
+                    .ok_or_else(|| format!("`{name}` requires an integer argument"))?;
+                let (bits, signed) = match elem {
+                    Ty::Int(bits, signed) => (bits, signed),
+                    _ => return Err(format!("`{name}` requires an integer argument")),
+                };
+                let u_elem = Ty::Int(bits, false);
+                let u_ty = rebuild_with_scalar(&ty, &u_elem)
+                    .ok_or_else(|| format!("`{name}` requires an integer scalar or vector"))?;
+                let uval = if signed {
+                    self.bitcast_as(ctx, ids[0], &u_ty)?
+                } else {
+                    ids[0]
+                };
+                let result_u = if name == "clz" {
+                    let msb = self.glsl_inst(ctx, GLSL_FIND_UMSB, &u_ty, &[uval])?;
+                    let sc = self.const_bits(&u_elem, (bits - 1) as u64)?;
+                    let wm1 = if matches!(u_ty, Ty::Vector(..)) {
+                        self.splat(ctx, sc, &u_ty)?
+                    } else {
+                        sc
+                    };
+                    let tid = self.ty_id(&u_ty)?;
+                    let out = self.id();
+                    self.emit(ctx, 130, &[tid, out, wm1, msb]); // OpISub
+                    out
+                } else {
+                    let lsb = self.glsl_inst(ctx, GLSL_FIND_ILSB, &u_ty, &[uval])?;
+                    let zero_sc = self.const_bits(&u_elem, 0)?;
+                    let width_sc = self.const_bits(&u_elem, bits as u64)?;
+                    let (zero_v, width_v, bool_ty) = if let Ty::Vector(e, n) = &u_ty {
+                        let vt = Ty::Vector(e.clone(), *n);
+                        (
+                            self.splat(ctx, zero_sc, &vt)?,
+                            self.splat(ctx, width_sc, &vt)?,
+                            Ty::Vector(Box::new(Ty::Bool), *n),
+                        )
+                    } else {
+                        (zero_sc, width_sc, Ty::Bool)
+                    };
+                    let btid = self.ty_id(&bool_ty)?;
+                    let cond = self.id();
+                    self.emit(ctx, 170, &[btid, cond, uval, zero_v]); // OpIEqual
+                    let tid = self.ty_id(&u_ty)?;
+                    let out = self.id();
+                    self.emit(ctx, 169, &[tid, out, cond, width_v, lsb]); // OpSelect
+                    out
+                };
+                let result = if signed {
+                    self.bitcast_as(ctx, result_u, &ty)?
+                } else {
+                    result_u
+                };
+                Ok(Val::R(result, ty))
             }
             other => Err(format!("unsupported intrinsic or function `{other}`")),
         }
+    }
+
+    fn texture_sampler_arg(
+        &mut self,
+        ctx: &mut FnCtx,
+        args: &[Expr],
+        i: usize,
+        fname: &str,
+    ) -> Result<u32, String> {
+        let e = args
+            .get(i)
+            .ok_or_else(|| format!("`{fname}` expects a sampler argument at position {}", i + 1))?;
+        let sv = self.eval(ctx, e)?;
+        match sv {
+            Val::Samp { id, is_ptr } => {
+                if is_ptr {
+                    self.load(ctx, id, &Ty::Sampler)
+                } else {
+                    Ok(id)
+                }
+            }
+            _ => Err(format!("`{fname}` requires a sampler argument")),
+        }
+    }
+
+    fn make_sampled_image(
+        &mut self,
+        ctx: &mut FnCtx,
+        id: u32,
+        img: &ImageTy,
+        is_ptr: bool,
+        sampler: u32,
+    ) -> Result<u32, String> {
+        let image = if is_ptr {
+            let t = Ty::Image(Box::new(img.clone()));
+            self.load(ctx, id, &t)?
+        } else {
+            id
+        };
+        let sampled_ty = Ty::SampledImage(Box::new(Ty::Image(Box::new(img.clone()))));
+        let stid = self.ty_id(&sampled_ty)?;
+        let sampled_id = self.id();
+        self.emit(ctx, 86, &[stid, sampled_id, image, sampler]);
+        Ok(sampled_id)
+    }
+
+    fn eval_float_scalar_arg(&mut self, ctx: &mut FnCtx, e: &Expr, ty: &Ty) -> Result<u32, String> {
+        let (id, from) = self.eval_arg_r(ctx, std::slice::from_ref(e), 0)?;
+        if !matches!(scalar_elem(&from), Some(Ty::Float(_)) | Some(Ty::Int(_, _))) {
+            return Err(format!("texture option requires a scalar numeric argument, found {from:?}"));
+        }
+        self.coerce(ctx, id, &from, ty)
+    }
+
+    fn sample_option_operands(
+        &mut self,
+        ctx: &mut FnCtx,
+        extra: &Expr,
+        coord_ty: &Ty,
+    ) -> Result<(Vec<u32>, bool), String> {
+        match sample_mode(extra)? {
+            SampleMode::Bias(e) => {
+                let b = self.eval_float_scalar_arg(ctx, e, &Ty::Float(32))?;
+                Ok((vec![0x1, b], false))
+            }
+            SampleMode::Lod(e) => {
+                let l = self.eval_float_scalar_arg(ctx, e, &Ty::Float(32))?;
+                Ok((vec![0x2, l], true))
+            }
+            SampleMode::Grad(dx, dy) => {
+                let (dxid, dxty) = self.eval_arg_r(ctx, std::slice::from_ref(dx), 0)?;
+                let (dyid, dyty) = self.eval_arg_r(ctx, std::slice::from_ref(dy), 0)?;
+                if !matches!(scalar_elem(&dxty), Some(Ty::Float(_)))
+                    || !matches!(scalar_elem(&dyty), Some(Ty::Float(_)))
+                {
+                    return Err("texture gradient arguments must be floating-point".into());
+                }
+                let dx = self.coerce(ctx, dxid, &dxty, coord_ty)?;
+                let dy = self.coerce(ctx, dyid, &dyty, coord_ty)?;
+                Ok((vec![0x4, dx, dy], true))
+            }
+        }
+    }
+
+    fn texture_offset_ty(img: &ImageTy) -> Result<Ty, String> {
+        let n = match img.dim {
+            0 => 1u32,
+            1 => 2,
+            2 => 3,
+            3 => 3,
+            4 => 2,
+            5 => 1,
+            _ => return Err("unsupported texture dimensionality".into()),
+        };
+        let i32ty = Ty::Int(32, true);
+        Ok(if n == 1 {
+            i32ty
+        } else {
+            Ty::Vector(Box::new(i32ty), n)
+        })
+    }
+
+    fn eval_texture_offset(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &Expr,
+        img: &ImageTy,
+        fname: &str,
+    ) -> Result<u32, String> {
+        let (id, ty) = self.eval_arg_r(ctx, std::slice::from_ref(e), 0)?;
+        let target = Self::texture_offset_ty(img)?;
+        if !matches!(scalar_elem(&ty), Some(Ty::Int(_, _))) {
+            return Err(format!("`{fname}` offset must be an integer scalar or vector"));
+        }
+        self.coerce(ctx, id, &ty, &target)
+    }
+
+    fn image_size_query(
+        &mut self,
+        ctx: &mut FnCtx,
+        id: u32,
+        img: &ImageTy,
+        is_ptr: bool,
+        args: &[Expr],
+        fname: &str,
+    ) -> Result<(u32, u32, Ty), String> {
+        if args.len() > 1 {
+            return Err(format!(
+                "`{fname}` expects 0 or 1 argument(s), found {}",
+                args.len()
+            ));
+        }
+        let base = match img.dim {
+            0 => 1u32, // 1D
+            1 => 2,    // 2D
+            2 => 3,    // 3D
+            3 => 2,    // Cube
+            4 => 2,    // Rect
+            5 => 1,    // Buffer
+            _ => return Err("unsupported texture dimensionality".into()),
+        };
+        let count = base + if img.arrayed { 1 } else { 0 };
+        let use_lod = img.sampled_flag == 1 && !img.ms && img.dim != 5;
+        let lod = if args.len() == 1 {
+            if !use_lod {
+                return Err(format!(
+                    "`{fname}` does not accept a lod argument for this texture type"
+                ));
+            }
+            let (lid, lty) = self.eval_arg_r(ctx, args, 0)?;
+            if !matches!(lty, Ty::Int(_, _)) {
+                return Err(format!("`{fname}` lod argument must be an integer"));
+            }
+            Some(self.coerce(ctx, lid, &lty, &Ty::Int(32, true))?)
+        } else if use_lod {
+            Some(self.const_i32(0)?)
+        } else {
+            None
+        };
+        let scalar_ty = Ty::Int(32, true);
+        let size_ty = if count == 1 {
+            scalar_ty.clone()
+        } else {
+            Ty::Vector(Box::new(scalar_ty.clone()), count)
+        };
+        let image = if is_ptr {
+            let t = Ty::Image(Box::new(img.clone()));
+            self.load(ctx, id, &t)?
+        } else {
+            id
+        };
+        let stid = self.ty_id(&size_ty)?;
+        let size_id = self.id();
+        if let Some(lod_id) = lod {
+            self.emit(ctx, 103, &[stid, size_id, image, lod_id]); // OpImageQuerySizeLod
+        } else {
+            self.emit(ctx, 104, &[stid, size_id, image]); // OpImageQuerySize
+        }
+        Ok((size_id, count, size_ty))
     }
 
     fn texture_call(
@@ -5359,63 +7047,158 @@ impl Compiler {
                         args.len()
                     ));
                 }
-                let sv = self.eval(ctx, &args[0])?;
-                let sampler = match sv {
-                    Val::Samp { id, is_ptr } => {
-                        if is_ptr {
-                            self.load(ctx, id, &Ty::Sampler)?
-                        } else {
-                            id
-                        }
-                    }
-                    _ => return Err("texture.sample requires a sampler argument".into()),
-                };
+                let sampler = self.texture_sampler_arg(ctx, args, 0, "sample")?;
                 let (coord, cty) = self.eval_arg_r(ctx, args, 1)?;
                 let target = sample_coord_ty(&img)?;
                 let coord = self.coerce(ctx, coord, &cty, &target)?;
-                let image = if is_ptr {
-                    let t = Ty::Image(Box::new(img.clone()));
-                    self.load(ctx, id, &t)?
+                let sampled = self.make_sampled_image(ctx, id, &img, is_ptr, sampler)?;
+                let res_ty = if img.depth == 1 {
+                    Ty::Float(32)
                 } else {
-                    id
+                    Ty::Vector(img.sampled.clone(), 4)
                 };
-                let sampled_ty = Ty::SampledImage(Box::new(Ty::Image(Box::new(img.clone()))));
-                let stid = self.ty_id(&sampled_ty)?;
-                let sampled_id = self.id();
-                self.emit(ctx, 86, &[stid, sampled_id, image, sampler]);
-                let res_ty = if img.depth == 1 { Ty::Float(32) } else { Ty::Vector(img.sampled.clone(), 4) };
                 let rtid = self.ty_id(&res_ty)?;
                 let out = self.id();
-                let mut ops = vec![rtid, out, sampled_id, coord];
-                let mut opcode = 87u32;
+                let mut ops = vec![rtid, out, sampled, coord];
+                let mut opcode = 87u32; // OpImageSampleImplicitLod
                 if let Some(extra) = args.get(2) {
-                    match sample_mode(extra)? {
-                        SampleMode::Bias(e) => {
-                            let (bid, bty) = self.eval_arg_r(ctx, std::slice::from_ref(e), 0)?;
-                            let b = self.coerce(ctx, bid, &bty, &Ty::Float(32))?;
-                            ops.push(0x1);
-                            ops.push(b);
-                        }
-                        SampleMode::Lod(e) => {
-                            let (lid, lty) = self.eval_arg_r(ctx, std::slice::from_ref(e), 0)?;
-                            let l = self.coerce(ctx, lid, &lty, &Ty::Float(32))?;
-                            opcode = 88;
-                            ops.push(0x2);
-                            ops.push(l);
-                        }
-                        SampleMode::Grad(dx, dy) => {
-                            let (dxid, dxty) = self.eval_arg_r(ctx, std::slice::from_ref(dx), 0)?;
-                            let (dyid, dyty) = self.eval_arg_r(ctx, std::slice::from_ref(dy), 0)?;
-                            let dx = self.coerce(ctx, dxid, &dxty, &target)?;
-                            let dy = self.coerce(ctx, dyid, &dyty, &target)?;
-                            opcode = 88;
-                            ops.push(0x4);
-                            ops.push(dx);
-                            ops.push(dy);
-                        }
+                    let (sopts, explicit) = self.sample_option_operands(ctx, extra, &target)?;
+                    if explicit {
+                        opcode = 88; // OpImageSampleExplicitLod
                     }
+                    ops.extend_from_slice(&sopts);
                 }
                 self.emit(ctx, opcode, &ops);
+                Ok(Val::R(out, res_ty))
+            }
+            "sample_compare" => {
+                if img.sampled_flag != 1 {
+                    return Err("`sample_compare` requires a texture with access::sample".into());
+                }
+                if img.depth != 1 {
+                    return Err("`sample_compare` requires a depth texture".into());
+                }
+                if args.len() != 3 && args.len() != 4 {
+                    return Err(format!(
+                        "texture.sample_compare expects 3 or 4 arguments, found {}",
+                        args.len()
+                    ));
+                }
+                let sampler = self.texture_sampler_arg(ctx, args, 0, "sample_compare")?;
+                let (coord, cty) = self.eval_arg_r(ctx, args, 1)?;
+                let target = sample_coord_ty(&img)?;
+                let coord = self.coerce(ctx, coord, &cty, &target)?;
+                let (dref, dty) = self.eval_arg_r(ctx, args, 2)?;
+                if !matches!(scalar_elem(&dty), Some(Ty::Float(_)) | Some(Ty::Int(_, _))) {
+                    return Err("`sample_compare` reference value must be a float scalar".into());
+                }
+                let dref = self.coerce(ctx, dref, &dty, &Ty::Float(32))?;
+                let sampled = self.make_sampled_image(ctx, id, &img, is_ptr, sampler)?;
+                let res_ty = Ty::Float(32);
+                let rtid = self.ty_id(&res_ty)?;
+                let out = self.id();
+                let mut ops = vec![rtid, out, sampled, coord, dref];
+                let mut opcode = 89u32; // OpImageSampleDrefImplicitLod
+                if let Some(extra) = args.get(3) {
+                    let (sopts, explicit) = self.sample_option_operands(ctx, extra, &target)?;
+                    if explicit {
+                        opcode = 90; // OpImageSampleDrefExplicitLod
+                    }
+                    ops.extend_from_slice(&sopts);
+                }
+                self.emit(ctx, opcode, &ops);
+                Ok(Val::R(out, res_ty))
+            }
+            "gather" => {
+                if img.sampled_flag != 1 {
+                    return Err("`gather` requires a texture with access::sample".into());
+                }
+                if args.len() < 2 || args.len() > 4 {
+                    return Err(format!(
+                        "texture.gather expects 2 to 4 arguments, found {}",
+                        args.len()
+                    ));
+                }
+                let sampler = self.texture_sampler_arg(ctx, args, 0, "gather")?;
+                let (coord, cty) = self.eval_arg_r(ctx, args, 1)?;
+                let target = sample_coord_ty(&img)?;
+                let coord = self.coerce(ctx, coord, &cty, &target)?;
+                let mut comp_val = 0i64;
+                let mut offset: Option<u32> = None;
+                if args.len() == 3 {
+                    match self.const_case_i64(&args[2]) {
+                        Ok(v) => comp_val = v,
+                        Err(_) => {
+                            let (oid, oty) = self.eval_arg_r(ctx, args, 2)?;
+                            if !matches!(&oty, Ty::Vector(e, _) if matches!(**e, Ty::Int(_, _))) {
+                                return Err("`gather` third argument must be a component constant or integer offset vector".into());
+                            }
+                            let target_off = Self::texture_offset_ty(&img)?;
+                            offset = Some(self.coerce(ctx, oid, &oty, &target_off)?);
+                        }
+                    }
+                } else if args.len() == 4 {
+                    let v = self.const_case_i64(&args[2]).map_err(|_| {
+                        "`gather` component must be a compile-time integer constant".to_string()
+                    })?;
+                    comp_val = v;
+                    offset = Some(self.eval_texture_offset(ctx, &args[3], &img, "gather")?);
+                }
+                if !(0..=3).contains(&comp_val) {
+                    return Err(format!("`gather` component {comp_val} is out of range (0..=3)"));
+                }
+                let comp_id = self.const_i32(comp_val as i32)?;
+                let sampled = self.make_sampled_image(ctx, id, &img, is_ptr, sampler)?;
+                let res_ty = Ty::Vector(img.sampled.clone(), 4);
+                let rtid = self.ty_id(&res_ty)?;
+                let out = self.id();
+                let mut ops = vec![rtid, out, sampled, coord, comp_id];
+                if let Some(off) = offset {
+                    self.capability(25); // ImageGatherExtended
+                    ops.push(0x10); // Offset
+                    ops.push(off);
+                }
+                self.emit(ctx, 96, &ops); // OpImageGather
+                Ok(Val::R(out, res_ty))
+            }
+            "gather_compare" => {
+                if img.sampled_flag != 1 {
+                    return Err("`gather_compare` requires a texture with access::sample".into());
+                }
+                if img.depth != 1 {
+                    return Err("`gather_compare` requires a depth texture".into());
+                }
+                if args.len() != 3 && args.len() != 4 {
+                    return Err(format!(
+                        "texture.gather_compare expects 3 or 4 arguments, found {}",
+                        args.len()
+                    ));
+                }
+                let sampler = self.texture_sampler_arg(ctx, args, 0, "gather_compare")?;
+                let (coord, cty) = self.eval_arg_r(ctx, args, 1)?;
+                let target = sample_coord_ty(&img)?;
+                let coord = self.coerce(ctx, coord, &cty, &target)?;
+                let (dref, dty) = self.eval_arg_r(ctx, args, 2)?;
+                if !matches!(scalar_elem(&dty), Some(Ty::Float(_)) | Some(Ty::Int(_, _))) {
+                    return Err("`gather_compare` reference value must be a float scalar".into());
+                }
+                let dref = self.coerce(ctx, dref, &dty, &Ty::Float(32))?;
+                let offset = if args.len() == 4 {
+                    Some(self.eval_texture_offset(ctx, &args[3], &img, "gather_compare")?)
+                } else {
+                    None
+                };
+                let sampled = self.make_sampled_image(ctx, id, &img, is_ptr, sampler)?;
+                let res_ty = Ty::Vector(Box::new(Ty::Float(32)), 4);
+                let rtid = self.ty_id(&res_ty)?;
+                let out = self.id();
+                let mut ops = vec![rtid, out, sampled, coord, dref];
+                if let Some(off) = offset {
+                    self.capability(25); // ImageGatherExtended
+                    ops.push(0x10);
+                    ops.push(off);
+                }
+                self.emit(ctx, 97, &ops); // OpImageDrefGather
                 Ok(Val::R(out, res_ty))
             }
             "read" => {
@@ -5446,15 +7229,18 @@ impl Compiler {
                 let mut ops = vec![rtid, out, image, coord];
                 if args.len() == 2 {
                     let (lid, lty) = self.eval_arg_r(ctx, args, 1)?;
+                    if !matches!(lty, Ty::Int(_, _)) {
+                        return Err("texture.read coordinate/lod argument must be an integer".into());
+                    }
                     let l = self.coerce(ctx, lid, &lty, &Ty::Int(32, false))?;
-                    ops.push(0x2);
+                    // Multisampled storage images use the Sample operand; others use Lod.
+                    ops.push(if img.ms { 0x40 } else { 0x2 });
                     ops.push(l);
                 }
                 self.emit(ctx, 98, &ops);
                 Ok(Val::R(out, res_ty))
             }
             "get_width" | "get_height" | "get_depth" => {
-                Self::arity(name, args, 0)?;
                 self.capability(50); // ImageQuery
                 let base = match img.dim {
                     0 => 1u32, // 1D
@@ -5465,25 +7251,19 @@ impl Compiler {
                     5 => 1,    // Buffer
                     _ => return Err("unsupported texture dimensionality".into()),
                 };
-                let count = base + if img.arrayed { 1 } else { 0 };
-                let scalar_ty = Ty::Int(32, true);
                 if name == "get_height" && base < 2 {
                     return Err("1D/buffer textures do not have a height".into());
                 }
                 if name == "get_depth" && img.dim != 2 {
                     return Err("only 3D textures have a depth dimension".into());
                 }
-                let size_ty = if count == 1 { scalar_ty.clone() } else { Ty::Vector(Box::new(scalar_ty.clone()), count) };
-                let image = if is_ptr { let t = Ty::Image(Box::new(img.clone())); self.load(ctx, id, &t)? } else { id };
-                let stid = self.ty_id(&size_ty)?;
-                let size_id = self.id();
-                if img.sampled_flag == 1 && !img.ms {
-                    let lod = self.const_i32(0)?;
-                    self.emit(ctx, 103, &[stid, size_id, image, lod]); // OpImageQuerySizeLod
-                } else {
-                    self.emit(ctx, 104, &[stid, size_id, image]); // OpImageQuerySize
-                }
+                let (size_id, count, size_ty) =
+                    self.image_size_query(ctx, id, &img, is_ptr, args, name)?;
+                let scalar_ty = Ty::Int(32, true);
                 if count == 1 {
+                    if name != "get_width" {
+                        return Err(format!("`{name}` is not available on 1D/buffer textures"));
+                    }
                     return Ok(Val::R(size_id, size_ty));
                 }
                 let comp = match name { "get_width" => 0u32, "get_height" => 1, _ => 2 };
@@ -5491,20 +7271,13 @@ impl Compiler {
                 Ok(Val::R(out, scalar_ty))
             }
             "get_array_size" => {
-                Self::arity(name, args, 0)?;
                 if !img.arrayed {
                     return Err("`get_array_size` is only valid for array textures".into());
                 }
                 self.capability(50);
-                let base = match img.dim { 0 => 1u32, 1 => 2, 2 => 3, 3 => 2, 4 => 2, 5 => 1, _ => return Err("unsupported texture dimensionality".into()) };
-                let count = base + 1;
+                let (size_id, count, _size_ty) =
+                    self.image_size_query(ctx, id, &img, is_ptr, args, name)?;
                 let scalar_ty = Ty::Int(32, true);
-                let size_ty = Ty::Vector(Box::new(scalar_ty.clone()), count);
-                let image = if is_ptr { let t = Ty::Image(Box::new(img.clone())); self.load(ctx, id, &t)? } else { id };
-                let stid = self.ty_id(&size_ty)?;
-                let size_id = self.id();
-                if img.sampled_flag == 1 && !img.ms { let lod = self.const_i32(0)?; self.emit(ctx, 103, &[stid, size_id, image, lod]); }
-                else { self.emit(ctx, 104, &[stid, size_id, image]); }
                 let out = self.composite_extract(ctx, size_id, &scalar_ty, &[count - 1])?;
                 Ok(Val::R(out, scalar_ty))
             }
@@ -5517,8 +7290,7 @@ impl Compiler {
                 let image = if is_ptr { let t = Ty::Image(Box::new(img.clone())); self.load(ctx, id, &t)? } else { id };
                 let rtid = self.ty_id(&Ty::Int(32, false))?;
                 let out = self.id();
-                // OpImageQueryLevels = 100
-                self.emit(ctx, 100, &[rtid, out, image]);
+                self.emit(ctx, 106, &[rtid, out, image]); // OpImageQueryLevels
                 Ok(Val::R(out, Ty::Int(32, false)))
             }
             "get_num_samples" => {
@@ -5530,8 +7302,7 @@ impl Compiler {
                 let image = if is_ptr { let t = Ty::Image(Box::new(img.clone())); self.load(ctx, id, &t)? } else { id };
                 let rtid = self.ty_id(&Ty::Int(32, false))?;
                 let out = self.id();
-                // OpImageQuerySamples = 101
-                self.emit(ctx, 101, &[rtid, out, image]);
+                self.emit(ctx, 107, &[rtid, out, image]); // OpImageQuerySamples
                 Ok(Val::R(out, Ty::Int(32, false)))
             }
             "write" => {
@@ -5551,8 +7322,12 @@ impl Compiler {
                 let mut ops = vec![image, coord, texel];
                 if args.len() == 3 {
                     let (lid, lty) = self.eval_arg_r(ctx, args, 2)?;
+                    if !matches!(lty, Ty::Int(_, _)) {
+                        return Err("texture.write lod/sample argument must be an integer".into());
+                    }
                     let l = self.coerce(ctx, lid, &lty, &Ty::Int(32, false))?;
-                    ops.push(0x2); // Lod
+                    // Multisampled storage images use the Sample operand; others use Lod.
+                    ops.push(if img.ms { 0x40 } else { 0x2 });
                     ops.push(l);
                 }
                 // OpImageWrite = 99
@@ -5574,12 +7349,27 @@ fn sample_mode(e: &Expr) -> Result<SampleMode<'_>, String> {
     if let Expr::Call(callee, args) = e {
         if let Expr::Ident(n) = &**callee {
             match n.as_str() {
-                "bias" if args.len() == 1 => return Ok(SampleMode::Bias(&args[0])),
-                "level" if args.len() == 1 => return Ok(SampleMode::Lod(&args[0])),
-                "gradient2d" if args.len() == 2 => {
-                    return Ok(SampleMode::Grad(&args[0], &args[1]))
+                "bias" => {
+                    if args.len() != 1 {
+                        return Err("`bias` sample option expects 1 argument".into());
+                    }
+                    return Ok(SampleMode::Bias(&args[0]));
                 }
-                _ => {}
+                "level" => {
+                    if args.len() != 1 {
+                        return Err("`level` sample option expects 1 argument".into());
+                    }
+                    return Ok(SampleMode::Lod(&args[0]));
+                }
+                "gradient2d" | "gradient3d" | "gradientcube" => {
+                    if args.len() != 2 {
+                        return Err(format!("`{n}` sample option expects 2 arguments"));
+                    }
+                    return Ok(SampleMode::Grad(&args[0], &args[1]));
+                }
+                _ => {
+                    return Err(format!("unsupported texture sample option `{n}`"));
+                }
             }
         }
     }
@@ -5615,12 +7405,16 @@ fn read_coord_ty(img: &ImageTy) -> Result<Ty, String> {
     Ok(if n == 1 { Ty::Int(32, false) } else { Ty::Vector(Box::new(Ty::Int(32, false)), n) })
 }
 
+fn attr_name_matches(a: &Attr, name: &str) -> bool {
+    a.name == name || a.name.rsplit("::").next() == Some(name)
+}
+
 fn has_attr(attrs: &[Attr], name: &str) -> bool {
-    attrs.iter().any(|a| a.name == name)
+    attrs.iter().any(|a| attr_name_matches(a, name))
 }
 
 fn attr_num(attrs: &[Attr], name: &str) -> Option<u32> {
-    attrs.iter().find(|a| a.name == name).and_then(|a| {
+    attrs.iter().find(|a| attr_name_matches(a, name)).and_then(|a| {
         a.args.iter().find_map(|x| match x {
             AttrArg::Num(n) => Some(*n),
             _ => None,
@@ -5640,6 +7434,7 @@ fn builtin_name(attrs: &[Attr]) -> Option<&str> {
         "front_facing",
         "point_coord",
         "sample_id",
+        "primitive_id",
         "thread_position_in_grid",
         "threadgroup_position_in_grid",
         "thread_position_in_threadgroup",
@@ -5647,11 +7442,20 @@ fn builtin_name(attrs: &[Attr]) -> Option<&str> {
         "threads_per_threadgroup",
         "threadgroups_per_grid",
         "threads_per_grid",
+        "thread_index_in_simdgroup",
+        "simdgroup_index_in_threadgroup",
+        "threads_per_simdgroup",
+        "simdgroups_per_threadgroup",
     ];
     attrs
         .iter()
-        .find(|a| NAMES.contains(&a.name.as_str()))
-        .map(|a| a.name.as_str())
+        .find(|a| NAMES.iter().any(|n| attr_name_matches(a, n)))
+        .and_then(|a| {
+            NAMES
+                .iter()
+                .find(|n| attr_name_matches(a, n))
+                .copied()
+        })
 }
 
 impl Compiler {
@@ -5847,6 +7651,19 @@ impl Compiler {
                     self.const_null(ty)?
                 };
                 self.store(ctx, var, value);
+                Ok(())
+            }
+            Stmt::DeclAuto(name, init) => {
+                let v = self.eval(ctx, init)?;
+                let (id, ty) = self.as_rvalue(ctx, v)?;
+                if matches!(
+                    ty,
+                    Ty::Void | Ty::Image(_) | Ty::SampledImage(_) | Ty::Sampler | Ty::Ptr(..)
+                ) {
+                    return Err(format!("`auto` cannot be deduced for {ty:?}"));
+                }
+                let var = self.add_local(ctx, name, &ty)?;
+                self.store(ctx, var, id);
                 Ok(())
             }
             Stmt::Expr(e) => {
@@ -6360,6 +8177,109 @@ impl Compiler {
         ))
     }
 
+    fn apply_interp_decorations(
+        &mut self,
+        var_id: u32,
+        attrs: &[Attr],
+        ty: &Ty,
+        integer_flat: bool,
+    ) -> Result<(), String> {
+        let is_int = matches!(scalar_elem(ty), Some(Ty::Int(_, _)));
+        let flat = has_attr(attrs, "flat") || (integer_flat && is_int);
+        if flat {
+            self.decorate(var_id, DEC_FLAT, &[]);
+            return Ok(());
+        }
+        let no_perspective = has_attr(attrs, "center_no_perspective")
+            || has_attr(attrs, "centroid_no_perspective")
+            || has_attr(attrs, "sample_no_perspective")
+            || has_attr(attrs, "no_perspective");
+        let centroid = has_attr(attrs, "centroid_perspective")
+            || has_attr(attrs, "centroid_no_perspective")
+            || has_attr(attrs, "centroid");
+        let sample = has_attr(attrs, "sample_perspective")
+            || has_attr(attrs, "sample_no_perspective")
+            || has_attr(attrs, "sample");
+        if no_perspective {
+            self.decorate(var_id, DEC_NO_PERSPECTIVE, &[]);
+        }
+        if centroid {
+            self.decorate(var_id, DEC_CENTROID, &[]);
+        }
+        if sample {
+            self.decorate(var_id, DEC_SAMPLE, &[]);
+            self.capability(35); // SampleRateShading
+        }
+        Ok(())
+    }
+
+    fn builtin_array_to_field(
+        &mut self,
+        ctx: &mut FnCtx,
+        val: u32,
+        arr_ty: &Ty,
+        field_ty: &Ty,
+        name: &str,
+    ) -> Result<u32, String> {
+        if arr_ty == field_ty {
+            return Ok(val);
+        }
+        let (elem, len) = match arr_ty {
+            Ty::Array(e, n) => ((**e).clone(), *n),
+            _ => {
+                return Err(format!(
+                    "internal: builtin `{name}` array type expected, found {arr_ty:?}"
+                ))
+            }
+        };
+        if field_ty == &elem {
+            return self.composite_extract(ctx, val, field_ty, &[0]);
+        }
+        if let Ty::Vector(ve, vn) = field_ty {
+            if **ve == elem && *vn == len {
+                let mut comps = Vec::with_capacity(*vn as usize);
+                for i in 0..*vn {
+                    comps.push(self.composite_extract(ctx, val, &elem, &[i])?);
+                }
+                return self.composite_construct(ctx, field_ty, &comps);
+            }
+        }
+        Err(format!(
+            "builtin `{name}` field has type {field_ty:?}, which is incompatible with {arr_ty:?}"
+        ))
+    }
+
+    fn pack_field_to_builtin_array(
+        &mut self,
+        ctx: &mut FnCtx,
+        val: u32,
+        field_ty: &Ty,
+        out_ty: &Ty,
+    ) -> Result<u32, String> {
+        if field_ty == out_ty {
+            return Ok(val);
+        }
+        let (elem, len) = match out_ty {
+            Ty::Array(e, n) => ((**e).clone(), *n),
+            _ => return Err(format!("internal: output builtin type {out_ty:?} is not an array")),
+        };
+        if field_ty == &elem && len == 1 {
+            return self.composite_construct(ctx, out_ty, &[val]);
+        }
+        if let Ty::Vector(ve, vn) = field_ty {
+            if **ve == elem && *vn == len {
+                let mut elems = Vec::with_capacity(*vn as usize);
+                for i in 0..*vn {
+                    elems.push(self.composite_extract(ctx, val, &elem, &[i])?);
+                }
+                return self.composite_construct(ctx, out_ty, &elems);
+            }
+        }
+        Err(format!(
+            "output type {field_ty:?} cannot be stored into builtin output array {out_ty:?}"
+        ))
+    }
+
     fn setup_builtin_param(
         &mut self,
         ctx: &mut FnCtx,
@@ -6379,7 +8299,27 @@ impl Compiler {
             let z = self.const_u32(self.workgroup_size[2])?;
             let canonical = self.const_composite(&vec3u, &[x, y, z])?;
             let value = self.slice_vec3_builtin(ctx, canonical, &vec3u, &p.ty, name)?;
-            ctx.names.insert(p.name.clone(), Val::R(value, p.ty.clone()));
+            let local = self.add_local(ctx, &p.name, &p.ty)?;
+            self.store(ctx, local, value);
+            return Ok(());
+        }
+        if name == "threads_per_grid" {
+            if self.stage != Stage::Kernel {
+                return Err("`threads_per_grid` is only valid in a kernel".into());
+            }
+            let var_id = self.add_io_var(&vec3u, SC_INPUT)?;
+            self.decorate(var_id, DEC_BUILTIN, &[BI_NUM_WORKGROUPS]);
+            let nwg = self.load(ctx, var_id, &vec3u)?;
+            let x = self.const_u32(self.workgroup_size[0])?;
+            let y = self.const_u32(self.workgroup_size[1])?;
+            let z = self.const_u32(self.workgroup_size[2])?;
+            let wg = self.const_composite(&vec3u, &[x, y, z])?;
+            let tid = self.ty_id(&vec3u)?;
+            let prod = self.id();
+            self.emit(ctx, 132, &[tid, prod, nwg, wg]); // OpIMul
+            let value = self.slice_vec3_builtin(ctx, prod, &vec3u, &p.ty, name)?;
+            let local = self.add_local(ctx, &p.name, &p.ty)?;
+            self.store(ctx, local, value);
             return Ok(());
         }
         let (ty, bi, want) = match name {
@@ -6388,6 +8328,8 @@ impl Compiler {
             "position" => (vec4f, BI_FRAG_COORD, Stage::Fragment),
             "front_facing" => (Ty::Bool, BI_FRONT_FACING, Stage::Fragment),
             "point_coord" => (vec2f, BI_POINT_COORD, Stage::Fragment),
+            "sample_id" => (uint, BI_SAMPLE_ID, Stage::Fragment),
+            "primitive_id" => (uint, BI_PRIMITIVE_ID, Stage::Fragment),
             "thread_position_in_grid" => (vec3u, BI_GLOBAL_INVOCATION_ID, Stage::Kernel),
             "threadgroup_position_in_grid" => (vec3u, BI_WORKGROUP_ID, Stage::Kernel),
             "thread_position_in_threadgroup" => {
@@ -6397,9 +8339,10 @@ impl Compiler {
                 (uint, BI_LOCAL_INVOCATION_INDEX, Stage::Kernel)
             }
             "threadgroups_per_grid" => (vec3u, BI_NUM_WORKGROUPS, Stage::Kernel),
-            "threads_per_grid" | "sample_id" => {
-                return Err(format!("builtin `{name}` is not supported"));
-            }
+            "thread_index_in_simdgroup" => (uint, BI_SUBGROUP_LOCAL_INVOCATION_ID, Stage::Kernel),
+            "simdgroup_index_in_threadgroup" => (uint, BI_SUBGROUP_ID, Stage::Kernel),
+            "threads_per_simdgroup" => (uint, BI_SUBGROUP_SIZE, Stage::Kernel),
+            "simdgroups_per_threadgroup" => (uint, BI_NUM_SUBGROUPS, Stage::Kernel),
             _ => return Err(format!("unsupported builtin `{name}`")),
         };
         if self.stage != want {
@@ -6413,6 +8356,15 @@ impl Compiler {
                 "builtin `{name}` parameter has invalid type {:?}",
                 p.ty
             ));
+        }
+        match name {
+            "sample_id" => self.capability(35), // SampleRateShading
+            "primitive_id" => self.capability(2), // Geometry (required by SPIR-V BuiltIn PrimitiveId)
+            "thread_index_in_simdgroup"
+            | "simdgroup_index_in_threadgroup"
+            | "threads_per_simdgroup"
+            | "simdgroups_per_threadgroup" => self.capability(61), // GroupNonUniform
+            _ => {}
         }
         let var_id = self.add_io_var(&ty, SC_INPUT)?;
         self.decorate(var_id, DEC_BUILTIN, &[bi]);
@@ -6463,8 +8415,8 @@ impl Compiler {
         })?;
         let id = self.add_io_var(&ty, SC_INPUT)?;
         self.decorate(id, DEC_LOCATION, &[n]);
-        if matches!(scalar_elem(&ty), Some(Ty::Int(_, _))) {
-            self.decorate(id, DEC_FLAT, &[]);
+        if self.stage == Stage::Fragment {
+            self.apply_interp_decorations(id, &p.attrs, &ty, true)?;
         }
         let val = self.load(ctx, id, &ty)?;
         let local = self.add_local(ctx, &p.name, &ty)?;
@@ -6482,7 +8434,38 @@ impl Compiler {
         let mut next_loc = 0u32;
         for f in &fields {
             let fty = f.ty.clone();
-            let (var_id, var_ty) = if let Some(n) = attr_num(&f.attrs, "attribute") {
+            let val = if has_attr(&f.attrs, "clip_distance") || has_attr(&f.attrs, "cull_distance") {
+                if self.stage != Stage::Fragment {
+                    return Err(
+                        "`[[clip_distance]]`/`[[cull_distance]]` stage_in is only valid in a fragment entry"
+                            .into(),
+                    );
+                }
+                let is_clip = has_attr(&f.attrs, "clip_distance");
+                let arr_ty = match &fty {
+                    Ty::Float(32) => Ty::Array(Box::new(Ty::Float(32)), 1),
+                    Ty::Vector(e, n) if **e == Ty::Float(32) => {
+                        Ty::Array(Box::new(Ty::Float(32)), *n)
+                    }
+                    Ty::Array(e, _) if **e == Ty::Float(32) => fty.clone(),
+                    other => {
+                        return Err(format!(
+                            "stage_in field `{}` with clip/cull distance must be float, a float vector or a float array, found {other:?}",
+                            f.name
+                        ))
+                    }
+                };
+                let id = self.add_io_var(&arr_ty, SC_INPUT)?;
+                if is_clip {
+                    self.capability(32); // ClipDistance
+                    self.decorate(id, DEC_BUILTIN, &[BI_CLIP_DISTANCE]);
+                } else {
+                    self.capability(33); // CullDistance
+                    self.decorate(id, DEC_BUILTIN, &[BI_CULL_DISTANCE]);
+                }
+                let loaded = self.load(ctx, id, &arr_ty)?;
+                self.builtin_array_to_field(ctx, loaded, &arr_ty, &fty, &f.name)?
+            } else if let Some(n) = attr_num(&f.attrs, "attribute") {
                 if self.stage != Stage::Vertex {
                     return Err("`[[attribute(n)]]` is only valid in a vertex stage_in".into());
                 }
@@ -6495,42 +8478,61 @@ impl Compiler {
                     scalar,
                 });
                 next_loc = next_loc.max(n + 1);
-                (id, fty.clone())
+                self.load(ctx, id, &fty)?
             } else if let Some(n) = user_location(&f.attrs) {
                 let id = self.add_io_var(&fty, SC_INPUT)?;
                 self.decorate(id, DEC_LOCATION, &[n]);
-                if matches!(scalar_elem(&fty), Some(Ty::Int(_, _))) {
-                    self.decorate(id, DEC_FLAT, &[]);
+                if self.stage == Stage::Fragment {
+                    self.apply_interp_decorations(id, &f.attrs, &fty, true)?;
                 }
                 next_loc = next_loc.max(n + 1);
-                (id, fty.clone())
-            } else if has_attr(&f.attrs, "position") {
-                let vt = Ty::Vector(Box::new(Ty::Float(32)), 4);
-                let id = self.add_io_var(&vt, SC_INPUT)?;
-                self.decorate(id, DEC_BUILTIN, &[BI_FRAG_COORD]);
-                (id, vt)
-            } else if has_attr(&f.attrs, "front_facing") {
-                let id = self.add_io_var(&Ty::Bool, SC_INPUT)?;
-                self.decorate(id, DEC_BUILTIN, &[BI_FRONT_FACING]);
-                (id, Ty::Bool)
-            } else if has_attr(&f.attrs, "point_coord") {
-                let vt = Ty::Vector(Box::new(Ty::Float(32)), 2);
-                let id = self.add_io_var(&vt, SC_INPUT)?;
-                self.decorate(id, DEC_BUILTIN, &[BI_POINT_COORD]);
-                (id, vt)
+                self.load(ctx, id, &fty)?
+            } else if has_attr(&f.attrs, "position")
+                || has_attr(&f.attrs, "front_facing")
+                || has_attr(&f.attrs, "point_coord")
+                || has_attr(&f.attrs, "sample_id")
+                || has_attr(&f.attrs, "primitive_id")
+            {
+                if self.stage != Stage::Fragment {
+                    return Err(format!(
+                        "stage_in builtin field `{}` is only valid in a fragment entry",
+                        f.name
+                    ));
+                }
+                let (want_ty, bi, cap) = if has_attr(&f.attrs, "position") {
+                    (Ty::Vector(Box::new(Ty::Float(32)), 4), BI_FRAG_COORD, None)
+                } else if has_attr(&f.attrs, "front_facing") {
+                    (Ty::Bool, BI_FRONT_FACING, None)
+                } else if has_attr(&f.attrs, "point_coord") {
+                    (Ty::Vector(Box::new(Ty::Float(32)), 2), BI_POINT_COORD, None)
+                } else if has_attr(&f.attrs, "sample_id") {
+                    (Ty::Int(32, false), BI_SAMPLE_ID, Some(35u32))
+                } else {
+                    (Ty::Int(32, false), BI_PRIMITIVE_ID, Some(2u32))
+                };
+                if fty != want_ty {
+                    return Err(format!(
+                        "stage_in builtin field `{}` has type {fty:?}, expected {want_ty:?}",
+                        f.name
+                    ));
+                }
+                if let Some(cap) = cap {
+                    self.capability(cap);
+                }
+                let id = self.add_io_var(&want_ty, SC_INPUT)?;
+                self.decorate(id, DEC_BUILTIN, &[bi]);
+                self.load(ctx, id, &want_ty)?
             } else {
                 let n = next_loc;
                 next_loc += 1;
                 let id = self.add_io_var(&fty, SC_INPUT)?;
                 self.decorate(id, DEC_LOCATION, &[n]);
-                if matches!(scalar_elem(&fty), Some(Ty::Int(_, _))) {
-                    self.decorate(id, DEC_FLAT, &[]);
+                if self.stage == Stage::Fragment {
+                    self.apply_interp_decorations(id, &f.attrs, &fty, true)?;
                 }
-                (id, fty.clone())
+                self.load(ctx, id, &fty)?
             };
-            let loaded = self.load(ctx, var_id, &var_ty)?;
-            let v = self.coerce(ctx, loaded, &var_ty, &fty)?;
-            vals.push(v);
+            vals.push(val);
         }
         let sty = Ty::Struct(sid);
         let composite = self.composite_construct(ctx, &sty, &vals)?;
@@ -6561,6 +8563,9 @@ impl Compiler {
                             });
                             has_position = true;
                         } else if has_attr(&f.attrs, "point_size") {
+                            if f.ty != Ty::Float(32) {
+                                return Err("vertex [[point_size]] output must be float".into());
+                            }
                             let id = self.add_io_var(&Ty::Float(32), SC_OUTPUT)?;
                             self.decorate(id, DEC_BUILTIN, &[BI_POINT_SIZE]);
                             ctx.outputs.push(OutputVar {
@@ -6568,11 +8573,42 @@ impl Compiler {
                                 ty: Ty::Float(32),
                                 field: Some(i),
                             });
+                        } else if has_attr(&f.attrs, "clip_distance")
+                            || has_attr(&f.attrs, "cull_distance")
+                        {
+                            let is_clip = has_attr(&f.attrs, "clip_distance");
+                            let arr_ty = match &f.ty {
+                                Ty::Float(32) => Ty::Array(Box::new(Ty::Float(32)), 1),
+                                Ty::Vector(e, n) if **e == Ty::Float(32) => {
+                                    Ty::Array(Box::new(Ty::Float(32)), *n)
+                                }
+                                Ty::Array(e, _) if **e == Ty::Float(32) => f.ty.clone(),
+                                other => {
+                                    return Err(format!(
+                                        "vertex field `{}` with clip/cull distance must be float, a float vector or a float array, found {other:?}",
+                                        f.name
+                                    ))
+                                }
+                            };
+                            let id = self.add_io_var(&arr_ty, SC_OUTPUT)?;
+                            if is_clip {
+                                self.capability(32); // ClipDistance
+                                self.decorate(id, DEC_BUILTIN, &[BI_CLIP_DISTANCE]);
+                            } else {
+                                self.capability(33); // CullDistance
+                                self.decorate(id, DEC_BUILTIN, &[BI_CULL_DISTANCE]);
+                            }
+                            ctx.outputs.push(OutputVar {
+                                var_id: id,
+                                ty: arr_ty,
+                                field: Some(i),
+                            });
                         } else {
                             let loc = user_location(&f.attrs).unwrap_or(next_loc);
                             next_loc = next_loc.max(loc + 1);
                             let id = self.add_io_var(&f.ty, SC_OUTPUT)?;
                             self.decorate(id, DEC_LOCATION, &[loc]);
+                            self.apply_interp_decorations(id, &f.attrs, &f.ty, true)?;
                             ctx.outputs.push(OutputVar {
                                 var_id: id,
                                 ty: f.ty.clone(),
@@ -6613,6 +8649,18 @@ impl Compiler {
                             ctx.outputs.push(OutputVar {
                                 var_id: id,
                                 ty: Ty::Float(32),
+                                field: Some(i),
+                            });
+                        } else if has_attr(&f.attrs, "sample_mask") {
+                            if !matches!(f.ty, Ty::Int(32, false)) {
+                                return Err("fragment [[sample_mask]] output must be uint".into());
+                            }
+                            let arr_ty = Ty::Array(Box::new(Ty::Int(32, false)), 1);
+                            let id = self.add_io_var(&arr_ty, SC_OUTPUT)?;
+                            self.decorate(id, DEC_BUILTIN, &[BI_SAMPLE_MASK]);
+                            ctx.outputs.push(OutputVar {
+                                var_id: id,
+                                ty: arr_ty,
                                 field: Some(i),
                             });
                         } else {
@@ -6664,7 +8712,11 @@ impl Compiler {
         let (vid, vty) = value.ok_or_else(|| "entry point must return a value".to_string())?;
         if ctx.outputs.len() == 1 && ctx.outputs[0].field.is_none() {
             let out = ctx.outputs[0].clone();
-            let v = self.coerce(ctx, vid, &vty, &out.ty)?;
+            let v = if matches!(out.ty, Ty::Array(..)) && out.ty != vty {
+                self.pack_field_to_builtin_array(ctx, vid, &vty, &out.ty)?
+            } else {
+                self.coerce(ctx, vid, &vty, &out.ty)?
+            };
             self.store(ctx, out.var_id, v);
             return Ok(());
         }
@@ -6677,7 +8729,11 @@ impl Compiler {
             let fi = out.field.ok_or_else(|| "internal: output field missing".to_string())?;
             let fty = self.struct_field_at(sid, fi)?;
             let fv = self.composite_extract(ctx, vid, &fty, &[fi as u32])?;
-            let v = self.coerce(ctx, fv, &fty, &out.ty)?;
+            let v = if matches!(out.ty, Ty::Array(..)) && out.ty != fty {
+                self.pack_field_to_builtin_array(ctx, fv, &fty, &out.ty)?
+            } else {
+                self.coerce(ctx, fv, &fty, &out.ty)?
+            };
             self.store(ctx, out.var_id, v);
         }
         Ok(())

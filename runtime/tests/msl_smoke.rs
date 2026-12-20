@@ -171,6 +171,479 @@ kernel void main0(device float* out [[buffer(0)]], uint gid [[thread_position_in
     assert_eq!(r.len(), 1);
 }
 
+fn spirv_words(r: &rdna3::shader::msl::CompiledMsl) -> Vec<u32> {
+    r.spirv
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn has_opcode(w: &[u32], opcode: u32) -> bool {
+    let mut i = 5usize;
+    while i < w.len() {
+        let wc = (w[i] >> 16) as usize;
+        let op = w[i] & 0xffff;
+        if op == opcode {
+            return true;
+        }
+        if wc == 0 {
+            break;
+        }
+        i += wc;
+    }
+    false
+}
+
+fn has_capability(w: &[u32], cap: u32) -> bool {
+    let mut i = 5usize;
+    while i < w.len() {
+        let wc = (w[i] >> 16) as usize;
+        let op = w[i] & 0xffff;
+        if op == 17 && i + 1 < w.len() && w[i + 1] == cap {
+            return true;
+        }
+        if op == 54 {
+            break;
+        }
+        if wc == 0 {
+            break;
+        }
+        i += wc;
+    }
+    false
+}
+
+fn has_decoration(w: &[u32], decoration: u32) -> bool {
+    let mut i = 5usize;
+    while i < w.len() {
+        let wc = (w[i] >> 16) as usize;
+        let op = w[i] & 0xffff;
+        if (op == 71 || op == 72) && i + 2 < w.len() {
+            let dec = if op == 71 { w[i + 2] } else { w[i + 3] };
+            if dec == decoration {
+                return true;
+            }
+        }
+        if op == 54 {
+            break;
+        }
+        if wc == 0 {
+            break;
+        }
+        i += wc;
+    }
+    false
+}
+
+#[test]
+fn smoke_preprocessor_conditionals_and_function_macros() {
+    let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+#define ADD(a, b) ((a) + (b))
+#define MULT 3.0
+#if defined(MULT) && MULT > 1.0
+#define SCALE(x) ((x) * MULT)
+#else
+#error bad branch
+#endif
+#ifdef NOT_DEFINED
+#error should not happen
+#elif 1
+#define PICK 2.0
+#endif
+#define TEMP 9
+#undef TEMP
+#ifdef TEMP
+#error TEMP should have been undefined
+#endif
+kernel void main0(device float* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    float v = ADD(1.0, SCALE(PICK));
+    out[gid] = v;
+}
+"#;
+    let r = compile_source(src).expect("compile preprocessor test");
+    assert_eq!(r.len(), 1);
+}
+
+#[test]
+fn smoke_enum_constexpr_sizeof_auto_and_discard() {
+    let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+enum Color { RED = 1, GREEN, BLUE = 7 };
+enum class Mode : uint { A = 2, B };
+constant int ENUM_CHECK = int(BLUE);
+static_assert(ENUM_CHECK == 7, "enum value");
+static_assert(sizeof(float4) == 16, "sizeof");
+static_assert(alignof(float4) == 16, "alignof");
+
+fragment float4 main0(float4 pos [[position]], float v [[user(locn0)]]) {
+    auto x = v * 2.0;
+    float arr[3] = {1.0, 2.0, 3.0};
+    uint n = uint(arr[2]);
+    uint sz = arr.size();
+    float4 vec = float4(x, v, 0.0, 1.0);
+    uint len = vec.length();
+    if (v < 0.0) {
+        discard;
+    }
+    return vec + float(sz + len + n + uint(GREEN) + uint(Mode::B)) * 0.0;
+}
+"#;
+    let r = compile_source(src).expect("compile enum/auto test");
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].stage, Stage::Fragment);
+}
+
+#[test]
+fn smoke_atomics_buffer_and_threadgroup() {
+    let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+threadgroup atomic_uint shared_counter;
+kernel void main0(device atomic_uint* counter [[buffer(0)]],
+                  device atomic_int* scounter [[buffer(1)]],
+                  device uint* out [[buffer(2)]],
+                  uint gid [[thread_position_in_grid]]) {
+    uint old = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+    uint old2 = atomic_fetch_sub_explicit(counter, 1u, memory_order_acq_rel);
+    uint old3 = atomic_fetch_and_explicit(counter, 7u, memory_order_seq_cst);
+    uint old4 = atomic_fetch_or_explicit(counter, 8u, memory_order_release);
+    uint old5 = atomic_fetch_xor_explicit(counter, 1u, memory_order_acquire);
+    uint old6 = atomic_fetch_min_explicit(counter, 4u, memory_order_relaxed);
+    uint old7 = atomic_fetch_max_explicit(counter, 9u, memory_order_relaxed);
+    int sold = atomic_fetch_min_explicit(scounter, -1, memory_order_relaxed);
+    int sold2 = atomic_fetch_max_explicit(scounter, 9, memory_order_relaxed);
+    uint expected = 5u;
+    bool ok = atomic_compare_exchange_weak_explicit(counter, &expected, 7u, memory_order_acq_rel, memory_order_acquire);
+    uint ex = atomic_exchange_explicit(counter, expected, memory_order_seq_cst);
+    atomic_store_explicit(counter, ex, memory_order_release);
+    uint loaded = atomic_load_explicit(counter, memory_order_acquire);
+    atomic_init(counter, 0u);
+    atomic_thread_fence(memory_order_seq_cst);
+    uint shared = atomic_fetch_add_explicit(&shared_counter, 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    simdgroup_barrier(mem_flags::mem_none);
+    out[gid] = old + old2 + old3 + old4 + old5 + old6 + old7 + ex + loaded + shared + (ok ? 1u : 0u) + uint(sold) + uint(sold2);
+}
+"#;
+    let r = compile_source(src).expect("compile atomics test");
+    let w = spirv_words(&r[0]);
+    for op in [227u32, 228, 229, 230, 234, 235, 236, 237, 238, 239, 240, 241, 242, 225, 224] {
+        assert!(has_opcode(&w, op), "expected SPIR-V opcode {op}");
+    }
+}
+
+#[test]
+fn smoke_atomic_compare_exchange_error_path_and_64bit() {
+    let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main0(device atomic_int* counter [[buffer(0)]], device int* out [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    int expected = 2;
+    bool ok = atomic_compare_exchange_strong(counter, &expected, 3);
+    out[gid] = expected + (ok ? 1 : 0);
+}
+"#;
+    let r = compile_source(src).expect("compile compare exchange");
+    let w = spirv_words(&r[0]);
+    assert!(has_opcode(&w, 230));
+    assert!(has_opcode(&w, 171)); // failure branch compares old vs expected
+    assert!(r[0].stage == Stage::Kernel);
+}
+
+#[test]
+fn smoke_clz_ctz_scalar_and_vector() {
+    let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main0(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    uint a = clz(gid);
+    uint b = ctz(gid);
+    int c = clz(int(gid) - 4);
+    int d = ctz(int(gid) - 4);
+    uint2 v = clz(uint2(gid, gid + 1u));
+    uint2 w = ctz(uint2(gid, 0u));
+    out[gid] = a + b + uint(c) + uint(d) + v.x + v.y + w.x + w.y;
+}
+"#;
+    let r = compile_source(src).expect("compile clz/ctz");
+    let w = spirv_words(&r[0]);
+    assert!(has_opcode(&w, 12)); // OpExtInst
+}
+
+#[test]
+fn smoke_simdgroup_intrinsics() {
+    let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main0(device float* out [[buffer(0)]],
+                  device uint* uout [[buffer(1)]],
+                  uint lane [[thread_index_in_simdgroup]],
+                  uint gid [[thread_position_in_grid]]) {
+    float v = float(lane) + 1.0;
+    float s = simd_sum(v);
+    float p = simd_product(v);
+    float mn = simd_min(v);
+    float mx = simd_max(v);
+    float pi = simd_prefix_inclusive_sum(v);
+    float pe = simd_prefix_exclusive_product(v);
+    uint u = uint(lane) + 1u;
+    uint iu = simd_sum(u);
+    uint au = simd_and(u);
+    uint xu = simd_xor(u);
+    int si = int(lane) - 2;
+    int smin = simd_min(si);
+    uint umin = simd_min(u);
+    uint umax = simd_max(u);
+    uint bcast = simd_broadcast(iu, 0u);
+    uint bfirst = simd_broadcast_first(iu);
+    uint sh = simd_shuffle(iu, 1u);
+    uint shx = simd_shuffle_xor(iu, 1u);
+    uint shu = simd_shuffle_up(iu, 1u);
+    uint shd = simd_shuffle_down(iu, 1u);
+    bool aa = simd_all(lane < 4u);
+    bool any = simd_any(lane == 0u);
+    bool first = simd_is_first();
+    uint4 bal = simd_ballot(lane == 0u);
+    out[gid] = s + p + mn + mx + pi + pe;
+    uout[gid] = iu + au + xu + uint(smin) + umin + umax + bcast + bfirst + sh + shx + shu + shd + bal.x
+        + (aa ? 1u : 0u) + (any ? 2u : 0u) + (first ? 4u : 0u);
+}
+"#;
+    let r = compile_source(src).expect("compile SIMD group intrinsics");
+    let w = spirv_words(&r[0]);
+    // 349 IAdd, 350 FAdd, 352 FMul, 353 SMin/354 UMin, 334 All, 335 Any,
+    // 337 Broadcast, 338 BroadcastFirst, 339 Ballot, 345 Shuffle, 346 ShuffleXor,
+    // 347 ShuffleUp, 348 ShuffleDown, 333 Elect, 361 BitwiseXor.
+    for op in [333u32, 334, 335, 337, 338, 339, 345, 346, 347, 348, 349, 350, 352, 353, 354, 361] {
+        assert!(has_opcode(&w, op), "expected SIMD SPIR-V opcode {op}");
+    }
+    assert!(has_capability(&w, 61));
+    assert!(has_capability(&w, 62));
+    assert!(has_capability(&w, 63));
+    assert!(has_capability(&w, 64));
+    assert!(has_capability(&w, 65));
+    assert!(has_capability(&w, 66));
+}
+
+#[test]
+fn smoke_texture_extended_operations() {
+    let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+fragment float4 main0(depth2d<float> d [[texture(0)]],
+                      texture2d<float> t [[texture(1)]],
+                      texture2d<float, access::read_write> st [[texture(2)]],
+                      texture2d_ms<float, access::read_write> sms [[texture(3)]],
+                      texture2d_ms<float> ms [[texture(4)]],
+                      texture2d_array<float> arr [[texture(5)]],
+                      sampler s [[sampler(0)]]) {
+    float2 uv = float2(0.5, 0.5);
+    float z = d.sample(s, uv);
+    float sc = d.sample_compare(s, uv, 0.25);
+    float scl = d.sample_compare(s, uv, 0.25, level(1.0));
+    float4 with_bias = t.sample(s, uv, bias(0.5));
+    float4 g1 = t.gather(s, uv);
+    float4 g2 = t.gather(s, uv, component::y, int2(1, 0));
+    float4 g3 = t.gather(s, uv, int2(1, 0));
+    float4 gc1 = d.gather_compare(s, uv, 0.3);
+    float4 gc2 = d.gather_compare(s, uv, 0.3, int2(1, 0));
+    float4 grad = t.sample(s, uv, gradient2d(float2(0.1, 0.0), float2(0.0, 0.1)));
+    float4 stv = st.read(uint2(0, 0), 1u);
+    st.write(float4(1.0), uint2(0, 0));
+    float4 msv = sms.read(uint2(0, 0), 0u);
+    sms.write(float4(2.0), uint2(0, 0), 0u);
+    uint w = t.get_width(1u);
+    uint h = t.get_height();
+    uint lv = t.get_num_mip_levels();
+    uint mw = ms.get_width();
+    uint ns = ms.get_num_samples();
+    uint asz = arr.get_array_size(0u);
+    return float4(z + sc + scl + with_bias.x + g1.x + g2.y + g3.z + gc1.x + gc2.y, grad.x, stv.x + msv.x, float(w + h + lv + mw + ns + asz));
+}
+"#;
+    let r = compile_source(src).expect("compile extended texture test");
+    let w = spirv_words(&r[0]);
+    for op in [89u32, 90, 96, 97, 98, 99, 103, 104, 106, 107] {
+        assert!(has_opcode(&w, op), "expected texture SPIR-V opcode {op}");
+    }
+    assert!(has_capability(&w, 25)); // ImageGatherExtended
+}
+
+#[test]
+fn smoke_interpolation_builtins_and_clip_outputs() {
+    let vs = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct VOut {
+    float4 pos [[position]];
+    float flat_v [[flat]];
+    float no_persp [[center_no_perspective]];
+    float centroid_v [[centroid_perspective]];
+    float sample_v [[sample_perspective]];
+    float clip_v [[clip_distance]];
+    float4 cull_v [[cull_distance]];
+};
+vertex VOut vs_main(uint vid [[vertex_id]], float3 p [[attribute(0)]]) {
+    VOut o;
+    o.pos = float4(p, 1.0);
+    o.flat_v = 1.0;
+    o.no_persp = 0.5;
+    o.centroid_v = 0.25;
+    o.sample_v = 0.125;
+    o.clip_v = -p.z;
+    o.cull_v = float4(0.0, 0.0, 0.0, 1.0);
+    return o;
+}
+"#;
+    let r = compile_source(vs).expect("compile vertex interpolation test");
+    let w = spirv_words(&r[0]);
+    assert!(has_decoration(&w, 14)); // Flat
+    assert!(has_decoration(&w, 13)); // NoPerspective
+    assert!(has_decoration(&w, 16)); // Centroid
+    assert!(has_decoration(&w, 17)); // Sample
+    assert!(has_capability(&w, 35)); // SampleRateShading
+    assert!(has_capability(&w, 32)); // ClipDistance
+    assert!(has_capability(&w, 33)); // CullDistance
+
+    let fs = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct FIn {
+    float4 pos [[position]];
+    float clip_v [[clip_distance]];
+    float4 cull_v [[cull_distance]];
+    uint sid [[sample_id]];
+    uint pid [[primitive_id]];
+    bool front [[front_facing]];
+    float2 pt [[point_coord]];
+};
+struct FOut {
+    uint mask [[sample_mask]];
+    float depth [[depth(any)]];
+    float4 color [[color(0)]];
+};
+fragment FOut fs_main(FIn in [[stage_in]],
+                      float interp [[user(locn3), no_perspective]],
+                      float interp2 [[user(locn4), centroid_perspective]],
+                      int flat_arg [[user(locn5), flat]]) {
+    FOut o;
+    o.mask = 0x1u;
+    o.depth = in.pos.z;
+    o.color = float4(interp, interp2, float(flat_arg), float(in.sid + in.pid)) + float4(in.clip_v) + in.cull_v + (in.front ? 1.0 : 0.0) + float4(in.pt, 0.0, 1.0);
+    return o;
+}
+"#;
+    let r2 = compile_source(fs).expect("compile fragment builtins test");
+    let w2 = spirv_words(&r2[0]);
+    assert!(has_capability(&w2, 35)); // SampleRateShading
+    assert!(has_capability(&w2, 2)); // Geometry (PrimitiveId)
+    assert!(has_capability(&w2, 32));
+    assert!(has_capability(&w2, 33));
+    assert!(has_decoration(&w2, 13));
+    assert!(has_decoration(&w2, 14));
+    assert!(has_decoration(&w2, 16));
+    assert!(has_opcode(&w2, 248)); // OpLabel exists; sanity
+}
+
+#[test]
+fn smoke_matrix_vector_size_and_builtins() {
+    let vs = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct VOut {
+    float4 pos [[position]];
+    float2 uv [[user(locn0)]];
+};
+vertex VOut vs_main(uint vid [[vertex_id]]) {
+    float2x2 m = float2x2(1.0, 0.0, 0.0, 1.0);
+    float2x2 t = transpose(m);
+    float2x2 inv = inverse(m);
+    float d = determinant(m);
+    float3 n = faceforward(float3(0.0, 1.0, 0.0), float3(1.0, 0.0, 0.0), float3(0.0, 0.0, 1.0));
+    VOut o;
+    o.pos = float4(t * inv * float2(0.0), d, 1.0) + float4(n, 0.0) + float4(float(vid));
+    o.uv = float2(m[0].length(), d);
+    return o;
+}
+"#;
+    let r = compile_source(vs).expect("compile matrix test");
+    let w = spirv_words(&r[0]);
+    assert!(has_opcode(&w, 84)); // OpTranspose
+    assert!(has_opcode(&w, 12)); // OpExtInst
+}
+
+#[test]
+fn smoke_kernel_builtins_threads_per_grid_and_simd_ids() {
+    let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main0(device uint* out [[buffer(0)]],
+                  device uint* out2 [[buffer(1)]],
+                  uint3 gid [[thread_position_in_grid]],
+                  uint3 tpg [[threads_per_grid]],
+                  uint3 tpt [[threads_per_threadgroup]],
+                  uint3 wg [[threadgroups_per_grid]],
+                  uint3 tig [[thread_position_in_threadgroup]],
+                  uint tsg [[threads_per_simdgroup]],
+                  uint tidx [[thread_index_in_threadgroup]],
+                  uint sgidx [[simdgroup_index_in_threadgroup]],
+                  uint sgcount [[simdgroups_per_threadgroup]]) {
+    out[gid.x] = tpg.x + tpt.x + wg.x + tig.x + tsg + tidx + sgidx + sgcount;
+    out2[gid.x] = gid.y + gid.z;
+}
+"#;
+    let r = compile_source(&src).expect("compile kernel builtins");
+    let w = spirv_words(&r[0]);
+    assert!(has_capability(&w, 61));
+}
+
+#[test]
+fn smoke_errors_for_unsupported_constructs() {
+    let clz_err = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main0(device float* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    out[gid] = float(clz(out[gid]));
+}
+"#;
+    let err = compile_source(clz_err).expect_err("clz float should fail");
+    assert!(err.contains("clz"), "{err}");
+
+    let gather_err = r#"
+#include <metal_stdlib>
+using namespace metal;
+fragment float4 main0(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return t.gather(s, float2(0.0), 9);
+}
+"#;
+    let err = compile_source(gather_err).expect_err("bad gather component should fail");
+    assert!(err.contains("gather"), "{err}");
+
+    let atomic_err = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main0(device float* f [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    atomic_store_explicit(f, 1.0, memory_order_relaxed);
+}
+"#;
+    let err = compile_source(atomic_err).expect_err("float atomic should fail");
+    assert!(err.to_lowercase().contains("atomic") || err.contains("pointer"), "{err}");
+
+    let barrier_err = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main0(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    threadgroup_barrier(mem_flags::mem_threadgroup + gid);
+    out[gid] = 0u;
+}
+"#;
+    let err = compile_source(barrier_err).expect_err("dynamic barrier flags should fail");
+    assert!(err.contains("barrier") || err.contains("constant"), "{err}");
+}
+
 #[test]
 fn diagnostic_has_location_and_message() {
     let src = r#"

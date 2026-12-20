@@ -79,12 +79,7 @@ The checked-in project builds unsigned (`CODE_SIGNING_ALLOWED = NO`), so no Appl
   descriptor bindings, draws/dispatches, blits/mipmaps). No AMD RDNA 3 hardware/RADV runtime was
   available for end-to-end validation in this environment.
 - **Custom CAMetalLayer/IOSurface scanout/standalone WSI is implemented in the Metal plugin.** `Navi3MetalLayer` is a CAMetalLayer-compatible layer that vends `Navi3MetalDrawable` objects backed by `Navi3MetalTexture` + `IOSurface`. `presentDrawable:` forwards to the drawable/layer presentation path, rendered frames are read back into IOSurfaces, and `Navi3StandalonePresenter` can display them in a standalone AppKit window or headless scanout sink without relying on the system CAMetalLayer. The new sources are wired into the Makefile and Xcode project; the path is still not hardware-validated in this environment.
-- The MSL compiler covers a broader practical subset for graphics/compute bring-up (global
-  threadgroup/device/constant-buffer variables, array/depth/MS/cube-array texture forms,
-  texture write/size/array/mip queries, non-literal switch case expressions via const-fold/if-else
-  lowering, and `typedef`/`using` aliases), but it is still not a full Metal shader compiler
-  (no templates/metaprogramming and not complete Metal stdlib coverage). The old AIR/LLVM textual IR
-  translator remains available for tests but is not a full Metal AIR frontend.
+- The MSL compiler covers a broad practical subset for graphics/compute bring-up (preprocessor conditionals/macros, enums, `sizeof`/`alignof`, `auto`, global threadgroup/device/constant-buffer variables, atomics/fences, SIMD-group ops, array/depth/MS/cube-array texture forms, sample/gather/read/write/query texture ops, interpolation/clip-cull/sample-mask builtins, matrix helpers, and `typedef`/`using` aliases), but it is still not a full Metal shader compiler (no templates/metaprogramming/overloads, incomplete stdlib/attribute/type coverage, and not full preprocessor semantics). The old AIR/LLVM textual IR translator remains available for tests but is not a full Metal AIR frontend.
 - Display: modeset/page-flip/HPD/EDID/link paths are implemented in core + ABI but are bringup-gated and not hardware-validated; full DCN cold bring-up (DIO/PHY/MPC/DMUB messaging, HDMI/DP PHY programming) is incomplete
 - Nothing has been run on real RDNA 3 hardware; all driver code is tested against mocks only
 - No signed binary or installer is shipped; build and sign the `.kext` yourself

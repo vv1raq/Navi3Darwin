@@ -97,17 +97,18 @@ Objective-C Metal plugin wired to the Rust Vulkan/Metal bridge.
 - The standalone WSI displays IOSurface contents via a CALayer/AppKit window or a
   headless scanout sink; it is not a WindowServer-private CAMetalLayer replacement
   and does not program DCN scanout registers directly.
-- MSL compiler (
-untime/src/shader/msl.rs) supports a practical subset for real shaders:
-  - Stages: ertex / ragment / kernel entry points, stage-in/out, buffer/texture/sampler bindings.
-  - Types/qualifiers: structs, arrays, typedef/using aliases (including local using), constant/device/	hread/	hreadgroup address spaces, const/constexpr globals (including program-scope constant T x = ... constants), function-scope locals.
-  - Control flow: if/else, or, while, do-while, switch/case/default (including non-literal/const-expression case values), reak/continue/
-eturn, ternary.
-  - Textures/samplers: sample (bias/lod/gradient), 
-ead/write, get_width/height/depth, get_array_size(), get_num_samples(), get_num_mip_levels(), depth/MS/array/cube-array forms.
-  - Builtins: common math (bs/fabs/min/max/fmin/fmax/clamp/saturate/mix/step/smoothstep, trig/exp/log/pow/sqrt/rsqrt/fma/mad, dot/cross/normalize/length/distance/reflect/refract, select/all/any, sign/floor/ceil/fract/round/trunc/rint, isnan/isinf/isfinite, popcount/reverse_bits), 	hreadgroup_barrier (mem_flags scope constants), discard_fragment().
-  - Parser/diagnostics: line/column source locations and clearer parse/compile error messages; tolerant [[attribute]] parsing (including namespaced attrs); static_assert(...) accepted as no-op; string/char literals skipped; ast::/precise:: scoped names normalized.
-  - Not supported (explicit): full Metal standard library/templates/overload resolution, enums, atomics, SIMD-group reductions/shuffles (except barrier placeholder), ray tracing/mesh/tile stages, clz/ctz (no portable SPIR-V 1.3 mapping in this backend), sizeof as expression, full preprocessor, and many advanced Metal attributes/semantics.
+- MSL compiler (`runtime/src/shader/msl.rs`) supports a practical subset for real shaders:
+  - Stages: `vertex`, `fragment`, `kernel`.
+  - Types: scalar/bool, vectors/matrices, arrays, structs, pointers/references, textures/samplers, atomics (`atomic_uint`/`atomic_int`/`atomic<T>` for 32-bit ints).
+  - Control flow: `if/else`, `for`, `while`, `do-while`, `switch`, `break`/`continue`/`return`, `discard`/`discard_fragment()`.
+  - Operators: arithmetic/logical/bitwise, assignments, vector/matrix ops, indexing/member/swizzles.
+  - Intrinsics: common math (`sin/cos/tan/abs/min/max/clamp/mix/pow/sqrt/...`), `dot/cross/normalize/length`, derivatives (`dfdx/dfdy/fwidth` + coarse/fine variants), `clz/ctz`, matrix helpers (`transpose`, `determinant`, `inverse`/`matrix_inverse`), `faceforward`.
+  - Atomics/barriers: `atomic_load/store/exchange/compare_exchange_weak/strong` (+`_explicit`), `atomic_fetch_add/sub/and/or/xor/min/max` (+`_explicit`), `atomic_init`, `atomic_thread_fence`, `threadgroup_barrier(...)`/`simdgroup_barrier(...)` with compile-time `mem_flags`.
+  - SIMD-group (32-bit scalar/vector): `simd_sum/product/min/max/and/or/xor`, prefix inclusive/exclusive variants, `simd_all/any`, `simd_is_first`, `simd_ballot`, `simd_broadcast/broadcast_first`, `simd_shuffle/shuffle_xor/shuffle_up/shuffle_down`.
+  - Resources: buffer/texture/sampler bindings, stage-in/stage-out, `texture.sample/sample_compare/read/write/gather/gather_compare`, gradient/bias/level sample options, integer texture offsets, query methods (`get_width/height/depth/array_size/num_mip_levels/num_samples`).
+  - Extras: C++-style comments, `struct`/`enum` definitions, helper functions, `constant` globals, `auto` locals, `sizeof`/`alignof` in constant expressions, `static_assert(...)` (top-level and in functions), known attribute tolerance, simple `typedef`/`using` aliases (including `using X = Y;`), vector/array `.length()`/`.size()` constants, non-literal `switch` case values (lowered), and `fast::`/`precise::` math namespace tolerance.
+  - Preprocessor: `#define` (object/function-like), `#undef`, `#if/#ifdef/#ifndef/#elif/#else/#endif` with `defined()`, `#error`, and line continuations.
+  - Not supported (explicit): full Metal standard library/templates/overload resolution, function overloads/mangling, 64-bit atomics, packed types, full image format coverage, ray tracing/mesh/tile stages, and many advanced Metal attributes/semantics. Full preprocessor/macro semantics are not guaranteed for every edge case (macro state is applied after preprocessing).
 - Apple metallib binaries are only loadable when they contain embedded LLVM AIR bitcode
   that the Navi3 translator can compile; fully proprietary metallib archives without
   extractable AIR bitcode are rejected with diagnostics.
