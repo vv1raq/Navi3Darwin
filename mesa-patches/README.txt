@@ -26,20 +26,28 @@ Status
 - Kernel half (ours): driver/native/rdna3_n48n.c implements the N48N core selectors:
   Hello (0), QueryInfo (1), ReadRegs (2, RREG32 read-only MMIO window), BoCreate (3), BoFree (4),
   GemVa (5, map/unmap, incl. PRT/sparse), Ctx (6), Submit (7), WaitSeq (8), scanout/WSI (9..14:
-  Query/Acquire/Register/Present/Status/Release, software-tracked state machine), and host-memory
-  import (21, BoImportHost). Hello/QueryInfo report ABI major 1, minor 9. DAL/mode-trial/metal-nub/
-  instance-2 scanout selectors remain Unsupported (shape-validated).
+  Query/Acquire/Register/Present/Status/Release, software-tracked state machine), host-memory
+  import (21, BoImportHost), and scanout instance 2 / ScanoutX (22..26, software-tracked, gated by
+  RDNA3_N48N_CAP_SCANX and requiring instance 0 acquire). Hello/QueryInfo report ABI major 1, minor 11.
+  DAL/mode-trial/metal-nub selectors (15..20) are formally restricted in the portable core: shape-validated
+  and return ABI-shaped DENIED/NOT_READY results (no DCN/SMU/DAL sequencing in portable core).
 - Synchronization: optional internal lock (rdna3_n48n_set_lock) serializes call/close/set_queue;
-  caller must serialize when no lock is provided.
+  caller must serialize when no lock is provided. WaitSeq is poll/timeout based, reports busy/retired/emitted,
+  and stops spinning when the session is marked lost (cancellation/abort path).
 - Memory: VRAM BOs use the GMC VRAM allocator when available (physical VRAM domain) with BAR0
   CPU mapping when the platform exposes it; otherwise/system BOs use DMA (rdna3_table_alloc). QueryInfo
-  reports VRAM/GTT heaps and caps. GemVa supports PRT/sparse (PRT flag). Host-memory import (selector 21)
-  pins caller pages and maps them per-page as SYSTEM memory (ownership/alignment/lifecycle validated).
-  Scanout/WSI (selectors 9..14) is implemented as a software-tracked state machine in the portable core;
+  reports VRAM/GTT heaps and caps plus ABI 1.10 budget words. GemVa supports PRT/sparse (PRT flag).
+  Host-memory import (selector 21) pins caller pages and maps them per-page as SYSTEM memory
+  (ownership/alignment/lifecycle validated, scattered page lists supported, per-client cap enforced).
+  Scanout/WSI (selectors 9..14) and ScanoutX (22..26) are software-tracked state machines in the portable core;
   real DCN plane programming is platform-specific wiring.
   Submit routes by (ip_type, instance, ring): GFX/COMPUTE use GFX PM4 IB packets; SDMA uses SDMA IB
-  packets when a matching queue emitter is registered; VCN queue IDs are validated/routed but packet
-  wrapping is not implemented in this portable core (Unsupported). Legacy open registers GFX/0/0.
+  packets when a matching queue emitter is registered; VCN queue IDs are validated/routed and use a
+  portable generic IB wrapper (fence/seq semantics preserved via CPU-side fence fallback; real VCN packet
+  format is platform/FW-specific). Legacy open registers GFX/0/0.
+- Client model: portable core supports a role/capability gate (PRIV/APP). APP role is restricted to
+  Hello/QueryInfo/BoCreate/BoFree/GemVa/Ctx/Submit/WaitSeq/BoImportHost; privileged selectors return
+  NotPrivileged.
 - GFX submission: the dext maps the GFX ring through the GART in bring-up mode
   (RDNA3Driver::InitRings) and OpenNative() wires rdna3_gfx_ring_emit() into
   rdna3_n48n_open(). It copies PM4 dwords into the ring, publishes the writeback wptr and rings
@@ -49,10 +57,12 @@ Status
 - Firmware: current linux-firmware gc_11_0_0_pfp/me/mec.bin are RS64 (v2.0) images and go
   through the RS64 direct loader (docs/DRIVER.md, "Queue bring-up status"). The RLC is loaded and started
   too (without a clear-state buffer); the whole path is untested on hardware.
-- Still missing (needs macOS/hardware work): physical VRAM allocation with CPU BAR0 mapping,
-  selector 2 ReadRegs (if user space ever needs it), host-memory import, sparse/PRT,
-  scanout/WSI, compute/SDMA queues, MES queue submission through N48N, and validating the
-  canned device info (gfx1100/gfx1102/gfx1201) against real Navi 31/33/48 cards.
+- Still missing / HW-dependent: real DCN/SMU/DAL sequencing for mode-trial/hold/release and DAL-step
+  (portable core returns shaped DENIED/NOT_ARMED results), real Metal nub/accelerator publication binding,
+  real VCN engine packet formats (portable core provides generic wrapper + fencing semantics), MES queue
+  submission through N48N, physical VRAM CPU BAR0 mapping on real macOS hardware, per-session ownership
+  enforcement across processes, and validating canned device info (gfx1100/gfx1102/gfx1201) against real
+  Navi 31/33/48 cards. No real-GPU validation was performed in this environment.
 - Tests: `make test-c` and `make test-rust` run on the host. The C suite includes
   tests/test_n48n.c (refusals and limits against a mock GPU) and tests/mesa_loopback.c, which
   links Mesa's own ac_darwin_kext.c from a patched Mesa tree

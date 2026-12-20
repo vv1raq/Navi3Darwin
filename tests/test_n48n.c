@@ -80,9 +80,24 @@ int main(void)
         uint64_t in[4] = { 0x1000, 0x1000, 0, 0 };
         assert(call(N48N_SEL_BO_IMPORT_HOST, in, 4, 0, 0, out, 4, 0, 0) == RDNA3_KR_UNSUPPORTED);
     }
-    /* Scanout X (instance 2) / DAL / mode / metal nub remain unsupported in portable core. */
-    assert(call(N48N_SEL_SCANX_ACQUIRE, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
-    assert(call(N48N_SEL_DAL_STEP, 0, 0, 0, 0, 0, 0, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    /* DAL/mode selectors are formally restricted in portable core but return shaped ABI results. */
+    {
+        uint64_t in2[2] = { N48N_DAL_STEP_E1B, 0 };
+        struct n48n_dal_result dr;
+        assert(call(N48N_SEL_DAL_STEP, in2, 2, 0, 0, 0, 0, &dr, sizeof(dr)) == RDNA3_KR_SUCCESS);
+        assert(dr.verdict == N48N_DAL_V_DENIED);
+    }
+    {
+        uint64_t in3[3] = { N48N_MODE_ROW_50, 1000, 0 };
+        struct n48n_mode_result mr;
+        assert(call(N48N_SEL_MODE_TRIAL, in3, 3, 0, 0, 0, 0, &mr, sizeof(mr)) == RDNA3_KR_SUCCESS);
+        assert(mr.verdict == N48N_MODE_V_DENIED && mr.deny == N48N_MODE_D_NOT_ARMED);
+    }
+    /* Scanout X is gated by capability; without cap it is unsupported. */
+    {
+        uint64_t in2[2] = { N48N_SCANX_INSTANCE, 0 };
+        assert(call(N48N_SEL_SCANX_ACQUIRE, in2, 2, 0, 0, out, 3, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    }
 
     assert(call(N48N_SEL_QUERYINFO, 0, 0, 0, 0, 0, 0, &info, sizeof(info)) == 0);
     assert(info.reserved[2] == RDNA3_N48N_ABI_MINOR && info.max_ibs == N48N_MAX_IBS);
@@ -176,6 +191,16 @@ int main(void)
     assert(((cp.last_dw[0] >> 16) & 0xF) == srv.vmid);
     assert((cp.last_dw[1] & 0x1Fu) == 0); /* 32-byte aligned base */
     assert(cp.last_dw[3] == 4); /* ib length in dwords */
+
+    /* VCN queue: register and submit with generic portable wrapper + CPU-side fence. */
+    rdna3_n48n_ring_t vcn_ring = { 0, cp_emit };
+    assert(rdna3_n48n_set_queue(&srv, N48N_HW_IP_VCN_DEC, 0, 0, &vcn_ring) == RDNA3_OK);
+    cs.ib.ip_type = N48N_HW_IP_VCN_DEC;
+    cs.ib.ip_instance = 0;
+    cs.ib.ring = 0;
+    memset(&cp, 0, sizeof(cp));
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0);
+    assert(out[0] > 0);
 
     /* Restore GFX submit shape for following checks. */
     cs.ib.ip_type = N48N_HW_IP_GFX;
@@ -282,15 +307,68 @@ int main(void)
         assert(call(N48N_SEL_SCAN_RELEASE, 0, 0, 0, 0, out, 2, 0, 0) == 0);
     }
 
+    /* ScanoutX (instance 2) software-tracked path, gated by cap and instance-0 acquire. */
+    {
+        rdna3_n48n_set_caps(&srv, RDNA3_N48N_CAP_SCANX);
+        rdna3_n48n_scanoutx_set_mode(&srv, 1920, 1080, 1920, 60000, 0xE0000000ull);
+        /* must hold instance 0 */
+        uint64_t ain[2] = { N48N_SCANX_INSTANCE, 0 };
+        assert(call(N48N_SEL_SCANX_ACQUIRE, ain, 2, 0, 0, out, 3, 0, 0) == RDNA3_KR_NOT_READY);
+        /* acquire instance 0 first */
+        uint64_t a0[1] = {0};
+        rdna3_n48n_scanout_set_mode(&srv, 2560, 1440, 2560, 60000, 0xF0000000ull);
+        assert(call(N48N_SEL_SCAN_ACQUIRE, a0, 1, 0, 0, out, 2, 0, 0) == 0);
+        assert(call(N48N_SEL_SCANX_ACQUIRE, ain, 2, 0, 0, out, 3, 0, 0) == 0);
+        assert(out[0] == 0xE0000000ull);
+        /* register/present */
+        struct n48n_gem_create_in gs2 = { 1920ull*1080ull*4ull, 0x10000, N48N_GEM_DOMAIN_VRAM, 0 };
+        uint64_t scan_bo2[4];
+        assert(call(N48N_SEL_BOCREATE, 0, 0, &gs2, sizeof(gs2), scan_bo2, 4, 0, 0) == 0);
+        struct n48n_scan_reg reg2 = {0};
+        reg2.handle = (uint32_t)scan_bo2[0]; reg2.pitch_bytes = 1920*4; reg2.height = 1080; reg2.width = 1920; reg2.format = N48N_SCAN_FMT_ARGB8888;
+        uint64_t rin[1] = { N48N_SCANX_INSTANCE };
+        assert(call(N48N_SEL_SCANX_REGISTER, rin, 1, &reg2, sizeof(reg2), out, 2, 0, 0) == 0);
+        uint64_t slot2 = out[0];
+        assert((slot2 & N48N_SCANX_SLOT_TAG) != 0);
+        uint64_t pin2[3] = { N48N_SCANX_INSTANCE, slot2, 0 };
+        assert(call(N48N_SEL_SCANX_PRESENT, pin2, 3, 0, 0, out, 3, 0, 0) == 0);
+        struct n48n_scan_status st2;
+        uint64_t sinfo[1] = { N48N_SCANX_INSTANCE };
+        uint64_t sout4[4]; uint32_t nout4 = 4; size_t stsz = sizeof(st2);
+        assert(rdna3_n48n_call(&srv, N48N_SEL_SCANX_STATUS, sinfo, 1, 0, 0, sout4, &nout4, &st2, &stsz) == RDNA3_KR_SUCCESS);
+        assert(st2.acquired == 1 && st2.presents == 1);
+        assert(nout4 == 4);
+        uint64_t relin[1] = { N48N_SCANX_INSTANCE };
+        assert(call(N48N_SEL_SCANX_RELEASE, relin, 1, 0, 0, out, 2, 0, 0) == 0);
+        assert(out[0] == 1);
+        /* release instance 0 too */
+        assert(call(N48N_SEL_SCAN_RELEASE, 0, 0, 0, 0, out, 2, 0, 0) == 0);
+        rdna3_n48n_set_caps(&srv, 0);
+    }
+
+    /* Role/permission check: APP role cannot call ReadRegs/scanout. */
+    {
+        rdna3_n48n_set_role(&srv, RDNA3_N48N_ROLE_APP);
+        uint64_t rr_in[3] = { 0x100, 1, 0xFFFFFFFFu }; uint32_t rr_out[1] = {0};
+        assert(call(N48N_SEL_READREGS, rr_in, 3, 0, 0, 0, 0, rr_out, sizeof(rr_out)) == RDNA3_KR_NOT_PRIVILEGED);
+        struct n48n_scan_query q;
+        assert(call(N48N_SEL_SCAN_QUERY, 0, 0, 0, 0, 0, 0, &q, sizeof(q)) == RDNA3_KR_NOT_PRIVILEGED);
+        /* but QueryInfo is allowed */
+        struct n48n_info info2;
+        assert(call(N48N_SEL_QUERYINFO, 0, 0, 0, 0, 0, 0, &info2, sizeof(info2)) == 0);
+        assert(info2.reserved[N48N_INFO_R_BUDGET_FLAGS] & N48N_BUDGET_APP);
+        rdna3_n48n_set_role(&srv, RDNA3_N48N_ROLE_PRIV);
+    }
+
     /* A GPU that never retires: wait reports busy and close leaks instead of freeing. */
     cp_stall = 1;
-    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0 && out[0] == 3);
-    const uint64_t w[3] = { 3, 5000000, 0 };
-    assert(call(N48N_SEL_WAITSEQ, w, 3, 0, 0, out, 3, 0, 0) == 0 && out[0] == 1 && out[1] == 2);
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0 && out[0] == 4);
+    const uint64_t w[3] = { 4, 5000000, 0 };
+    assert(call(N48N_SEL_WAITSEQ, w, 3, 0, 0, out, 3, 0, 0) == 0 && out[0] == 1 && out[1] == 3);
     const int before = live;
     assert(rdna3_n48n_close(&srv) == RDNA3_E_TIMEDOUT && live == before);
 
-    srv.fence.cpu[0] = 3;                                                    /* it retires after all */
+    srv.fence.cpu[0] = 4;                                                    /* it retires after all */
     assert(rdna3_n48n_close(&srv) == RDNA3_OK);
     assert(rdna3_gmc_fini(&core, &gmc) == RDNA3_OK && live == 0);
     puts("n48n: OK");
