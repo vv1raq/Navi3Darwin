@@ -14,6 +14,12 @@ crate-type = ["lib", "staticlib"]
 name = "rdna3ctl"
 path = "src/bin/rdna3ctl.rs"
 
+[[example]]
+name = "vk_smoke"
+path = "examples/vk_smoke.rs"
+# Uses the Metal/Vulkan bindings, which only exist with the `accel` feature.
+required-features = ["accel"]
+
 [features]
 default = []
 # Graphics acceleration path: AIR -> SPIR-V translation + Metal bridge.
