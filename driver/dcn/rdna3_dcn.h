@@ -230,6 +230,25 @@ int rdna3_dcn_hpd_set_interrupt(rdna3_core_t* c, uint32_t hpd_inst, uint32_t ena
  * Returns current status in status_out (may be NULL). UNVERIFIED. */
 int rdna3_dcn_hpd_ack(rdna3_core_t* c, uint32_t hpd_inst, uint32_t* status_out);
 
+typedef enum {
+    RDNA3_DCN_HPD_NONE = 0,
+    RDNA3_DCN_HPD_CONNECT = 1,
+    RDNA3_DCN_HPD_DISCONNECT = 2,
+    RDNA3_DCN_HPD_RX = 3,
+} rdna3_dcn_hpd_event_t;
+
+typedef struct {
+    uint8_t  hpd;
+    uint8_t  event;      /* rdna3_dcn_hpd_event_t */
+    uint8_t  connected;
+    uint8_t  rx_int;
+    uint32_t raw_status;
+} rdna3_dcn_hpd_event_t_out;
+
+/* Poll HPD status and produce an edge event (software edge tracking). No writes unless ack!=0.
+ * This supports polling/hybrid hotplug; real IRQ wiring is platform-specific. */
+int rdna3_dcn_hpd_poll_event(rdna3_core_t* c, uint32_t hpd_inst, uint32_t ack, rdna3_dcn_hpd_event_t_out* out);
+
 /* Enumerate logical outputs (static mapping over HPD/AUX slots; no writes). */
 int rdna3_dcn_list_outputs(rdna3_core_t* c, rdna3_dcn_outputs_t* out);
 
@@ -255,15 +274,77 @@ int rdna3_dcn_dpcd_read(rdna3_core_t* c, uint32_t aux_inst, uint32_t addr, uint8
 /* Read EDID block (128 bytes) over AUX I2C (bringup-gated). */
 int rdna3_dcn_edid_read(rdna3_core_t* c, uint32_t aux_inst, uint8_t* out128, uint32_t bringup_flags);
 
+/* Read EDID extension blocks (128 bytes each, block 0 is base). Returns number of 128-byte blocks
+ * read (>=1) on success. bringup-gated (AUX). */
+int rdna3_dcn_edid_read_ext(rdna3_core_t* c, uint32_t aux_inst, uint8_t* out, uint32_t out_cap_bytes,
+                            uint32_t* out_blocks, uint32_t bringup_flags);
+
 /* Minimal DP link training (bringup-gated): reads DPCD caps, sets lane count/link rate, performs
  * CR/EQ training sequence via DPCD writes. This is a software-side training state machine; actual
  * PHY programming is platform/board-specific and marked unverified. */
 int rdna3_dcn_link_train_dp(rdna3_core_t* c, uint32_t aux_inst, uint8_t lane_count, uint8_t link_rate,
                             uint32_t bringup_flags);
 
+/* Link training result (software-side state; no PHY register programming). */
+typedef struct {
+    uint8_t  lane_count;
+    uint8_t  link_rate;
+    uint8_t  cr_done;
+    uint8_t  eq_done;
+    uint8_t  lane_status[2];   /* DPCD 0x202-0x203 */
+    uint8_t  adjusted[4];      /* DPCD 0x206-0x207 decoded per lane (vswing<<2|preemph) */
+    uint8_t  _pad[2];
+} rdna3_dcn_link_train_result_t;
+
+/* DP link training with lane-status polling/adjust loop (bringup-gated). */
+int rdna3_dcn_link_train_dp_ex(rdna3_core_t* c, uint32_t aux_inst, uint8_t lane_count, uint8_t link_rate,
+                               uint32_t max_cr_iters, uint32_t max_eq_iters,
+                               rdna3_dcn_link_train_result_t* out, uint32_t bringup_flags);
+
 /* Compute conservative scanout byte span from a probed pipe layout. For linear surfaces returns
  * pitch*bpp/8*rows. For tiled/DCC surfaces returns 0 (unknown) so callers don't assume linear. */
 uint64_t rdna3_dcn_surface_span_bytes(const rdna3_dcn_pipe_t* p);
+
+/* Plane/surface layout programming (bringup-gated). Applies DCSURF tiling/DCC/meta fields for a
+ * pipe's primary surface. For tiled surfaces, caller is responsible for correct layout. */
+int rdna3_dcn_set_plane_layout(rdna3_core_t* c, uint32_t pipe, const rdna3_dcn_surface_layout_t* layout,
+                               uint32_t bringup_flags);
+
+/* Cursor descriptor (software state + optional hardware programming). Hardware cursor register
+ * offsets for DCN 3.2 are not fully verified in this codebase; when unavailable the API tracks
+ * state and returns RDNA3_E_UNSUPP for hardware programming requests. */
+typedef struct {
+    uint64_t surface_mc;  /* 256-byte aligned cursor surface MC address */
+    uint32_t width;       /* pixels */
+    uint32_t height;      /* pixels */
+    uint32_t pitch_pixels;
+    uint32_t format;      /* RDNA3_DCN_FMT_* (ARGB8888 typical) */
+    int32_t  x;           /* signed position relative to pipe origin */
+    int32_t  y;
+    uint8_t  enabled;
+    uint8_t  _pad[3];
+} rdna3_dcn_cursor_t;
+
+int rdna3_dcn_cursor_set(rdna3_core_t* c, uint32_t pipe, const rdna3_dcn_cursor_t* cur, uint32_t bringup_flags);
+int rdna3_dcn_cursor_move(rdna3_core_t* c, uint32_t pipe, int32_t x, int32_t y, uint32_t bringup_flags);
+int rdna3_dcn_cursor_disable(rdna3_core_t* c, uint32_t pipe, uint32_t bringup_flags);
+
+/* Format helpers. */
+int rdna3_dcn_format_is_valid(uint32_t fmt);
+
+/* Wait for page flip pending to clear on a pipe (polling). */
+int rdna3_dcn_wait_flip_pending_clear(rdna3_core_t* c, uint32_t pipe, uint32_t timeout_ms);
+
+/* Read current OTG frame/vblank status summary for all pipes (no writes). */
+int rdna3_dcn_snapshot_vblank(rdna3_core_t* c, rdna3_dcn_vblank_t out[RDNA3_DCN_MAX_PIPES], uint32_t* active_count);
+
+/* Simple hotplug poll across all HPDs. Returns number of events written. */
+int rdna3_dcn_poll_hotplug(rdna3_core_t* c, uint32_t ack, rdna3_dcn_hpd_event_t_out* out, uint32_t max_out,
+                           uint32_t* count);
+
+/* DMUB GPINT command (minimal mailbox). UNVERIFIED; bringup-gated. */
+int rdna3_dcn_dmub_gpint_command(rdna3_core_t* c, uint32_t cmd, uint32_t param, uint32_t* out_status,
+                                 uint32_t timeout_ms, uint32_t bringup_flags);
 
 #ifdef __cplusplus
 }

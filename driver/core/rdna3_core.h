@@ -34,6 +34,9 @@ extern "C" {
 #define RDNA3_DMA_MAX_SIZE  (256ull * 1024 * 1024)
 #define RDNA3_DMA_DEVICE_LIMIT (1024ull * 1024 * 1024)
 #define RDNA3_RING_MAX_TRACKED 256u
+#ifndef RDNA3_DCN_MAX_PIPES
+#define RDNA3_DCN_MAX_PIPES 4
+#endif
 
 typedef struct rdna3_hal {
     void* ctx;
@@ -111,6 +114,9 @@ typedef struct {
     uint64_t        dcn_flip_count[RDNA3_DCN_MAX_PIPES];
     uint64_t        dcn_vblank_count[RDNA3_DCN_MAX_PIPES];
     uint8_t         dcn_last_vblank[RDNA3_DCN_MAX_PIPES];
+    uint8_t         dcn_vblank_irq_enabled[RDNA3_DCN_MAX_PIPES];
+    uint8_t         dcn_cursor_enabled[RDNA3_DCN_MAX_PIPES];
+    uint64_t        dcn_cursor_mc[RDNA3_DCN_MAX_PIPES];
 } rdna3_core_t;
 
 int  rdna3_is_supported(uint16_t vendor, uint16_t device);

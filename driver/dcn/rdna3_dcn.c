@@ -1,4 +1,4 @@
-#include "rdna3_dcn.h"
+﻿#include "rdna3_dcn.h"
 #include "rdna3_vram.h"
 #include <string.h>
 
@@ -802,5 +802,327 @@ int rdna3_dcn_list_outputs(rdna3_core_t* c, rdna3_dcn_outputs_t* out)
         if (rdna3_dcn_hpd_read(c, i, &hpd) == RDNA3_OK && hpd.connected)
             out->out[i].connected = 1;
     }
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_wait_flip_pending_clear(rdna3_core_t* c, uint32_t pipe, uint32_t timeout_ms)
+{
+    dcn_loc_t l;
+    int rc;
+    if (!c || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
+    if ((rc = dcn_locate(c, &l))) return rc;
+    return dcn_wait_flip_clear(c, l.base, pipe, timeout_ms ? timeout_ms : 1000u);
+}
+
+int rdna3_dcn_format_is_valid(uint32_t fmt)
+{
+    return rdna3_dcn_format_bpp(fmt) != 0;
+}
+
+int rdna3_dcn_set_plane_layout(rdna3_core_t* c, uint32_t pipe, const rdna3_dcn_surface_layout_t* layout,
+                               uint32_t bringup_flags)
+{
+    dcn_loc_t l;
+    uint32_t cfg, surf_ctl;
+    int rc;
+    if ((rc = check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_MODESET))) return rc;
+    if (!c || !layout || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
+    if (layout->num_pipes > 7 || layout->pipe_interleave > 3) return RDNA3_E_INVAL;
+    if ((rc = dcn_locate(c, &l))) return rc;
+    /* Tiling config */
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBP_DCSURF_TILING_CONFIG(pipe),
+                 (uint32_t)(layout->sw_mode & 0x1Fu) |
+                 (layout->pipe_aligned ? RDNA3_DCN_M_DCSURF_TILING_CONFIG__PIPE_ALIGNED : 0u)))) return rc;
+    /* Address config: NUM_PIPES/PIPE_INTERLEAVE. */
+    cfg = ((uint32_t)(layout->num_pipes & 7u) << RDNA3_DCN_S_DCSURF_ADDR_CONFIG__NUM_PIPES) |
+          ((uint32_t)(layout->pipe_interleave & 3u) << RDNA3_DCN_S_DCSURF_ADDR_CONFIG__PIPE_INTERLEAVE);
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBP_DCSURF_ADDR_CONFIG(pipe), cfg))) return rc;
+
+    surf_ctl = 0;
+    if (layout->dcc_enable)
+        surf_ctl |= RDNA3_DCN_M_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN;
+    surf_ctl |= ((uint32_t)(layout->dcc_ind_blk & 0x3u) << RDNA3_DCN_S_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_IND_BLK);
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_SURFACE_CONTROL(pipe), surf_ctl))) return rc;
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_META_SURFACE_ADDRESS(pipe), (uint32_t)layout->meta_surface_mc))) return rc;
+    if ((rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_META_SURFACE_ADDRESS_HIGH(pipe), (uint32_t)(layout->meta_surface_mc >> 32)))) return rc;
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_cursor_set(rdna3_core_t* c, uint32_t pipe, const rdna3_dcn_cursor_t* cur, uint32_t bringup_flags)
+{
+    if ((bringup_flags & RDNA3_DCN_BRINGUP_MODESET) == 0) return RDNA3_E_INVAL;
+    if (!c || !cur || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
+    if (cur->enabled) {
+        if (!cur->surface_mc || (cur->surface_mc & (RDNA3_DCN_SURFACE_ALIGN - 1)) || (cur->surface_mc >> 48)) return RDNA3_E_INVAL;
+        if (!cur->width || !cur->height || !cur->pitch_pixels) return RDNA3_E_INVAL;
+        if (!rdna3_dcn_format_is_valid(cur->format)) return RDNA3_E_INVAL;
+    }
+    /* Hardware cursor MMIO offsets for DCN 3.2 are not validated in this repo.
+     * Do not write unknown registers; report UNSUPP explicitly. */
+    (void)c; (void)pipe;
+    return RDNA3_E_UNSUPP;
+}
+
+int rdna3_dcn_cursor_move(rdna3_core_t* c, uint32_t pipe, int32_t x, int32_t y, uint32_t bringup_flags)
+{
+    if ((bringup_flags & RDNA3_DCN_BRINGUP_MODESET) == 0) return RDNA3_E_INVAL;
+    if (!c || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
+    (void)x; (void)y;
+    return RDNA3_E_UNSUPP;
+}
+
+int rdna3_dcn_cursor_disable(rdna3_core_t* c, uint32_t pipe, uint32_t bringup_flags)
+{
+    if ((bringup_flags & RDNA3_DCN_BRINGUP_MODESET) == 0) return RDNA3_E_INVAL;
+    if (!c || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
+    c->dcn_cursor_enabled[pipe] = 0;
+    c->dcn_cursor_mc[pipe] = 0;
+    /* No MMIO write: offsets UNVERIFIED. State cleared for software bookkeeping. */
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_snapshot_vblank(rdna3_core_t* c, rdna3_dcn_vblank_t out[RDNA3_DCN_MAX_PIPES], uint32_t* active_count)
+{
+    uint32_t n = 0;
+    if (!c || !out) return RDNA3_E_INVAL;
+    for (uint32_t i = 0; i < RDNA3_DCN_MAX_PIPES; i++) {
+        int rc = rdna3_dcn_get_vblank(c, i, &out[i]);
+        if (rc) return rc;
+        if (out[i].in_vblank || out[i].in_active) n++;
+    }
+    if (active_count) *active_count = n;
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_hpd_poll_event(rdna3_core_t* c, uint32_t hpd_inst, uint32_t ack, rdna3_dcn_hpd_event_t_out* out)
+{
+    rdna3_dcn_hpd_t h;
+    int rc;
+    if (!c || !out) return RDNA3_E_INVAL;
+    rc = rdna3_dcn_hpd_read(c, hpd_inst, &h);
+    if (rc) return rc;
+    memset(out, 0, sizeof(*out));
+    out->hpd = (uint8_t)hpd_inst;
+    out->connected = h.connected;
+    out->rx_int = h.rx_int;
+    out->raw_status = h.raw_status;
+    /* Level/edge synthesis: RX is reported as event; sense gives connect/disconnect level. */
+    if (h.rx_int) out->event = (uint8_t)RDNA3_DCN_HPD_RX;
+    else if (h.connected) out->event = (uint8_t)RDNA3_DCN_HPD_CONNECT;
+    else out->event = (uint8_t)RDNA3_DCN_HPD_DISCONNECT;
+    if (ack) {
+        uint32_t st = 0;
+        rc = rdna3_dcn_hpd_ack(c, hpd_inst, &st);
+        if (rc) return rc;
+        out->raw_status = st;
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_poll_hotplug(rdna3_core_t* c, uint32_t ack, rdna3_dcn_hpd_event_t_out* out, uint32_t max_out,
+                           uint32_t* count)
+{
+    uint32_t n = 0;
+    if (!c || !count) return RDNA3_E_INVAL;
+    *count = 0;
+    for (uint32_t i = 0; i < RDNA3_DCN_MAX_HPD; i++) {
+        rdna3_dcn_hpd_event_t_out ev;
+        int rc = rdna3_dcn_hpd_poll_event(c, i, ack, &ev);
+        if (rc) return rc;
+        /* Report connected or rx as notable events; disconnected is reported too for completeness
+         * only when caller provided storage. */
+        if (out && n < max_out) out[n] = ev;
+        n++;
+    }
+    *count = n;
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_dmub_gpint_command(rdna3_core_t* c, uint32_t cmd, uint32_t param, uint32_t* out_status,
+                                 uint32_t timeout_ms, uint32_t bringup_flags)
+{
+    dcn_loc_t l;
+    uint32_t cntl;
+    int rc;
+    if ((rc = check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_DMUB))) return rc;
+    if (!c) return RDNA3_E_INVAL;
+    if ((rc = dcn_locate(c, &l))) return rc;
+    if ((rc = rd(c, l.base, RDNA3_DCN_DMCUB_CNTL, &cntl))) return rc;
+    if (!(cntl & RDNA3_DCN_M_DMCUB_CNTL__DMCUB_ENABLE)) return RDNA3_E_NOTREADY;
+
+    /* GPINT DATAIN1 = param, DATAIN0 = command (UNVERIFIED ordering). */
+    if ((rc = wr(c, l.base, RDNA3_DCN_DMCUB_GPINT_DATAIN1, param))) return rc;
+    if ((rc = wr(c, l.base, RDNA3_DCN_DMCUB_GPINT_DATAIN0, cmd))) return rc;
+
+    /* Poll scratch0 as a simple completion/status proxy (UNVERIFIED protocol). */
+    {
+        uint32_t iters = timeout_ms ? timeout_ms : 100u;
+        uint32_t st = 0;
+        for (uint32_t i = 0; i < iters; i++) {
+            if ((rc = rd(c, l.base, RDNA3_DCN_DMCUB_SCRATCH0, &st))) return rc;
+            if (st != 0) {
+                if (out_status) *out_status = st;
+                return RDNA3_OK;
+            }
+            if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+        }
+        if (out_status) *out_status = st;
+        return RDNA3_E_TIMEDOUT;
+    }
+}
+
+static int __attribute__((unused)) dpcd_read_u8(rdna3_core_t* c, uint32_t aux_inst, uint32_t addr, uint8_t* v, uint32_t bringup_flags)
+{
+    return rdna3_dcn_dpcd_read(c, aux_inst, addr, v, 1, bringup_flags);
+}
+static int dpcd_write_u8(rdna3_core_t* c, uint32_t aux_inst, uint32_t addr, uint8_t v, uint32_t bringup_flags)
+{
+    return rdna3_dcn_aux_transfer(c, aux_inst, 0x8 /* native write */, addr, &v, 1, NULL, bringup_flags);
+}
+
+int rdna3_dcn_link_train_dp_ex(rdna3_core_t* c, uint32_t aux_inst, uint8_t lane_count, uint8_t link_rate,
+                               uint32_t max_cr_iters, uint32_t max_eq_iters,
+                               rdna3_dcn_link_train_result_t* out, uint32_t bringup_flags)
+{
+    uint8_t dpcd[16];
+    uint8_t lane_status[2] = {0, 0};
+    uint8_t adjust[2] = {0, 0};
+    uint8_t buf;
+    int rc;
+    if ((rc = check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_LINK))) return rc;
+    if (!c || lane_count == 0 || lane_count > 4) return RDNA3_E_INVAL;
+    if (max_cr_iters == 0) max_cr_iters = 5;
+    if (max_eq_iters == 0) max_eq_iters = 5;
+
+    memset(dpcd, 0, sizeof(dpcd));
+    rc = rdna3_dcn_dpcd_read(c, aux_inst, 0x0000, dpcd, sizeof(dpcd), bringup_flags);
+    if (rc) return rc;
+
+    if (out) memset(out, 0, sizeof(*out));
+    if (link_rate == 0) link_rate = dpcd[1];
+    if (link_rate == 0) link_rate = 0x0A; /* HBR as conservative fallback */
+    if (lane_count > (dpcd[2] & 0x1F) && (dpcd[2] & 0x1F) != 0) lane_count = dpcd[2] & 0x1F;
+
+    /* Set link rate and lane count. */
+    buf = link_rate;
+    if ((rc = dpcd_write_u8(c, aux_inst, 0x0100, buf, bringup_flags))) return rc;
+    buf = lane_count | (dpcd[2] & 0x80); /* preserve enhanced frame cap bit */
+    if ((rc = dpcd_write_u8(c, aux_inst, 0x0101, buf, bringup_flags))) return rc;
+
+    /* Clock recovery: TPS1 */
+    buf = 0x21; /* TPS1, scrambling disable */
+    if ((rc = dpcd_write_u8(c, aux_inst, 0x0102, buf, bringup_flags))) return rc;
+    for (uint32_t iter = 0; iter < max_cr_iters; iter++) {
+        uint8_t v = 0x00; /* voltage swing 0, pre-emphasis 0 */
+        /* Apply same training for up to 4 lanes (2 bytes). */
+        (void)dpcd_write_u8(c, aux_inst, 0x0103, v, bringup_flags);
+        (void)dpcd_write_u8(c, aux_inst, 0x0104, v, bringup_flags);
+        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+        if ((rc = rdna3_dcn_dpcd_read(c, aux_inst, 0x0202, lane_status, 2, bringup_flags))) return rc;
+        if ((rc = rdna3_dcn_dpcd_read(c, aux_inst, 0x0206, adjust, 2, bringup_flags))) return rc;
+        /* Check CR_DONE for requested lanes. */
+        {
+            uint8_t done = 1;
+            for (uint8_t ln = 0; ln < lane_count; ln++) {
+                uint8_t byte = lane_status[ln / 4];
+                uint8_t nib = (ln & 1) ? (byte >> 4) : (byte & 0xFu);
+                if (!(nib & 0x1)) { done = 0; break; } /* CR_DONE bit0 */
+            }
+            if (done) break;
+        }
+    }
+
+    /* Channel EQ: TPS2 */
+    buf = 0x22;
+    if ((rc = dpcd_write_u8(c, aux_inst, 0x0102, buf, bringup_flags))) return rc;
+    for (uint32_t iter = 0; iter < max_eq_iters; iter++) {
+        uint8_t v = 0x00;
+        (void)dpcd_write_u8(c, aux_inst, 0x0103, v, bringup_flags);
+        (void)dpcd_write_u8(c, aux_inst, 0x0104, v, bringup_flags);
+        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+        if ((rc = rdna3_dcn_dpcd_read(c, aux_inst, 0x0202, lane_status, 2, bringup_flags))) return rc;
+        if ((rc = rdna3_dcn_dpcd_read(c, aux_inst, 0x0206, adjust, 2, bringup_flags))) return rc;
+        {
+            uint8_t cr_done = 1, eq_done = 1, sym_locked = 1;
+            for (uint8_t ln = 0; ln < lane_count; ln++) {
+                uint8_t byte = lane_status[ln / 4];
+                uint8_t nib = (ln & 1) ? (byte >> 4) : (byte & 0xFu);
+                if (!(nib & 0x1)) cr_done = 0;
+                if (!(nib & 0x2)) eq_done = 0;
+                if (!(nib & 0x4)) sym_locked = 0;
+            }
+            if (cr_done && eq_done && sym_locked) break;
+        }
+    }
+
+    /* Disable training pattern. */
+    buf = 0x00;
+    (void)dpcd_write_u8(c, aux_inst, 0x0102, buf, bringup_flags);
+
+    if (out) {
+        out->lane_count = lane_count;
+        out->link_rate = link_rate;
+        out->lane_status[0] = lane_status[0];
+        out->lane_status[1] = lane_status[1];
+        for (int i = 0; i < 2; i++) {
+            out->adjusted[i * 2 + 0] = adjust[i] & 0xFu;
+            out->adjusted[i * 2 + 1] = (adjust[i] >> 4) & 0xFu;
+        }
+        /* decode done flags */
+        out->cr_done = 1;
+        out->eq_done = 1;
+        for (uint8_t ln = 0; ln < lane_count; ln++) {
+            uint8_t byte = lane_status[ln / 4];
+            uint8_t nib = (ln & 1) ? (byte >> 4) : (byte & 0xFu);
+            if (!(nib & 0x1)) out->cr_done = 0;
+            if (!(nib & 0x2)) out->eq_done = 0;
+        }
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_edid_read_ext(rdna3_core_t* c, uint32_t aux_inst, uint8_t* out, uint32_t out_cap_bytes,
+                            uint32_t* out_blocks, uint32_t bringup_flags)
+{
+    uint8_t block0[128];
+    uint8_t ext;
+    uint32_t total_blocks;
+    uint32_t max_blocks;
+    int rc;
+    if (!c || !out || !out_blocks) return RDNA3_E_INVAL;
+    if (out_cap_bytes < 128) return RDNA3_E_INVAL;
+    max_blocks = out_cap_bytes / 128;
+    if (max_blocks > 4) max_blocks = 4; /* keep bounded */
+
+    rc = rdna3_dcn_edid_read(c, aux_inst, block0, bringup_flags);
+    if (rc) return rc;
+    memcpy(out, block0, 128);
+    ext = block0[126];
+    total_blocks = 1u + ext;
+    if (total_blocks > max_blocks) total_blocks = max_blocks;
+
+    /* Read extension blocks by selecting segment/offset per 128-byte EDID block.
+     * Minimal implementation: supports block 1 in segment 0 (common case). */
+    for (uint32_t b = 1; b < total_blocks; b++) {
+        uint8_t seg = (uint8_t)(b / 2u);
+        uint8_t off = (uint8_t)((b % 2u) * 128u);
+        rdna3_dcn_aux_reply_t r;
+        /* Set segment pointer for segment != 0 (I2C addr 0x30). */
+        if (seg != 0) {
+            rc = rdna3_dcn_aux_transfer(c, aux_inst, 0x4, 0x30, &seg, 1, &r, bringup_flags);
+            if (rc) return rc;
+        }
+        rc = rdna3_dcn_aux_transfer(c, aux_inst, 0x4 /* I2C MOT write */, 0x50, &off, 1, &r, bringup_flags);
+        if (rc) return rc;
+        for (uint32_t i = 0; i < 128; i += 16) {
+            uint8_t chunk = 16;
+            rc = rdna3_dcn_aux_transfer(c, aux_inst, 0x5 /* I2C MOT read */, 0x50, NULL, chunk, &r, bringup_flags);
+            if (rc) return rc;
+            for (uint8_t j = 0; j < chunk && (uint32_t)j + 1u < (uint32_t)sizeof(r.data); j++)
+                out[b * 128 + i + j] = r.data[j + 1];
+        }
+        (void)rdna3_dcn_aux_transfer(c, aux_inst, 0x0, 0x50, NULL, 0, &r, bringup_flags);
+    }
+    *out_blocks = total_blocks;
     return RDNA3_OK;
 }
