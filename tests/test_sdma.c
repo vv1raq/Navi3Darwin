@@ -180,6 +180,9 @@ static void test_start_emit_smoke(void)
     uint32_t rb_cntl_after = g_mmio[0x0000 + 0x0080];
     assert((rb_cntl_after & 1u) == 0);
 
+    g_smoke_core = NULL;
+    g_smoke_sdma = NULL;
+    g_smoke_inst = 0;
     rdna3_core_shutdown(&c);
 }
 
