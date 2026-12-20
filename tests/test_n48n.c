@@ -1,7 +1,34 @@
 /* Refusals and failure paths of the N48N server; the success path through Mesa's own
  * marshaller is tests/mesa_loopback.c (make test-mesa MESA_DIR=...). */
 #include "n48n_mock.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+typedef CRITICAL_SECTION pthread_mutex_t;
+typedef HANDLE pthread_t;
+static pthread_mutex_t g_n48n_mtx_storage;
+static int g_n48n_mtx_ready;
+static inline void n48n_mtx_init_once(void) {
+    if (!g_n48n_mtx_ready) { InitializeCriticalSection(&g_n48n_mtx_storage); g_n48n_mtx_ready = 1; }
+}
+static inline int pthread_mutex_lock(pthread_mutex_t* m) { EnterCriticalSection(m); return 0; }
+static inline int pthread_mutex_unlock(pthread_mutex_t* m) { LeaveCriticalSection(m); return 0; }
+typedef struct { void* (*fn)(void*); void* arg; } _pt_start_t;
+static DWORD WINAPI _pt_start(LPVOID p) { _pt_start_t s = *(_pt_start_t*)p; free(p); s.fn(s.arg); return 0; }
+static inline int pthread_create(pthread_t* t, const void* attr, void* (*fn)(void*), void* arg) {
+    (void)attr;
+    _pt_start_t* s = (_pt_start_t*)malloc(sizeof(*s));
+    if (!s) return -1;
+    s->fn = fn; s->arg = arg;
+    *t = CreateThread(NULL, 0, _pt_start, s, 0, NULL);
+    return *t ? 0 : -1;
+}
+static inline int pthread_join(pthread_t t, void* ret) { (void)ret; WaitForSingleObject(t, INFINITE); CloseHandle(t); return 0; }
+#else
 #include <pthread.h>
+static pthread_mutex_t g_n48n_mtx_storage = PTHREAD_MUTEX_INITIALIZER;
+static inline void n48n_mtx_init_once(void) {}
+#endif
 
 static uint32_t call(uint32_t sel, const uint64_t* sin, uint32_t nsin, const void* stin, size_t stsz,
                      uint64_t* sout, uint32_t ncap, void* out, size_t ocap)
@@ -31,7 +58,6 @@ static void mock_import_unpin(void* ctx, uint64_t host_va, uint64_t size, const 
     if (host_va == imp_last_va && size == imp_last_size) imp_unpin_calls++;
 }
 
-static pthread_mutex_t g_n48n_mtx = PTHREAD_MUTEX_INITIALIZER;
 static void n48n_test_lock(void* ctx){ pthread_mutex_lock((pthread_mutex_t*)ctx); }
 static void n48n_test_unlock(void* ctx){ pthread_mutex_unlock((pthread_mutex_t*)ctx); }
 static void* mt_query(void* arg){
@@ -256,7 +282,8 @@ int main(void)
 
     /* Thread-safety smoke: internal lock serializes concurrent calls. */
     {
-        rdna3_n48n_lock_t lk = { &g_n48n_mtx, n48n_test_lock, n48n_test_unlock };
+        n48n_mtx_init_once();
+        rdna3_n48n_lock_t lk = { &g_n48n_mtx_storage, n48n_test_lock, n48n_test_unlock };
         rdna3_n48n_set_lock(&srv, &lk);
         pthread_t th[4];
         for (int i = 0; i < 4; i++) assert(pthread_create(&th[i], 0, mt_query, &srv) == 0);
