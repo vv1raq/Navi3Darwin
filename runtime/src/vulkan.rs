@@ -11,6 +11,7 @@ use std::{ffi::{CStr, CString}, fmt, sync::Mutex};
 pub enum VulkanError {
     Loader(String),
     Vk(vk::Result),
+    NoDevice,
     NoAmdDevice,
     NoGraphicsQueue,
     Invalid(&'static str),
@@ -20,6 +21,7 @@ impl fmt::Display for VulkanError {
         match self {
             Self::Loader(s) => write!(f, "Vulkan loader: {s}"),
             Self::Vk(e) => write!(f, "Vulkan error: {e:?}"),
+            Self::NoDevice => write!(f, "Vulkan loader enumerated no physical devices"),
             Self::NoAmdDevice => write!(f, "RADV did not enumerate an AMD (0x1002) device"),
             Self::NoGraphicsQueue => write!(f, "AMD Vulkan device has no graphics queue family"),
             Self::Invalid(s) => write!(f, "{s}"),
@@ -34,6 +36,7 @@ pub struct VulkanDeviceInfo {
     pub name: String,
     pub vendor_id: u32,
     pub device_id: u32,
+    pub device_type: vk::PhysicalDeviceType,
     pub api_version: u32,
     pub driver_version: u32,
     pub queue_family: u32,
@@ -59,6 +62,18 @@ impl VulkanDevice {
     /// Load the installed Vulkan loader and create a RADV-backed AMD logical device.
     /// `device_index` selects among AMD adapters only (0 = first AMD adapter).
     pub fn create(device_index: usize) -> Result<Self, VulkanError> {
+        Self::create_impl(device_index, false)
+    }
+
+    /// Load the installed Vulkan loader and create a logical device on any
+    /// enumerated adapter. Unlike [`create`], this also accepts non-AMD
+    /// software implementations (Mesa lavapipe, SwiftShader) so the Vulkan
+    /// path can be exercised on hosts without an AMD GPU. Test-only.
+    pub fn create_any(device_index: usize) -> Result<Self, VulkanError> {
+        Self::create_impl(device_index, true)
+    }
+
+    fn create_impl(device_index: usize, allow_any_vendor: bool) -> Result<Self, VulkanError> {
         let entry = unsafe { Entry::load().map_err(|e| VulkanError::Loader(e.to_string()))? };
         let app_name = CString::new("Navi3Darwin").unwrap();
         let engine_name = CString::new("Navi3Darwin Runtime").unwrap();
@@ -76,14 +91,17 @@ impl VulkanDevice {
             Ok(v) => v,
             Err(e) => { unsafe { instance.destroy_instance(None) }; return Err(e.into()); }
         };
-        let mut amd = Vec::new();
+        let mut candidates = Vec::new();
         for physical in physical_devices {
             let props = unsafe { instance.get_physical_device_properties(physical) };
-            if props.vendor_id == 0x1002 { amd.push((physical, props)); }
+            if allow_any_vendor || props.vendor_id == 0x1002 { candidates.push((physical, props)); }
         }
-        let (physical, props) = match amd.into_iter().nth(device_index) {
+        let (physical, props) = match candidates.into_iter().nth(device_index) {
             Some(v) => v,
-            None => { unsafe { instance.destroy_instance(None) }; return Err(VulkanError::NoAmdDevice); }
+            None => {
+                unsafe { instance.destroy_instance(None) };
+                return Err(if allow_any_vendor { VulkanError::NoDevice } else { VulkanError::NoAmdDevice });
+            }
         };
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
         let selected = families.iter().enumerate().find(|(_, q)| {
@@ -108,6 +126,7 @@ impl VulkanDevice {
             .iter().map(|h| (h.size, h.flags)).collect();
         let info = VulkanDeviceInfo {
             name, vendor_id: props.vendor_id, device_id: props.device_id,
+            device_type: props.device_type,
             api_version: props.api_version, driver_version: props.driver_version,
             queue_family, queue_count: family_props.queue_count, memory_heaps,
         };
@@ -233,6 +252,7 @@ mod tests {
     use super::*;
     #[test]
     fn error_display_is_stable() {
+        assert!(VulkanError::NoDevice.to_string().contains("no physical devices"));
         assert!(VulkanError::NoAmdDevice.to_string().contains("AMD"));
         assert!(VulkanError::NoGraphicsQueue.to_string().contains("graphics"));
     }

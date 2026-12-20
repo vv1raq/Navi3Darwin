@@ -51,7 +51,14 @@ cd Navi3Darwin
 make test
 ```
 
-`make test` runs the C host tests and the Rust tests (including the `accel` feature: MSL/AIR->SPIR-V translation and Vulkan/Metal bridge tests). `make test-metal-plugin` syntax-checks the Objective-C Metal plugin against the macOS SDK (no link, no GPU). Real rendering requires a macOS system with Vulkan loader + RADV ICD and an AMD RDNA 3 GPU.
+`make test` runs the test layers in one pass:
+
+1. **C driver tests** (`make test-c`) — core/ring/discovery/SMU/GMC/PSP/firmware/IH/GFX/SDMA/MES/DCN/N48N against the mock HAL and register layer in `tests/`.
+2. **remu RDNA3 ISA oracle** (`make test-remu`) — hand-encoded gfx1100 kernels run on the external [remu](https://github.com/Qazalin/remu) emulator to check SALU/VALU shader semantics. `make test` clones and builds remu into the ignored `build/remu/` (override with `REMU_REPO` or `REMU_LIB`); if it cannot be built, the tests print `SKIP` and the rest of the suite still runs.
+3. **Rust runtime tests** (`make test-rust`) — `cargo test && cargo test --features accel`, covering protocol/ABI layout tests plus MSL/AIR->SPIR-V translation and the Vulkan/Metal bridge.
+4. **Software Vulkan test** (`make test-vulkan-soft`) — runs a compiled MSL compute kernel through `rdna3::metal` -> SPIR-V -> Vulkan on Mesa lavapipe or SwiftShader, so the Vulkan path is exercised without a GPU. It auto-detects a software ICD manifest or accepts `NAVI3_SOFTWARE_VK_ICD=/path/to/manifest.json`; if none is installed it prints `SKIP`.
+
+`make test-metal-plugin` syntax-checks the Objective-C Metal plugin against the macOS SDK (no link, no GPU). Real rendering requires a macOS system with Vulkan loader + RADV ICD and an AMD RDNA 3 GPU.
 
 ### Kernel extension (KEXT)
 

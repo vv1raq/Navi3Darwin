@@ -7,6 +7,7 @@ Experimental macOS driver for AMD RDNA 3 (Navi 31/32/33) GPUs.
 - **C tests**: any system with a C compiler (the tests are plain C11, no macOS needed).
 - **Rust runtime**: Rust with the stable toolchain (`RUSTUP_TOOLCHAIN=stable cargo test`).
 - **DriverKit extension**: Xcode with DriverKit SDK 24.4 (the included `RDNA3Driver.xcodeproj` builds unsigned with `CODE_SIGNING_ALLOWED = NO`; loading it requires a signed provisioning profile).
+- **Optional oracles**: [remu](https://github.com/Qazalin/remu) for RDNA3 ISA semantics (built into `build/remu/`) and a software Vulkan ICD (Mesa lavapipe or SwiftShader) for the GPU-less Vulkan compute test. Both skip with a `SKIP` message when unavailable.
 
 The C core has no DriverKit dependencies: it reaches the hardware only through HAL
 callbacks, so `make test-c` runs on Linux/WSL.
@@ -16,16 +17,22 @@ callbacks, so `make test-c` runs on Linux/WSL.
 ```bash
 git clone https://github.com/vv1raq/Navi3Darwin.git
 cd Navi3Darwin
-make test        # runs make test-c and cargo test
+make test        # C tests + remu oracle + Rust tests + software Vulkan test
 ```
 
 Individual targets:
 
 ```bash
-make test-c      # host tests of the C code (the TESTS list in the Makefile)
+make test-c           # host tests of the C code (the TESTS list in the Makefile)
+make test-remu        # build/run remu RDNA3 ISA oracle (skips if unavailable)
+make test-rust        # cd runtime && cargo test && cargo test --features accel
+make test-vulkan-soft # MSL -> SPIR-V -> Vulkan compute on lavapipe/SwiftShader
 cd runtime && RUSTUP_TOOLCHAIN=stable cargo test
 xcodebuild -project RDNA3Driver.xcodeproj -scheme RDNA3Driver -configuration Debug build
 ```
+
+The optional layers can be pointed at existing installs with `REMU_LIB=/path/to/libremu.so`
+and `NAVI3_SOFTWARE_VK_ICD=/path/to/lvp_icd.json` (or `vk_swiftshader_icd.json`).
 
 ## Layout
 
@@ -60,6 +67,10 @@ number drifts.
 Add `tests/test_<area>.c` following the existing mock-HAL pattern (see
 `tests/test_psp.c`, `tests/test_gmc.c`). Wire it into the `TESTS` list in the
 `Makefile`.
+
+Rust integration tests live in `runtime/tests/`: `shader.rs` and `msl_smoke.rs`
+cover translation, `remu_oracle.rs` checks RDNA3 ISA semantics on remu, and
+`vulkan_soft.rs` runs a compute shader on a software Vulkan ICD.
 
 ## Firmware blobs
 

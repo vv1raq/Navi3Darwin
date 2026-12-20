@@ -33,3 +33,7 @@ serde_json = { version = "1", optional = true }
 
 # Vulkan loader/device/queue API used by the RADV Darwin ICD.
 ash = { version = "0.38", optional = true, features = ["loaded"] }
+
+[dev-dependencies]
+# Loads the optional remu RDNA3 ISA emulator cdylib in the oracle tests.
+libloading = "0.8"

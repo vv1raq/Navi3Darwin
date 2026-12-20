@@ -25,8 +25,24 @@ SRCS_mes := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vm.c driver/
 SRCS_dcn := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c
 SRCS_n48n := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/native/rdna3_n48n.c
 
-.PHONY: test test-c test-rust zip clean
-test: test-c test-rust
+.PHONY: test test-c test-rust test-remu test-remu-build test-vulkan-soft zip clean
+
+# Unified test workflow:
+#   test-c           C driver tests against the mock HAL/register layer (tests/)
+#   test-remu        RDNA3 ISA oracle tests (optional external remu emulator)
+#   test-rust        Rust runtime unit/integration tests (`cargo test` + `accel`)
+#   test-vulkan-soft MSL -> SPIR-V -> Vulkan compute on lavapipe/SwiftShader
+# Optional external tools (remu, lavapipe/SwiftShader) skip with a message
+# when unavailable; the core C and Rust layers always run.
+test:
+	@echo "==> [1/4] C driver tests (mock HAL/registers)"
+	@$(MAKE) test-c
+	@echo "==> [2/4] remu RDNA3 shader ISA oracle (optional)"
+	@$(MAKE) test-remu
+	@echo "==> [3/4] Rust runtime tests (unit + accel)"
+	@$(MAKE) test-rust
+	@echo "==> [4/4] Software Vulkan compute test (lavapipe/SwiftShader, optional)"
+	@$(MAKE) test-vulkan-soft
 
 test-c: $(TESTS:%=$(BUILD)/test_%)
 	@set -e; for t in $^; do $$t; done
@@ -38,8 +54,49 @@ $(BUILD)/test_%: tests/test_%.c $$(SRCS_$$*) $(HDRS) | $(BUILD)
 $(BUILD):
 	mkdir -p $@
 
+# Optional remu RDNA3 ISA emulator (https://github.com/Qazalin/remu).
+# Cloned and built into the ignored build/ directory; never vendored.
+REMU_DIR  := $(BUILD)/remu
+REMU_REPO ?= https://github.com/Qazalin/remu.git
+ifeq ($(OS),Windows_NT)
+REMU_LIB ?= $(REMU_DIR)/target/release/remu.dll
+else ifneq ($(filter Darwin,$(shell uname -s 2>/dev/null)),)
+REMU_LIB ?= $(REMU_DIR)/target/release/libremu.dylib
+else
+REMU_LIB ?= $(REMU_DIR)/target/release/libremu.so
+endif
+
+test-remu-build: | $(BUILD)
+	@if [ -f "$(REMU_LIB)" ]; then \
+		echo "remu: using $(REMU_LIB)"; \
+	elif [ -f "$(REMU_DIR)/Cargo.toml" ]; then \
+		echo "remu: building in $(REMU_DIR)"; \
+		if (cd "$(REMU_DIR)" && cargo build --release); then \
+			echo "remu: built $(REMU_LIB)"; \
+		else \
+			echo "SKIP remu: cargo build failed (oracle tests will skip)"; \
+		fi; \
+	elif command -v git >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then \
+		echo "remu: cloning $(REMU_REPO) into $(REMU_DIR)"; \
+		rm -rf "$(REMU_DIR)"; \
+		if git clone --depth 1 "$(REMU_REPO)" "$(REMU_DIR)" && \
+		   (cd "$(REMU_DIR)" && cargo build --release); then \
+			echo "remu: built $(REMU_LIB)"; \
+		else \
+			echo "SKIP remu: clone/build failed (oracle tests will skip)"; \
+		fi; \
+	else \
+		echo "SKIP remu: git/cargo not found (oracle tests will skip)"; \
+	fi
+
+test-remu: test-remu-build
+	cd runtime && REMU_LIB="$(abspath $(REMU_LIB))" cargo test --test remu_oracle -- --nocapture
+
+test-vulkan-soft:
+	cd runtime && cargo test --features accel --test vulkan_soft -- --nocapture
+
 test-rust:
-	cd runtime && cargo test && cargo test --features accel
+	cd runtime && REMU_LIB="$(abspath $(REMU_LIB))" cargo test && REMU_LIB="$(abspath $(REMU_LIB))" cargo test --features accel
 
 # Syntax-check the Objective-C Metal plugin against the macOS SDK.
 # This does not link the Rust staticlib and does not require a GPU.
