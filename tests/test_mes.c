@@ -136,7 +136,7 @@ int main(void)
         .mmio_read32 = mr, .mmio_write32 = mw, .mmio_write64 = mw64,
         .dma_alloc = da, .dma_free = df, .dma_cpu = dc
     };
-    rdna3_core_t c;
+    static rdna3_core_t c;
     assert(rdna3_core_init(&c, &h) == RDNA3_OK);
     assert(rdna3_core_probe(&c) == RDNA3_OK);
     c.ip_valid = 1;
@@ -155,7 +155,7 @@ int main(void)
     c.ip[2].base[0] = 0x500;
     c.ip[2].base[1] = 0x600;
 
-    rdna3_mes_t mes;
+    static rdna3_mes_t mes;
     assert(rdna3_mes_probe(&c, &mes) == RDNA3_OK);
     uint32_t fw_slot; uint64_t fw_iova;
     assert(rdna3_dma_alloc(&c, 4096, &fw_slot, &fw_iova) == RDNA3_OK);
@@ -194,7 +194,7 @@ int main(void)
 
     /* SET_HW_RESOURCES must fail on incomplete initialization. */
     {
-        rdna3_mes_t bad;
+        static rdna3_mes_t bad;
         memset(&bad, 0, sizeof(bad));
         bad.mes_fw_slot = bad.mes_data_slot = bad.mes_ring_slot = 0xFFFFFFFFu;
         assert(rdna3_mes_set_hw_resources(&c, &bad) == RDNA3_E_NOTREADY);
@@ -264,7 +264,8 @@ int main(void)
 
     /* SET_HW_RESOURCES cannot be submitted when not booted/running. */
     {
-        rdna3_mes_t nr = mes;
+        static rdna3_mes_t nr;
+        nr = mes;
         nr.running = 0;
         assert(rdna3_mes_set_hw_resources(&c, &nr) == RDNA3_E_NOTREADY);
         nr = mes;
@@ -280,7 +281,7 @@ int main(void)
     assert(rdna3_dma_alloc(&c, 4096, &wptr_slot, &wptr_iova) == RDNA3_OK);
 
     /* Registered GMC GPUVM context (VMID 4): page_table_iova must be this VM's root. */
-    rdna3_gmc_t gmc;
+    static rdna3_gmc_t gmc;
     memset(&gmc, 0, sizeof(gmc));
     gmc.ready = 1;
     assert(rdna3_vm_pt_init(&c, &gmc.vm[3]) == RDNA3_OK); /* VMID 4 */
@@ -297,7 +298,7 @@ int main(void)
 
     /* GMC context must be ready and the VMID must be a registered GPUVM context. */
     {
-        rdna3_gmc_t not_ready;
+        static rdna3_gmc_t not_ready;
         memset(&not_ready, 0, sizeof(not_ready));
         assert(rdna3_mes_add_queue(&c, &mes, &not_ready, &uq) == RDNA3_E_NOTREADY);
     }
@@ -409,7 +410,7 @@ int main(void)
     /* ---- new features: VMID masks, scheduler MQD, log buffer, scheduling config, hw_resources_1, KIQ ---- */
 
     /* VMID mask programming from GMC. */
-    rdna3_mes_t mes2;
+    static rdna3_mes_t mes2;
     assert(rdna3_mes_probe(&c, &mes2) == RDNA3_OK);
     /* simulate loaded fw state for builder-only tests */
     mes2.ready = 1;
@@ -421,7 +422,7 @@ int main(void)
     assert(mes2.paging_vmid == 0);
 
     /* Fresh MES instance for end-to-end new-feature tests. */
-    rdna3_mes_t mes3;
+    static rdna3_mes_t mes3;
     assert(rdna3_mes_probe(&c, &mes3) == RDNA3_OK);
     uint32_t fw_slot2; uint64_t fw_iova2;
     assert(rdna3_dma_alloc(&c, 4096, &fw_slot2, &fw_iova2) == RDNA3_OK);
