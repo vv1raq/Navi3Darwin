@@ -14,7 +14,7 @@ AMD RDNA 3 (RX 7000, Navi 31/32/33) on macOS: an IOKit kernel extension (KEXT) p
 | `driver/dext/` | C++ (.iig) | Legacy DriverKit (DEXT) shim kept for reference. |
 | `common/RDNA3Shared.h` | C | driver <-> user-space ABI, mirrored in `runtime/src/proto.rs` (`Info` is 72 bytes, `IPSummary` 32, `IPEntry` 72, `SMUInfo` 32, `GMCInfo` 88, `PSPInfo` 32, `DCNInfo` 272, `IHStats` 72, all checked by tests). |
 | `runtime/` | **Rust** | IOKit client, PM4 encoder, command-buffer builder, `rdna3ctl`. |
-| `runtime/metal_plugin/` | Objective-C | Non-functional Metal `MTLDevice`/`MTLCommandQueue` skeleton: records commands, does not submit or present. |
+| `runtime/metal_plugin/` | Objective-C | Metal-shaped plugin wired to the Rust/Vulkan bridge (MSL/AIR->SPIR-V, command recording, submission/present paths); not hardware-validated. |
 | `tests/` | **C** | Host tests of the C code against mock hardware (`make test-c`). |
 | `tools/` | Python | `gen_gmc_regs.py` regenerates `rdna3_gmc_regs.h` from the Linux headers. |
 | `RDNA3Driver.xcodeproj/` | Xcode | KEXT target, build settings and shared `RDNA3Driver` scheme. |
@@ -35,14 +35,14 @@ The project already contains the `.c`/`.h` sources from `driver/core/`, `driver/
 `CODE_SIGNING_ALLOWED = NO` is set so the project compiles without an Apple account; that produces an unsigned `.kext`, which cannot be loaded on a stock system. Loading a KEXT requires appropriate signing and system policy (SIP/kext consent / reduced security depending on macOS version). For development use a VM or a test machine with relaxed kext restrictions.
 
 ### Runtime
-`cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `dcn`, `ih`, `scanout <pipe> <mc>`, `fw <file.bin> [vram-offset]` (PSP SOS only), `fw-gc <type> <file.bin>` (GC/MES firmware: `rlc|pfp|me|mec|mes`, selector 16), `submit <ring>`, `reg <hex>`). The `runtime/metal_plugin` bundle is a skeleton with no build target yet; see the Metal plugin section below.
+`cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `dcn`, `ih`, `scanout <pipe> <mc>`, `fw <file.bin> [vram-offset]` (PSP SOS only), `fw-gc <type> <file.bin>` (GC/MES firmware: `rlc|pfp|me|mec|mes`, selector 16), `submit <ring>`, `reg <hex>`). The `runtime/metal_plugin` bundle builds via `make metal-plugin-bundle` / `runtime/metal_plugin/Navi3MetalPlugin.xcodeproj`; see `runtime/metal_plugin/README.md`.
 
 `fw-gc` reads the firmware file, uploads it to a DMA slot, and issues `kRDNA3LoadGCFirmware` (selector 16) with the selected `rdna3_fw_kind_t`. It does not write MMIO registers from userspace; the kernel driver validates and loads the image (and, for MES, boots pipe 0 / starts MEC as implemented by the driver). Use the PSP `fw` command for `psp_*_sos.bin`.
 
 ## Verified / not verified
 - Verified on Linux: the C core (mock HAL), IP discovery (see below), and the Rust PM4/cmdbuf/proto modules.
 - Verified build on macOS: the legacy DEXT shim compiled with the included Xcode project against DriverKit SDK 24.4; the KEXT port has been source-converted but has not been built or run on hardware in this environment.
-- **Not verified**: Rust `device.rs`/`sys.rs` and the `accel` feature have not been compiled/run in this environment (no Cargo); verify on a macOS host with Xcode and Cargo.
+- Verified on macOS (host, no hardware): Rust runtime/tests compile and pass (`cargo test` and `cargo test --features accel`, including the software Vulkan smoke test when an ICD is available). Not run against real RDNA 3 hardware.
 - PM4 opcodes and the ACQUIRE_MEM/WRITE_DATA layouts follow amdgpu/Mesa. Verify the bits against RADV before submitting to real hardware.
 
 ## Notes on the original design description

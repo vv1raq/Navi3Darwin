@@ -74,8 +74,10 @@ not implemented.
 - The DriverKit C++ shim compiles with the included Xcode project on macOS but
   has not been run on hardware; the Rust macOS client is not compiled here. Their
   input handling should still be audited.
-- The Metal plugin bundle has not been compiled or run. It is a command-recording
-  skeleton, not a Metal driver.
+- The Metal plugin is a real Vulkan-backed command recording/submission bridge
+  (not a full Metal driver) and has not been hardware-validated in this
+  environment. See `runtime/metal_plugin/README.md` for supported/unsupported
+  paths and explicit limitations.
 - The AIR -> SPIR-V translator only handles a strict textual LLVM IR subset with
   one AIR stage metadata line. Real Metal AIR metadata, stage I/O and MSL
   builtins are unsupported; emitted SPIR-V has not been loaded by a Vulkan

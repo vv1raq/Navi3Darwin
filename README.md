@@ -16,21 +16,21 @@ Apple's native AMD driver stack ends at RDNA 2 (Navi 2x); RDNA 3 devices are not
 
 The driver is split into two independent components:
 
-**Kernel-mode driver** вЂ” claims the PCIe device, maps MMIO BARs, allocates DMA memory, and loads PSP firmware. Implemented as an IOKit kernel extension (KEXT) matching the RDNA 3 PCI device.
+**Kernel-mode driver** — claims the PCIe device, maps MMIO BARs, allocates DMA memory, and loads PSP firmware. Implemented as an IOKit kernel extension (KEXT) matching the RDNA 3 PCI device.
 
-**User-mode runtime** вЂ” generates PM4 command packets, includes a minimal AIR/LLVM-IR to SPIR-V translator (the `accel` feature), and submits work through an `IOUserClient` interface exposed by the kernel driver. The shader translator is a strict subset and is not wired to the Metal skeleton or the GPU submission path.
+**User-mode runtime** — Rust library/CLI (`rdna3ctl`) that speaks the KEXT ABI and builds PM4 command buffers. With the `accel` feature it compiles MSL/AIR to SPIR-V and drives a Vulkan/RADV bridge; the `runtime/metal_plugin` Objective-C layer exposes a Metal-shaped API on top of that bridge (not hardware-validated).
 
 Core work:
 
-- **PSP firmware loading** вЂ” stage RDNA 3 firmware blobs from `linux-firmware` into DMA memory and trigger PSP authentication/loading.
-- **IP discovery** вЂ” read the firmware's IP discovery table from VRAM and build the list of IP blocks (GC, SDMA, MMHUB, NBIO, MP0, ...) with their register bases. Printed to the log at start and by `rdna3ctl ip`.
-- **SMU v13 mailbox** вЂ” talk to the power management firmware (MP1 v13.x) and read back its firmware version, driver interface version and running features (`rdna3ctl smu`). Read-only queries only, and only in bring-up mode.
-- **Interrupts** вЂ” MSI through an IOKit interrupt event source (workloop), IH v6 ring setup and vector dispatch (CP end-of-pipe, CP faults, GPUVM page faults). Only in bring-up mode; see [docs/DRIVER.md](docs/DRIVER.md#interrupts).
-- **GMC / GPUVM** вЂ” apertures, GART, page tables, VMIDs and TLB flush.
-- **GC 11 command processor** вЂ” load and start the RLC, load PFP/ME/MEC (RS64) firmware, set up one graphics ring; MES pipe-0 boot.
-- **RADV backend** вЂ” kernel side of the N48N user client used by the patched Mesa (see below).
-- **DCN 3.2 display (boot + bringup)** вЂ” read back firmware-lit framebuffers (all pipes), stable scanout/page-flip path (address update under SURFACE_UPDATE_LOCK, flip status), polled vblank status/wait, modesetting for linear buffers (OTG timing + HUBP surface programming, bringup-gated), HPD sense/read, DP AUX/DPCD/EDID read, minimal DP link-training state machine, and logical output enumeration. Full cold DP/HDMI PHY/MPC/DIO programming is still incomplete and unverified on hardware.
-- **Read-only default** вЂ” no hardware writes unless explicitly enabled.
+- **PSP firmware loading** — stage RDNA 3 firmware blobs from `linux-firmware` into DMA memory and trigger PSP authentication/loading.
+- **IP discovery** — read the firmware's IP discovery table from VRAM and build the list of IP blocks (GC, SDMA, MMHUB, NBIO, MP0, ...) with their register bases. Printed to the log at start and by `rdna3ctl ip`.
+- **SMU v13 mailbox** — talk to the power management firmware (MP1 v13.x) and read back its firmware version, driver interface version and running features (`rdna3ctl smu`). Read-only queries only, and only in bring-up mode.
+- **Interrupts** — MSI through an IOKit interrupt event source (workloop), IH v6 ring setup and vector dispatch (CP end-of-pipe, CP faults, GPUVM page faults). Only in bring-up mode; see [docs/DRIVER.md](docs/DRIVER.md#interrupts).
+- **GMC / GPUVM** — apertures, GART, page tables, VMIDs and TLB flush.
+- **GC 11 command processor** — load and start the RLC, load PFP/ME/MEC (RS64) firmware, set up one graphics ring; MES pipe-0 boot.
+- **RADV backend** — kernel side of the N48N user client used by the patched Mesa (see below).
+- **DCN 3.2 display (boot + bringup)** — read back firmware-lit framebuffers (all pipes), stable scanout/page-flip path (address update under SURFACE_UPDATE_LOCK, flip status), polled vblank status/wait, modesetting for linear buffers (OTG timing + HUBP surface programming, bringup-gated), HPD sense/read, DP AUX/DPCD/EDID read, minimal DP link-training state machine, and logical output enumeration. Full cold DP/HDMI PHY/MPC/DIO programming is still incomplete and unverified on hardware.
+- **Read-only default** — no hardware writes unless explicitly enabled.
 
 ## What Is Needed
 
