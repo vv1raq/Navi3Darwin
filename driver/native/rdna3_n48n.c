@@ -656,8 +656,13 @@ static int range_mapped(const rdna3_n48n_t* s, uint64_t va, uint64_t bytes)
 {
     const rdna3_vm_t* vm = &s->gmc->vm[s->vmid - RDNA3_VMID_FIRST];
     uint64_t pte;
-    for (uint64_t p = va & ~(PAGE - 1); p < va + bytes; p += PAGE)
+    if (bytes == 0) return 1;
+    if (va >= RDNA3_VA_LIMIT || bytes > RDNA3_VA_LIMIT - va) return 0;
+    uint64_t end = va + bytes;
+    for (uint64_t p = va & ~((uint64_t)PAGE - 1); p < end; p += (uint64_t)PAGE) {
         if (rdna3_vm_pt_lookup(vm, p, &pte)) return 0;
+        if (p > UINT64_MAX - (uint64_t)PAGE) return 0;
+    }
     return 1;
 }
 

@@ -18,21 +18,28 @@ fn proto_sizes_and_alignment_are_stable() {
 
 #[test]
 fn selector_ids_are_stable() {
-    // ABI selectors are a userspace<->kext contract; changing them breaks compatibility.
+    // ABI selectors are a userspace<->kext contract; must match common/RDNA3Shared.h.
     assert_eq!(proto::Selector::GetInfo as u32, 0);
     assert_eq!(proto::Selector::ReadReg as u32, 1);
     assert_eq!(proto::Selector::AllocDma as u32, 3);
     assert_eq!(proto::Selector::FreeDma as u32, 4);
     assert_eq!(proto::Selector::LoadFirmware as u32, 10);
     assert_eq!(proto::Selector::LoadFirmwareVram as u32, 11);
-    assert_eq!(proto::Selector::Submit as u32, 19);
-    assert_eq!(proto::Selector::GetRingHead as u32, 20);
-    assert_eq!(proto::Selector::GetDcnInfo as u32, 21);
-    assert_eq!(proto::Selector::GetIhStats as u32, 23);
-    assert_eq!(proto::Selector::GetGfxStatus as u32, 25);
-    assert_eq!(proto::Selector::GfxReset as u32, 26);
-    assert_eq!(proto::Selector::GetMesStatus as u32, 28);
-    assert_eq!(proto::Selector::GetSdmaStatus as u32, 29);
+    assert_eq!(proto::Selector::MesCreateQueue as u32, 19);
+    assert_eq!(proto::Selector::MesDestroyQueue as u32, 20);
+    assert_eq!(proto::Selector::MesSuspendQueue as u32, 21);
+    assert_eq!(proto::Selector::MesResumeQueue as u32, 22);
+    assert_eq!(proto::Selector::Submit as u32, 23);
+    assert_eq!(proto::Selector::GetRingHead as u32, 24);
+    assert_eq!(proto::Selector::GetDcnInfo as u32, 25);
+    assert_eq!(proto::Selector::GetIhStats as u32, 27);
+    assert_eq!(proto::Selector::GetGfxStatus as u32, 29);
+    assert_eq!(proto::Selector::GfxReset as u32, 30);
+    assert_eq!(proto::Selector::GetMesStatus as u32, 32);
+    assert_eq!(proto::Selector::GetSdmaStatus as u32, 33);
+    assert_eq!(proto::Selector::GpuReset as u32, 43);
+    assert_eq!(proto::Selector::GpuRecovery as u32, 44);
+    assert_eq!(proto::Selector::RecoverSource as u32, 45);
 }
 
 #[test]

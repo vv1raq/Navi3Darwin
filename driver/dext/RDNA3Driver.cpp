@@ -824,7 +824,10 @@ kern_return_t RDNA3Driver::OpenNative(void* server)
 
 kern_return_t RDNA3Driver::CopyNativeMemory(void* dmaHandle, IOMemoryDescriptor** mem)
 {
-    IOBufferMemoryDescriptor* m = ((DmaObj*)dmaHandle)->mem;
+    if (!dmaHandle || !mem) return kIOReturnBadArgument;
+    auto* obj = (DmaObj*)dmaHandle;
+    IOBufferMemoryDescriptor* m = obj->mem;
+    if (!m) return kIOReturnNotFound;
     m->retain();
     *mem = m;
     return kIOReturnSuccess;

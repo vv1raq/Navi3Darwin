@@ -55,7 +55,8 @@ kern_return_t RDNA3NativeClient::ExternalMethod(uint64_t selector,
                                                 const IOUserClientMethodDispatch*,
                                                 OSObject*, void*)
 {
-    if (!ivars->srv || selector > UINT32_MAX) return kIOReturnNotReady;
+    if (!ivars || !ivars->srv || !ivars->driver || selector > UINT32_MAX)
+        return kIOReturnNotReady;
 
     // Every input of this ABI is at most 4096 bytes, so it arrives inline.
     if (a->structureInputDescriptor) return kIOReturnBadArgument;
@@ -80,10 +81,14 @@ kern_return_t RDNA3NativeClient::ExternalMethod(uint64_t selector,
     return kIOReturnSuccess;
 }
 
-kern_return_t IMPL(RDNA3NativeClient, CopyClientMemoryForType)
+kern_return_t IMPL(RDMA3NativeClient, CopyClientMemoryForType)
 {
+    if (!ivars || !ivars->srv || !ivars->driver || !memory)
+        return kIOReturnNotReady;
     const rdna3_n48n_bo_t* bo = rdna3_n48n_bo(ivars->srv, type);
-    if (!bo) return kIOReturnNotFound;
-    *options = 0;
-    return ivars->driver->CopyNativeMemory(bo->opaque, memory);
+    void* opaque = bo ? bo->opaque : nullptr;
+    kern_return_t ret = opaque ? ivars->driver->CopyNativeMemory(opaque, memory)
+                               : kIOReturnNotFound;
+    if (ret == kIOReturnSuccess && options) *options = 0;
+    return ret;
 }

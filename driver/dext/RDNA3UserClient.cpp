@@ -36,7 +36,11 @@ kern_return_t IMPL(RDNA3UserClient, Stop)
     return Stop(provider, SUPERDISPATCH);
 }
 
-static RDNA3Driver* D(OSObject* t) { return ((RDNA3UserClient*)t)->ivars->driver; }
+static RDNA3Driver* D(OSObject* t)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, t);
+    return (uc && uc->ivars) ? uc->ivars->driver : nullptr;
+}
 
 static kern_return_t sGetInfo(OSObject* t, void*, IOUserClientMethodArguments* a)
 {
@@ -428,13 +432,15 @@ kern_return_t RDNA3UserClient::ExternalMethod(uint64_t selector,
                                               const IOUserClientMethodDispatch*,
                                               OSObject*, void*)
 {
+    if (!ivars || !ivars->driver) return kIOReturnNotAttached;
     if (selector >= kRDNA3SelectorCount || !kMethods[selector].function) return kIOReturnUnsupported;
     return super::ExternalMethod(selector, arguments, &kMethods[selector], this, nullptr);
 }
 
 kern_return_t IMPL(RDNA3UserClient, CopyClientMemoryForType)
 {
-    *options = 0;
+    if (!ivars || !ivars->driver || !memory) return kIOReturnNotAttached;
+    if (options) *options = 0;
     return ivars->driver->CopyDMAMemory((uint32_t)type, memory);
 }
 

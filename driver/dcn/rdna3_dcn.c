@@ -601,6 +601,7 @@ int rdna3_dcn_get_flip_status(rdna3_core_t* c, uint32_t pipe, rdna3_dcn_flip_sta
 static int dcn_wait_flip_clear(rdna3_core_t* c, uint32_t base, uint32_t pipe, uint32_t timeout_ms)
 {
     uint32_t iters = timeout_ms ? timeout_ms : 100u;
+    if (!c->hal.delay_ms) iters = 1; /* no sleep hook: avoid busy-spin */
     for (uint32_t i = 0; i < iters; i++) {
         uint32_t fc = 0;
         int rc = rd(c, base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe), &fc);
@@ -689,6 +690,7 @@ int rdna3_dcn_wait_vblank(rdna3_core_t* c, uint32_t pipe, uint32_t timeout_ms, r
     int rc;
     uint8_t prev = 0;
     if (!c || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
+    if (!c->hal.delay_ms) iters = 1; /* no sleep hook: avoid busy-spin */
     /* Sample current state to detect an edge. */
     rc = rdna3_dcn_get_vblank(c, pipe, &v);
     if (rc) return rc;
@@ -958,6 +960,7 @@ int rdna3_dcn_dmub_gpint_command(rdna3_core_t* c, uint32_t cmd, uint32_t param, 
     {
         uint32_t iters = timeout_ms ? timeout_ms : 100u;
         uint32_t st = 0;
+        if (!c->hal.delay_ms) iters = 1; /* no sleep hook: avoid busy-spin */
         for (uint32_t i = 0; i < iters; i++) {
             if ((rc = rd(c, l.base, RDNA3_DCN_DMCUB_SCRATCH0, &st))) return rc;
             if (st != 0) {

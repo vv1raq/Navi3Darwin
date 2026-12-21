@@ -107,6 +107,7 @@ pub fn check_struct_size(name: &str, expected: usize, got: usize) -> Result<(), 
 pub enum Selector {
     GetInfo = 0,
     ReadReg = 1,
+    // 2 is reserved (kRDNA3Reserved2 / legacy WriteReg slot; not exposed).
     AllocDma = 3,
     FreeDma = 4,
     GetIpSummary = 5,
@@ -123,26 +124,33 @@ pub enum Selector {
     LoadGcFirmware = 16,
     MesMapQueue = 17,
     MesRemoveQueue = 18,
-    Submit = 19,
-    GetRingHead = 20,
-    GetDcnInfo = 21,
-    DcnSetScanout = 22,
-    GetIhStats = 23,
-    GfxSmoke = 24,
-    GetGfxStatus = 25,
-    GfxReset = 26,
-    SdmaSmoke = 27,
-    GetMesStatus = 28,
-    GetSdmaStatus = 29,
-    DcnPageFlip = 30,
-    DcnGetFlipStatus = 31,
-    DcnGetVblank = 32,
-    DcnWaitVblank = 33,
-    DcnSetMode = 34,
-    DcnDisablePipe = 35,
-    DcnHpdRead = 36,
-    DcnListOutputs = 37,
-    DcnReadEdid = 38,
+    MesCreateQueue = 19,
+    MesDestroyQueue = 20,
+    MesSuspendQueue = 21,
+    MesResumeQueue = 22,
+    Submit = 23,
+    GetRingHead = 24,
+    GetDcnInfo = 25,
+    DcnSetScanout = 26,
+    GetIhStats = 27,
+    GfxSmoke = 28,
+    GetGfxStatus = 29,
+    GfxReset = 30,
+    SdmaSmoke = 31,
+    GetMesStatus = 32,
+    GetSdmaStatus = 33,
+    DcnPageFlip = 34,
+    DcnGetFlipStatus = 35,
+    DcnGetVblank = 36,
+    DcnWaitVblank = 37,
+    DcnSetMode = 38,
+    DcnDisablePipe = 39,
+    DcnHpdRead = 40,
+    DcnListOutputs = 41,
+    DcnReadEdid = 42,
+    GpuReset = 43,
+    GpuRecovery = 44,
+    RecoverSource = 45,
 }
 
 /// Firmware kind for `Selector::LoadGcFirmware` (kRDNA3LoadGCFirmware, selector 16).
@@ -601,6 +609,10 @@ impl Selector {
             Selector::LoadGcFirmware => "LoadGcFirmware",
             Selector::MesMapQueue => "MesMapQueue",
             Selector::MesRemoveQueue => "MesRemoveQueue",
+            Selector::MesCreateQueue => "MesCreateQueue",
+            Selector::MesDestroyQueue => "MesDestroyQueue",
+            Selector::MesSuspendQueue => "MesSuspendQueue",
+            Selector::MesResumeQueue => "MesResumeQueue",
             Selector::Submit => "Submit",
             Selector::GetRingHead => "GetRingHead",
             Selector::GetDcnInfo => "GetDcnInfo",
@@ -621,6 +633,9 @@ impl Selector {
             Selector::DcnHpdRead => "DcnHpdRead",
             Selector::DcnListOutputs => "DcnListOutputs",
             Selector::DcnReadEdid => "DcnReadEdid",
+            Selector::GpuReset => "GpuReset",
+            Selector::GpuRecovery => "GpuRecovery",
+            Selector::RecoverSource => "RecoverSource",
         }
     }
 }
@@ -753,12 +768,16 @@ mod tests {
         assert_eq!(Selector::LoadGcFirmware as u32, 16);
         assert_eq!(Selector::MesMapQueue as u32, 17);
         assert_eq!(Selector::MesRemoveQueue as u32, 18);
-        assert_eq!(Selector::Submit as u32, 19);
-        assert_eq!(Selector::GetRingHead as u32, 20);
-        assert_eq!(Selector::GetDcnInfo as u32, 21);
-        assert_eq!(Selector::DcnSetScanout as u32, 22);
-        assert_eq!(Selector::GetIhStats as u32, 23);
-        assert_eq!(Selector::GfxSmoke as u32, 24);
+        assert_eq!(Selector::MesCreateQueue as u32, 19);
+        assert_eq!(Selector::MesDestroyQueue as u32, 20);
+        assert_eq!(Selector::MesSuspendQueue as u32, 21);
+        assert_eq!(Selector::MesResumeQueue as u32, 22);
+        assert_eq!(Selector::Submit as u32, 23);
+        assert_eq!(Selector::GetRingHead as u32, 24);
+        assert_eq!(Selector::GetDcnInfo as u32, 25);
+        assert_eq!(Selector::DcnSetScanout as u32, 26);
+        assert_eq!(Selector::GetIhStats as u32, 27);
+        assert_eq!(Selector::GfxSmoke as u32, 28);
 
         let mut p = PspInfo::default();
         assert!(!p.valid() && !p.sos_alive() && !p.fw_loaded());
@@ -804,15 +823,15 @@ mod tests {
         assert_eq!(core::mem::size_of::<DcnOutput>(), 8);
         assert_eq!(core::mem::size_of::<DcnOutputs>(), 4 + DCN_MAX_OUTPUTS * 8);
         assert_eq!(core::mem::size_of::<DcnModeSet>(), 56);
-        assert_eq!(Selector::DcnPageFlip as u32, 30);
-        assert_eq!(Selector::DcnGetFlipStatus as u32, 31);
-        assert_eq!(Selector::DcnGetVblank as u32, 32);
-        assert_eq!(Selector::DcnWaitVblank as u32, 33);
-        assert_eq!(Selector::DcnSetMode as u32, 34);
-        assert_eq!(Selector::DcnDisablePipe as u32, 35);
-        assert_eq!(Selector::DcnHpdRead as u32, 36);
-        assert_eq!(Selector::DcnListOutputs as u32, 37);
-        assert_eq!(Selector::DcnReadEdid as u32, 38);
+        assert_eq!(Selector::DcnPageFlip as u32, 34);
+        assert_eq!(Selector::DcnGetFlipStatus as u32, 35);
+        assert_eq!(Selector::DcnGetVblank as u32, 36);
+        assert_eq!(Selector::DcnWaitVblank as u32, 37);
+        assert_eq!(Selector::DcnSetMode as u32, 38);
+        assert_eq!(Selector::DcnDisablePipe as u32, 39);
+        assert_eq!(Selector::DcnHpdRead as u32, 40);
+        assert_eq!(Selector::DcnListOutputs as u32, 41);
+        assert_eq!(Selector::DcnReadEdid as u32, 42);
     }
 
     #[test]
@@ -843,11 +862,14 @@ mod tests {
 
     #[test]
     fn selectors_match_c_extended() {
-        assert_eq!(Selector::GetGfxStatus as u32, 25);
-        assert_eq!(Selector::GfxReset as u32, 26);
-        assert_eq!(Selector::SdmaSmoke as u32, 27);
-        assert_eq!(Selector::GetMesStatus as u32, 28);
-        assert_eq!(Selector::GetSdmaStatus as u32, 29);
+        assert_eq!(Selector::GetGfxStatus as u32, 29);
+        assert_eq!(Selector::GfxReset as u32, 30);
+        assert_eq!(Selector::SdmaSmoke as u32, 31);
+        assert_eq!(Selector::GetMesStatus as u32, 32);
+        assert_eq!(Selector::GetSdmaStatus as u32, 33);
+        assert_eq!(Selector::GpuReset as u32, 43);
+        assert_eq!(Selector::GpuRecovery as u32, 44);
+        assert_eq!(Selector::RecoverSource as u32, 45);
         assert_eq!(Selector::name(Selector::GetGfxStatus), "GetGfxStatus");
         assert_eq!(Selector::name(Selector::GfxReset), "GfxReset");
     }
