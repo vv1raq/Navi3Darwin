@@ -68,6 +68,8 @@ struct RDNA3Driver::IVars {
     rdna3_dcn_dmub_t dmub;                  // ready only after LoadDMUB()
     rdna3_psp_ring_t psp_ring;              // KM ring + TMR, created on first PSP load
     bool          pspOwnsFirmware;          // LoadAllFirmware() ran: no direct loads
+    bool          pspFwLoaded;              // ...and succeeded: pspBoot is valid
+    rdna3_psp_boot_info_t pspBoot;
     bool          ihReady;                  // the IH ring is enabled and the handler may run
     bool          ihMemoryLeaked;           // IH disable failed: DMA memory must not be freed
     uint32_t      ihLogBudget;              // rate limit for fault logging
@@ -516,8 +518,10 @@ bool RDNA3Driver::start(IOService* provider)
 
     // Rings (GFX, SDMA, IH) and the doorbell BAR (BAR2) mapping. Hardware writes,
     // so this only happens in bring-up mode.
-    if (BringupRequested())
+    if (BringupRequested()) {
         InitRings();
+        StartFirmware();
+    }
 
     // Firmware and queue initialization are driven by user-space uploads (kRDNA3LoadFirmware /
     // kRDNA3LoadFirmwareVram / kRDNA3LoadGCFirmware) once bring-up mode is enabled.
@@ -1400,15 +1404,42 @@ void RDNA3Driver::LoadAllFirmware()
         ivars->psp_ring.mapper.map = MapGfxFw;
         ivars->psp_ring.mapper.unmap = UnmapGfxFw;
         uint32_t type = 0;
+        const int info = rdna3_psp_boot_info(&set, &ivars->pspBoot);
         int rc = rdna3_psp_ring_init(&ivars->core, &ivars->psp_ring);
         if (!rc) rc = rdna3_psp_load_all(&ivars->core, &ivars->psp_ring, &set, &type);
         // After any attempt the direct loaders must not overwrite what the PSP owns.
         ivars->pspOwnsFirmware = true;
         if (rc) LOG("FW: full load failed %d (type %u, status 0x%x)", rc, type, ivars->core.psp_info.status);
         else LOG("FW: PSP loaded all firmware, RLC autoload complete");
+        ivars->pspFwLoaded = !rc && !info;
     }
     for (uint32_t i = 0; i < 11; i++)
         if (buf[i]) IOFree(buf[i], len[i]);
+}
+
+// Runs after InitRings() when LoadAllFirmware() succeeded. Not fatal. SDMA0 is started by
+// InitRings(); VCN has no driver yet.
+void RDNA3Driver::StartFirmware()
+{
+    if (!ivars->pspFwLoaded) return;
+    const rdna3_psp_boot_info_t& b = ivars->pspBoot;
+
+    // amdgpu brings up MES before the graphics ring.
+    int rc = rdna3_mes_boot_psp(&ivars->core, &ivars->mes, b.mes_start, b.mes_kiq_start);
+    if (rc) LOG("FW: MES did not start: %d", rc);
+    else LOG("FW: MES pipes 0/1 executing (no command queue yet)");
+
+    if (!ivars->ringsCreated) { LOG("FW: no rings, CP not started"); return; }
+    rc = rdna3_gfx_adopt_psp(&ivars->core, &ivars->gfx, &b.pfp, &b.me, &b.mec);
+    if (!rc) rc = rdna3_gfx_start(&ivars->core, &ivars->gfx);
+    if (!rc) rc = rdna3_gfx_mec_start(&ivars->core, &ivars->gfx);
+    if (rc) { LOG("FW: CP start failed: %d (stage %u)", rc, (unsigned)ivars->gfx.fail_stage); return; }
+
+    // CP_RB_ACTIVE alone does not show that the CP executes: ask it to write a fence.
+    uint64_t fence = 0;
+    rc = rdna3_gfx_smoke_submit(&ivars->core, &ivars->gfx, &ivars->gfx_ring, 100, &fence);
+    if (rc) LOG("FW: CP started but wrote no fence: %d", rc);
+    else LOG("FW: CP running, fence %llu written by the GPU", (unsigned long long)fence);
 }
 
 // Gated by RDNA3Bringup + RDNA3DMUBLoad. Restarting DMCUB may drop the boot display.

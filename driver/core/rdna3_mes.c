@@ -426,6 +426,48 @@ int rdna3_mes_kiq_set_hw_resources(rdna3_core_t* c, rdna3_mes_t* mes)
     return RDNA3_OK;
 }
 
+int rdna3_mes_boot_psp(rdna3_core_t* c, rdna3_mes_t* mes, uint64_t sch_start, uint64_t kiq_start)
+{
+    if (!c || !mes || !sch_start || !kiq_start || ((sch_start | kiq_start) & 3u)) return RDNA3_E_INVAL;
+    if (mes->running || mes->booted) return RDNA3_E_REJECT;
+    if (!c->hal.mmio_read32 || !c->hal.mmio_write32) return RDNA3_E_UNSUPP;
+
+    const uint64_t pc[2] = { sch_start >> 2, kiq_start >> 2 };
+    uint32_t before[2] = { 0, 0 }, now = 0;
+    int rc = mes_disable_engine(c, mes);
+    if (rc) return rc;
+#define TRY(x) do { rc = (x); if (rc) goto fail; } while (0)
+    /* mes_v11_0_enable(): the PSP owns the instruction and data windows. */
+    for (uint32_t pipe = 0; pipe < 2u; pipe++) {
+        TRY(mes_select_pipe(c, mes, pipe));
+        TRY(mes_reg_write(c, mes, MES_REG_CP_MES_PRGRM_CNTR_START, (uint32_t)pc[pipe]));
+        TRY(mes_reg_write(c, mes, MES_REG_CP_MES_PRGRM_CNTR_START_HI, (uint32_t)(pc[pipe] >> 32)));
+        TRY(mes_reg_read(c, mes, MES_REG_CP_MES_MINSTRET_LO, &before[pipe]));
+    }
+    TRY(mes_restore_grbm_selection(c, mes));
+    TRY(mes_reg_write(c, mes, MES_REG_CP_MES_CNTL, MES_CNTL_PIPE0_ACTIVE | MES_CNTL_PIPE1_ACTIVE));
+    /* Each pipe must be retiring instructions. */
+    for (uint32_t pipe = 0; pipe < 2u; pipe++) {
+        TRY(mes_select_pipe(c, mes, pipe));
+        rc = RDNA3_E_TIMEDOUT;
+        for (uint32_t i = 0; i < MES_BOOT_TIMEOUT_MS; i++) {
+            if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1u);
+            TRY(mes_reg_read(c, mes, MES_REG_CP_MES_MINSTRET_LO, &now));
+            rc = RDNA3_E_TIMEDOUT;
+            if (now != before[pipe] && now != 0xFFFFFFFFu) { rc = RDNA3_OK; break; }
+        }
+        if (rc) goto fail;
+    }
+    TRY(mes_restore_grbm_selection(c, mes));
+#undef TRY
+    mes->booted = mes->kiq_booted = 1; /* not "running": no command queue is mapped */
+    return RDNA3_OK;
+fail:
+    (void)mes_restore_grbm_selection(c, mes);
+    (void)mes_disable_engine(c, mes);
+    return rc;
+}
+
 int rdna3_mes_start(rdna3_core_t* c, rdna3_mes_t* mes)
 {
     uint32_t cntl = 0, minstret_before = 0, minstret_after = 0;

@@ -177,6 +177,10 @@ int rdna3_mes_set_doorbell(rdna3_mes_t* mes, uint8_t bar, uint32_t byte_offset);
 /* Backdoor-load the staged MES firmware through CP_MES instruction/data cache
  * windows, release MES pipe 0, and require MINSTRET to advance before returning OK.
  * Uses GC 11.0 register base index 1 and ME=3/pipe=0 selection. */
+/* Start MES pipes 0/1 on firmware the PSP loaded. Byte start addresses come from the mes_2 and
+ * mes1 headers. Sets booted/kiq_booted only: no HQD is programmed, so nothing can be submitted. */
+int rdna3_mes_boot_psp(rdna3_core_t* c, rdna3_mes_t* mes, uint64_t sch_start, uint64_t kiq_start);
+
 int rdna3_mes_start(rdna3_core_t* c, rdna3_mes_t* mes);
 /* Stop the hardware scheduler before releasing its DMA buffers. */
 int rdna3_mes_hw_stop(rdna3_core_t* c, rdna3_mes_t* mes);

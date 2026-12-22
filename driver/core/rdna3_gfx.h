@@ -142,6 +142,11 @@ int rdna3_gfx_load_imu(rdna3_core_t* c, rdna3_gfx_t* gfx,
 int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,
                          rdna3_fw_kind_t kind, uint32_t dma_slot,
                          uint32_t blob_size);
+/* Take over PFP/ME/MEC that the PSP loaded (RLC autoload complete): set the program counters.
+ * Follow with rdna3_gfx_start() and rdna3_gfx_mec_start(). */
+int rdna3_gfx_adopt_psp(rdna3_core_t* c, rdna3_gfx_t* gfx, const rdna3_fw_rs64_t* pfp,
+                        const rdna3_fw_rs64_t* me, const rdna3_fw_rs64_t* mec);
+
 int rdna3_gfx_init_ring(rdna3_core_t* c, rdna3_gfx_t* gfx,
                         uint32_t ring_size);
 /* Address of the ring / writeback page as the CP sees it (GART once mapped, else bus). */

@@ -278,6 +278,13 @@ typedef struct {
 int rdna3_psp_load_all(rdna3_core_t* c, rdna3_psp_ring_t* r, const rdna3_psp_fw_set_t* set,
                        uint32_t* failed_type);
 
+/* What is needed to start the engines after rdna3_psp_load_all(). */
+typedef struct {
+    rdna3_fw_rs64_t pfp, me, mec;
+    uint64_t mes_start, mes_kiq_start;   /* byte addresses */
+} rdna3_psp_boot_info_t;
+int rdna3_psp_boot_info(const rdna3_psp_fw_set_t* set, rdna3_psp_boot_info_t* out);
+
 /* VRAM offset for a TMR of `size` bytes: searched downward, 96 MB below the visible end,
  * never under 64 MB so the boot framebuffer at the start of VRAM is left alone. */
 int rdna3_psp_select_tmr_offset(const rdna3_core_t* c, uint32_t size, uint64_t* out_offset);

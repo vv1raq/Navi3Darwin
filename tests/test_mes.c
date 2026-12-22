@@ -155,6 +155,18 @@ int main(void)
     c.ip[2].base[0] = 0x500;
     c.ip[2].base[1] = 0x600;
 
+    /* PSP-loaded MES: only program counters and release; no command queue. */
+    {
+        rdna3_mes_t m;
+        assert(rdna3_mes_probe(&c, &m) == RDNA3_OK);
+        assert(rdna3_mes_boot_psp(&c, &m, 0, 0x5000) == RDNA3_E_INVAL);
+        g_mes_started = 0;
+        assert(rdna3_mes_boot_psp(&c, &m, 0x3000, 0x5000) == RDNA3_OK);
+        assert(m.booted && m.kiq_booted && !m.running);
+        assert(rdna3_mes_boot_psp(&c, &m, 0x3000, 0x5000) == RDNA3_E_REJECT);
+        g_mes_started = 0;
+    }
+
     static rdna3_mes_t mes;
     assert(rdna3_mes_probe(&c, &mes) == RDNA3_OK);
     uint32_t fw_slot; uint64_t fw_iova;

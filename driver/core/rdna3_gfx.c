@@ -82,6 +82,8 @@
 #define DC_OP_INVALIDATE_COMPLETE   0x00000002u
 #define CP_ME_CNTL__PFP_PIPE0_RESET_MASK 0x00040000u
 #define CP_ME_CNTL__ME_PIPE0_RESET_MASK  0x00100000u
+#define CP_ME_CNTL__PFP_RESET_BOTH_MASK  0x000C0000u
+#define CP_ME_CNTL__ME_RESET_BOTH_MASK   0x00300000u
 #define MEC_RS64_INVALIDATE_ICACHE  0x00000010u
 #define MEC_RS64_PIPE_RESET_ALL     0x000F0000u
 #define MEC_RS64_PIPE_ACTIVE_ALL    0x3C000000u
@@ -1450,13 +1452,14 @@ int rdna3_gfx_mec_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
     if (!c || !gfx) return RDNA3_E_INVAL;
     if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
     if (!gfx->mec_loaded) return RDNA3_E_NOTREADY;
-    /* Unhalt MEC RS64 pipes. Do not clear reset bits blindly; just release HALT.
+    /* gfx_v11_0_cp_compute_enable(): release reset and halt, mark pipes active.
      * Compute queue programming is owned by MES/KCQ path. */
     uint32_t v = 0;
     int rc = gfx_read_reg(c, gc_reg1(gfx, GC_CP_MEC_RS64_CNTL), &v);
     if (rc) return rc;
     if (v == 0xFFFFFFFFu) return RDNA3_E_NODEV;
-    v &= ~MEC_RS64_HALT;
+    v &= ~(MEC_RS64_INVALIDATE_ICACHE | MEC_RS64_PIPE_RESET_ALL | MEC_RS64_HALT);
+    v |= MEC_RS64_PIPE_ACTIVE_ALL;
     rc = gfx_write_reg(c, gc_reg1(gfx, GC_CP_MEC_RS64_CNTL), v);
     if (rc) return rc;
     /* Readback best-effort. */
@@ -1521,4 +1524,53 @@ int rdna3_gfx_smoke_submit(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t* 
     gfx->fail_stage = RDNA3_GFX_STAGE_READY;
     gfx_snapshot(c, gfx);
     return RDNA3_E_TIMEDOUT;
+}
+
+/* gfx_v11_0_config_gfx_rs64(): the PSP placed the code and data, the driver only sets the
+ * program counters of every pipe and latches them with a pipe reset. */
+int rdna3_gfx_adopt_psp(rdna3_core_t* c, rdna3_gfx_t* gfx, const rdna3_fw_rs64_t* pfp,
+                        const rdna3_fw_rs64_t* me, const rdna3_fw_rs64_t* mec)
+{
+    if (!c || !gfx || !pfp || !me || !mec) return RDNA3_E_INVAL;
+    if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
+    gfx->pfp_loaded = gfx->me_loaded = gfx->mec_loaded = gfx->rlc_loaded = 0;
+    gfx->gfx_enabled = 0;
+
+    int rc = halt_cp_gfx(c, gfx);
+    if (!rc) rc = halt_mec_rs64(c, gfx);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_PFP, rc);
+#define PSP_TRY(x) do { rc = (x); if (rc) goto out; } while (0)
+    for (uint32_t pipe = 0; pipe < 2u; pipe++) {
+        PSP_TRY(grbm_select(c, gfx, 0, pipe));
+        PSP_TRY(write_start(c, gc_reg0(gfx, GC_CP_PFP_PRGRM_CNTR_START),
+                        gc_reg0(gfx, GC_CP_PFP_PRGRM_CNTR_START_HI), pfp->start_addr));
+    }
+    PSP_TRY(grbm_select(c, gfx, 0, 0));
+    PSP_TRY(rmw(c, gc_reg1(gfx, GC_CP_ME_CNTL), 0, CP_ME_CNTL__PFP_RESET_BOTH_MASK));
+    PSP_TRY(rmw(c, gc_reg1(gfx, GC_CP_ME_CNTL), CP_ME_CNTL__PFP_RESET_BOTH_MASK, 0));
+    for (uint32_t pipe = 0; pipe < 2u; pipe++) {
+        PSP_TRY(grbm_select(c, gfx, 0, pipe));
+        PSP_TRY(write_start(c, gc_reg0(gfx, GC_CP_ME_PRGRM_CNTR_START),
+                        gc_reg0(gfx, GC_CP_ME_PRGRM_CNTR_START_HI), me->start_addr));
+    }
+    PSP_TRY(grbm_select(c, gfx, 0, 0));
+    PSP_TRY(rmw(c, gc_reg1(gfx, GC_CP_ME_CNTL), 0, CP_ME_CNTL__ME_RESET_BOTH_MASK));
+    PSP_TRY(rmw(c, gc_reg1(gfx, GC_CP_ME_CNTL), CP_ME_CNTL__ME_RESET_BOTH_MASK, 0));
+    for (uint32_t pipe = 0; pipe < GFX11_MEC_PIPES; pipe++) {
+        PSP_TRY(grbm_select(c, gfx, 1, pipe));
+        PSP_TRY(write_start(c, gc_reg1(gfx, GC_CP_MEC_RS64_PRGRM_CNTR_START),
+                        gc_reg1(gfx, GC_CP_MEC_RS64_PRGRM_CNTR_START_HI), mec->start_addr));
+    }
+    PSP_TRY(grbm_select(c, gfx, 0, 0));
+    PSP_TRY(rmw(c, gc_reg1(gfx, GC_CP_MEC_RS64_CNTL), 0, MEC_RS64_PIPE_RESET_ALL));
+    PSP_TRY(rmw(c, gc_reg1(gfx, GC_CP_MEC_RS64_CNTL), MEC_RS64_PIPE_RESET_ALL, 0));
+#undef PSP_TRY
+    gfx->pfp_loaded = gfx->me_loaded = gfx->mec_loaded = 1;
+    gfx->rlc_loaded = gfx->rlc_running = 1; /* started by the RLC autoload */
+    gfx->stage = RDNA3_GFX_STAGE_RING;
+    gfx_clear_diag(gfx);
+    return RDNA3_OK;
+out:
+    (void)grbm_select(c, gfx, 0, 0);
+    return gfx_fail(c, gfx, RDNA3_GFX_STAGE_PFP, rc);
 }

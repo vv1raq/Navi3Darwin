@@ -291,6 +291,15 @@ static void test_rs64(rdna3_core_t* c)
 
     rdna3_gfx_t gfx;
     assert(rdna3_gfx_probe(c, &gfx) == RDNA3_OK);
+    /* PSP-loaded CP: program counters set, engines marked loaded. */
+    g_mmio[B0 + 0x0f40] = 0;
+    g_grbm_n = 0;
+    assert(rdna3_gfx_adopt_psp(c, &gfx, &fw, &fw, NULL) == RDNA3_E_INVAL);
+    assert(rdna3_gfx_adopt_psp(c, &gfx, &fw, &fw, &fw) == RDNA3_OK);
+    assert(g_mmio[B0 + 0x1e44] == (uint32_t)(fw.start_addr >> 2));
+    g_grbm_n = 0;
+    assert(gfx.pfp_loaded && gfx.me_loaded && gfx.mec_loaded && gfx.rlc_loaded);
+    assert(rdna3_gfx_probe(c, &gfx) == RDNA3_OK);
     uint32_t slot;
     uint64_t iova;
     void* op = NULL;

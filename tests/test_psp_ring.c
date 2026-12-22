@@ -109,6 +109,10 @@ static void test_load_all(rdna3_core_t* c)
     assert(rdna3_psp_load_all(c, &r, &set, &type) == RDNA3_E_DATA && ncmd == 0);
     set.rlc.len++;
     assert(rdna3_psp_load_all(c, &r, &set, &type) == RDNA3_OK);
+    put(mes, 56, 0x3000); put(kiq, 56, 0x5000);
+    rdna3_psp_boot_info_t bi;
+    assert(rdna3_psp_boot_info(&set, &bi) == RDNA3_OK);
+    assert(bi.mes_start == 0x3000 && bi.mes_kiq_start == 0x5000 && bi.pfp.start_addr == 0x3000);
     assert(r.tmr_size == 0x700000u);
     const uint32_t want[] = { 1032, 1005, 18, 71, 72, 87, 90, 91, 88, 92, 93, 89, 94, 95, 96, 97,
                               33, 34, 81, 82, 68, 69, 22, 20, 21, 26, 48, 25, 7, 8, 1033, 13 };

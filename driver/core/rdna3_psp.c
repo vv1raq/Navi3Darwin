@@ -1053,3 +1053,18 @@ int rdna3_psp_load_all(rdna3_core_t* c, rdna3_psp_ring_t* r, const rdna3_psp_fw_
     if ((rc = rdna3_psp_tmr_init(c, r))) return rc;
     return plan_send(c, r, &plan, gc, failed_type);
 }
+
+int rdna3_psp_boot_info(const rdna3_psp_fw_set_t* set, rdna3_psp_boot_info_t* out)
+{
+    if (!set || !out) return RDNA3_E_INVAL;
+    memset(out, 0, sizeof(*out));
+    int rc = rdna3_fw_parse_rs64(set->pfp.data, set->pfp.len, &out->pfp);
+    if (!rc) rc = rdna3_fw_parse_rs64(set->me.data, set->me.len, &out->me);
+    if (!rc) rc = rdna3_fw_parse_rs64(set->mec.data, set->mec.len, &out->mec);
+    if (!rc) rc = plan_header(&set->mes, 72u, 1u);
+    if (!rc) rc = plan_header(&set->mes_kiq, 72u, 1u);
+    if (rc) return rc;
+    out->mes_start = fw32(set->mes.data + 56) | ((uint64_t)fw32(set->mes.data + 60) << 32);
+    out->mes_kiq_start = fw32(set->mes_kiq.data + 56) | ((uint64_t)fw32(set->mes_kiq.data + 60) << 32);
+    return RDNA3_OK;
+}
