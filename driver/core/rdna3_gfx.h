@@ -134,6 +134,11 @@ int rdna3_gfx_probe(rdna3_core_t* c, rdna3_gfx_t* gfx);
  * RS64 (GC11) limitations (explicit): graphics pipe 0 only is programmed for PFP/ME;
  * MEC is loaded then left HALTED with all pipes reset/invalidate state set by the loader
  * (no compute queues are created/enabled here). Compute bring-up is out of scope. */
+/* Direct IMU load and start, as imu_v11_0.c does for direct loading. Only valid
+ * before any other GC firmware is loaded. A running IMU is left untouched. */
+int rdna3_gfx_load_imu(rdna3_core_t* c, rdna3_gfx_t* gfx,
+                       uint32_t dma_slot, uint32_t blob_size);
+
 int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,
                          rdna3_fw_kind_t kind, uint32_t dma_slot,
                          uint32_t blob_size);

@@ -94,9 +94,16 @@ int main(void)
     for (int i = 0; i < 4; i++) assert(types[2 + i] == 94u + (uint32_t)i);
     for (int i = 0; i < 6; i++) assert(wptrs[i] == 16u * (uint32_t)(i + 1));
 
+    /* IMU: v1.0 header, 16 bytes IRAM, 8 bytes DRAM */
+    uint32_t ihdr[] = { 72, 48, 1, 0, 7, 24, 48, 0, 16, 0, 8, 0 };
+    memcpy(img, ihdr, sizeof(ihdr));
+    assert(rdna3_psp_load_imu(&c, &r, slot, 72) == RDNA3_OK);
+    assert(ncmd == 8 && types[6] == 68 && types[7] == 69);
+    memcpy(img, hdr, sizeof(hdr));
+
     fail_status = 0xF;
     assert(rdna3_psp_load_rs64(&c, &r, RDNA3_FW_PFP, slot, 352) == RDNA3_E_REJECT);
-    assert(ncmd == 7);
+    assert(ncmd == 9);
 
     assert(rdna3_psp_ring_destroy(&c, &r) == RDNA3_OK);
     assert(live == 1); /* only the caller's firmware slot */

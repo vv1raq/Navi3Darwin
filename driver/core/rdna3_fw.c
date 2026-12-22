@@ -171,6 +171,24 @@ int rdna3_fw_parse_ucode(const uint8_t* data, uint32_t len,
     return RDNA3_OK;
 }
 
+int rdna3_fw_parse_imu(const uint8_t* data, uint32_t len, rdna3_fw_imu_t* out)
+{
+    if (!data || !out || len < 48u) return RDNA3_E_INVAL;
+    if (data[8] != 1 || data[9] != 0 || data[10] != 0 || data[11] != 0) return RDNA3_E_UNSUPP;
+
+    uint32_t off = le32(data + 24);
+    uint32_t iram = le32(data + 32), dram = le32(data + 40);
+    if (off < 48u || off >= len || !iram || !dram || (iram & 3u) || (dram & 3u)) return RDNA3_E_DATA;
+    if (iram > len - off || dram > len - off - iram) return RDNA3_E_DATA;
+
+    out->ucode_version = le32(data + 16);
+    out->iram_offset = off;
+    out->iram_size = iram;
+    out->dram_offset = off + iram;
+    out->dram_size = dram;
+    return RDNA3_OK;
+}
+
 int rdna3_fw_validate(rdna3_fw_kind_t kind, const uint8_t* data, uint32_t len,
                       rdna3_fw_info_t* out)
 {
@@ -227,6 +245,17 @@ int rdna3_fw_validate(rdna3_fw_kind_t kind, const uint8_t* data, uint32_t len,
                 return RDNA3_OK;
             }
             return rdna3_fw_parse_ucode(data, len, out);
+        }
+        case RDNA3_FW_IMU: {
+            rdna3_fw_imu_t imu;
+            int rc = rdna3_fw_parse_imu(data, len, &imu);
+            if (rc) return rc;
+            out->header_major = 1;
+            out->file_size = len;
+            out->ucode_version = imu.ucode_version;
+            out->ucode_offset = imu.iram_offset;
+            out->ucode_size = imu.iram_size + imu.dram_size;
+            return RDNA3_OK;
         }
         case RDNA3_FW_SDMA:
         case RDNA3_FW_SMU:
@@ -410,6 +439,7 @@ const char* rdna3_fw_kind_name(rdna3_fw_kind_t kind)
         case RDNA3_FW_ME:   return "me";
         case RDNA3_FW_MES:  return "mes";
         case RDNA3_FW_VCN:  return "vcn";
+        case RDNA3_FW_IMU:  return "imu";
         default:            return "?";
     }
 }
@@ -431,6 +461,7 @@ static int fw_catalog_version(const rdna3_fw_catalog_t* cat, rdna3_fw_kind_t kin
         case RDNA3_FW_MEC:
         case RDNA3_FW_PFP:
         case RDNA3_FW_ME:
+        case RDNA3_FW_IMU:
         case RDNA3_FW_MES:  *out = &cat->gc;   return RDNA3_OK;
         case RDNA3_FW_VCN:  *out = &cat->vcn;  return RDNA3_OK;
         default: return RDNA3_E_NOENT;
@@ -471,6 +502,7 @@ static int fw_name_fmt(rdna3_fw_kind_t kind, const char** fmt)
         case RDNA3_FW_ME:   *fmt = "gc_%u_%u_%u_me.bin"; return RDNA3_OK;
         case RDNA3_FW_MES:  *fmt = "gc_%u_%u_%u_mes.bin"; return RDNA3_OK;
         case RDNA3_FW_VCN:  *fmt = "vcn_%u_%u_%u.bin"; return RDNA3_OK;
+        case RDNA3_FW_IMU:  *fmt = "gc_%u_%u_%u_imu.bin"; return RDNA3_OK;
         default: return RDNA3_E_NOENT;
     }
 }

@@ -142,6 +142,8 @@ enum {
     RDNA3_GFX_FW_TYPE_RLC_P  = 25,
     RDNA3_GFX_FW_TYPE_RLC_IRAM = 26,
     RDNA3_GFX_FW_TYPE_SDMA0_JT = 31,
+    RDNA3_GFX_FW_TYPE_IMU_I = 68,
+    RDNA3_GFX_FW_TYPE_IMU_D = 69,
     RDNA3_GFX_FW_TYPE_RS64_PFP = 87,
     RDNA3_GFX_FW_TYPE_RS64_ME  = 88,
     RDNA3_GFX_FW_TYPE_RS64_MEC = 89,
@@ -237,6 +239,10 @@ int rdna3_psp_load_ip_fw(rdna3_core_t* c, rdna3_psp_ring_t* r,
  * pipe stack are submitted separately. Ring and TMR must be ready. */
 int rdna3_psp_load_rs64(rdna3_core_t* c, rdna3_psp_ring_t* r, rdna3_fw_kind_t kind,
                         uint32_t slot, uint32_t blob_size);
+
+/* Hand IMU IRAM and DRAM to the PSP. Ring and TMR must be ready. */
+int rdna3_psp_load_imu(rdna3_core_t* c, rdna3_psp_ring_t* r,
+                       uint32_t slot, uint32_t blob_size);
 
 /* High-level: ensure ring+TMR are ready, stage firmware into VRAM, and load via PSP. */
 int rdna3_psp_load_fw_vram(rdna3_core_t* c, rdna3_psp_ring_t* r,

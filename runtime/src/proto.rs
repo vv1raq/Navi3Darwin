@@ -167,10 +167,11 @@ pub enum FwKind {
     Me = 6,
     Mes = 7,
     Vcn = 8,
+    Imu = 9,
 }
 
 impl FwKind {
-    pub const COUNT: u32 = 9;
+    pub const COUNT: u32 = 10;
 
     pub const fn from_u32(v: u32) -> Option<Self> {
         match v {
@@ -183,6 +184,7 @@ impl FwKind {
             6 => Some(Self::Me),
             7 => Some(Self::Mes),
             8 => Some(Self::Vcn),
+            9 => Some(Self::Imu),
             _ => None,
         }
     }
@@ -198,6 +200,7 @@ impl FwKind {
             Self::Me => "me",
             Self::Mes => "mes",
             Self::Vcn => "vcn",
+            Self::Imu => "imu",
         }
     }
 
@@ -222,12 +225,13 @@ impl FwKind {
             "me" => Some(Self::Me),
             "mes" => Some(Self::Mes),
             "vcn" => Some(Self::Vcn),
+            "imu" => Some(Self::Imu),
             _ => None,
         }
     }
 
     pub const fn is_gc_or_mes(self) -> bool {
-        matches!(self, Self::Rlc | Self::Mec | Self::Pfp | Self::Me | Self::Mes)
+        matches!(self, Self::Rlc | Self::Mec | Self::Pfp | Self::Me | Self::Mes | Self::Imu)
     }
 }
 
@@ -694,7 +698,8 @@ mod tests {
         assert_eq!(FwKind::Me as u32, 6);
         assert_eq!(FwKind::Mes as u32, 7);
         assert_eq!(FwKind::Vcn as u32, 8);
-        assert_eq!(FwKind::COUNT, 9);
+        assert_eq!(FwKind::Imu as u32, 9);
+        assert_eq!(FwKind::COUNT, 10);
     }
 
     #[test]
@@ -709,6 +714,7 @@ mod tests {
             FwKind::Me,
             FwKind::Mes,
             FwKind::Vcn,
+            FwKind::Imu,
         ];
         for kind in all {
             assert_eq!(FwKind::from_u32(kind as u32), Some(kind));
@@ -724,7 +730,7 @@ mod tests {
         assert_eq!(FwKind::parse(""), None);
         assert_eq!(FwKind::parse("unknown"), None);
         assert_eq!(FwKind::parse("gc_"), None);
-        assert_eq!(FwKind::parse("9"), None);
+        assert_eq!(FwKind::parse("10"), None);
     }
 
     #[test]

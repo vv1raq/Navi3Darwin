@@ -1083,7 +1083,9 @@ kern_return_t RDNA3Driver::LoadPSPFirmware(uint32_t slot, uint32_t size, uint32_
         if (rc) LOG("PSP SETUP_TMR failed: %d (status 0x%x)", rc, ivars->core.psp_info.status);
     }
     if (!rc) {
-        rc = rdna3_psp_load_rs64(&ivars->core, &ivars->psp_ring, (rdna3_fw_kind_t)kind, slot, size);
+        rc = kind == RDNA3_FW_IMU
+                 ? rdna3_psp_load_imu(&ivars->core, &ivars->psp_ring, slot, size)
+                 : rdna3_psp_load_rs64(&ivars->core, &ivars->psp_ring, (rdna3_fw_kind_t)kind, slot, size);
         if (rc) LOG("PSP LOAD_IP_FW failed: kind %u rc %d (status 0x%x)", kind, rc, ivars->core.psp_info.status);
         else LOG("PSP accepted firmware kind %u", kind);
     }
@@ -1167,10 +1169,14 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
             ivars->mes.kiq_booted = 0;
         }
     } else if (PSPLoadRequested() &&
-               (fwKind == RDNA3_FW_PFP || fwKind == RDNA3_FW_ME || fwKind == RDNA3_FW_MEC)) {
+               (fwKind == RDNA3_FW_PFP || fwKind == RDNA3_FW_ME || fwKind == RDNA3_FW_MEC ||
+                fwKind == RDNA3_FW_IMU)) {
         /* Experimental: hands the image to the PSP only. It does not advance the
          * direct-load stages of rdna3_gfx, so it cannot start the CP yet. */
         return LoadPSPFirmware(slot, size, kind);
+    } else if (fwKind == RDNA3_FW_IMU) {
+        rc = rdna3_gfx_load_imu(&ivars->core, &ivars->gfx, slot, size);
+        if (rc) LOG("IMU load/start failed: %d", rc);
     } else {
         rc = rdna3_gfx_load_ucode(&ivars->core, &ivars->gfx,
                                   fwKind, slot, size);

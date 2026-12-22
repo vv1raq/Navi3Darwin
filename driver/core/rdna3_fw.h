@@ -50,6 +50,7 @@ typedef enum {
     RDNA3_FW_ME,        /* gc_<ip>_me.bin */
     RDNA3_FW_MES,       /* gc_<ip>_mes.bin */
     RDNA3_FW_VCN,       /* vcn_<ip>.bin */
+    RDNA3_FW_IMU,       /* gc_<ip>_imu.bin */
     RDNA3_FW_KIND_COUNT
 } rdna3_fw_kind_t;
 
@@ -155,6 +156,17 @@ typedef struct {
 
 /* Returns RDNA3_OK, RDNA3_E_INVAL, RDNA3_E_UNSUPP (not a v2.0 header) or RDNA3_E_DATA. */
 int rdna3_fw_parse_rs64(const uint8_t* data, uint32_t len, rdna3_fw_rs64_t* out);
+
+/* IMU firmware (imu_firmware_header_v1_0). Offsets are from the start of the
+ * file; DRAM follows IRAM, as amdgpu reads it. */
+typedef struct {
+    uint32_t ucode_version;
+    uint32_t iram_offset, iram_size;
+    uint32_t dram_offset, dram_size;
+} rdna3_fw_imu_t;
+
+/* Returns RDNA3_OK, RDNA3_E_INVAL, RDNA3_E_UNSUPP (not a v1.0 header) or RDNA3_E_DATA. */
+int rdna3_fw_parse_imu(const uint8_t* data, uint32_t len, rdna3_fw_imu_t* out);
 
 /* RLC firmware (rlc_firmware_header_v2_x). Offsets are from the start of the file.
  * g: RLCG (all versions).

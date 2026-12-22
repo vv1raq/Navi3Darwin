@@ -741,6 +741,98 @@ static int load_rlc(rdna3_core_t* c, rdna3_gfx_t* gfx, const uint8_t* file, uint
     return RDNA3_OK;
 }
 
+/* GC 11.0 IMU registers, all BASE_IDX 1 (gc_11_0_0_offset.h). */
+#define IMU_C2PMSG_16           0x4010u
+#define IMU_C2PMSG_ACCESS_CTRL0 0x4040u
+#define IMU_C2PMSG_ACCESS_CTRL1 0x4041u
+#define IMU_SCRATCH_10          0x4072u
+#define IMU_CORE_CTRL           0x40b6u
+#define IMU_GFX_RESET_CTRL      0x40bcu
+#define IMU_D_RAM_ADDR          0x40fcu
+#define IMU_D_RAM_DATA          0x40fdu
+#define IMU_I_RAM_ADDR          0x5f90u
+#define IMU_I_RAM_DATA          0x5f91u
+#define CPG_PSP_DEBUG_REG       0x5c10u
+#define CPC_PSP_DEBUG_REG       0x5c11u
+#define PSP_DEBUG_GPA_OVERRIDE  0x8u
+#define IMU_RESET_DONE          0x1fu
+#define IMU_START_TIMEOUT_MS    1000u
+
+static uint32_t imu_reg(const rdna3_gfx_t* gfx, uint32_t off)
+{
+    return (gfx->gc_base1 + off) * 4u;
+}
+
+static int imu_set_bits(rdna3_core_t* c, uint32_t reg, uint32_t set, uint32_t clear)
+{
+    uint32_t v = 0;
+    int rc = gfx_read_reg(c, reg, &v);
+    if (rc) return rc;
+    if (v == 0xFFFFFFFFu) return RDNA3_E_NODEV;
+    return gfx_write_reg(c, reg, (v & ~clear) | set);
+}
+
+static int imu_write_ram(rdna3_core_t* c, const rdna3_gfx_t* gfx, uint32_t addr_reg,
+                         uint32_t data_reg, const uint8_t* src, uint32_t size,
+                         uint32_t version)
+{
+    int rc = gfx_write_reg(c, imu_reg(gfx, addr_reg), 0);
+    for (uint32_t i = 0; !rc && i < size; i += 4) {
+        uint32_t w = (uint32_t)src[i] | ((uint32_t)src[i + 1] << 8) |
+                     ((uint32_t)src[i + 2] << 16) | ((uint32_t)src[i + 3] << 24);
+        rc = gfx_write_reg(c, imu_reg(gfx, data_reg), w);
+    }
+    if (!rc) rc = gfx_write_reg(c, imu_reg(gfx, addr_reg), version);
+    return rc;
+}
+
+int rdna3_gfx_load_imu(rdna3_core_t* c, rdna3_gfx_t* gfx,
+                       uint32_t dma_slot, uint32_t blob_size)
+{
+    if (!c || !gfx || dma_slot >= RDNA3_MAX_DMA) return RDNA3_E_INVAL;
+    if (gfx->stage != RDNA3_GFX_STAGE_RLC || gfx->gc_num_base < 2) return RDNA3_E_NOTREADY;
+    if (!c->dma[dma_slot].used) return RDNA3_E_NOENT;
+    if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
+    void* opaque = NULL;
+    int rc = rdna3_dma_get(c, dma_slot, &opaque);
+    if (rc) return rc;
+    const uint8_t* data = c->hal.dma_cpu(c->hal.ctx, opaque);
+    if (!data || blob_size > c->dma[dma_slot].size) return RDNA3_E_INVAL;
+
+    rdna3_fw_imu_t fw;
+    if ((rc = rdna3_fw_parse_imu(data, blob_size, &fw))) return rc;
+
+    uint32_t core_ctrl = 0, reset = 0;
+    if ((rc = gfx_read_reg(c, imu_reg(gfx, IMU_CORE_CTRL), &core_ctrl))) return rc;
+    if ((rc = gfx_read_reg(c, imu_reg(gfx, IMU_GFX_RESET_CTRL), &reset))) return rc;
+    if (core_ctrl == 0xFFFFFFFFu) return RDNA3_E_NODEV;
+    if (!(core_ctrl & 1u) && (reset & IMU_RESET_DONE) == IMU_RESET_DONE) return RDNA3_OK;
+
+    if ((rc = imu_write_ram(c, gfx, IMU_I_RAM_ADDR, IMU_I_RAM_DATA,
+                            data + fw.iram_offset, fw.iram_size, fw.ucode_version))) return rc;
+    if ((rc = imu_write_ram(c, gfx, IMU_D_RAM_ADDR, IMU_D_RAM_DATA,
+                            data + fw.dram_offset, fw.dram_size, fw.ucode_version))) return rc;
+
+    /* setup: open C2PMSG access, disable Rtavfs/SmsRepair/DfllBTC/ClkB */
+    if ((rc = gfx_write_reg(c, imu_reg(gfx, IMU_C2PMSG_ACCESS_CTRL0), 0xffffffu))) return rc;
+    if ((rc = gfx_write_reg(c, imu_reg(gfx, IMU_C2PMSG_ACCESS_CTRL1), 0xffffu))) return rc;
+    if ((rc = imu_set_bits(c, imu_reg(gfx, IMU_SCRATCH_10), 0x10007u, 0))) return rc;
+
+    /* start: release CRESET and wait for the GFX reset handshake */
+    if ((rc = imu_set_bits(c, imu_reg(gfx, IMU_CORE_CTRL), 0, 1u))) return rc;
+    for (uint32_t i = 0; ; i++) {
+        if ((rc = gfx_read_reg(c, imu_reg(gfx, IMU_GFX_RESET_CTRL), &reset))) return rc;
+        if (reset == 0xFFFFFFFFu) return RDNA3_E_NODEV;
+        if ((reset & IMU_RESET_DONE) == IMU_RESET_DONE) break;
+        if (i >= IMU_START_TIMEOUT_MS) return RDNA3_E_TIMEDOUT;
+        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+    }
+
+    /* backdoor loading: leave GPA mode off for the CP */
+    if ((rc = imu_set_bits(c, imu_reg(gfx, CPC_PSP_DEBUG_REG), PSP_DEBUG_GPA_OVERRIDE, 0))) return rc;
+    return imu_set_bits(c, imu_reg(gfx, CPG_PSP_DEBUG_REG), PSP_DEBUG_GPA_OVERRIDE, 0);
+}
+
 int rdna3_gfx_load_ucode(rdna3_core_t* c, rdna3_gfx_t* gfx,
                          rdna3_fw_kind_t kind, uint32_t dma_slot,
                          uint32_t blob_size)

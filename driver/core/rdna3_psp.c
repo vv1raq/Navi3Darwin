@@ -732,6 +732,24 @@ int rdna3_psp_load_rs64(rdna3_core_t* c, rdna3_psp_ring_t* r, rdna3_fw_kind_t ki
     return rc;
 }
 
+int rdna3_psp_load_imu(rdna3_core_t* c, rdna3_psp_ring_t* r,
+                       uint32_t slot, uint32_t blob_size)
+{
+    if (!c || !r) return RDNA3_E_INVAL;
+    if (!r->initialized || !r->tmr_mc) return RDNA3_E_NOTREADY;
+    if (slot >= RDNA3_MAX_DMA || !c->dma[slot].used) return RDNA3_E_INVAL;
+    if (blob_size == 0 || blob_size > c->dma[slot].size) return RDNA3_E_INVAL;
+    uint8_t* blob = NULL;
+    int rc = psp_ring_get_cpu(c, slot, &blob);
+    if (rc) return rc;
+
+    rdna3_fw_imu_t fw;
+    if ((rc = rdna3_fw_parse_imu(blob, blob_size, &fw))) return rc;
+    rc = psp_load_segment(c, r, blob + fw.iram_offset, fw.iram_size, RDNA3_GFX_FW_TYPE_IMU_I);
+    if (!rc) rc = psp_load_segment(c, r, blob + fw.dram_offset, fw.dram_size, RDNA3_GFX_FW_TYPE_IMU_D);
+    return rc;
+}
+
 int rdna3_psp_load_fw_vram(rdna3_core_t* c, rdna3_psp_ring_t* r,
                            rdna3_fw_kind_t kind, uint32_t slot, uint32_t blob_size,
                            uint64_t vram_offset)
