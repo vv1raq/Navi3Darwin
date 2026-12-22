@@ -16,6 +16,7 @@ extern "C" {
 #endif
 
 #define RDNA3_VRAM_PAGE        4096ull
+#define RDNA3_VRAM_RESERVED_PREFIX (1ull << 20) /* VBIOS/FB handoff guard region */
 #define RDNA3_VRAM_MAX_BLOCKS  2048u
 #define RDNA3_VRAM_MAX_REGIONS 64u
 

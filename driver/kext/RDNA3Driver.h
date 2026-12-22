@@ -33,6 +33,7 @@ public:
     bool InitPSP();
     void ProbeSMU();
     void InitGMC();
+    void LoadDMUB();
     kern_return_t OpenNative(void* server);
     kern_return_t CopyNativeMemory(void* dmaHandle, IOMemoryDescriptor** mem);
     kern_return_t LoadFirmware(uint32_t slot, uint32_t size);

@@ -5,7 +5,6 @@
 #include <string.h>
 
 #define MP0_MAJOR 13u
-#define RDNA3_VRAM_RESERVED_PREFIX (1ull << 20) /* VBIOS/FB handoff guard region */
 
 static uint32_t psp_reg(uint32_t base, uint32_t off)
 {

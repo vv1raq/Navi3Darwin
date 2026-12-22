@@ -1074,6 +1074,16 @@ static int rmw(rdna3_core_t* c, uint32_t base, uint32_t reg, uint32_t clr, uint3
 
 #define TRY(x) do { if ((rc = (x))) return rc; } while (0)
 
+static int vram_rd32(rdna3_core_t* c, uint64_t off, uint32_t* v)
+{
+    return c->hal.mmio_read32(c->hal.ctx, c->vram_bar, (uint32_t)off, v) ? RDNA3_E_IO : RDNA3_OK;
+}
+
+static int vram_wr32(rdna3_core_t* c, uint64_t off, uint32_t v)
+{
+    return c->hal.mmio_write32(c->hal.ctx, c->vram_bar, (uint32_t)off, v) ? RDNA3_E_IO : RDNA3_OK;
+}
+
 static int dmub_window(rdna3_core_t* c, uint32_t base, const uint32_t reg[4], uint64_t addr,
                        uint32_t va, uint32_t size)
 {
@@ -1090,25 +1100,31 @@ int rdna3_dcn_dmub_boot(rdna3_core_t* c, const rdna3_dcn_dmub_params_t* p,
 {
 #define CW(n) { RDNA3_DCN_DMCUB_REGION3_CW##n##_OFFSET, RDNA3_DCN_DMCUB_REGION3_CW##n##_OFFSET_HIGH, \
                 RDNA3_DCN_DMCUB_REGION3_CW##n##_BASE_ADDRESS, RDNA3_DCN_DMCUB_REGION3_CW##n##_TOP_ADDRESS }
-    static const uint32_t regs[4][4] = { CW(0), CW(1), CW(3), CW(4) };
+    static const uint32_t regs[6][4] = { CW(0), CW(1), CW(3), CW(4), CW(5), CW(6) };
 #undef CW
-    static const uint32_t va[4] = { 0x60000000u, 0x61000000u, 0x63000000u, 0x64000000u };
+    static const uint32_t va[6] = { 0x60000000u, 0x61000000u, 0x63000000u, 0x64000000u,
+                                    0x65000000u, 0x66000000u };
     dcn_loc_t l;
     uint32_t fb_base, fb_off;
     int rc;
 
     TRY(check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_DMUB));
-    if (!c || !p || !dmub || !p->mailbox_cpu) return RDNA3_E_INVAL;
-    const rdna3_dcn_window_t* w[4] = { &p->inst, &p->stack, &p->bios, &p->mailbox };
-    for (int i = 0; i < 4; i++)
+    if (!c || !p || !dmub) return RDNA3_E_INVAL;
+    const rdna3_dcn_window_t* w[6] = { &p->inst, &p->stack, &p->bios, &p->mailbox, &p->trace, &p->state };
+    for (int i = 0; i < 6; i++)
         if (!w[i]->mc || !w[i]->size || (w[i]->mc & 0xFFu) || w[i]->size > 0x01000000u) return RDNA3_E_INVAL;
-    if (p->mailbox.size < RDNA3_DCN_DMUB_RB_SIZE) return RDNA3_E_INVAL;
+    if (p->mailbox.size < 2u * RDNA3_DCN_DMUB_RB_SIZE) return RDNA3_E_INVAL;
+    if (!c->hal.mmio_write32 || !c->vram_aperture_valid || p->mailbox.mc < c->vram_fb_start)
+        return RDNA3_E_NOTREADY;
+    uint64_t ring_off = p->mailbox.mc - c->vram_fb_start;
+    if (ring_off + p->mailbox.size > c->vram_visible || ring_off + p->mailbox.size > 0x100000000ull)
+        return RDNA3_E_INVAL;
     memset(dmub, 0, sizeof(*dmub));
     TRY(dcn_locate(c, &l));
     TRY(rd(c, l.base, RDNA3_DCN_DCN_VM_FB_LOCATION_BASE, &fb_base));
     TRY(rd(c, l.base, RDNA3_DCN_DCN_VM_FB_OFFSET, &fb_off));
     uint64_t fbb = (uint64_t)(fb_base & 0xFFFFFFu) << 24, fbo = (uint64_t)(fb_off & 0xFFFFFFu) << 24;
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 6; i++)
         if (w[i]->mc < fbb) return RDNA3_E_INVAL;
 
     /* Hold DMCUB in reset while the windows change. */
@@ -1116,7 +1132,7 @@ int rdna3_dcn_dmub_boot(rdna3_core_t* c, const rdna3_dcn_dmub_params_t* p,
     TRY(rmw(c, l.base, RDNA3_DCN_DMCUB_SEC_CNTL, 0, RDNA3_DCN_M_DMCUB_SEC_CNTL__DMCUB_SEC_RESET));
     TRY(rmw(c, l.base, RDNA3_DCN_DMCUB_CNTL, RDNA3_DCN_M_DMCUB_CNTL__DMCUB_ENABLE, 0));
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 6; i++) {
         /* CW0/CW1 take FB-relative physical addresses, the rest take MC addresses. */
         uint64_t addr = i < 2 ? w[i]->mc - fbb + fbo : w[i]->mc;
         TRY(dmub_window(c, l.base, regs[i], addr, va[i], w[i]->size));
@@ -1125,11 +1141,19 @@ int rdna3_dcn_dmub_boot(rdna3_core_t* c, const rdna3_dcn_dmub_params_t* p,
     TRY(rmw(c, l.base, RDNA3_DCN_DMCUB_SEC_CNTL,
             RDNA3_DCN_M_DMCUB_SEC_CNTL__DMCUB_SEC_RESET | 0x3F00u, 0x20u << 8));
 
-    for (uint32_t i = 0; i < RDNA3_DCN_DMUB_RB_SIZE; i++) p->mailbox_cpu[i] = 0;
+    for (uint32_t i = 0; i < 2u * RDNA3_DCN_DMUB_RB_SIZE; i += 4) TRY(vram_wr32(c, ring_off + i, 0));
     TRY(wr(c, l.base, RDNA3_DCN_DMCUB_INBOX1_BASE_ADDRESS, va[3]));
     TRY(wr(c, l.base, RDNA3_DCN_DMCUB_INBOX1_SIZE, RDNA3_DCN_DMUB_RB_SIZE));
     TRY(wr(c, l.base, RDNA3_DCN_DMCUB_INBOX1_RPTR, 0));
     TRY(wr(c, l.base, RDNA3_DCN_DMCUB_INBOX1_WPTR, 0));
+    TRY(wr(c, l.base, RDNA3_DCN_DMCUB_OUTBOX1_BASE_ADDRESS, va[3] + RDNA3_DCN_DMUB_RB_SIZE));
+    TRY(wr(c, l.base, RDNA3_DCN_DMCUB_OUTBOX1_SIZE, RDNA3_DCN_DMUB_RB_SIZE));
+    TRY(wr(c, l.base, RDNA3_DCN_DMCUB_OUTBOX1_RPTR, 0));
+    TRY(wr(c, l.base, RDNA3_DCN_DMCUB_OUTBOX1_WPTR, 0));
+    /* Region5 mirrors CW5 (trace buffer). */
+    TRY(wr(c, l.base, RDNA3_DCN_DMCUB_REGION5_OFFSET, (uint32_t)p->trace.mc));
+    TRY(wr(c, l.base, RDNA3_DCN_DMCUB_REGION5_OFFSET_HIGH, (uint32_t)(p->trace.mc >> 32)));
+    TRY(wr(c, l.base, RDNA3_DCN_DMCUB_REGION5_TOP_ADDRESS, ((p->trace.size - 1u) & 0x1FFFFFFFu) | 0x80000000u));
     TRY(wr(c, l.base, RDNA3_DCN_DMCUB_SCRATCH0, 0));
     TRY(wr(c, l.base, RDNA3_DCN_DMCUB_SCRATCH14, 0)); /* boot options */
 
@@ -1142,7 +1166,7 @@ int rdna3_dcn_dmub_boot(rdna3_core_t* c, const rdna3_dcn_dmub_params_t* p,
         uint32_t st;
         TRY(rd(c, l.base, RDNA3_DCN_DMCUB_SCRATCH0, &st));
         if (st & 1u) {
-            dmub->ring = p->mailbox_cpu;
+            dmub->ring_off = ring_off;
             dmub->ready = 1;
             return RDNA3_OK;
         }
@@ -1182,8 +1206,13 @@ static int dmub_vbios(rdna3_core_t* c, uint32_t base, rdna3_dcn_dmub_t* d, uint8
     int rc;
     memcpy(cmd, &hdr, 4);
     memcpy(cmd + 4, payload, len);
-    for (uint32_t i = 0; i < sizeof(cmd); i++) d->ring[d->wptr + i] = cmd[i];
-    __sync_synchronize();
+    for (uint32_t i = 0; i < sizeof(cmd); i += 4) {
+        uint32_t dw;
+        memcpy(&dw, cmd + i, 4);
+        TRY(vram_wr32(c, d->ring_off + d->wptr + i, dw));
+    }
+    /* Read back to flush posted BAR writes before ringing the mailbox. */
+    TRY(vram_rd32(c, d->ring_off + d->wptr, &rptr));
     d->wptr = (d->wptr + RDNA3_DCN_DMUB_CMD_SIZE) % RDNA3_DCN_DMUB_RB_SIZE;
     TRY(wr(c, base, RDNA3_DCN_DMCUB_INBOX1_WPTR, d->wptr));
     for (uint32_t i = 0; i < 1000; i++) {
@@ -1417,4 +1446,120 @@ int rdna3_dcn_opp_setup(rdna3_core_t* c, uint32_t opp, uint32_t width, uint32_t 
     TRY(rmw(c, l.base, RDNA3_DCN_OPPBUF_CONTROL(opp), 0x0FF73FFFu, width));
     /* OPTC instance matches the OPP in this one-to-one pipe mapping. */
     return rmw(c, l.base, RDNA3_DCN_OPTC_WIDTH_CONTROL(opp), 0x1FFFu, width);
+}
+
+/* ---- DMUB firmware + VBIOS staging ---- */
+
+static uint32_t le32(const uint8_t* p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int vram_byte(rdna3_core_t* c, uint32_t off, uint8_t* out)
+{
+    uint32_t v;
+    int rc = vram_rd32(c, off & ~3u, &v);
+    if (!rc) *out = (uint8_t)(v >> ((off & 3u) * 8u));
+    return rc;
+}
+
+/* Size of the VBIOS image the firmware left at VRAM offset 0 (as amdgpu_read_bios_from_vram). */
+static int vbios_probe(rdna3_core_t* c, uint32_t* size)
+{
+    uint32_t w, p;
+    int rc;
+    TRY(vram_rd32(c, 0, &w));
+    if ((w & 0xFFFFu) != 0xAA55u) return RDNA3_E_NOENT;
+    uint32_t n = ((w >> 16) & 0xFFu) * 512u;
+    TRY(vram_rd32(c, 0x48, &p));
+    p &= 0xFFFFu; /* ATOM ROM header pointer */
+    if (n < 0x200u || p + 8u > n) return RDNA3_E_DATA;
+    for (uint32_t i = 0; i < 4; i++) {
+        uint8_t b;
+        TRY(vram_byte(c, p + 4u + i, &b));
+        if (b != (uint8_t)"ATOM"[i]) return RDNA3_E_DATA;
+    }
+    *size = n;
+    return RDNA3_OK;
+}
+
+static int dmub_range_free(rdna3_core_t* c, uint64_t off)
+{
+    const uint64_t end = off + RDNA3_DCN_DMUB_VRAM_SPAN;
+    rdna3_dcn_info_t info;
+    int rc;
+    if (c->vram_layout) {
+        rdna3_vram_region_t conflict;
+        TRY(rdna3_vram_layout_check_visible(c->vram_layout, off, RDNA3_DCN_DMUB_VRAM_SPAN, &conflict));
+    }
+    for (uint32_t i = 0; i < c->vram_reserved_count && i < 4u; i++) {
+        uint64_t s = c->vram_reserved[i].offset, n = c->vram_reserved[i].size;
+        if (n && off < s + n && s < end) return RDNA3_E_NOSPC;
+    }
+    TRY(rdna3_dcn_probe(c, &info));
+    for (uint32_t i = 0; i < RDNA3_DCN_MAX_PIPES; i++) {
+        const rdna3_dcn_pipe_t* p = &info.pipe[i];
+        if (!p->hubp_active || !p->in_vram) continue;
+        uint64_t n = rdna3_dcn_surface_span_bytes(p);
+        if (!n || (off < p->vram_offset + n && p->vram_offset < end)) return RDNA3_E_NOSPC;
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_dmub_load(rdna3_core_t* c, const uint8_t* fw, uint32_t fw_len, uint64_t vram_offset,
+                        rdna3_dcn_dmub_t* dmub, uint32_t bringup_flags)
+{
+    /* Offsets inside the span. */
+    enum { INST = 0, STACK = 0x200000, BIOS = 0x2C0000, MAIL = 0x3C0000, TRACE = 0x3D0000,
+           STATE = 0x3E0000, END = 0x3F0000 };
+    enum { PSP_HDR = 0x100, PSP_FOOTER = 0x100 };
+    uint32_t bios_size = 0;
+    int rc;
+
+    TRY(check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_DMUB));
+    if (!c || !fw || !dmub || fw_len < 40u) return RDNA3_E_INVAL;
+    if (!c->hal.mmio_read32 || !c->hal.mmio_write32 || c->vram_bar == 0xFF || !c->vram_aperture_valid)
+        return RDNA3_E_NOTREADY;
+
+    uint32_t major = le32(fw + 8) & 0xFFFFu;
+    uint32_t ucode_off = le32(fw + 24), inst = le32(fw + 32);
+    if (major != 1 || le32(fw) != fw_len || ucode_off < 40u || ucode_off > fw_len ||
+        inst > fw_len - ucode_off || inst <= PSP_HDR + PSP_FOOTER)
+        return RDNA3_E_DATA;
+    uint32_t code = inst - PSP_HDR - PSP_FOOTER;
+    const uint8_t* src = fw + ucode_off + PSP_HDR;
+    if (code > STACK - INST) return RDNA3_E_UNSUPP;
+
+    if ((vram_offset & 0xFFFu) || vram_offset < RDNA3_VRAM_RESERVED_PREFIX ||
+        vram_offset > 0x100000000ull - RDNA3_DCN_DMUB_VRAM_SPAN ||
+        vram_offset + RDNA3_DCN_DMUB_VRAM_SPAN > c->vram_visible)
+        return RDNA3_E_INVAL;
+    TRY(vbios_probe(c, &bios_size));
+    if (bios_size > MAIL - BIOS) return RDNA3_E_UNSUPP;
+    TRY(dmub_range_free(c, vram_offset));
+
+    for (uint32_t i = 0; i < END; i += 4) TRY(vram_wr32(c, vram_offset + i, 0));
+    for (uint32_t i = 0; i < code; i += 4) {
+        uint32_t dw = 0;
+        memcpy(&dw, src + i, code - i < 4u ? code - i : 4u);
+        TRY(vram_wr32(c, vram_offset + INST + i, dw));
+    }
+    for (uint32_t i = 0; i < bios_size; i += 4) {
+        uint32_t dw;
+        TRY(vram_rd32(c, i, &dw));
+        TRY(vram_wr32(c, vram_offset + BIOS + i, dw));
+    }
+    uint32_t last;
+    TRY(vram_rd32(c, vram_offset + BIOS + bios_size - 4u, &last)); /* flush */
+
+    const uint64_t mc = c->vram_fb_start + vram_offset;
+    rdna3_dcn_dmub_params_t p = {
+        .inst    = { mc + INST,  code },
+        .stack   = { mc + STACK, 0xA0000 },   /* 128 KB stack + 512 KB context */
+        .bios    = { mc + BIOS,  bios_size },
+        .mailbox = { mc + MAIL,  2u * RDNA3_DCN_DMUB_RB_SIZE },
+        .trace   = { mc + TRACE, 0x10000 },
+        .state   = { mc + STATE, 0x10000 },
+    };
+    return rdna3_dcn_dmub_boot(c, &p, dmub, bringup_flags);
 }

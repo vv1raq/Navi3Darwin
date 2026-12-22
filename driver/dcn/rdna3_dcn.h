@@ -352,21 +352,32 @@ typedef struct {
     rdna3_dcn_window_t inst;     /* CW0: DMCUB instruction/const, PSP header and footer stripped */
     rdna3_dcn_window_t stack;    /* CW1: stack + context */
     rdna3_dcn_window_t bios;     /* CW3: VBIOS image, used by the VBIOS commands */
-    rdna3_dcn_window_t mailbox;  /* CW4: inbox1 ring, >= RDNA3_DCN_DMUB_RB_SIZE */
-    volatile uint8_t* mailbox_cpu;
+    rdna3_dcn_window_t mailbox;  /* CW4: inbox1 + outbox1, >= 2 * RDNA3_DCN_DMUB_RB_SIZE, inside BAR0 */
+    rdna3_dcn_window_t trace;    /* CW5 + region5 */
+    rdna3_dcn_window_t state;    /* CW6: firmware state */
 } rdna3_dcn_dmub_params_t;
 
 #define RDNA3_DCN_DMUB_CMD_SIZE 64u
 #define RDNA3_DCN_DMUB_RB_SIZE  (64u * 128u)
 
 typedef struct {
-    volatile uint8_t* ring;
+    uint64_t ring_off;           /* VRAM offset of inbox1 */
     uint32_t wptr;
     uint8_t  ready;
 } rdna3_dcn_dmub_t;
 
 /* Backdoor-load windows, set up inbox1 and release DMCUB from reset. */
 int rdna3_dcn_dmub_boot(rdna3_core_t* c, const rdna3_dcn_dmub_params_t* p,
+                        rdna3_dcn_dmub_t* dmub, uint32_t bringup_flags);
+
+/* VRAM consumed by rdna3_dcn_dmub_load() starting at vram_offset. */
+#define RDNA3_DCN_DMUB_VRAM_SPAN 0x400000u
+
+/* Stage a dmcub .bin (dmcub_firmware_header_v1_0) and a copy of the VBIOS from the start of
+ * VRAM into [vram_offset, vram_offset + SPAN), then boot. Returns RDNA3_E_NOSPC, without
+ * writing anything, if the range overlaps a reservation or an active scanout surface.
+ * This is the unauthenticated backdoor load; production parts may require a PSP load. */
+int rdna3_dcn_dmub_load(rdna3_core_t* c, const uint8_t* fw, uint32_t fw_len, uint64_t vram_offset,
                         rdna3_dcn_dmub_t* dmub, uint32_t bringup_flags);
 
 /* GPINT: command is 12 bits; waits for firmware to clear the status nibble. */

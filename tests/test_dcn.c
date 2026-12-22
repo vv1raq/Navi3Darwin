@@ -19,6 +19,7 @@ static int      g_writes, g_gone, g_fail_write_off, g_seq_n;
 static uint32_t g_seq[16];            /* byte offsets of writes, in order */
 static uint32_t g_seq_val[16];
 static int      g_dmub_alive;         /* mock DMCUB firmware */
+static uint8_t  g_vram[24u << 20];    /* mock BAR0 */
 
 static int cfg_r(void* c, uint16_t o, uint16_t* v) {
     (void)c;
@@ -35,12 +36,16 @@ static int bar(void* c, uint8_t i, uint8_t* idx, uint64_t* sz, uint8_t* t) {
     return -1;
 }
 static int mr(void* c, uint8_t b, uint32_t o, uint32_t* v) {
-    (void)c; assert(b == 5);
+    (void)c;
+    if (b == 0) { assert(o + 4u <= sizeof(g_vram)); memcpy(v, g_vram + o, 4); return 0; }
+    assert(b == 5);
     *v = g_gone ? 0xFFFFFFFFu : g_regs[o / 4];
     return 0;
 }
 static int mw(void* c, uint8_t b, uint32_t o, uint32_t v) {
-    (void)c; assert(b == 5);
+    (void)c;
+    if (b == 0) { assert(o + 4u <= sizeof(g_vram)); memcpy(g_vram + o, &v, 4); return 0; }
+    assert(b == 5);
     if (g_fail_write_off && o == (uint32_t)g_fail_write_off) return -1;
     if (g_seq_n < 16) { g_seq[g_seq_n] = o; g_seq_val[g_seq_n] = v; }
     g_seq_n++; g_writes++;
@@ -306,11 +311,12 @@ static void test_set_mode(void)
 
 static void test_dmub_boot(void)
 {
-    static uint8_t ring[RDNA3_DCN_DMUB_RB_SIZE];
+    uint8_t* ring = g_vram + 0x1300000;
     rdna3_dcn_dmub_t d;
     rdna3_dcn_dmub_params_t p = {
         { FB_START + 0x1000000, 0x40000 }, { FB_START + 0x1100000, 0x40000 },
-        { FB_START + 0x1200000, 0x40000 }, { FB_START + 0x1300000, 0x10000 }, ring };
+        { FB_START + 0x1200000, 0x40000 }, { FB_START + 0x1300000, 0x10000 },
+        { FB_START + 0x1400000, 0x10000 }, { FB_START + 0x1500000, 0x10000 } };
     setup(1, 3, 2, 4);
     assert(rdna3_dcn_dmub_boot(&g_core, &p, &d, 0) == RDNA3_E_INVAL);
     assert(g_writes == 0);
@@ -364,6 +370,34 @@ static void test_pipe_setup(void)
     assert(g_regs[BYTE(RDNA3_DCN_SCL_MODE(1)) / 4] == 6u);
     assert(rdna3_dcn_opp_setup(&g_core, 1, 1920, RDNA3_DCN_BRINGUP_MODESET) == RDNA3_OK);
     assert(g_regs[BYTE(RDNA3_DCN_OPTC_WIDTH_CONTROL(1)) / 4] == 1920u);
+}
+
+static void test_dmub_load(void)
+{
+    static uint8_t fw[0x100 + 0x400];
+    const uint32_t len = sizeof(fw), hdr = 0x100, inst = 0x400, off = 16u << 20;
+    rdna3_dcn_dmub_t d;
+    setup(1, 3, 2, 4);
+    g_regs[BYTE(RDNA3_DCN_DCN_VM_FB_LOCATION_BASE) / 4] = (uint32_t)(FB_START >> 24);
+    g_dmub_alive = 1;
+    memset(fw, 0, sizeof(fw)); memset(g_vram, 0, sizeof(g_vram));
+    memcpy(fw, &len, 4); fw[8] = 1; memcpy(fw + 24, &hdr, 4); memcpy(fw + 32, &inst, 4);
+    fw[0x200] = 0x5A;                                 /* first byte after the PSP header */
+    /* No VBIOS yet. */
+    assert(rdna3_dcn_dmub_load(&g_core, fw, len, off, &d, RDNA3_DCN_BRINGUP_DMUB) == RDNA3_E_NOENT);
+    g_vram[0] = 0x55; g_vram[1] = 0xAA; g_vram[2] = 2; g_vram[0x48] = 0x80;
+    memcpy(g_vram + 0x84, "ATOM", 4);
+    /* Overlapping the boot framebuffer or the VBIOS prefix is refused. */
+    assert(rdna3_dcn_dmub_load(&g_core, fw, len, 0, &d, RDNA3_DCN_BRINGUP_DMUB) == RDNA3_E_INVAL);
+    assert(rdna3_dcn_dmub_load(&g_core, fw, len, FB_VRAM_OFF, &d, RDNA3_DCN_BRINGUP_DMUB) == RDNA3_E_NOSPC);
+    assert(g_writes == 0);
+    assert(rdna3_dcn_dmub_load(&g_core, fw, len, off, &d, RDNA3_DCN_BRINGUP_DMUB) == RDNA3_OK);
+    assert(d.ready && g_vram[off] == 0x5A);
+    assert(!memcmp(g_vram + off + 0x2C0000, g_vram, 1024));
+    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_REGION3_CW0_TOP_ADDRESS) / 4] == 0x800001FFu);
+    fw[8] = 2;
+    assert(rdna3_dcn_dmub_load(&g_core, fw, len, off, &d, RDNA3_DCN_BRINGUP_DMUB) == RDNA3_E_DATA);
+    g_dmub_alive = 0;
 }
 
 static void test_aux_dpcd_edid(void)
@@ -606,6 +640,7 @@ int main(void)
     test_set_mode();
     test_dmub_boot();
     test_pipe_setup();
+    test_dmub_load();
     test_aux_dpcd_edid();
     test_link_train();
     test_dccg_init();

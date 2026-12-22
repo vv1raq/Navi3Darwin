@@ -26,6 +26,8 @@
 #include "rdna3_ih.h"
 #include "rdna3_mes.h"
 #include "rdna3_fw.h"
+#include <libkern/OSKextLib.h>
+#include <kern/clock.h>
 #include "rdna3_dcn.h"
 #include "rdna3_sdma.h"
 
@@ -63,6 +65,7 @@ struct RDNA3Driver::IVars {
     uint32_t      sdma_ring_gart_pages;
     rdna3_ih_ring_t ih;
     rdna3_mes_t   mes;
+    rdna3_dcn_dmub_t dmub;                  // ready only after LoadDMUB()
     rdna3_psp_ring_t psp_ring;              // KM ring + TMR, created on first PSP load
     bool          ihReady;                  // the IH ring is enabled and the handler may run
     bool          ihMemoryLeaked;           // IH disable failed: DMA memory must not be freed
@@ -500,6 +503,7 @@ bool RDNA3Driver::start(IOService* provider)
         if (InitPSP()) {
             InitGMC();
             ProbeSMU();
+            LoadDMUB();
         } else {
             LOG("PSP SOS is not running; upload card-specific PSP SOS blob with kRDNA3LoadFirmwareVram / "
                 "kRDNA3LoadFirmware; GMC/SMU bring-up deferred");
@@ -1288,6 +1292,96 @@ void RDNA3Driver::InitGMC()
         (i.flags & kRDNA3GMCFlagLargeBAR) ? ", large BAR" : "", i.gartStart, i.gartEnd);
 }
 
+// ---------- DMUB firmware from the kext bundle ----------
+
+namespace {
+struct FwRequest {
+    IOLock*  lock;
+    uint8_t* data;
+    uint32_t len;
+    OSReturn result;
+    bool     done;
+};
+
+void FwCallback(OSKextRequestTag, OSReturn result, const void* data, uint32_t len, void* context)
+{
+    FwRequest* r = static_cast<FwRequest*>(context);
+    IOLockLock(r->lock);
+    r->result = result;
+    if (result == kOSReturnSuccess && data && len && len <= (4u << 20)) {
+        r->data = static_cast<uint8_t*>(IOMalloc(len));
+        if (r->data) { memcpy(r->data, data, len); r->len = len; }
+    }
+    r->done = true;
+    IOLockWakeup(r->lock, r, true);
+    IOLockUnlock(r->lock);
+}
+
+// Reads Contents/Resources/<name>. The caller IOFree()s *data. Waits at most 10 s.
+bool RequestKextResource(const char* name, uint8_t** data, uint32_t* len)
+{
+    FwRequest r = {};
+    r.lock = IOLockAlloc();
+    if (!r.lock) return false;
+    OSKextRequestTag tag = 0;
+    if (OSKextRequestResource(OSKextGetCurrentIdentifier(), name, FwCallback, &r, &tag) == kOSReturnSuccess) {
+        AbsoluteTime deadline;
+        clock_interval_to_deadline(10, kSecondScale, &deadline);
+        IOLockLock(r.lock);
+        while (!r.done) {
+            if (IOLockSleepDeadline(r.lock, &r, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) continue;
+            IOLockUnlock(r.lock);
+            void* ctx = nullptr;
+            bool cancelled = OSKextCancelRequest(tag, &ctx) == kOSReturnSuccess;
+            IOLockLock(r.lock);
+            if (cancelled) break;          // the callback will not run
+            while (!r.done) IOLockSleep(r.lock, &r, THREAD_UNINT);
+        }
+        IOLockUnlock(r.lock);
+    }
+    IOLockFree(r.lock);
+    *data = r.data;
+    *len = r.len;
+    return r.data != nullptr;
+}
+} // namespace
+
+// Gated by RDNA3Bringup + RDNA3DMUBLoad. Restarting DMCUB may drop the boot display.
+// Not fatal. Runs before registerService().
+void RDNA3Driver::LoadDMUB()
+{
+    if (getProperty("RDNA3DMUBLoad") != kOSBooleanTrue) return;
+    if (!ivars->gmc.ready) { LOG("DMUB: GMC not ready, not loading"); return; }
+
+    const RDNA3IPEntry* e = nullptr;
+    if (rdna3_ip_find(&ivars->core, RDNA3_HWID_DMU, 0, &e) || e->major != 3 || e->minor != 2 || e->revision > 1) {
+        LOG("DMUB: unsupported or missing DCN");
+        return;
+    }
+    char name[32];
+    snprintf(name, sizeof(name), "dcn_3_2_%u_dmcub.bin", e->revision);
+    uint8_t* fw = nullptr;
+    uint32_t len = 0;
+    if (!RequestKextResource(name, &fw, &len)) {
+        LOG("DMUB: resource %s not available in the kext bundle", name);
+        return;
+    }
+    int rc = RDNA3_E_NOSPC;
+    uint64_t off = 16ull << 20;
+    // NOSPC is returned before anything is written, so try the next slot.
+    for (; off + RDNA3_DCN_DMUB_VRAM_SPAN <= ivars->core.vram_visible; off += RDNA3_DCN_DMUB_VRAM_SPAN) {
+        rc = rdna3_dcn_dmub_load(&ivars->core, fw, len, off, &ivars->dmub, RDNA3_DCN_BRINGUP_DMUB);
+        if (rc != RDNA3_E_NOSPC) break;
+    }
+    IOFree(fw, len);
+    // After a timeout the DMCUB may still be running from this range: keep it reserved.
+    if ((rc == RDNA3_OK || rc == RDNA3_E_TIMEDOUT) && ivars->core.vram_layout)
+        (void)rdna3_vram_layout_add(ivars->core.vram_layout, off, RDNA3_DCN_DMUB_VRAM_SPAN,
+                                    RDNA3_VRAM_REGION_USER_RESERVED, 0);
+    if (rc) LOG("DMUB: load failed %d", rc);
+    else LOG("DMUB: running, VRAM 0x%llx", off);
+}
+
 IOReturn RDNA3Driver::setPowerState(unsigned long powerStateOrdinal, IOService* /*whatDevice*/)
 {
     if (!ivars) return IOPMAckImplied;
@@ -1305,6 +1399,7 @@ IOReturn RDNA3Driver::setPowerState(unsigned long powerStateOrdinal, IOService* 
                     (void)rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
             }
             StopIH();
+            ivars->dmub.ready = 0;
             LOG("PM: suspended (engines halted, IH stopped; FW/CP reload required on wake)");
         }
         DriverUnlock(ivars);
