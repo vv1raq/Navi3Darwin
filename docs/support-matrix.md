@@ -23,6 +23,7 @@ This document is the canonical snapshot of what Navi3Darwin supports. Update it 
 | Core | Read-only default (no HW writes) | supported | `RDNA3Bringup=false` | no | Default personality setting. |
 | PSP | SOS parse/CRC/catalog | supported | - | no | v1/v2/v2.3 headers; CRC32. |
 | PSP | SOS stage to VRAM + boot | bringup-gated | `RDNA3Bringup` | no | Needs safe VRAM offset; BAR0 window limit. |
+| PSP | KM ring, SETUP_TMR, LOAD_IP_FW for RS64 PFP/ME/MEC (kext) | partial | `RDNA3Bringup`+`RDNA3PSPLoad` | no | Mock-tested; no IMU/RLC autoload, CP is not started this way. |
 | SMU | v13 mailbox read-only probe | bringup-gated | `RDNA3Bringup` | no | No clock/power changes. |
 | GMC/VM | Aperture probe, GART, VMID 1..7, TLB flush | bringup-gated | `RDNA3Bringup` | no | Mock-tested only. |
 | GMC/VM | PRT/sparse mappings | partial | `RDNA3Bringup` | no | VM/N48N path; no HW validation. |

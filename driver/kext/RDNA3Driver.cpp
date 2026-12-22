@@ -63,6 +63,7 @@ struct RDNA3Driver::IVars {
     uint32_t      sdma_ring_gart_pages;
     rdna3_ih_ring_t ih;
     rdna3_mes_t   mes;
+    rdna3_psp_ring_t psp_ring;              // KM ring + TMR, created on first PSP load
     bool          ihReady;                  // the IH ring is enabled and the handler may run
     bool          ihMemoryLeaked;           // IH disable failed: DMA memory must not be freed
     uint32_t      ihLogBudget;              // rate limit for fault logging
@@ -587,7 +588,7 @@ static void MapGfxRing(RDNA3Driver::IVars* ivars)
     uint32_t npages = (uint32_t)((total + RDNA3_GPU_PAGE_SIZE - 1) / RDNA3_GPU_PAGE_SIZE);
     uint64_t pages[(RDNA3_GFX_RING_SIZE + RDNA3_GFX_WB_SIZE) / RDNA3_GPU_PAGE_SIZE];
     if (npages > (uint32_t)(sizeof(pages) / sizeof(pages[0]))) {
-        LOG("GFX ring too large to map"); // bro i fucking hate this, its following me 
+        LOG("GFX ring too large to map");
         return;
     }
     for (uint32_t i = 0; i < npages; i++)
@@ -595,7 +596,7 @@ static void MapGfxRing(RDNA3Driver::IVars* ivars)
     uint64_t gpu = 0;
     int rc = rdna3_gart_map(&ivars->core, &ivars->gmc, pages, npages, &gpu);
     if (rc) {
-        LOG("GFX ring GART map failed: %d", rc); //NIGGER NI### ######
+        LOG("GFX ring GART map failed: %d", rc);
         return;
     }
     ivars->gfx_ring_gart = gpu;
@@ -1059,6 +1060,36 @@ kern_return_t RDNA3Driver::LoadFirmwareVram(uint32_t slot, uint32_t size, uint64
     return kIOReturnSuccess;
 }
 
+bool RDNA3Driver::PSPLoadRequested()
+{
+    OSBoolean* b = OSDynamicCast(OSBoolean, getProperty("RDNA3PSPLoad"));
+    return (b == kOSBooleanTrue);
+}
+
+kern_return_t RDNA3Driver::LoadPSPFirmware(uint32_t slot, uint32_t size, uint32_t kind)
+{
+    if (!ivars->gmc.ready) return kIOReturnNotReady;
+
+    int rc = RDNA3_OK;
+    if (!ivars->psp_ring.initialized) {
+        ivars->psp_ring.mapper.ctx = ivars;
+        ivars->psp_ring.mapper.map = MapGfxFw;
+        ivars->psp_ring.mapper.unmap = UnmapGfxFw;
+        rc = rdna3_psp_ring_init(&ivars->core, &ivars->psp_ring);
+        if (rc) LOG("PSP ring init failed: %d", rc);
+    }
+    if (!rc) {
+        rc = rdna3_psp_tmr_init(&ivars->core, &ivars->psp_ring);
+        if (rc) LOG("PSP SETUP_TMR failed: %d (status 0x%x)", rc, ivars->core.psp_info.status);
+    }
+    if (!rc) {
+        rc = rdna3_psp_load_rs64(&ivars->core, &ivars->psp_ring, (rdna3_fw_kind_t)kind, slot, size);
+        if (rc) LOG("PSP LOAD_IP_FW failed: kind %u rc %d (status 0x%x)", kind, rc, ivars->core.psp_info.status);
+        else LOG("PSP accepted firmware kind %u", kind);
+    }
+    return K(rc);
+}
+
 kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t kind)
 {
     if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
@@ -1135,6 +1166,11 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
             ivars->mes.kiq_running = 0;
             ivars->mes.kiq_booted = 0;
         }
+    } else if (PSPLoadRequested() &&
+               (fwKind == RDNA3_FW_PFP || fwKind == RDNA3_FW_ME || fwKind == RDNA3_FW_MEC)) {
+        /* Experimental: hands the image to the PSP only. It does not advance the
+         * direct-load stages of rdna3_gfx, so it cannot start the CP yet. */
+        return LoadPSPFirmware(slot, size, kind);
     } else {
         rc = rdna3_gfx_load_ucode(&ivars->core, &ivars->gfx,
                                   fwKind, slot, size);
@@ -1321,6 +1357,9 @@ void RDNA3Driver::stop(IOService* provider)
     }
 
     StopIH();
+
+    /* The PSP ring and its buffers are GART mapped: destroy before the GMC. */
+    if (ivars->coreReady) (void)rdna3_psp_ring_destroy(&ivars->core, &ivars->psp_ring);
 
     /* Unmap ring GART windows while GMC tables are still valid. */
     UnmapGfxRing(ivars);            // CP is halted before its GART mapping is removed

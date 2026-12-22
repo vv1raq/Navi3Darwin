@@ -21,6 +21,7 @@
 
 #include <stdint.h>
 #include "rdna3_core.h"
+#include "rdna3_gfx.h"
 #include "rdna3_fw.h"
 
 #ifdef __cplusplus
@@ -141,6 +142,12 @@ enum {
     RDNA3_GFX_FW_TYPE_RLC_P  = 25,
     RDNA3_GFX_FW_TYPE_RLC_IRAM = 26,
     RDNA3_GFX_FW_TYPE_SDMA0_JT = 31,
+    RDNA3_GFX_FW_TYPE_RS64_PFP = 87,
+    RDNA3_GFX_FW_TYPE_RS64_ME  = 88,
+    RDNA3_GFX_FW_TYPE_RS64_MEC = 89,
+    RDNA3_GFX_FW_TYPE_RS64_PFP_P0_STACK = 90, /* P1 = 91 */
+    RDNA3_GFX_FW_TYPE_RS64_ME_P0_STACK  = 92, /* P1 = 93 */
+    RDNA3_GFX_FW_TYPE_RS64_MEC_P0_STACK = 94, /* P1..P3 = 95..97 */
     RDNA3_GFX_FW_TYPE_MAX
 };
 
@@ -167,13 +174,15 @@ typedef struct {
     uint32_t sub_prog;
 } rdna3_psp_cmd_load_ip_fw_t;
 
+/* Header of struct psp_gfx_cmd_resp (psp_gfx_if.h). */
 typedef struct {
-    uint32_t cmd_id;
-    uint32_t cmd_id_resp;
-    uint32_t cmd_buf_addr_lo;
-    uint32_t cmd_buf_addr_hi;
-    uint32_t cmd_buf_len;
-    uint32_t reserved[3]; /* pad to offset 28 */
+    uint32_t buf_size;
+    uint32_t buf_version;
+    uint32_t cmd_id;            /* +8 */
+    uint32_t resp_buf_addr_lo;  /* RBI only, 0 for GPCOM */
+    uint32_t resp_buf_addr_hi;
+    uint32_t resp_offset;
+    uint32_t resp_buf_size;
     union {
         rdna3_psp_cmd_setup_tmr_t setup_tmr;
         rdna3_psp_cmd_load_ip_fw_t load_ip_fw;
@@ -206,6 +215,10 @@ typedef struct {
     uint64_t tmr_voff;
     uint32_t ring_size;
     uint32_t fence_value;
+    uint8_t  alloc_mask;   /* which *_slot fields own a DMA buffer (slot 0 is valid) */
+    /* Optional: maps DMA buffers into the GPU address space. Set before
+     * rdna3_psp_ring_init(); without it the bus address is used as is. */
+    rdna3_gfx_mapper_t mapper;
 } rdna3_psp_ring_t;
 
 /* Initialize PSP KM ring (allocates DMA buffers, programs C2PMSG_64/69/70/71). */
@@ -219,6 +232,11 @@ int rdna3_psp_tmr_init(rdna3_core_t* c, rdna3_psp_ring_t* r);
 /* Load one firmware image via GFX_CMD_ID_LOAD_IP_FW. fw_mc is GPU MC address of the image. */
 int rdna3_psp_load_ip_fw(rdna3_core_t* c, rdna3_psp_ring_t* r,
                          uint64_t fw_mc, uint32_t fw_size, uint32_t fw_type);
+
+/* Load an RS64 PFP/ME/MEC image through the PSP: the code segment and each
+ * pipe stack are submitted separately. Ring and TMR must be ready. */
+int rdna3_psp_load_rs64(rdna3_core_t* c, rdna3_psp_ring_t* r, rdna3_fw_kind_t kind,
+                        uint32_t slot, uint32_t blob_size);
 
 /* High-level: ensure ring+TMR are ready, stage firmware into VRAM, and load via PSP. */
 int rdna3_psp_load_fw_vram(rdna3_core_t* c, rdna3_psp_ring_t* r,

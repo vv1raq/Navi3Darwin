@@ -6,7 +6,7 @@ CORE := driver/core/rdna3_core.c driver/core/rdna3_ring.c
 DISC := driver/core/rdna3_discovery.c
 HDRS := $(wildcard common/*.h driver/*/*.h)
 
-TESTS := core discovery smu rebar vm vram gmc psp fw ring ih gfx sdma mes dcn n48n fuzz_negative fault_recovery
+TESTS := core discovery smu rebar vm vram gmc psp psp_ring fw ring ih gfx sdma mes dcn n48n fuzz_negative fault_recovery
 
 SRCS_core      := $(CORE)
 SRCS_discovery := $(CORE) $(DISC)
@@ -16,6 +16,7 @@ SRCS_vm        := driver/gmc/rdna3_vm.c
 SRCS_vram      := driver/gmc/rdna3_vram.c
 SRCS_gmc       := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c
 SRCS_psp := $(CORE) $(DISC) driver/gmc/rdna3_vram.c driver/core/rdna3_psp.c driver/core/rdna3_fw.c
+SRCS_psp_ring := $(SRCS_psp)
 SRCS_fw  := $(CORE) $(DISC) driver/gmc/rdna3_vram.c driver/core/rdna3_psp.c driver/core/rdna3_fw.c
 SRCS_ring := $(CORE)
 SRCS_ih := $(CORE) $(DISC) driver/core/rdna3_ih.c

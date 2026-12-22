@@ -431,57 +431,79 @@ static int psp_ring_get_cpu(rdna3_core_t* c, uint32_t slot, uint8_t** out)
     return *out ? RDNA3_OK : RDNA3_E_NOMEM;
 }
 
+#define PSP_HAS_RING  1u
+#define PSP_HAS_CMD   2u
+#define PSP_HAS_FENCE 4u
+#define PSP_HAS_TMR   8u
+
+/* DMA buffer plus its GPU address. */
+static int psp_buf_alloc(rdna3_core_t* c, const rdna3_gfx_mapper_t* m,
+                         uint32_t size, uint32_t* slot, uint64_t* gpu)
+{
+    uint64_t iova = 0;
+    int rc = rdna3_dma_alloc(c, size, slot, &iova);
+    if (rc) return rc;
+    if (iova & 0xFFFu) { rdna3_dma_free(c, *slot); return RDNA3_E_NOSPC; }
+    *gpu = iova;
+    if (m->map && (rc = m->map(m->ctx, iova, (size + 0xFFFu) >> 12, gpu))) {
+        rdna3_dma_free(c, *slot);
+        return rc;
+    }
+    return RDNA3_OK;
+}
+
+static void psp_buf_free(rdna3_core_t* c, const rdna3_gfx_mapper_t* m,
+                         uint32_t size, uint32_t slot, uint64_t gpu)
+{
+    if (m->map && m->unmap) m->unmap(m->ctx, gpu, (size + 0xFFFu) >> 12);
+    (void)rdna3_dma_free(c, slot);
+}
+
 int rdna3_psp_ring_init(rdna3_core_t* c, rdna3_psp_ring_t* r)
 {
     uint32_t base = 0;
     int rc;
     if (!c || !r) return RDNA3_E_INVAL;
+    rdna3_gfx_mapper_t mapper = r->mapper;
     memset(r, 0, sizeof(*r));
+    r->mapper = mapper;
     if (!c->hal.dma_alloc || !c->hal.dma_cpu) return RDNA3_E_UNSUPP;
     if ((rc = psp_resolve(c, &base))) return rc;
 
     rc = psp_ring_wait_flag(c, base, RDNA3_MP0_SMN_C2PMSG_64,
-                            RDNA3_PSP_GFX_RESP_MASK, RDNA3_PSP_GFX_FLAG_RESP,
+                            RDNA3_PSP_GFX_FLAG_RESP, RDNA3_PSP_GFX_FLAG_RESP,
                             RDNA3_PSP_POLL_MS);
     if (rc) return rc;
 
-    uint32_t slot = 0; uint64_t iova = 0;
-    rc = rdna3_dma_alloc(c, RDNA3_PSP_RING_SIZE, &slot, &iova);
-    if (rc) return rc;
-    if (iova & 0xFFFu) { rdna3_dma_free(c, slot); return RDNA3_E_NOSPC; }
-    r->ring_slot = slot; r->ring_mc = iova; r->ring_size = RDNA3_PSP_RING_SIZE;
-
-    rc = rdna3_dma_alloc(c, RDNA3_PSP_CMD_BUF_SIZE, &slot, &iova);
-    if (rc) { rdna3_psp_ring_destroy(c, r); return rc; }
-    if (iova & 0xFFFu) { rdna3_dma_free(c, slot); return RDNA3_E_NOSPC; }
-    r->cmd_slot = slot; r->cmd_mc = iova;
-
-    rc = rdna3_dma_alloc(c, RDNA3_PSP_FENCE_BUF_SIZE, &slot, &iova);
-    if (rc) { rdna3_psp_ring_destroy(c, r); return rc; }
-    if (iova & 0xFFFu) { rdna3_dma_free(c, slot); return RDNA3_E_NOSPC; }
-    r->fence_slot = slot; r->fence_mc = iova;
+    if ((rc = psp_buf_alloc(c, &r->mapper, RDNA3_PSP_RING_SIZE, &r->ring_slot, &r->ring_mc))) return rc;
+    r->alloc_mask |= PSP_HAS_RING;
+    r->ring_size = RDNA3_PSP_RING_SIZE;
+    if ((rc = psp_buf_alloc(c, &r->mapper, RDNA3_PSP_CMD_BUF_SIZE, &r->cmd_slot, &r->cmd_mc))) goto fail;
+    r->alloc_mask |= PSP_HAS_CMD;
+    if ((rc = psp_buf_alloc(c, &r->mapper, RDNA3_PSP_FENCE_BUF_SIZE, &r->fence_slot, &r->fence_mc))) goto fail;
+    r->alloc_mask |= PSP_HAS_FENCE;
 
     uint8_t* p = NULL;
-    if ((rc = psp_ring_get_cpu(c, r->ring_slot, &p))) { rdna3_psp_ring_destroy(c, r); return rc; }
+    if ((rc = psp_ring_get_cpu(c, r->ring_slot, &p))) goto fail;
     memset(p, 0, RDNA3_PSP_RING_SIZE);
-    if ((rc = psp_ring_get_cpu(c, r->cmd_slot, &p))) { rdna3_psp_ring_destroy(c, r); return rc; }
+    if ((rc = psp_ring_get_cpu(c, r->cmd_slot, &p))) goto fail;
     memset(p, 0, RDNA3_PSP_CMD_BUF_SIZE);
-    if ((rc = psp_ring_get_cpu(c, r->fence_slot, &p))) { rdna3_psp_ring_destroy(c, r); return rc; }
+    if ((rc = psp_ring_get_cpu(c, r->fence_slot, &p))) goto fail;
     memset(p, 0, RDNA3_PSP_FENCE_BUF_SIZE);
 
-    if ((rc = rdna3_reg_write(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_69), (uint32_t)r->ring_mc))) { rdna3_psp_ring_destroy(c,r); return rc; }
-    if ((rc = rdna3_reg_write(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_70), (uint32_t)(r->ring_mc >> 32)))) { rdna3_psp_ring_destroy(c,r); return rc; }
-    if ((rc = rdna3_reg_write(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_71), r->ring_size))) { rdna3_psp_ring_destroy(c,r); return rc; }
-
-    uint32_t ring_cmd = (RDNA3_PSP_RING_TYPE_KM << 16);
-    if ((rc = rdna3_reg_write(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_64), ring_cmd))) { rdna3_psp_ring_destroy(c,r); return rc; }
+    if ((rc = rdna3_reg_write(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_69), (uint32_t)r->ring_mc))) goto fail;
+    if ((rc = rdna3_reg_write(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_70), (uint32_t)(r->ring_mc >> 32)))) goto fail;
+    if ((rc = rdna3_reg_write(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_71), r->ring_size))) goto fail;
+    if ((rc = rdna3_reg_write(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_64), RDNA3_PSP_RING_TYPE_KM << 16))) goto fail;
     psp_delay(c, 20);
     rc = psp_ring_wait_flag(c, base, RDNA3_MP0_SMN_C2PMSG_64, RDNA3_PSP_GFX_RESP_MASK, RDNA3_PSP_GFX_FLAG_RESP, RDNA3_PSP_POLL_MS);
-    if (rc) { rdna3_psp_ring_destroy(c,r); return rc; }
+    if (rc) goto fail;
 
-    r->fence_value = 0;
     r->initialized = 1;
     return RDNA3_OK;
+fail:
+    (void)rdna3_psp_ring_destroy(c, r);
+    return rc;
 }
 
 int rdna3_psp_ring_destroy(rdna3_core_t* c, rdna3_psp_ring_t* r)
@@ -493,10 +515,12 @@ int rdna3_psp_ring_destroy(rdna3_core_t* c, rdna3_psp_ring_t* r)
         psp_delay(c, 20);
         (void)psp_ring_wait_flag(c, base, RDNA3_MP0_SMN_C2PMSG_64, RDNA3_PSP_GFX_RESP_MASK, RDNA3_PSP_GFX_FLAG_RESP, RDNA3_PSP_POLL_MS);
     }
-    if (r->tmr_slot) { rdna3_dma_free(c, r->tmr_slot); r->tmr_slot = 0; }
-    if (r->ring_slot) { rdna3_dma_free(c, r->ring_slot); r->ring_slot = 0; }
-    if (r->cmd_slot) { rdna3_dma_free(c, r->cmd_slot); r->cmd_slot = 0; }
-    if (r->fence_slot) { rdna3_dma_free(c, r->fence_slot); r->fence_slot = 0; }
+    if (r->alloc_mask & PSP_HAS_TMR)   psp_buf_free(c, &r->mapper, RDNA3_PSP_TMR_SIZE, r->tmr_slot, r->tmr_mc);
+    if (r->alloc_mask & PSP_HAS_RING)  psp_buf_free(c, &r->mapper, RDNA3_PSP_RING_SIZE, r->ring_slot, r->ring_mc);
+    if (r->alloc_mask & PSP_HAS_CMD)   psp_buf_free(c, &r->mapper, RDNA3_PSP_CMD_BUF_SIZE, r->cmd_slot, r->cmd_mc);
+    if (r->alloc_mask & PSP_HAS_FENCE) psp_buf_free(c, &r->mapper, RDNA3_PSP_FENCE_BUF_SIZE, r->fence_slot, r->fence_mc);
+    r->alloc_mask = 0;
+    r->tmr_mc = 0;
     r->initialized = 0;
     return RDNA3_OK;
 }
@@ -522,9 +546,9 @@ int rdna3_psp_cmd_submit(rdna3_core_t* c, rdna3_psp_ring_t* r, const rdna3_psp_g
     if (r->fence_value == 0) r->fence_value = 1;
     psp_store32(fence, 0);
 
-    uint32_t wptr = psp_ring_read_wptr(c, base);
-    uint32_t frame_off = (wptr % r->ring_size);
-    if (frame_off + PSP_RING_FRAME_SIZE > r->ring_size) frame_off = 0;
+    /* C2PMSG_67 counts dwords, not bytes. */
+    uint32_t wptr = psp_ring_read_wptr(c, base) % (r->ring_size / 4u);
+    uint32_t frame_off = (wptr / (PSP_RING_FRAME_SIZE / 4u)) * PSP_RING_FRAME_SIZE;
     uint8_t* frame = ring + frame_off;
     memset(frame, 0, PSP_RING_FRAME_SIZE);
     psp_store32(frame + 0,  (uint32_t)r->cmd_mc);
@@ -537,7 +561,7 @@ int rdna3_psp_cmd_submit(rdna3_core_t* c, rdna3_psp_ring_t* r, const rdna3_psp_g
     /* Ensure memory writes are visible before ringing doorbell. */
     __sync_synchronize();
 
-    uint32_t new_wptr = (wptr + PSP_RING_FRAME_SIZE) % r->ring_size;
+    uint32_t new_wptr = (wptr + PSP_RING_FRAME_SIZE / 4u) % (r->ring_size / 4u);
     psp_ring_write_wptr(c, base, new_wptr);
 
     /* Wait for fence. */
@@ -566,6 +590,7 @@ int rdna3_psp_tmr_init(rdna3_core_t* c, rdna3_psp_ring_t* r)
     if (r->tmr_mc) return RDNA3_OK;
 
     int rc;
+    uint64_t tmr_pa = 0;
     /* Prefer VRAM for TMR (PSP reads via MC/FB aperture before full GMC setup). */
     if (c->vram_aperture_valid && c->vram_visible && c->hal.mmio_write32) {
         uint64_t voff = 0;
@@ -586,21 +611,24 @@ int rdna3_psp_tmr_init(rdna3_core_t* c, rdna3_psp_ring_t* r)
         }
         r->tmr_mc = mc;
         r->tmr_voff = voff;
-        r->tmr_slot = 0;
+        tmr_pa = voff;
     } else {
-        uint32_t slot = 0; uint64_t iova = 0;
-        rc = rdna3_dma_alloc(c, RDNA3_PSP_TMR_SIZE, &slot, &iova);
+        uint32_t slot = 0; uint64_t gpu = 0;
+        rc = psp_buf_alloc(c, &r->mapper, RDNA3_PSP_TMR_SIZE, &slot, &gpu);
         if (rc) return rc;
         /* TMR must be 1MB aligned (PSP requirement). */
-        if (iova & (RDNA3_PSP_TMR_ALIGN - 1u)) {
-            rdna3_dma_free(c, slot);
+        void* opaque = NULL;
+        uint8_t* p = NULL;
+        if ((gpu & (RDNA3_PSP_TMR_ALIGN - 1u)) || rdna3_dma_get(c, slot, &opaque) ||
+            psp_ring_get_cpu(c, slot, &p)) {
+            psp_buf_free(c, &r->mapper, RDNA3_PSP_TMR_SIZE, slot, gpu);
             return RDNA3_E_NOSPC;
         }
-        uint8_t* p = NULL;
-        if ((rc = psp_ring_get_cpu(c, slot, &p))) { rdna3_dma_free(c, slot); return rc; }
         memset(p, 0, RDNA3_PSP_TMR_SIZE);
         r->tmr_slot = slot;
-        r->tmr_mc = iova;
+        r->tmr_mc = gpu;
+        r->alloc_mask |= PSP_HAS_TMR;
+        tmr_pa = c->dma[slot].iova;
     }
 
     rdna3_psp_gfx_cmd_t cmd;
@@ -609,14 +637,15 @@ int rdna3_psp_tmr_init(rdna3_core_t* c, rdna3_psp_ring_t* r)
     cmd.cmd.setup_tmr.buf_phy_addr_lo = (uint32_t)r->tmr_mc;
     cmd.cmd.setup_tmr.buf_phy_addr_hi = (uint32_t)(r->tmr_mc >> 32);
     cmd.cmd.setup_tmr.buf_size = RDNA3_PSP_TMR_SIZE;
-    cmd.cmd.setup_tmr.tmr_flags = 0;
-    cmd.cmd.setup_tmr.system_phy_addr_lo = (uint32_t)r->tmr_mc;
-    cmd.cmd.setup_tmr.system_phy_addr_hi = (uint32_t)(r->tmr_mc >> 32);
+    cmd.cmd.setup_tmr.tmr_flags = 2u; /* virt_phy_addr: both addresses are passed */
+    cmd.cmd.setup_tmr.system_phy_addr_lo = (uint32_t)tmr_pa;
+    cmd.cmd.setup_tmr.system_phy_addr_hi = (uint32_t)(tmr_pa >> 32);
 
     rc = rdna3_psp_cmd_submit(c, r, &cmd);
     if (rc) {
-        if (r->tmr_slot) rdna3_dma_free(c, r->tmr_slot);
-        r->tmr_slot = 0;
+        if (r->alloc_mask & PSP_HAS_TMR)
+            psp_buf_free(c, &r->mapper, RDNA3_PSP_TMR_SIZE, r->tmr_slot, r->tmr_mc);
+        r->alloc_mask &= (uint8_t)~PSP_HAS_TMR;
         r->tmr_mc = 0;
         r->tmr_voff = 0;
         return rc;
@@ -654,6 +683,53 @@ int rdna3_psp_load_ip_fw(rdna3_core_t* c, rdna3_psp_ring_t* r,
     cmd.cmd.load_ip_fw.fw_size = fw_size;
     cmd.cmd.load_ip_fw.fw_type = fw_type;
     return rdna3_psp_cmd_submit(c, r, &cmd);
+}
+
+static int psp_load_segment(rdna3_core_t* c, rdna3_psp_ring_t* r,
+                            const uint8_t* src, uint32_t size, uint32_t fw_type)
+{
+    uint32_t slot = 0; uint64_t gpu = 0;
+    int rc = psp_buf_alloc(c, &r->mapper, size, &slot, &gpu);
+    if (rc) return rc;
+    uint8_t* dst = NULL;
+    rc = psp_ring_get_cpu(c, slot, &dst);
+    if (!rc) {
+        memcpy(dst, src, size);
+        __sync_synchronize();
+        rc = rdna3_psp_load_ip_fw(c, r, gpu, size, fw_type);
+    }
+    /* After a timeout the PSP may still read the buffer: keep it allocated. */
+    if (rc != RDNA3_E_TIMEDOUT) psp_buf_free(c, &r->mapper, size, slot, gpu);
+    return rc;
+}
+
+int rdna3_psp_load_rs64(rdna3_core_t* c, rdna3_psp_ring_t* r, rdna3_fw_kind_t kind,
+                        uint32_t slot, uint32_t blob_size)
+{
+    if (!c || !r) return RDNA3_E_INVAL;
+    if (!r->initialized || !r->tmr_mc) return RDNA3_E_NOTREADY;
+
+    uint32_t code_type, stack_type, stacks;
+    switch (kind) {
+        case RDNA3_FW_PFP: code_type = RDNA3_GFX_FW_TYPE_RS64_PFP; stack_type = RDNA3_GFX_FW_TYPE_RS64_PFP_P0_STACK; stacks = 2; break;
+        case RDNA3_FW_ME:  code_type = RDNA3_GFX_FW_TYPE_RS64_ME;  stack_type = RDNA3_GFX_FW_TYPE_RS64_ME_P0_STACK;  stacks = 2; break;
+        case RDNA3_FW_MEC: code_type = RDNA3_GFX_FW_TYPE_RS64_MEC; stack_type = RDNA3_GFX_FW_TYPE_RS64_MEC_P0_STACK; stacks = 4; break;
+        default: return RDNA3_E_UNSUPP;
+    }
+
+    if (slot >= RDNA3_MAX_DMA || !c->dma[slot].used) return RDNA3_E_INVAL;
+    if (blob_size == 0 || blob_size > c->dma[slot].size) return RDNA3_E_INVAL;
+    uint8_t* blob = NULL;
+    int rc = psp_ring_get_cpu(c, slot, &blob);
+    if (rc) return rc;
+
+    rdna3_fw_rs64_t fw;
+    if ((rc = rdna3_fw_parse_rs64(blob, blob_size, &fw))) return rc;
+
+    rc = psp_load_segment(c, r, blob + fw.ucode_offset, fw.ucode_size, code_type);
+    for (uint32_t pipe = 0; !rc && pipe < stacks; pipe++)
+        rc = psp_load_segment(c, r, blob + fw.data_offset, fw.data_size, stack_type + pipe);
+    return rc;
 }
 
 int rdna3_psp_load_fw_vram(rdna3_core_t* c, rdna3_psp_ring_t* r,
