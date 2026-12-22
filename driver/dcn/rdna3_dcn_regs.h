@@ -22,8 +22,8 @@
 #define RDNA3_DCN_OTG_OTG_V_BLANK_START_END(pipe) (0x1b36u + (pipe) * 0x80u)
 #define RDNA3_DCN_OTG_OTG_V_SYNC_A(pipe) (0x1b37u + (pipe) * 0x80u)
 #define RDNA3_DCN_OTG_OTG_V_SYNC_A_CNTL(pipe) (0x1b38u + (pipe) * 0x80u)
-#define RDNA3_DCN_OTG_OTG_INTERLACE_CONTROL(pipe) (0x1b40u + (pipe) * 0x80u)
-#define RDNA3_DCN_OTG_OTG_GLOBAL_CONTROL0(pipe) (0x1b7cu + (pipe) * 0x80u)
+#define RDNA3_DCN_OTG_OTG_INTERLACE_CONTROL(pipe) (0x1b44u + (pipe) * 0x80u)
+#define RDNA3_DCN_OTG_OTG_GLOBAL_CONTROL0(pipe) (0x1b8fu + (pipe) * 0x80u)
 
 /* ---- HUBP / HUBPREQ (surface) ---- */
 #define RDNA3_DCN_HUBP_DCSURF_SURFACE_CONFIG(pipe) (0x05e5u + (pipe) * 0xdcu)
@@ -65,22 +65,22 @@
 #define RDNA3_DCN_DMCUB_GPINT_DATAIN0 0x01f7u
 #define RDNA3_DCN_DMCUB_GPINT_DATAIN1 0x01f8u
 
-/* ---- DP AUX (instance 0 base; stride 0x100 dwords, DCN32) ---- */
-#define RDNA3_DCN_AUX_CONTROL(inst) (0x1f50u + (inst) * 0x100u)
-#define RDNA3_DCN_AUX_SW_CONTROL(inst) (0x1f51u + (inst) * 0x100u)
-#define RDNA3_DCN_AUX_ARB_CONTROL(inst) (0x1f52u + (inst) * 0x100u)
-#define RDNA3_DCN_AUX_INTERRUPT_CONTROL(inst) (0x1f53u + (inst) * 0x100u)
-#define RDNA3_DCN_AUX_SW_STATUS(inst) (0x1f54u + (inst) * 0x100u)
-#define RDNA3_DCN_AUX_SW_DATA(inst) (0x1f56u + (inst) * 0x100u)
-#define RDNA3_DCN_AUX_DPHY_TX_CONTROL(inst) (0x1f59u + (inst) * 0x100u)
-#define RDNA3_DCN_AUX_DPHY_RX_CONTROL0(inst) (0x1f5au + (inst) * 0x100u)
+/* ---- DP AUX (instance 0 base; stride 0x1c dwords, DCN32) ---- */
+#define RDNA3_DCN_AUX_CONTROL(inst) (0x1f50u + (inst) * 0x1cu)
+#define RDNA3_DCN_AUX_SW_CONTROL(inst) (0x1f51u + (inst) * 0x1cu)
+#define RDNA3_DCN_AUX_ARB_CONTROL(inst) (0x1f52u + (inst) * 0x1cu)
+#define RDNA3_DCN_AUX_INTERRUPT_CONTROL(inst) (0x1f53u + (inst) * 0x1cu)
+#define RDNA3_DCN_AUX_SW_STATUS(inst) (0x1f54u + (inst) * 0x1cu)
+#define RDNA3_DCN_AUX_SW_DATA(inst) (0x1f56u + (inst) * 0x1cu)
+#define RDNA3_DCN_AUX_DPHY_TX_CONTROL(inst) (0x1f59u + (inst) * 0x1cu)
+#define RDNA3_DCN_AUX_DPHY_RX_CONTROL0(inst) (0x1f5au + (inst) * 0x1cu)
 
-/* ---- HPD (instance 0 base; stride 0x20 dwords). Offsets follow dcn_3_2_0 naming;
- * UNVERIFIED on real hardware. ---- */
-#define RDNA3_DCN_HPD_DC_HPD_CONTROL(inst)      (0x1a54u + (inst) * 0x20u)
-#define RDNA3_DCN_HPD_DC_HPD_INT_STATUS(inst)    (0x1a56u + (inst) * 0x20u)
-#define RDNA3_DCN_HPD_DC_HPD_INT_CONTROL(inst)   (0x1a57u + (inst) * 0x20u)
-#define RDNA3_DCN_HPD_DC_HPD_TOGGLE_FILT_CNTL(inst) (0x1a58u + (inst) * 0x20u)
+/* ---- HPD (instance 0 base; stride 8 dwords). Offsets follow dcn_3_2_0 naming;
+ * Untested on real hardware. ---- */
+#define RDNA3_DCN_HPD_DC_HPD_CONTROL(inst)      (0x1f16u + (inst) * 0x08u)
+#define RDNA3_DCN_HPD_DC_HPD_INT_STATUS(inst)    (0x1f14u + (inst) * 0x08u)
+#define RDNA3_DCN_HPD_DC_HPD_INT_CONTROL(inst)   (0x1f15u + (inst) * 0x08u)
+#define RDNA3_DCN_HPD_DC_HPD_TOGGLE_FILT_CNTL(inst) (0x1f18u + (inst) * 0x08u)
 #define RDNA3_DCN_MAX_HPD 6u
 
 /* ---- field masks/shifts ---- */
@@ -180,12 +180,12 @@
 #define RDNA3_DCN_S_AUX_CONTROL__AUX_RESET_DONE 5u
 
 /* HPD (UNVERIFIED mask names/positions, follow dcn_3_2_0 convention) */
-#define RDNA3_DCN_M_DC_HPD_INT_STATUS__DC_HPD_SENSE_DELAYED 0x00000001u
-#define RDNA3_DCN_S_DC_HPD_INT_STATUS__DC_HPD_SENSE_DELAYED 0u
-#define RDNA3_DCN_M_DC_HPD_INT_STATUS__DC_HPD_RX_INT_DELAYED 0x00000002u
-#define RDNA3_DCN_S_DC_HPD_INT_STATUS__DC_HPD_RX_INT_DELAYED 1u
-#define RDNA3_DCN_M_DC_HPD_CONTROL__DC_HPD_EN 0x00000001u
-#define RDNA3_DCN_S_DC_HPD_CONTROL__DC_HPD_EN 0u
+#define RDNA3_DCN_M_DC_HPD_INT_STATUS__DC_HPD_SENSE_DELAYED 0x00000010u
+#define RDNA3_DCN_S_DC_HPD_INT_STATUS__DC_HPD_SENSE_DELAYED 4u
+#define RDNA3_DCN_M_DC_HPD_INT_STATUS__DC_HPD_RX_INT_DELAYED 0x00000100u
+#define RDNA3_DCN_S_DC_HPD_INT_STATUS__DC_HPD_RX_INT_DELAYED 8u
+#define RDNA3_DCN_M_DC_HPD_CONTROL__DC_HPD_EN 0x10000000u
+#define RDNA3_DCN_S_DC_HPD_CONTROL__DC_HPD_EN 28u
 #define RDNA3_DCN_M_AUX_SW_CONTROL__AUX_SW_GO 0x00000001u
 #define RDNA3_DCN_S_AUX_SW_CONTROL__AUX_SW_GO 0u
 #define RDNA3_DCN_M_AUX_SW_CONTROL__AUX_SW_START_DELAY 0x000000f0u
@@ -194,9 +194,47 @@
 #define RDNA3_DCN_S_AUX_SW_CONTROL__AUX_SW_WR_BYTES 16u
 #define RDNA3_DCN_M_AUX_SW_STATUS__AUX_SW_DONE 0x00000001u
 #define RDNA3_DCN_S_AUX_SW_STATUS__AUX_SW_DONE 0u
-#define RDNA3_DCN_M_AUX_SW_STATUS__AUX_SW_REPLY_BYTE_COUNT 0x000000f8u
-#define RDNA3_DCN_S_AUX_SW_STATUS__AUX_SW_REPLY_BYTE_COUNT 3u
+#define RDNA3_DCN_M_AUX_SW_STATUS__AUX_SW_REPLY_BYTE_COUNT 0x1f000000u
+#define RDNA3_DCN_S_AUX_SW_STATUS__AUX_SW_REPLY_BYTE_COUNT 24u
 #define RDNA3_DCN_M_AUX_INTERRUPT_CONTROL__AUX_SW_DONE_ACK 0x00000002u
 #define RDNA3_DCN_S_AUX_INTERRUPT_CONTROL__AUX_SW_DONE_ACK 1u
+
+/* ---- cold bring-up (generated from dcn_3_2_0_offset.h) ---- */
+#define RDNA3_DCN_DMCUB_CNTL2 0x0200u
+#define RDNA3_DCN_MMHUBBUB_SOFT_RESET 0x0342u
+#define RDNA3_DCN_DCN_VM_FB_LOCATION_BASE 0x0475u
+#define RDNA3_DCN_DCN_VM_FB_OFFSET 0x0477u
+#define RDNA3_DCN_DMCUB_SCRATCH7 0x01eau
+#define RDNA3_DCN_DMCUB_SCRATCH14 0x01f1u
+#define RDNA3_DCN_DMCUB_INBOX1_BASE_ADDRESS 0x01d4u
+#define RDNA3_DCN_DMCUB_INBOX1_SIZE 0x01d5u
+#define RDNA3_DCN_DMCUB_REGION3_CW1_OFFSET 0x01b7u
+#define RDNA3_DCN_DMCUB_REGION3_CW1_OFFSET_HIGH 0x01b8u
+#define RDNA3_DCN_DMCUB_REGION3_CW1_BASE_ADDRESS 0x01a6u
+#define RDNA3_DCN_DMCUB_REGION3_CW1_TOP_ADDRESS 0x01aeu
+#define RDNA3_DCN_DMCUB_REGION3_CW3_OFFSET 0x01bbu
+#define RDNA3_DCN_DMCUB_REGION3_CW3_OFFSET_HIGH 0x01bcu
+#define RDNA3_DCN_DMCUB_REGION3_CW3_BASE_ADDRESS 0x01a8u
+#define RDNA3_DCN_DMCUB_REGION3_CW3_TOP_ADDRESS 0x01b0u
+#define RDNA3_DCN_DMCUB_REGION3_CW4_OFFSET 0x01bdu
+#define RDNA3_DCN_DMCUB_REGION3_CW4_OFFSET_HIGH 0x01beu
+#define RDNA3_DCN_DMCUB_REGION3_CW4_BASE_ADDRESS 0x01a9u
+#define RDNA3_DCN_DMCUB_REGION3_CW4_TOP_ADDRESS 0x01b1u
+/* MPC registers use DCN base index 3. */
+#define RDNA3_DCN_MPC_BASE_IDX 3
+#define RDNA3_DCN_MPCC_TOP_SEL(i) (0x0000u + (i) * 0x15u)
+#define RDNA3_DCN_MPCC_BOT_SEL(i) (0x0001u + (i) * 0x15u)
+#define RDNA3_DCN_MPCC_OPP_ID(i) (0x0002u + (i) * 0x15u)
+#define RDNA3_DCN_MPC_OUT_MUX(i) (0x03d8u + (i) * 0x4u)
+#define RDNA3_DCN_OPTC_DATA_SOURCE(i) (0x1acbu + (i) * 0x10u)
+#define RDNA3_DCN_DIG_FE_CNTL(i) (0x208bu + (i) * 0x100u)
+#define RDNA3_DCN_DP_LINK_CNTL(i) (0x2108u + (i) * 0x100u)
+#define RDNA3_DCN_DP_VID_STREAM_CNTL(i) (0x210cu + (i) * 0x100u)
+#define RDNA3_DCN_DP_STEER_FIFO(i) (0x210du + (i) * 0x100u)
+#define RDNA3_DCN_DP_VID_TIMING(i) (0x2110u + (i) * 0x100u)
+#define RDNA3_DCN_DP_VID_N(i) (0x2111u + (i) * 0x100u)
+#define RDNA3_DCN_DP_VID_M(i) (0x2112u + (i) * 0x100u)
+#define RDNA3_DCN_DP_DPHY_CNTL(i) (0x2117u + (i) * 0x100u)
+#define RDNA3_DCN_DP_DPHY_TRAINING_PATTERN_SEL(i) (0x2118u + (i) * 0x100u)
 
 #endif

@@ -17,6 +17,7 @@ static uint32_t g_regs[0x80000 / 4];
 static int      g_writes, g_gone, g_fail_write_off, g_seq_n;
 static uint32_t g_seq[16];            /* byte offsets of writes, in order */
 static uint32_t g_seq_val[16];
+static int      g_dmub_alive;         /* mock DMCUB firmware */
 
 static int cfg_r(void* c, uint16_t o, uint16_t* v) {
     (void)c;
@@ -43,6 +44,10 @@ static int mw(void* c, uint8_t b, uint32_t o, uint32_t v) {
     if (g_seq_n < 16) { g_seq[g_seq_n] = o; g_seq_val[g_seq_n] = v; }
     g_seq_n++; g_writes++;
     g_regs[o / 4] = v;
+    if (g_dmub_alive && o == BYTE(RDNA3_DCN_DMCUB_INBOX1_WPTR))
+        g_regs[BYTE(RDNA3_DCN_DMCUB_INBOX1_RPTR) / 4] = v;
+    if (g_dmub_alive && o == BYTE(RDNA3_DCN_DMCUB_CNTL2) && !(v & 1u))
+        g_regs[BYTE(RDNA3_DCN_DMCUB_SCRATCH0) / 4] = 1;
     return 0;
 }
 static int da(void* c, uint64_t s, void** op, uint64_t* iova) { (void)c; (void)s; (void)op; (void)iova; return -1; }
@@ -298,31 +303,45 @@ static void test_set_mode(void)
     assert((g_regs[BYTE(RDNA3_DCN_HUBP_DCHUBP_CNTL(0)) / 4] & RDNA3_DCN_M_DCHUBP_CNTL__HUBP_BLANK_EN) == 0);
 }
 
-static void make_ucode(uint8_t* buf, uint32_t len)
-{
-    memset(buf, 0, len);
-    buf[0] = (uint8_t)(len & 0xFF); buf[1] = (uint8_t)((len >> 8) & 0xFF);
-    buf[2] = (uint8_t)((len >> 16) & 0xFF); buf[3] = (uint8_t)((len >> 24) & 0xFF);
-    buf[4] = 32;
-    buf[8] = 1;
-    buf[20] = 64;
-    buf[24] = 32;
-}
-
 static void test_dmub_boot(void)
 {
-    uint8_t fw[96];
-    uint64_t fb_off = 0x01000000ull;
-    make_ucode(fw, sizeof(fw));
-    setup(1, 3, 2, 3);
-    assert(rdna3_dcn_dmub_boot(&g_core, fw, sizeof(fw), fb_off, 0) == RDNA3_E_INVAL);
+    static uint8_t ring[RDNA3_DCN_DMUB_RB_SIZE];
+    rdna3_dcn_dmub_t d;
+    rdna3_dcn_dmub_params_t p = {
+        { FB_START + 0x1000000, 0x40000 }, { FB_START + 0x1100000, 0x40000 },
+        { FB_START + 0x1200000, 0x40000 }, { FB_START + 0x1300000, 0x10000 }, ring };
+    setup(1, 3, 2, 4);
+    assert(rdna3_dcn_dmub_boot(&g_core, &p, &d, 0) == RDNA3_E_INVAL);
     assert(g_writes == 0);
-    assert(rdna3_dcn_dmub_boot(&g_core, fw, sizeof(fw), fb_off, RDNA3_DCN_BRINGUP_DMUB) == RDNA3_OK);
-    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_REGION0_OFFSET) / 4] == (uint32_t)(FB_START + fb_off));
-    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_REGION0_OFFSET_HIGH) / 4] == (uint32_t)((FB_START + fb_off) >> 32));
-    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_REGION3_CW0_OFFSET) / 4] == (uint32_t)(FB_START + fb_off));
-    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_CNTL) / 4] & RDNA3_DCN_M_DMCUB_CNTL__DMCUB_ENABLE);
-    assert((g_regs[BYTE(RDNA3_DCN_DMCUB_SEC_CNTL) / 4] & RDNA3_DCN_M_DMCUB_SEC_CNTL__DMCUB_SEC_RESET) == 0);
+    g_regs[BYTE(RDNA3_DCN_DCN_VM_FB_LOCATION_BASE) / 4] = (uint32_t)(FB_START >> 24);
+    /* Firmware never reports ready. */
+    assert(rdna3_dcn_dmub_boot(&g_core, &p, &d, RDNA3_DCN_BRINGUP_DMUB) == RDNA3_E_TIMEDOUT);
+    assert(!d.ready);
+    g_dmub_alive = 1;
+    assert(rdna3_dcn_dmub_boot(&g_core, &p, &d, RDNA3_DCN_BRINGUP_DMUB) == RDNA3_OK);
+    assert(d.ready);
+    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_REGION3_CW0_OFFSET) / 4] == 0x1000000u);
+    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_REGION3_CW0_TOP_ADDRESS) / 4] == (0x8003FFFFu));
+    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_REGION3_CW4_OFFSET_HIGH) / 4] == (uint32_t)(FB_START >> 32));
+    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_INBOX1_SIZE) / 4] == RDNA3_DCN_DMUB_RB_SIZE);
+    assert(!(g_regs[BYTE(RDNA3_DCN_DMCUB_CNTL2) / 4] & 1u));
+
+    /* Cold DP path: the mock sink reports zero capabilities, so training is refused and
+     * the PHY is switched off again. Checks the DMUB command stream. */
+    rdna3_dcn_dp_config_t k = { .otg = 1, .opp = 1, .dpp = 1, .dig = 1, .phy = 2, .lane_count = 4,
+                                .link_rate = 0x0A, .pixclk_100hz = 1485000, .bpc = 8 };
+    g_regs[BYTE(RDNA3_DCN_AUX_SW_STATUS(0)) / 4] = RDNA3_DCN_M_AUX_SW_STATUS__AUX_SW_DONE |
+        (1u << RDNA3_DCN_S_AUX_SW_STATUS__AUX_SW_REPLY_BYTE_COUNT);
+    assert(rdna3_dcn_dp_enable(&g_core, &d, &k, 0) == RDNA3_E_INVAL);
+    assert(rdna3_dcn_dp_enable(&g_core, &d, &k, RDNA3_DCN_BRINGUP_ALL) == RDNA3_E_UNSUPP);
+    assert(ring[0] == 128 && ring[1] == 2);     /* SET_PIXEL_CLOCK */
+    assert(ring[64 + 1] == 0);                  /* DIGX_ENCODER_CONTROL */
+    assert(ring[128 + 1] == 1 && ring[128 + 4] == 2 && ring[128 + 5] == 1); /* PHY enable */
+    assert(ring[192 + 1] == 1 && ring[192 + 5] == 0);                       /* PHY disable */
+    assert(d.wptr == 4 * RDNA3_DCN_DMUB_CMD_SIZE);
+    k.lane_count = 1; k.link_rate = 0x06;       /* 1080p60 does not fit RBR x1 */
+    assert(rdna3_dcn_dp_enable(&g_core, &d, &k, RDNA3_DCN_BRINGUP_ALL) == RDNA3_E_INVAL);
+    g_dmub_alive = 0;
 }
 
 static void test_aux_dpcd_edid(void)

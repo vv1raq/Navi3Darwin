@@ -200,7 +200,7 @@ The IH is only set up in bring-up mode (`RDNA3Bringup`), because enabling it wri
 
 `driver/dcn/rdna3_dcn.{c,h}`, registers in `rdna3_dcn_regs.h` (generated/extended from amdgpu `dcn_3_2_0` / `dcn_3_2_1` headers). The DCN base is base index 2 of the DMU block (hw id 271) from IP discovery; DCN 3.2.x is required, anything else is `RDNA3_E_UNSUPP`.
 
-**What it is.** A DCN 3.2 bring-up/display module with a safe boot-framebuffer reuse path and bringup-gated programming paths. It is not a full amdgpu DC stack (no full MPC/DPP/DIO/PHY/DMUB-RPC pipeline).
+**What it is.** A DCN 3.2 bring-up/display module with a safe boot-framebuffer reuse path and bringup-gated programming paths. It is not a full amdgpu DC stack (cold DP path is partial and untested; no DPP/OPP/HUBBUB pipeline).
 
 - `rdna3_dcn_probe()` is read-only. For each of the 4 pipes it reads OTG timing, HUBP surface state (pixel format, viewport, pitch, 48-bit primary/meta surface address) and tiling/DCC layout. With GMC aperture probe done, the surface is translated to a VRAM offset (`surface_mc - fb_start`). `cpu_visible` is reported only for linear, non-DCC surfaces whose full span fits inside BAR0.
 - `rdna3_dcn_set_scanout()` remains the safe fallback write path for an already-running pipe: sets `SURFACE_UPDATE_LOCK`, writes `PRIMARY_SURFACE_ADDRESS_HIGH` then low, releases lock (also on write failure). Linear surfaces keep full-span aperture/reservation checks; tiled/DCC surfaces are treated as unknown-span.
@@ -210,7 +210,7 @@ The IH is only set up in bring-up mode (`RDNA3Bringup`), because enabling it wri
 - `rdna3_dcn_disable_pipe()` blanks HUBP and clears OTG master enable (bringup-gated).
 - `rdna3_dcn_hpd_read()` reads HPD sense/control registers (read-only; register offsets are UNVERIFIED).
 - `rdna3_dcn_list_outputs()` exposes a logical output map (AUX/HPD/pipe slots) for multiple pipes/outputs; connected state is best-effort (HPD sense / active pipe).
-- `rdna3_dcn_dmub_boot()` is a bringup-gated DMUB boot path (`RDNA3_DCN_BRINGUP_DMUB`): parses firmware via `rdna3_fw_parse_ucode()`, programs DMCUB region0/3 windows, issues reset/enable, clears scratch0. Real DMUB inbox/RPC bring-up is not complete.
+- `rdna3_dcn_dmub_boot()` backdoor-loads CW0/CW1, maps VBIOS (CW3) and inbox1 (CW4) and releases DMCUB; the caller allocates and fills the windows. `rdna3_dcn_dp_enable()` then runs MPC, pixel clock, encoder, PHY, link training and stream enable. Missing: DCCG clock tree, HUBBUB watermarks/DLG/TTU, DPP/OPP setup, HDMI, the caller-side firmware/VBIOS loading in the kext. None of it has run on hardware.
 - `rdna3_dcn_dccg_init()` is a bringup-gated minimal DCCG clock gate enable (`RDNA3_DCN_BRINGUP_DCCG`).
 - `rdna3_dcn_aux_transfer()` / `rdna3_dcn_dpcd_read()` / `rdna3_dcn_edid_read()` provide bringup-gated DP AUX/DPCD/EDID readback (`RDNA3_DCN_BRINGUP_LINK`).
 - `rdna3_dcn_link_train_dp()` is a bringup-gated minimal DP link-training state machine over DPCD/AUX (CR/EQ/training-off writes). PHY register programming is board-specific and unverified.

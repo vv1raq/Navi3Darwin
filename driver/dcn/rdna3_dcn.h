@@ -15,6 +15,9 @@
  * Register offsets come from amdgpu dcn_3_2_0/3_2_1 headers; DCN base is base index 2
  * of the DMU block from IP discovery, never hard-coded.
  *
+ * Cold DP bring-up (DMUB, PHY via VBIOS commands, MPC, DIO) is at the end of this header.
+ * Not covered: DCCG clock tree, HUBBUB watermarks/DLG/TTU, DPP/OPP setup, HDMI.
+ *
  * Unverified on hardware. If DCN is clock/power gated, reads may return all ones
  * (RDNA3_E_NODEV) or stall on some boards. */
 #ifndef RDNA3_DCN_H
@@ -252,12 +255,6 @@ int rdna3_dcn_hpd_poll_event(rdna3_core_t* c, uint32_t hpd_inst, uint32_t ack, r
 /* Enumerate logical outputs (static mapping over HPD/AUX slots; no writes). */
 int rdna3_dcn_list_outputs(rdna3_core_t* c, rdna3_dcn_outputs_t* out);
 
-/* DMUB firmware load/boot (bringup-gated). Parses/validates firmware with rdna3_fw_parse_ucode()
- * and loads it into DMUB-accessible memory region programming (DMCUB_REGION3). Requires
- * RDNA3_DCN_BRINGUP_DMUB. This is a minimal boot sequence; unverified on hardware. */
-int rdna3_dcn_dmub_boot(rdna3_core_t* c, const uint8_t* fw, uint32_t fw_len,
-                        uint64_t fb_offset, uint32_t bringup_flags);
-
 /* Enable DCCG display clocks (bringup-gated, minimal). */
 int rdna3_dcn_dccg_init(rdna3_core_t* c, uint32_t bringup_flags);
 
@@ -345,6 +342,58 @@ int rdna3_dcn_poll_hotplug(rdna3_core_t* c, uint32_t ack, rdna3_dcn_hpd_event_t_
 /* DMUB GPINT command (minimal mailbox). UNVERIFIED; bringup-gated. */
 int rdna3_dcn_dmub_gpint_command(rdna3_core_t* c, uint32_t cmd, uint32_t param, uint32_t* out_status,
                                  uint32_t timeout_ms, uint32_t bringup_flags);
+
+/* ---- Cold bring-up: DMUB, PHY, MPC, DIO. Untested on hardware. ---- */
+
+/* A memory window already allocated and filled by the caller. */
+typedef struct { uint64_t mc; uint32_t size; } rdna3_dcn_window_t;
+
+typedef struct {
+    rdna3_dcn_window_t inst;     /* CW0: DMCUB instruction/const, PSP header and footer stripped */
+    rdna3_dcn_window_t stack;    /* CW1: stack + context */
+    rdna3_dcn_window_t bios;     /* CW3: VBIOS image, used by the VBIOS commands */
+    rdna3_dcn_window_t mailbox;  /* CW4: inbox1 ring, >= RDNA3_DCN_DMUB_RB_SIZE */
+    volatile uint8_t* mailbox_cpu;
+} rdna3_dcn_dmub_params_t;
+
+#define RDNA3_DCN_DMUB_CMD_SIZE 64u
+#define RDNA3_DCN_DMUB_RB_SIZE  (64u * 128u)
+
+typedef struct {
+    volatile uint8_t* ring;
+    uint32_t wptr;
+    uint8_t  ready;
+} rdna3_dcn_dmub_t;
+
+/* Backdoor-load windows, set up inbox1 and release DMCUB from reset. */
+int rdna3_dcn_dmub_boot(rdna3_core_t* c, const rdna3_dcn_dmub_params_t* p,
+                        rdna3_dcn_dmub_t* dmub, uint32_t bringup_flags);
+
+/* GPINT: command is 12 bits; waits for firmware to clear the status nibble. */
+int rdna3_dcn_dmub_gpint_command(rdna3_core_t* c, uint32_t cmd, uint32_t param, uint32_t* out_response,
+                                 uint32_t timeout_ms, uint32_t bringup_flags);
+
+typedef struct {
+    uint8_t  otg, opp, dpp;      /* pipe resources */
+    uint8_t  dig;                /* DIG front end / DP stream encoder */
+    uint8_t  phy;                /* 0 = UNIPHYA */
+    uint8_t  aux_inst, hpd_inst;
+    uint8_t  pll_id;             /* ATOM PLL id, board specific (VBIOS object table) */
+    uint8_t  encoder_obj_id;     /* ATOM encoder object id, board specific */
+    uint8_t  connector_obj_id;   /* board specific */
+    uint8_t  lane_count;         /* 1, 2 or 4 */
+    uint8_t  link_rate;          /* DPCD code: 0x06, 0x0A, 0x14, 0x1E */
+    uint32_t pixclk_100hz;
+    uint8_t  bpc;                /* 8 only */
+} rdna3_dcn_dp_config_t;
+
+/* MPC: dpp -> MPCC[dpp] -> OPP[opp], opaque single layer. */
+int rdna3_dcn_mpc_connect(rdna3_core_t* c, uint32_t dpp, uint32_t opp, uint32_t bringup_flags);
+
+/* Cold DP path: pixel clock, encoder setup, PHY enable, link training, DP M/N, stream on.
+ * The OTG/HUBP must already be programmed (rdna3_dcn_set_mode). */
+int rdna3_dcn_dp_enable(rdna3_core_t* c, rdna3_dcn_dmub_t* dmub, const rdna3_dcn_dp_config_t* cfg,
+                        uint32_t bringup_flags);
 
 #ifdef __cplusplus
 }
