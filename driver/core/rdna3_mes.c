@@ -497,12 +497,14 @@ int rdna3_mes_init_scheduler_mqd(rdna3_core_t* c, rdna3_mes_t* mes)
 {
     if (!c || !mes) return RDNA3_E_INVAL;
     if (!mes->ready) return RDNA3_E_NOTREADY;
+    if (!mes->mapper.map || !mes->mapper.unmap) return RDNA3_E_NOTREADY;
     if (mes->schq_mqd_slot < RDNA3_MAX_DMA) {
         (void)rdna3_dma_unpin(c, mes->schq_mqd_slot);
         rdna3_dma_free(c, mes->schq_mqd_slot);
     }
     mes->schq_mqd_slot = 0xFFFFFFFFu;
     mes->schq_mqd_iova = 0;
+    mes->schq_mqd_gpu = 0;
     mes->schq_mqd_size = 0;
     mes->schq_initialized = 0;
 
@@ -518,9 +520,20 @@ int rdna3_mes_init_scheduler_mqd(rdna3_core_t* c, rdna3_mes_t* mes)
     memset(cpu, 0, RDNA3_MES_SCHQ_MQD_SIZE);
 
     if (rdna3_dma_pin(c, slot)) { rdna3_dma_free(c, slot); return RDNA3_E_NOSPC; }
+    
+    /* Map the scheduler MQD into GART so MES sees a GPU address. */
+    uint64_t gart_base = 0;
+    uint32_t gart_pages = 0;
+    rc = mes_map_image(mes, iova, RDNA3_MES_SCHQ_MQD_SIZE, &gart_base, &gart_pages);
+    if (rc) {
+        (void)rdna3_dma_unpin(c, slot);
+        rdna3_dma_free(c, slot);
+        return rc;
+    }
+
     mes->schq_mqd_slot = slot;
     mes->schq_mqd_iova = iova;
-    mes->schq_mqd_gpu = iova; /* identity by default; hw_init may remap via GART */
+    mes->schq_mqd_gpu = gart_base; /* GART address for MES firmware */
     mes->schq_mqd_size = RDNA3_MES_SCHQ_MQD_SIZE;
     mes->schq_initialized = 1;
     return RDNA3_OK;
@@ -529,10 +542,13 @@ int rdna3_mes_init_scheduler_mqd(rdna3_core_t* c, rdna3_mes_t* mes)
 int rdna3_mes_init_log_buffer(rdna3_core_t* c, rdna3_mes_t* mes, uint32_t size)
 {
     if (!c || !mes) return RDNA3_E_INVAL;
+    if (!mes->mapper.map || !mes->mapper.unmap) return RDNA3_E_NOTREADY;
     if (size < 4096u) size = RDNA3_MES_LOG_DEFAULT_SIZE;
     if (size > RDNA3_DMA_MAX_SIZE) return RDNA3_E_INVAL;
     if (mes->log_slot < RDNA3_MAX_DMA) {
         (void)rdna3_dma_unpin(c, mes->log_slot);
+        if (mes->log_gpu)
+            mes->mapper.unmap(mes->mapper.ctx, mes->log_gpu, (mes->log_size + 4095u) / 4096u);
         rdna3_dma_free(c, mes->log_slot);
     }
     mes->log_slot = 0xFFFFFFFFu;
@@ -552,9 +568,20 @@ int rdna3_mes_init_log_buffer(rdna3_core_t* c, rdna3_mes_t* mes, uint32_t size)
     if (!cpu) { rdna3_dma_free(c, slot); return RDNA3_E_UNSUPP; }
     memset(cpu, 0, size);
     if (rdna3_dma_pin(c, slot)) { rdna3_dma_free(c, slot); return RDNA3_E_NOSPC; }
+
+    /* Map the log buffer into GART so MES sees a GPU address. */
+    uint64_t gart_base = 0;
+    uint32_t gart_pages = 0;
+    rc = mes_map_image(mes, iova, size, &gart_base, &gart_pages);
+    if (rc) {
+        (void)rdna3_dma_unpin(c, slot);
+        rdna3_dma_free(c, slot);
+        return rc;
+    }
+
     mes->log_slot = slot;
     mes->log_iova = iova;
-    mes->log_gpu = iova; /* identity by default; hw_init may remap via GART */
+    mes->log_gpu = gart_base; /* GART address for MES firmware */
     mes->log_size = size;
     return RDNA3_OK;
 }
@@ -677,13 +704,13 @@ int rdna3_mes_build_set_log_buffer(const rdna3_mes_t* mes,
                                    uint32_t packet[RDNA3_MES_API_FRAME_DWORDS])
 {
     if (!mes || !packet) return RDNA3_E_INVAL;
-    if (!mes->ready || mes->log_slot >= RDNA3_MAX_DMA || !mes->log_iova || !mes->log_size)
+    if (!mes->ready || mes->log_slot >= RDNA3_MAX_DMA || !mes->log_gpu || !mes->log_size)
         return RDNA3_E_NOTREADY;
     memset(packet, 0, RDNA3_MES_API_FRAME_DWORDS * sizeof(*packet));
     packet[0] = MES_HEADER(MES_SCH_API_SET_LOG_BUFFER);
     /* MESAPI__SET_LOGGING_BUFFER: header(1), log_type(1), logging_buffer_addr(2), number_of_entries(1), interrupt_entry(1), api_status(4) */
     packet[1] = 0; /* log_type: GFX queue type as conservative default */
-    put64(packet, 2, mes->log_gpu ? mes->log_gpu : mes->log_iova);
+    put64(packet, 2, mes->log_gpu); /* GART address; mapped by init_log_buffer */
     /* number of entries: derive from buffer size minus header, entry size is 32 bytes. */
     {
         uint32_t header_bytes = 32u; /* MES_LOG_ENTRY_HEADER is 32 bytes (4+4+8+8+8) */
@@ -746,16 +773,22 @@ int rdna3_mes_set_scheduling_config(rdna3_core_t* c, rdna3_mes_t* mes)
     return RDNA3_OK;
 }
 
+/* MES firmware version threshold for SET_HW_RESOURCES_1 support.
+ * From amdgpu: GC 11.0.x MES v11 requires ucode version >= 0x52 (82) for
+ * the SET_HW_RESOURCES_1 packet (opcode 19) with enable_mes_info_ctx.
+ * The version is read from CP_MES_GP3_LO at hw_init time. */
+#define MES_VERSION_HW_RESOURCES_1  0x52u
+
 int rdna3_mes_hw_resources_1_supported(const rdna3_mes_t* mes)
 {
     if (!mes || !mes->ready) return 0;
-    /* MES v11 (GC 11.x) exposes SET_HW_RESOURCES_1 (opcode 19). Gate on a known
-     * MES ucode version/capability instead of probing by timeout. Version 0 means
-     * firmware header was not parsed/loaded properly. */
-    if (mes->fw[RDNA3_MES_PIPE_SCH].version == 0) return 0;
-    /* GC 11.0.x MES (v11) supports this packet; require the scheduler context
-     * (used by enable_mes_info_ctx) to be initialized for a meaningful submission. */
-    if (!mes->schq_initialized || !mes->schq_mqd_iova) return 0;
+    /* MES v11 (GC 11.x) exposes SET_HW_RESOURCES_1 (opcode 19). Gate on the
+     * scheduler firmware version read from CP_MES_GP3_LO (stored in sched_version).
+     * Versions < 0x52 do not support the enable_mes_info_ctx field. */
+    if (mes->sched_version < MES_VERSION_HW_RESOURCES_1) return 0;
+    /* Require the scheduler context (used by enable_mes_info_ctx) to be initialized
+     * for a meaningful submission. The scheduler MQD must be GART-mapped. */
+    if (!mes->schq_initialized || !mes->schq_mqd_gpu) return 0;
     return 1;
 }
 
@@ -783,9 +816,9 @@ int rdna3_mes_build_set_hw_resources_1(rdna3_core_t* c,
      */
     /* api_status filled by submit at dword 1 */
     packet[5] = 0; packet[6] = 0; /* timestamp */
-    if ((mes->schq_mqd_gpu || mes->schq_mqd_iova) && mes->schq_mqd_size) {
+    if (mes->schq_mqd_gpu && mes->schq_mqd_size) {
         packet[7] = 1u; /* enable_mes_info_ctx */
-        put64(packet, 8, mes->schq_mqd_gpu ? mes->schq_mqd_gpu : mes->schq_mqd_iova);
+        put64(packet, 8, mes->schq_mqd_gpu); /* GART address; mapped by init_scheduler_mqd */
         packet[10] = mes->schq_mqd_size;
         packet[11] = 100u; /* mes_kiq_unmap_timeout ms, conservative default */
     } else {
@@ -862,9 +895,9 @@ static int mes_build_set_hw_resources_for_ring(rdna3_core_t* c,
     flags |= (1u << 10); /* enable_reg_active_poll */
     packet[54] = flags;
     packet[55] = 50u; /* oversubscription_timer */
-    if (mes->log_gpu || mes->log_iova) {
+    if (mes->log_gpu) {
         /* event_intr_history_gpu_mc_ptr (dwords 58..59) points to log buffer when available. */
-        put64(packet, 58, mes->log_gpu ? mes->log_gpu : mes->log_iova);
+        put64(packet, 58, mes->log_gpu);
     }
     return RDNA3_OK;
 }
@@ -1636,6 +1669,12 @@ int rdna3_mes_stop(rdna3_core_t* c, rdna3_mes_t* mes)
             mes->mapper.unmap(mes->mapper.ctx, mes->fw[pipe].data_map, mes->fw[pipe].data_pages);
         mes_release_fw(c, mes, pipe);
     }
+    /* Unmap scheduler MQD and log buffer GART mappings. */
+    if (mes->schq_mqd_gpu && mes->schq_mqd_size)
+        mes->mapper.unmap(mes->mapper.ctx, mes->schq_mqd_gpu, (mes->schq_mqd_size + 4095u) / 4096u);
+    if (mes->log_gpu && mes->log_size)
+        mes->mapper.unmap(mes->mapper.ctx, mes->log_gpu, (mes->log_size + 4095u) / 4096u);
+
     mes->running = 0;
     mes->booted = 0;
     mes->kiq_booted = 0;
@@ -1654,9 +1693,11 @@ int rdna3_mes_stop(rdna3_core_t* c, rdna3_mes_t* mes)
     mes->mes_wptr = 0;
     mes->next_fence = 0;
     mes->schq_mqd_iova = 0;
+    mes->schq_mqd_gpu = 0;
     mes->schq_mqd_size = 0;
     mes->schq_initialized = 0;
     mes->log_iova = 0;
+    mes->log_gpu = 0;
     mes->log_size = 0;
     mes->ready = 0;
     mes->doorbell_configured = 0;

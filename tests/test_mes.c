@@ -514,6 +514,29 @@ int main(void)
     assert(mes2.vmid_mask_mmhub == mes2.vmid_mask_gfxhub);
     assert(mes2.paging_vmid == 0);
 
+    /* HW_RESOURCES_1 version gating test. */
+    {
+        static rdna3_mes_t mes_ver;
+        assert(rdna3_mes_probe(&c, &mes_ver) == RDNA3_OK);
+        /* Not ready -> unsupported */
+        assert(rdna3_mes_hw_resources_1_supported(&mes_ver) == 0);
+        mes_ver.ready = 1;
+        mes_ver.schq_initialized = 1;
+        mes_ver.schq_mqd_gpu = 0x1000;
+        mes_ver.schq_mqd_size = RDNA3_MES_SCHQ_MQD_SIZE;
+        /* Version < 0x52 -> unsupported */
+        mes_ver.sched_version = 0x51;
+        assert(rdna3_mes_hw_resources_1_supported(&mes_ver) == 0);
+        /* Version >= 0x52 -> supported */
+        mes_ver.sched_version = 0x52;
+        assert(rdna3_mes_hw_resources_1_supported(&mes_ver) == 1);
+        mes_ver.sched_version = 0x70;
+        assert(rdna3_mes_hw_resources_1_supported(&mes_ver) == 1);
+        /* Missing schq_mqd_gpu -> unsupported */
+        mes_ver.schq_mqd_gpu = 0;
+        assert(rdna3_mes_hw_resources_1_supported(&mes_ver) == 0);
+    }
+
     /* Fresh MES instance for the optional API commands. */
     static rdna3_mes_t mes3;
     assert(rdna3_mes_probe(&c, &mes3) == RDNA3_OK);
@@ -524,9 +547,11 @@ int main(void)
 
     /* Scheduler MQD and log buffer. */
     assert(rdna3_mes_init_scheduler_mqd(&c, &mes3) == RDNA3_OK);
-    assert(mes3.schq_initialized && mes3.schq_mqd_iova && mes3.schq_mqd_size == RDNA3_MES_SCHQ_MQD_SIZE);
+    assert(mes3.schq_initialized && mes3.schq_mqd_iova && mes3.schq_mqd_gpu && mes3.schq_mqd_size == RDNA3_MES_SCHQ_MQD_SIZE);
+    assert(mes3.schq_mqd_gpu != mes3.schq_mqd_iova); /* GART mapping must be different from IOVA */
     assert(rdna3_mes_init_log_buffer(&c, &mes3, RDNA3_MES_LOG_DEFAULT_SIZE) == RDNA3_OK);
-    assert(mes3.log_iova && mes3.log_size == RDNA3_MES_LOG_DEFAULT_SIZE);
+    assert(mes3.log_iova && mes3.log_gpu && mes3.log_size == RDNA3_MES_LOG_DEFAULT_SIZE);
+    assert(mes3.log_gpu != mes3.log_iova); /* GART mapping must be different from IOVA */
 
     assert(rdna3_mes_configure_vmid_masks(&mes3, &gmc) == RDNA3_OK);
     memset(packet, 0, sizeof(packet));
@@ -550,7 +575,8 @@ int main(void)
     assert(packet[10] == RDNA3_MES_SCHQ_MQD_SIZE);
     {
         uint64_t addr = (uint64_t)packet[8] | ((uint64_t)packet[9] << 32);
-        assert(addr == mes3.schq_mqd_iova);
+        assert(addr == mes3.schq_mqd_gpu); /* GART address, not IOVA */
+        assert(addr != mes3.schq_mqd_iova);
     }
     assert(mes3.hw_resources_1_set == 1);
 
@@ -560,7 +586,8 @@ int main(void)
     assert(packet[0] == (1u | (RDNA3_MES_SCH_API_SET_LOG_BUFFER << 4) | (64u << 12)));
     {
         uint64_t addr = (uint64_t)packet[2] | ((uint64_t)packet[3] << 32);
-        assert(addr == mes3.log_iova);
+        assert(addr == mes3.log_gpu); /* GART address, not IOVA */
+        assert(addr != mes3.log_iova);
         assert(packet[4] > 0);
     }
     assert(rdna3_mes_set_log_buffer(&c, &mes3) == RDNA3_OK);
