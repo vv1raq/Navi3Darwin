@@ -14,7 +14,7 @@
 #define MOCK_NREGS 4096
 #define DMA_SIZE   (2u * 1024 * 1024)
 #define VRAM_BAR   1u
-#define VRAM_SIZE  (4u * 1024 * 1024)
+#define VRAM_SIZE  (32u * 1024 * 1024)
 
 typedef struct {
     uint32_t regs[MOCK_NREGS];

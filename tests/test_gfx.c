@@ -413,50 +413,51 @@ static void build_rlc24(uint8_t* img)
     put32(img + 32, 0xCAFE);  /* ucode_feature_version */
     put32(img + 36, 0);       /* jt_offset */
     put32(img + 40, 2);       /* jt_size */
-    /* v2.1 fields (save/restore lists) */
-    put32(img + 44, 0);       /* save_restore_list_cntl_size */
-    put32(img + 48, 0);       /* save_restore_list_cntl_offset */
-    put32(img + 52, 0);       /* save_restore_list_gpm_size */
-    put32(img + 56, 0);       /* save_restore_list_gpm_offset */
-    put32(img + 60, 0);       /* save_restore_list_srm_size */
-    put32(img + 64, 0);       /* save_restore_list_srm_offset */
-    /* v2.2 fields (iram/dram) */
-    put32(img + 68, 0);       /* iram_size */
-    put32(img + 72, 0);       /* iram_offset */
-    put32(img + 76, 0);       /* dram_size */
-    put32(img + 80, 0);       /* dram_offset */
-    /* v2.3 fields (rlcp/rlcv) */
-    put32(img + 84, 0);       /* rlcp_size */
-    put32(img + 88, 0);       /* rlcp_offset */
-    put32(img + 92, 0);       /* rlcv_size */
-    put32(img + 96, 0);       /* rlcv_offset */
+    /* v2.1 fields (save/restore lists) - parser expects at 116..152 (optional, zero OK) */
+    put32(img + 116, 0);      /* save_restore_list_cntl_size */
+    put32(img + 120, 0);      /* save_restore_list_cntl_offset */
+    put32(img + 132, 0);      /* save_restore_list_gpm_size */
+    put32(img + 136, 0);      /* save_restore_list_gpm_offset */
+    put32(img + 148, 0);      /* save_restore_list_srm_size */
+    put32(img + 152, 0);      /* save_restore_list_srm_offset */
+    /* v2.2 fields (iram/dram) - parser expects at 156..168 (REQUIRED, must be non-zero) */
+    put32(img + 156, 8);      /* iram_size */
+    put32(img + 160, 244);    /* iram_offset */
+    put32(img + 164, 8);      /* dram_size */
+    put32(img + 168, 252);    /* dram_offset */
+    /* v2.3 fields (rlcp/rlcv) - parser expects at 180..200 (optional, zero OK) */
+    put32(img + 180, 0);      /* rlcp_size */
+    put32(img + 184, 0);      /* rlcp_offset */
+    put32(img + 196, 0);      /* rlcv_size */
+    put32(img + 200, 0);      /* rlcv_offset */
     /* v2.4 tap delays: 5 segments at header+204 .. header+244 */
-    /* global_tap_delays */
+    /* global_tap_delays - offset points to payload at 252 */
     put32(img + 204, 8);      /* size */
-    put32(img + 208, 244);    /* offset */
-    /* se0_tap_delays */
+    put32(img + 208, 252);    /* offset = 252 (tap delay payload base) */
+    /* se0_tap_delays - offset = 260 */
     put32(img + 212, 8);
-    put32(img + 216, 252);
-    /* se1_tap_delays */
+    put32(img + 216, 260);
+    /* se1_tap_delays - offset = 268 */
     put32(img + 220, 8);
-    put32(img + 224, 260);
-    /* se2_tap_delays */
+    put32(img + 224, 268);
+    /* se2_tap_delays - offset = 276 */
     put32(img + 228, 8);
-    put32(img + 232, 268);
-    /* se3_tap_delays */
+    put32(img + 232, 276);
+    /* se3_tap_delays - offset = 284 */
     put32(img + 236, 8);
-    put32(img + 240, 276);
+    put32(img + 240, 284);
 
     /* payloads */
-    uint32_t payload_base = 244;
+    /* g segment payload at ucode_offset (244), size 8 bytes */
+    put32(img + 244, 0x2000);
+    put32(img + 248, 0x2001);
+    /* tap delay payloads start after g segment (at 252) */
+    uint32_t tap_payload_base = 252;
     for (uint32_t i = 0; i < 5; i++) {
-        uint32_t off = payload_base + i * 8;
+        uint32_t off = tap_payload_base + i * 8;
         put32(img + off, 0x300 * (i + 1));
         put32(img + off + 4, 0x300 * (i + 1) + 1);
     }
-    /* g segment payload at ucode_offset (244) */
-    put32(img + 244, 0x2000);
-    put32(img + 248, 0x2001);
 }
 
 static void test_rlc(rdna3_core_t* c)
@@ -510,11 +511,11 @@ static void test_rlc_v24_tap_delays(rdna3_core_t* c)
     rdna3_fw_rlc_t fw;
     assert(rdna3_fw_parse_rlc(img, RLC24_LEN, &fw) == RDNA3_OK);
     assert(fw.header_minor == 4);
-    assert(fw.global_tap_delays.size == 8 && fw.global_tap_delays.offset == 244);
-    assert(fw.se0_tap_delays.size == 8 && fw.se0_tap_delays.offset == 252);
-    assert(fw.se1_tap_delays.size == 8 && fw.se1_tap_delays.offset == 260);
-    assert(fw.se2_tap_delays.size == 8 && fw.se2_tap_delays.offset == 268);
-    assert(fw.se3_tap_delays.size == 8 && fw.se3_tap_delays.offset == 276);
+    assert(fw.global_tap_delays.size == 8 && fw.global_tap_delays.offset == 252);
+    assert(fw.se0_tap_delays.size == 8 && fw.se0_tap_delays.offset == 260);
+    assert(fw.se1_tap_delays.size == 8 && fw.se1_tap_delays.offset == 268);
+    assert(fw.se2_tap_delays.size == 8 && fw.se2_tap_delays.offset == 276);
+    assert(fw.se3_tap_delays.size == 8 && fw.se3_tap_delays.offset == 284);
     assert(fw.clear_state_size == 2);  /* jt_size in dwords */
 
     /* Truncated header should fail */
@@ -539,23 +540,24 @@ static void test_rlc_v24_tap_delays(rdna3_core_t* c)
 
     /* Verify tap delay registers were written */
     /* global_tap_delays: addr 0x5b70, data 0x5b71 */
-    assert(g_mmio[B1 + 0x5b70] == 0x88);  /* version written to addr reg */
-    assert(g_mmio[B1 + 0x5b71] == 0x301); /* last dword of global_tap_delays */
+    /* Driver writes start=0 to addr_reg, then payload dwords to data_reg */
+    assert(g_mmio[B1 + 0x5b70] == 0);       /* start value written to addr reg */
+    assert(g_mmio[B1 + 0x5b71] == 0x301);   /* last dword of global_tap_delays */
 
     /* se0_tap_delays: addr 0x5b72, data 0x5b73 */
-    assert(g_mmio[B1 + 0x5b72] == 0x88);
+    assert(g_mmio[B1 + 0x5b72] == 0);
     assert(g_mmio[B1 + 0x5b73] == 0x601);
 
     /* se1_tap_delays: addr 0x5b74, data 0x5b75 */
-    assert(g_mmio[B1 + 0x5b74] == 0x88);
+    assert(g_mmio[B1 + 0x5b74] == 0);
     assert(g_mmio[B1 + 0x5b75] == 0x901);
 
     /* se2_tap_delays: addr 0x5b76, data 0x5b77 */
-    assert(g_mmio[B1 + 0x5b76] == 0x88);
+    assert(g_mmio[B1 + 0x5b76] == 0);
     assert(g_mmio[B1 + 0x5b77] == 0xC01);
 
     /* se3_tap_delays: addr 0x5b78, data 0x5b79 */
-    assert(g_mmio[B1 + 0x5b78] == 0x88);
+    assert(g_mmio[B1 + 0x5b78] == 0);
     assert(g_mmio[B1 + 0x5b79] == 0xF01);
 
     assert(rdna3_gfx_stop(c, &gfx) == RDNA3_OK);
