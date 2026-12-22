@@ -377,6 +377,9 @@ static void test_rs64(rdna3_core_t* c)
 
 #define RLC23_LEN (204u + 5u * 8u)
 
+/* v2.4: header_minor=4, header_size=244, adds 5 tap delay segments at 204..244 */
+#define RLC24_LEN (244u + 5u * 8u + 5u * 8u)  /* header + 5 segments + 5 payloads */
+
 static void build_rlc23(uint8_t* img)
 {
     static const uint32_t size_at[5] = { 20, 156, 164, 180, 196 };
@@ -393,6 +396,67 @@ static void build_rlc23(uint8_t* img)
         put32(img + 204 + i * 8, 0x100 * (i + 1));
         put32(img + 208 + i * 8, 0x100 * (i + 1) + 1);
     }
+}
+
+static void build_rlc24(uint8_t* img)
+{
+    /* v2.4 header: 244 bytes, then 5 tap delay segments (global, se0, se1, se2, se3) */
+    memset(img, 0, RLC24_LEN);
+    put32(img + 0, RLC24_LEN);
+    put32(img + 4, 244);      /* header_size */
+    put16(img + 8, 2);        /* major */
+    put16(img + 10, 4);       /* minor = 4 (v2.4) */
+    put32(img + 16, 0x88);    /* ucode_version */
+    put32(img + 20, 8);       /* ucode_size (g segment) */
+    put32(img + 24, 244);     /* ucode_offset */
+    /* v2.0 fields */
+    put32(img + 32, 0xCAFE);  /* ucode_feature_version */
+    put32(img + 36, 0);       /* jt_offset */
+    put32(img + 40, 2);       /* jt_size */
+    /* v2.1 fields (save/restore lists) */
+    put32(img + 44, 0);       /* save_restore_list_cntl_size */
+    put32(img + 48, 0);       /* save_restore_list_cntl_offset */
+    put32(img + 52, 0);       /* save_restore_list_gpm_size */
+    put32(img + 56, 0);       /* save_restore_list_gpm_offset */
+    put32(img + 60, 0);       /* save_restore_list_srm_size */
+    put32(img + 64, 0);       /* save_restore_list_srm_offset */
+    /* v2.2 fields (iram/dram) */
+    put32(img + 68, 0);       /* iram_size */
+    put32(img + 72, 0);       /* iram_offset */
+    put32(img + 76, 0);       /* dram_size */
+    put32(img + 80, 0);       /* dram_offset */
+    /* v2.3 fields (rlcp/rlcv) */
+    put32(img + 84, 0);       /* rlcp_size */
+    put32(img + 88, 0);       /* rlcp_offset */
+    put32(img + 92, 0);       /* rlcv_size */
+    put32(img + 96, 0);       /* rlcv_offset */
+    /* v2.4 tap delays: 5 segments at header+204 .. header+244 */
+    /* global_tap_delays */
+    put32(img + 204, 8);      /* size */
+    put32(img + 208, 244);    /* offset */
+    /* se0_tap_delays */
+    put32(img + 212, 8);
+    put32(img + 216, 252);
+    /* se1_tap_delays */
+    put32(img + 220, 8);
+    put32(img + 224, 260);
+    /* se2_tap_delays */
+    put32(img + 228, 8);
+    put32(img + 232, 268);
+    /* se3_tap_delays */
+    put32(img + 236, 8);
+    put32(img + 240, 276);
+
+    /* payloads */
+    uint32_t payload_base = 244;
+    for (uint32_t i = 0; i < 5; i++) {
+        uint32_t off = payload_base + i * 8;
+        put32(img + off, 0x300 * (i + 1));
+        put32(img + off + 4, 0x300 * (i + 1) + 1);
+    }
+    /* g segment payload at ucode_offset (244) */
+    put32(img + 244, 0x2000);
+    put32(img + 248, 0x2001);
 }
 
 static void test_rlc(rdna3_core_t* c)
@@ -437,6 +501,132 @@ static void test_rlc(rdna3_core_t* c)
     assert(rdna3_gfx_stop(c, &gfx) == RDNA3_OK);
     assert(!(g_mmio[B1 + 0x4c00] & 1u) && !gfx.rlc_running && !gfx.rlc_loaded);
     rdna3_dma_free(c, slot);
+}
+
+static void test_rlc_v24_tap_delays(rdna3_core_t* c)
+{
+    uint8_t img[RLC24_LEN];
+    build_rlc24(img);
+    rdna3_fw_rlc_t fw;
+    assert(rdna3_fw_parse_rlc(img, RLC24_LEN, &fw) == RDNA3_OK);
+    assert(fw.header_minor == 4);
+    assert(fw.global_tap_delays.size == 8 && fw.global_tap_delays.offset == 244);
+    assert(fw.se0_tap_delays.size == 8 && fw.se0_tap_delays.offset == 252);
+    assert(fw.se1_tap_delays.size == 8 && fw.se1_tap_delays.offset == 260);
+    assert(fw.se2_tap_delays.size == 8 && fw.se2_tap_delays.offset == 268);
+    assert(fw.se3_tap_delays.size == 8 && fw.se3_tap_delays.offset == 276);
+    assert(fw.clear_state_size == 2);  /* jt_size in dwords */
+
+    /* Truncated header should fail */
+    assert(rdna3_fw_parse_rlc(img, 243, &fw) == RDNA3_E_DATA);
+
+    /* Test loading v2.4 with tap delays */
+    rdna3_gfx_t gfx;
+    assert(rdna3_gfx_probe(c, &gfx) == RDNA3_OK);
+    uint32_t slot;
+    uint64_t iova;
+    void* op = NULL;
+    assert(rdna3_dma_alloc(c, 4096, &slot, &iova) == RDNA3_OK);
+    assert(rdna3_dma_get(c, slot, &op) == RDNA3_OK);
+    memcpy(op, img, RLC24_LEN);
+
+    g_mmio[B1 + 0x4c00] = 1;                         /* RLC left running */
+    g_mmio[B1 + 0x4d80] = 1;                         /* LX6 in reset */
+    g_mmio[B1 + 0x4c49] = g_mmio[B1 + 0x4c43] = 0xFF;
+    memset(g_rlc, 0, sizeof(g_rlc));
+    assert(rdna3_gfx_load_ucode(c, &gfx, RDNA3_FW_RLC, slot, RLC24_LEN) == RDNA3_OK);
+    assert(gfx.rlc_loaded && gfx.rlc_running);
+
+    /* Verify tap delay registers were written */
+    /* global_tap_delays: addr 0x5b70, data 0x5b71 */
+    assert(g_mmio[B1 + 0x5b70] == 0x88);  /* version written to addr reg */
+    assert(g_mmio[B1 + 0x5b71] == 0x301); /* last dword of global_tap_delays */
+
+    /* se0_tap_delays: addr 0x5b72, data 0x5b73 */
+    assert(g_mmio[B1 + 0x5b72] == 0x88);
+    assert(g_mmio[B1 + 0x5b73] == 0x601);
+
+    /* se1_tap_delays: addr 0x5b74, data 0x5b75 */
+    assert(g_mmio[B1 + 0x5b74] == 0x88);
+    assert(g_mmio[B1 + 0x5b75] == 0x901);
+
+    /* se2_tap_delays: addr 0x5b76, data 0x5b77 */
+    assert(g_mmio[B1 + 0x5b76] == 0x88);
+    assert(g_mmio[B1 + 0x5b77] == 0xC01);
+
+    /* se3_tap_delays: addr 0x5b78, data 0x5b79 */
+    assert(g_mmio[B1 + 0x5b78] == 0x88);
+    assert(g_mmio[B1 + 0x5b79] == 0xF01);
+
+    assert(rdna3_gfx_stop(c, &gfx) == RDNA3_OK);
+    assert(!(g_mmio[B1 + 0x4c00] & 1u) && !gfx.rlc_running && !gfx.rlc_loaded);
+    rdna3_dma_free(c, slot);
+}
+
+static void test_csib_load(rdna3_core_t* c)
+{
+    rdna3_gfx_t gfx;
+    assert(rdna3_gfx_probe(c, &gfx) == RDNA3_OK);
+    gfx.mapper.map = gpu_map;
+    gfx.mapper.unmap = gpu_unmap;
+
+    /* Allocate a DMA slot for CSIB payload */
+    uint32_t slot;
+    uint64_t iova;
+    void* op = NULL;
+    assert(rdna3_dma_alloc(c, 4096, &slot, &iova) == RDNA3_OK);
+    assert(rdna3_dma_get(c, slot, &op) == RDNA3_OK);
+
+    /* Create a simple clear-state payload (8 dwords) */
+    uint32_t csib_dwords = 8;
+    uint32_t csib_bytes = csib_dwords * 4;
+    for (uint32_t i = 0; i < csib_dwords; i++) {
+        put32((uint8_t*)op + i * 4, 0xDEADBEE0 + i);
+    }
+
+    /* Load CSIB from DMA slot */
+    assert(rdna3_gfx_load_csib(c, &gfx, slot, csib_bytes) == RDNA3_OK);
+    assert(gfx.csib_gpu != 0);
+    assert(gfx.csib_dw == csib_dwords);
+    assert(gfx.rlc_csib_loaded == 1);
+
+    /* Verify RLC_CSIB registers were programmed */
+    uint64_t csib_addr = ((uint64_t)g_mmio[B1 + 0x4c5e] << 32) | g_mmio[B1 + 0x4c5d];
+    uint32_t csib_len = g_mmio[B1 + 0x4c5f];
+    assert(csib_addr == gfx.csib_gpu);
+    assert(csib_len == csib_dwords);
+
+    /* Verify the payload was copied to the mapped buffer */
+    void* mapped_op = NULL;
+    assert(rdna3_dma_get(c, gfx.csib_slot, &mapped_op) == RDNA3_OK);
+    for (uint32_t i = 0; i < csib_dwords; i++) {
+        uint32_t v = 0;
+        const uint8_t* p = (const uint8_t*)mapped_op + i * 4;
+        v = p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24);
+        assert(v == 0xDEADBEE0 + i);
+    }
+
+    /* Cleanup */
+    gfx_csib_release(c, &gfx);
+    assert(gfx.csib_slot == 0xFFFFFFFFu && gfx.csib_gpu == 0 && gfx.csib_dw == 0);
+    rdna3_dma_free(c, slot);
+}
+
+/* Helper to release CSIB (exposed from rdna3_gfx.c static) */
+static void gfx_csib_release(rdna3_core_t* c, rdna3_gfx_t* gfx)
+{
+    if (!c || !gfx) return;
+    if (gfx->csib_gpu && gfx->csib_npages && gfx->mapper.unmap)
+        gfx->mapper.unmap(gfx->mapper.ctx, gfx->csib_gpu, gfx->csib_npages);
+    if (gfx->csib_slot < RDNA3_MAX_DMA) {
+        (void)rdna3_dma_unpin(c, gfx->csib_slot);
+        (void)rdna3_dma_free(c, gfx->csib_slot);
+    }
+    gfx->csib_slot = 0xFFFFFFFFu;
+    gfx->csib_gpu = 0;
+    gfx->csib_dw = 0;
+    gfx->csib_npages = 0;
+    gfx->rlc_csib_loaded = 0;
 }
 
 static void test_full_sequence_smoke_submit(void)
@@ -915,6 +1105,8 @@ int main(void)
 
     test_start_order_and_errors();
     test_rlc(&c);
+    test_rlc_v24_tap_delays(&c);
+    test_csib_load(&c);
     test_rs64(&c);
     test_full_sequence_smoke_submit();
 

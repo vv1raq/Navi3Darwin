@@ -118,6 +118,10 @@
 #define GC_RLC_SE0_TAP_DELAYS_UCODE_DATA     0x5b73u
 #define GC_RLC_SE1_TAP_DELAYS_UCODE_ADDR     0x5b74u
 #define GC_RLC_SE1_TAP_DELAYS_UCODE_DATA     0x5b75u
+#define GC_RLC_SE2_TAP_DELAYS_UCODE_ADDR     0x5b76u
+#define GC_RLC_SE2_TAP_DELAYS_UCODE_DATA     0x5b77u
+#define GC_RLC_SE3_TAP_DELAYS_UCODE_ADDR     0x5b78u
+#define GC_RLC_SE3_TAP_DELAYS_UCODE_DATA     0x5b79u
 
 #define RLC_CNTL_ENABLE_F32            0x00000001u
 #define RLC_PG_CNTL_SMU_HANDSHAKE_OFF  0x00800000u
@@ -686,6 +690,14 @@ static int rlc_load_images(rdna3_core_t* c, rdna3_gfx_t* gfx, const uint8_t* fil
     if (fw->se1_tap_delays.size) {
         UCODE(GC_RLC_SE1_TAP_DELAYS_UCODE_ADDR, GC_RLC_SE1_TAP_DELAYS_UCODE_DATA,
               fw->se1_tap_delays, 0);
+    }
+    if (fw->se2_tap_delays.size) {
+        UCODE(GC_RLC_SE2_TAP_DELAYS_UCODE_ADDR, GC_RLC_SE2_TAP_DELAYS_UCODE_DATA,
+              fw->se2_tap_delays, 0);
+    }
+    if (fw->se3_tap_delays.size) {
+        UCODE(GC_RLC_SE3_TAP_DELAYS_UCODE_ADDR, GC_RLC_SE3_TAP_DELAYS_UCODE_DATA,
+              fw->se3_tap_delays, 0);
     }
     return RDNA3_OK;
 #undef UCODE
