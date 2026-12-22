@@ -196,6 +196,80 @@ int rdna3_psp_load_slot(rdna3_core_t* c, uint32_t slot, uint32_t blob_size)
     return rdna3_psp_load_sos(c, aligned, fw.sos_size);
 }
 
+/* Collect up to RDNA3_VRAM_MAX_REGIONS reserved regions from the layout that
+ * overlap the visible BAR0 window. Returns count written to out array. */
+static uint32_t psp_collect_visible_reserved(const rdna3_core_t* c,
+                                             rdna3_vram_region_t* out,
+                                             uint32_t max_regions)
+{
+    uint32_t n = 0;
+    if (!c || !c->vram_layout) return 0;
+    const rdna3_vram_layout_t* l = c->vram_layout;
+    for (uint32_t i = 0; i < l->count && n < max_regions; i++) {
+        const rdna3_vram_region_t* r = &l->region[i];
+        if (r->kind == (uint8_t)RDNA3_VRAM_REGION_GART) continue;
+        if (!r->size) continue;
+        /* Only consider regions that intersect [0, visible_size). */
+        if (r->offset >= l->visible_size) continue;
+        uint64_t r_end = r->offset + r->size;
+        if (r_end > l->visible_size) r_end = l->visible_size;
+        if (r_end <= r->offset) continue;
+        out[n++] = *r;
+    }
+    return n;
+}
+
+/* Sort regions by offset (insertion sort, small N). */
+static void psp_sort_regions(rdna3_vram_region_t* r, uint32_t n)
+{
+    for (uint32_t i = 1; i < n; i++) {
+        rdna3_vram_region_t key = r[i];
+        int j = (int)i - 1;
+        while (j >= 0 && r[j].offset > key.offset) {
+            r[j + 1] = r[j];
+            j--;
+        }
+        r[j + 1] = key;
+    }
+}
+
+/* Find the best 1MB-aligned gap between reserved regions that fits `span`.
+ * Scans gaps from low to high and returns the first one that works. */
+static int psp_find_gap(const rdna3_core_t* c, uint64_t span, uint64_t align,
+                        uint64_t* out_offset)
+{
+    rdna3_vram_region_t regions[RDNA3_VRAM_MAX_REGIONS];
+    uint32_t n = psp_collect_visible_reserved(c, regions, RDNA3_VRAM_MAX_REGIONS);
+    psp_sort_regions(regions, n);
+
+    uint64_t cursor = RDNA3_VRAM_RESERVED_PREFIX;
+    if (cursor < align) cursor = align;
+    cursor = (cursor + align - 1) & ~(align - 1);
+
+    for (uint32_t i = 0; i <= n; i++) {
+        uint64_t gap_end = (i < n) ? regions[i].offset : c->vram_visible;
+        if (gap_end > c->vram_visible) gap_end = c->vram_visible;
+
+        /* Align cursor up to align boundary. */
+        uint64_t aligned = (cursor + align - 1) & ~(align - 1);
+        if (aligned + span <= gap_end) {
+            if (aligned + span > 0x100000000ull) {
+                /* Beyond 32-bit BAR offset space. */
+            } else {
+                uint64_t mc = c->vram_fb_start + aligned;
+                if (mc >= c->vram_fb_start && !(mc & (align - 1))) {
+                    *out_offset = aligned;
+                    return RDNA3_OK;
+                }
+            }
+        }
+        if (i < n) {
+            cursor = regions[i].offset + regions[i].size;
+        }
+    }
+    return RDNA3_E_NOSPC;
+}
+
 static int psp_vram_window_ok(const rdna3_core_t* c, uint64_t off, uint64_t span, uint64_t align)
 {
     if (!c || !c->vram_aperture_valid || !c->vram_visible) return RDNA3_E_NOENT;
@@ -234,7 +308,16 @@ int rdna3_psp_select_vram_offset(const rdna3_core_t* c, uint32_t size,
     if (!c->vram_aperture_valid || !c->vram_visible) return RDNA3_E_NOENT;
 
     uint64_t span = ((uint64_t)size + 3u) & ~3ull;
-    /* Scan 1MB-aligned windows above reserved prefix inside visible BAR0 window. */
+
+    /* Prefer gap-based search when layout is available. */
+    if (c->vram_layout) {
+        int rc = psp_find_gap(c, span, RDNA3_PSP_FW_ALIGN, out_offset);
+        if (rc == RDNA3_OK) return RDNA3_OK;
+        if (rc != RDNA3_E_NOSPC) return rc;
+        /* Fall through to linear scan if gap search found nothing. */
+    }
+
+    /* Linear scan fallback (original behavior). */
     for (uint64_t off = RDNA3_VRAM_RESERVED_PREFIX; ; off += RDNA3_PSP_FW_ALIGN) {
         if (off > 0x100000000ull - span || off >= c->vram_visible) break;
         int rc = psp_vram_window_ok(c, off, span, RDNA3_PSP_FW_ALIGN);

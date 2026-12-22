@@ -561,6 +561,224 @@ static void test_dump_status(void)
     assert(c.psp_info.sosVersion == 0x310036);
 }
 
+/* ---------- select_vram_offset tests ---------- */
+
+static void test_select_vram_offset_basic(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+
+    uint64_t off = 0;
+    /* 16 KB payload, needs 1MB aligned slot. */
+    assert(rdna3_psp_select_vram_offset(&c, 0x4000, &off) == RDNA3_OK);
+    assert(off >= RDNA3_VRAM_RESERVED_PREFIX);
+    assert((off & (RDNA3_PSP_FW_ALIGN - 1)) == 0);
+    assert(off < c.vram_visible);
+}
+
+static void test_select_vram_offset_with_layout_firmware(void)
+{
+    rdna3_core_t c; mock_t m;
+    rdna3_vram_layout_t layout;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    rdna3_vram_layout_init(&layout, VRAM_SIZE, VRAM_SIZE, c.vram_fb_start, 0, 0);
+
+    /* VBIOS/firmware occupies first 2 MB. */
+    assert(rdna3_vram_layout_add(&layout, 0, 2ull << 20, RDNA3_VRAM_REGION_FIRMWARE, 0) == RDNA3_OK);
+    c.vram_layout = &layout;
+
+    uint64_t off = 0;
+    assert(rdna3_psp_select_vram_offset(&c, 0x4000, &off) == RDNA3_OK);
+    assert(off >= (2ull << 20)); /* Must be after firmware */
+    assert((off & (RDNA3_PSP_FW_ALIGN - 1)) == 0);
+}
+
+static void test_select_vram_offset_with_layout_scanout(void)
+{
+    rdna3_core_t c; mock_t m;
+    rdna3_vram_layout_t layout;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    rdna3_vram_layout_init(&layout, VRAM_SIZE, VRAM_SIZE, c.vram_fb_start, 0, 0);
+
+    /* Scanout at 4-8 MB. */
+    assert(rdna3_vram_layout_add(&layout, 4ull << 20, 4ull << 20, RDNA3_VRAM_REGION_SCANOUT, 0) == RDNA3_OK);
+    c.vram_layout = &layout;
+
+    uint64_t off = 0;
+    assert(rdna3_psp_select_vram_offset(&c, 0x4000, &off) == RDNA3_OK);
+    /* Should pick something before scanout or after, but not overlapping. */
+    assert((off + 0x4000 <= 4ull << 20) || (off >= 8ull << 20));
+    assert((off & (RDNA3_PSP_FW_ALIGN - 1)) == 0);
+}
+
+static void test_select_vram_offset_with_layout_scratch(void)
+{
+    rdna3_core_t c; mock_t m;
+    rdna3_vram_layout_t layout;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    rdna3_vram_layout_init(&layout, VRAM_SIZE, VRAM_SIZE, c.vram_fb_start, 0, 0);
+
+    /* Scratch page at 12 MB. */
+    assert(rdna3_vram_layout_add(&layout, 12ull << 20, 4096, RDNA3_VRAM_REGION_SCRATCH, 0) == RDNA3_OK);
+    c.vram_layout = &layout;
+
+    uint64_t off = 0;
+    assert(rdna3_psp_select_vram_offset(&c, 0x4000, &off) == RDNA3_OK);
+    assert((off + 0x4000 <= 12ull << 20) || (off >= (12ull << 20) + 4096));
+    assert((off & (RDNA3_PSP_FW_ALIGN - 1)) == 0);
+}
+
+static void test_select_vram_offset_with_layout_user_reserved(void)
+{
+    rdna3_core_t c; mock_t m;
+    rdna3_vram_layout_t layout;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    rdna3_vram_layout_init(&layout, VRAM_SIZE, VRAM_SIZE, c.vram_fb_start, 0, 0);
+
+    /* User reserved at 16-20 MB. */
+    assert(rdna3_vram_layout_add(&layout, 16ull << 20, 4ull << 20, RDNA3_VRAM_REGION_USER_RESERVED, 0) == RDNA3_OK);
+    c.vram_layout = &layout;
+
+    uint64_t off = 0;
+    assert(rdna3_psp_select_vram_offset(&c, 0x4000, &off) == RDNA3_OK);
+    assert((off + 0x4000 <= 16ull << 20) || (off >= 20ull << 20));
+    assert((off & (RDNA3_PSP_FW_ALIGN - 1)) == 0);
+}
+
+static void test_select_vram_offset_multiple_gaps(void)
+{
+    rdna3_core_t c; mock_t m;
+    rdna3_vram_layout_t layout;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    rdna3_vram_layout_init(&layout, VRAM_SIZE, VRAM_SIZE, c.vram_fb_start, 0, 0);
+
+    /* Create multiple reserved regions: firmware, scanout, scratch */
+    assert(rdna3_vram_layout_add(&layout, 0, 2ull << 20, RDNA3_VRAM_REGION_FIRMWARE, 0) == RDNA3_OK);
+    assert(rdna3_vram_layout_add(&layout, 4ull << 20, 4ull << 20, RDNA3_VRAM_REGION_SCANOUT, 1) == RDNA3_OK);
+    assert(rdna3_vram_layout_add(&layout, 12ull << 20, 4096, RDNA3_VRAM_REGION_SCRATCH, 0) == RDNA3_OK);
+    c.vram_layout = &layout;
+
+    uint64_t off = 0;
+    assert(rdna3_psp_select_vram_offset(&c, 0x4000, &off) == RDNA3_OK);
+    /* Should pick the first available gap: 2-4 MB */
+    assert(off >= 2ull << 20 && off < 4ull << 20);
+    assert((off & (RDNA3_PSP_FW_ALIGN - 1)) == 0);
+}
+
+static void test_select_vram_offset_exact_fit(void)
+{
+    rdna3_core_t c; mock_t m;
+    rdna3_vram_layout_t layout;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    rdna3_vram_layout_init(&layout, VRAM_SIZE, VRAM_SIZE, c.vram_fb_start, 0, 0);
+
+    /* Reserve everything except a perfect 1MB gap at 8-9 MB. */
+    assert(rdna3_vram_layout_add(&layout, 0, 8ull << 20, RDNA3_VRAM_REGION_FIRMWARE, 0) == RDNA3_OK);
+    assert(rdna3_vram_layout_add(&layout, 9ull << 20, VRAM_SIZE - (9ull << 20), RDNA3_VRAM_REGION_USER_RESERVED, 0) == RDNA3_OK);
+    c.vram_layout = &layout;
+
+    uint64_t off = 0;
+    assert(rdna3_psp_select_vram_offset(&c, 0x100000, &off) == RDNA3_OK);
+    assert(off == 8ull << 20);
+}
+
+static void test_select_vram_offset_no_space(void)
+{
+    rdna3_core_t c; mock_t m;
+    rdna3_vram_layout_t layout;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    rdna3_vram_layout_init(&layout, VRAM_SIZE, VRAM_SIZE, c.vram_fb_start, 0, 0);
+
+    /* Reserve all visible VRAM. */
+    assert(rdna3_vram_layout_add(&layout, 0, VRAM_SIZE, RDNA3_VRAM_REGION_USER_RESERVED, 0) == RDNA3_OK);
+    c.vram_layout = &layout;
+
+    uint64_t off = 0;
+    assert(rdna3_psp_select_vram_offset(&c, 0x4000, &off) == RDNA3_E_NOSPC);
+}
+
+static void test_select_vram_offset_no_layout_fallback(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    /* No vram_layout set, should use legacy vram_reserved array. */
+    c.vram_reserved_count = 1;
+    c.vram_reserved[0].offset = 0x200000;
+    c.vram_reserved[0].size = 0x100000;
+
+    uint64_t off = 0;
+    assert(rdna3_psp_select_vram_offset(&c, 0x4000, &off) == RDNA3_OK);
+    assert(off == RDNA3_VRAM_RESERVED_PREFIX || off >= 0x300000);
+    assert((off & (RDNA3_PSP_FW_ALIGN - 1)) == 0);
+}
+
+static void test_select_vram_offset_invalid_args(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+
+    uint64_t off = 0;
+    assert(rdna3_psp_select_vram_offset(NULL, 0x4000, &off) == RDNA3_E_INVAL);
+    assert(rdna3_psp_select_vram_offset(&c, 0x4000, NULL) == RDNA3_E_INVAL);
+    assert(rdna3_psp_select_vram_offset(&c, 0, &off) == RDNA3_E_INVAL);
+    assert(rdna3_psp_select_vram_offset(&c, RDNA3_FW_MAX_SIZE + 1, &off) == RDNA3_E_INVAL);
+}
+
+static void test_select_vram_offset_no_aperture(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    c.vram_aperture_valid = 0;
+
+    uint64_t off = 0;
+    assert(rdna3_psp_select_vram_offset(&c, 0x4000, &off) == RDNA3_E_NOENT);
+}
+
+static void test_select_vram_offset_size_alignment(void)
+{
+    rdna3_core_t c; mock_t m;
+    rdna3_vram_layout_t layout;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    rdna3_vram_layout_init(&layout, VRAM_SIZE, VRAM_SIZE, c.vram_fb_start, 0, 0);
+    c.vram_layout = &layout;
+
+    uint64_t off = 0;
+    /* Size not multiple of 4 - should round up internally. */
+    assert(rdna3_psp_select_vram_offset(&c, 0x4001, &off) == RDNA3_OK);
+    assert((off & (RDNA3_PSP_FW_ALIGN - 1)) == 0);
+}
+
+static void test_select_vram_offset_gart_ignored(void)
+{
+    rdna3_core_t c; mock_t m;
+    rdna3_vram_layout_t layout;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    rdna3_vram_layout_init(&layout, VRAM_SIZE, VRAM_SIZE, c.vram_fb_start, 0x100000000ull, 0x200000000ull);
+    
+    /* GART region overlaps VRAM range but should be ignored for VRAM staging. */
+    assert(rdna3_vram_layout_add(&layout, 0x100000, 0x100000, RDNA3_VRAM_REGION_GART, 0) == RDNA3_OK);
+    c.vram_layout = &layout;
+
+    uint64_t off = 0;
+    assert(rdna3_psp_select_vram_offset(&c, 0x4000, &off) == RDNA3_OK);
+    /* Should be able to use 0x100000 even though GART is there. */
+    assert(off >= RDNA3_VRAM_RESERVED_PREFIX);
+    assert((off & (RDNA3_PSP_FW_ALIGN - 1)) == 0);
+}
+
 int main(void)
 {
     test_already_alive();
@@ -581,6 +799,21 @@ int main(void)
     test_vram_needs_cpu_mapping();
     test_vram_load_layout_source_of_truth();
     test_dump_status();
+
+    /* select_vram_offset tests */
+    test_select_vram_offset_basic();
+    test_select_vram_offset_with_layout_firmware();
+    test_select_vram_offset_with_layout_scanout();
+    test_select_vram_offset_with_layout_scratch();
+    test_select_vram_offset_with_layout_user_reserved();
+    test_select_vram_offset_multiple_gaps();
+    test_select_vram_offset_exact_fit();
+    test_select_vram_offset_no_space();
+    test_select_vram_offset_no_layout_fallback();
+    test_select_vram_offset_invalid_args();
+    test_select_vram_offset_no_aperture();
+    test_select_vram_offset_size_alignment();
+    test_select_vram_offset_gart_ignored();
 
     printf("psp: OK\n");
     return 0;
