@@ -1070,10 +1070,9 @@ bool RDNA3Driver::PSPLoadRequested()
     return (b == kOSBooleanTrue);
 }
 
-kern_return_t RDNA3Driver::LoadPSPFirmware(uint32_t slot, uint32_t size, uint32_t kind)
+// Creates the PSP KM ring and TMR on first use. Needs the GMC (buffers are GART mapped).
+int RDNA3Driver::EnsurePSPRing()
 {
-    if (!ivars->gmc.ready) return kIOReturnNotReady;
-
     int rc = RDNA3_OK;
     if (!ivars->psp_ring.initialized) {
         ivars->psp_ring.mapper.ctx = ivars;
@@ -1086,6 +1085,14 @@ kern_return_t RDNA3Driver::LoadPSPFirmware(uint32_t slot, uint32_t size, uint32_
         rc = rdna3_psp_tmr_init(&ivars->core, &ivars->psp_ring);
         if (rc) LOG("PSP SETUP_TMR failed: %d (status 0x%x)", rc, ivars->core.psp_info.status);
     }
+    return rc;
+}
+
+kern_return_t RDNA3Driver::LoadPSPFirmware(uint32_t slot, uint32_t size, uint32_t kind)
+{
+    if (!ivars->gmc.ready) return kIOReturnNotReady;
+
+    int rc = EnsurePSPRing();
     if (!rc) {
         rc = kind == RDNA3_FW_IMU
                  ? rdna3_psp_load_imu(&ivars->core, &ivars->psp_ring, slot, size)
@@ -1366,11 +1373,24 @@ void RDNA3Driver::LoadDMUB()
         LOG("DMUB: resource %s not available in the kext bundle", name);
         return;
     }
+    // With RDNA3PSPLoad the PSP must accept the image; there is no backdoor fallback.
+    const bool psp = PSPLoadRequested();
+    if (psp) {
+        int prc = EnsurePSPRing();
+        if (!prc) prc = rdna3_psp_load_dmub(&ivars->core, &ivars->psp_ring, fw, len);
+        if (prc) {
+            LOG("DMUB: PSP load failed %d (status 0x%x), DMCUB not started", prc, ivars->core.psp_info.status);
+            IOFree(fw, len);
+            return;
+        }
+        LOG("DMUB: PSP accepted firmware");
+    }
     int rc = RDNA3_E_NOSPC;
     uint64_t off = 16ull << 20;
     // NOSPC is returned before anything is written, so try the next slot.
     for (; off + RDNA3_DCN_DMUB_VRAM_SPAN <= ivars->core.vram_visible; off += RDNA3_DCN_DMUB_VRAM_SPAN) {
-        rc = rdna3_dcn_dmub_load(&ivars->core, fw, len, off, &ivars->dmub, RDNA3_DCN_BRINGUP_DMUB);
+        rc = (psp ? rdna3_dcn_dmub_start_psp : rdna3_dcn_dmub_load)(
+                 &ivars->core, fw, len, off, &ivars->dmub, RDNA3_DCN_BRINGUP_DMUB);
         if (rc != RDNA3_E_NOSPC) break;
     }
     IOFree(fw, len);

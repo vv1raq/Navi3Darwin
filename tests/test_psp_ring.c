@@ -101,9 +101,18 @@ int main(void)
     assert(ncmd == 8 && types[6] == 68 && types[7] == 69);
     memcpy(img, hdr, sizeof(hdr));
 
+    /* DMUB: v1.0 header, inst_const of 0x400 bytes right after it */
+    uint32_t dhdr[] = { 40 + 0x400, 40, 1, 0, 0, 0x400, 40, 0, 0x400, 0 };
+    memcpy(img, dhdr, sizeof(dhdr));
+    assert(rdna3_psp_load_dmub(&c, &r, img, 40 + 0x400) == RDNA3_OK);
+    assert(ncmd == 9 && types[8] == RDNA3_GFX_FW_TYPE_DMUB);
+    assert(rdna3_psp_load_dmub(&c, &r, img, 40 + 0x3ff) == RDNA3_E_DATA);
     fail_status = 0xF;
+    assert(rdna3_psp_load_dmub(&c, &r, img, 40 + 0x400) == RDNA3_E_REJECT);
+    assert(ncmd == 10);
+    memcpy(img, hdr, sizeof(hdr));
     assert(rdna3_psp_load_rs64(&c, &r, RDNA3_FW_PFP, slot, 352) == RDNA3_E_REJECT);
-    assert(ncmd == 9);
+    assert(ncmd == 11);
 
     assert(rdna3_psp_ring_destroy(&c, &r) == RDNA3_OK);
     assert(live == 1); /* only the caller's firmware slot */

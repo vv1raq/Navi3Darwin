@@ -31,6 +31,7 @@ public:
     void StopIH();	
     bool BringupRequested();
     bool InitPSP();
+    int  EnsurePSPRing();
     void ProbeSMU();
     void InitGMC();
     void LoadDMUB();

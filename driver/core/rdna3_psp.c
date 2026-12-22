@@ -702,6 +702,21 @@ static int psp_load_segment(rdna3_core_t* c, rdna3_psp_ring_t* r,
     return rc;
 }
 
+int rdna3_psp_load_dmub(rdna3_core_t* c, rdna3_psp_ring_t* r, const uint8_t* fw, uint32_t fw_len)
+{
+    if (!c || !r || !fw || fw_len < 40u) return RDNA3_E_INVAL;
+    if (!r->initialized || !r->tmr_mc) return RDNA3_E_NOTREADY;
+
+    /* dmcub_firmware_header_v1_0, little-endian. */
+    uint32_t h[10];
+    memcpy(h, fw, sizeof(h));
+    const uint32_t size = h[0], major = h[2] & 0xFFFFu, off = h[6], inst = h[8];
+    if (size != fw_len || major != 1u || off < 40u || off > fw_len ||
+        inst > fw_len - off || inst <= 0x200u) /* PSP header + footer */
+        return RDNA3_E_DATA;
+    return psp_load_segment(c, r, fw + off, inst, RDNA3_GFX_FW_TYPE_DMUB);
+}
+
 int rdna3_psp_load_rs64(rdna3_core_t* c, rdna3_psp_ring_t* r, rdna3_fw_kind_t kind,
                         uint32_t slot, uint32_t blob_size)
 {

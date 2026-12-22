@@ -395,6 +395,16 @@ static void test_dmub_load(void)
     assert(d.ready && g_vram[off] == 0x5A);
     assert(!memcmp(g_vram + off + 0x2C0000, g_vram, 1024));
     assert(g_regs[BYTE(RDNA3_DCN_DMCUB_REGION3_CW0_TOP_ADDRESS) / 4] == 0x800001FFu);
+    /* PSP path: no code copy, secure windows and SEC_CNTL untouched. */
+    g_regs[BYTE(RDNA3_DCN_DMCUB_REGION3_CW0_TOP_ADDRESS) / 4] = 0x1234u;
+    g_regs[BYTE(RDNA3_DCN_DMCUB_REGION3_CW1_TOP_ADDRESS) / 4] = 0x5678u;
+    g_regs[BYTE(RDNA3_DCN_DMCUB_SEC_CNTL) / 4] = 0xABCDu;
+    g_regs[BYTE(RDNA3_DCN_DMCUB_SCRATCH0) / 4] = 0;
+    assert(rdna3_dcn_dmub_start_psp(&g_core, fw, len, off, &d, RDNA3_DCN_BRINGUP_DMUB) == RDNA3_OK);
+    assert(d.ready && g_vram[off] == 0);
+    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_REGION3_CW0_TOP_ADDRESS) / 4] == 0x1234u);
+    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_REGION3_CW1_TOP_ADDRESS) / 4] == 0x5678u);
+    assert(g_regs[BYTE(RDNA3_DCN_DMCUB_SEC_CNTL) / 4] == 0xABCDu);
     fw[8] = 2;
     assert(rdna3_dcn_dmub_load(&g_core, fw, len, off, &d, RDNA3_DCN_BRINGUP_DMUB) == RDNA3_E_DATA);
     g_dmub_alive = 0;

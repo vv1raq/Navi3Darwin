@@ -380,6 +380,12 @@ int rdna3_dcn_dmub_boot(rdna3_core_t* c, const rdna3_dcn_dmub_params_t* p,
 int rdna3_dcn_dmub_load(rdna3_core_t* c, const uint8_t* fw, uint32_t fw_len, uint64_t vram_offset,
                         rdna3_dcn_dmub_t* dmub, uint32_t bringup_flags);
 
+/* Same staging and boot for firmware the PSP has already accepted (rdna3_psp_load_dmub()).
+ * The PSP owns the instruction copy and the secure windows, so this does not copy code and
+ * does not program CW0, CW1 or DMCUB_SEC_CNTL. */
+int rdna3_dcn_dmub_start_psp(rdna3_core_t* c, const uint8_t* fw, uint32_t fw_len, uint64_t vram_offset,
+                             rdna3_dcn_dmub_t* dmub, uint32_t bringup_flags);
+
 /* GPINT: command is 12 bits; waits for firmware to clear the status nibble. */
 int rdna3_dcn_dmub_gpint_command(rdna3_core_t* c, uint32_t cmd, uint32_t param, uint32_t* out_response,
                                  uint32_t timeout_ms, uint32_t bringup_flags);
