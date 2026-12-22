@@ -31,16 +31,17 @@ static void put32(uint8_t* p, uint32_t v) { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8
 #define GPU_BIAS 0x7000000000ull
 /* Deliberately not 64 KB aligned, to exercise the data alignment. */
 #define GPU_STRIDE 0x1001000ull
-static struct { uint8_t* cpu; uint64_t gpu; uint32_t pages; } g_gart[8];
+static struct { uint8_t* cpu; uint64_t gpu; uint32_t pages; } g_gart[32];
 static struct { uint32_t maps, unmaps, next; int kiq_dead, fail_map_at;
                 uint32_t scratch, version, ops[64], nops; uint64_t done, queue_gpu;
-                uint64_t ic[2], md[2], pc[2]; uint32_t pipe, primed[2]; } fwm;
+                uint64_t ic[2], md[2], pc[2]; uint32_t pipe, primed[2];
+                uint32_t last[64]; } fwm; /* last: newest non-QUERY frame */
 
 static int fwm_map(void* x, uint64_t iova, uint32_t n, uint64_t* gpu)
 {
     (void)x;
     if (fwm.fail_map_at && (int)fwm.maps + 1 == fwm.fail_map_at) return RDNA3_E_NOSPC;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 32; i++) {
         if (g_gart[i].cpu) continue;
         for (int j = 0; j < 64; j++)
             if (g_dma[j].cpu && g_dma[j].iova == iova && g_dma[j].size >= n * 4096ull) {
@@ -55,7 +56,7 @@ static int fwm_map(void* x, uint64_t iova, uint32_t n, uint64_t* gpu)
 static void fwm_unmap(void* x, uint64_t gpu, uint32_t n)
 {
     (void)x;
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < 32; i++)
         if (g_gart[i].cpu && g_gart[i].gpu == gpu && g_gart[i].pages == n) {
             g_gart[i].cpu = NULL; fwm.unmaps++; return;
         }
@@ -63,7 +64,7 @@ static void fwm_unmap(void* x, uint64_t gpu, uint32_t n)
 }
 static void* at(uint64_t gpu)
 {
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < 32; i++)
         if (g_gart[i].cpu && gpu >= g_gart[i].gpu && gpu < g_gart[i].gpu + g_gart[i].pages * 4096ull)
             return g_gart[i].cpu + (gpu - g_gart[i].gpu);
     assert(!"unmapped GPU address");
@@ -121,6 +122,9 @@ static int fwm_doorbell(void* x, uint8_t b, uint32_t o, uint64_t wptr)
             else if (op == RDNA3_MES_SCH_API_REMOVE_QUEUE) st = 5;
             else if (op == RDNA3_MES_SCH_API_SET_SCHEDULING_CONFIG) st = 32;
             else if (op == RDNA3_MES_SCH_API_SET_LOG_BUFFER) st = 6;
+            else if (op == RDNA3_MES_SCH_API_SUSPEND) st = 7;
+            else if (op == RDNA3_MES_SCH_API_RESUME) st = 4;
+            if (op != RDNA3_MES_SCH_API_QUERY_SCHEDULER_STATUS) memcpy(fwm.last, f, sizeof(fwm.last));
             if (op == 0) { /* offsets as in union MESAPI_SET_HW_RESOURCES */
                 assert(f[1] == 0xFF00 && f[5] == 0xC && f[13] == 2 && f[15] == 0xFC);
                 assert(u64at(f + 22) == fwm.queue_gpu + 2 * 4096);
@@ -270,19 +274,27 @@ int main(void)
     uint32_t packet[RDNA3_MES_API_FRAME_DWORDS];
     rdna3_mes_queue_t q = {
         .queue_type = RDNA3_MES_QUEUE_COMPUTE,
-        .pipe_id = 2, .queue_id = 3, .doorbell_index = 0x1234,
+        .pipe_id = 2, .queue_id = 3, .doorbell_index = 0x1238,
         .mqd_iova = 0x400000000ULL, .wptr_iova = 0x500000008ULL,
         .page_table_iova = 0x600001000ULL, .vmid = 4
     };
-    assert(rdna3_mes_build_add_queue(&mes, &q, packet) == RDNA3_OK);
+    const rdna3_mes_queue_hw_t hw = {
+        .mqd_gpu = 0x400000000ULL, .wptr_gpu = 0x500000008ULL,
+        .page_table_base = 0x600001007ULL, .process_ctx_gpu = 0x700002000ULL,
+        .gang_ctx_gpu = 0x800003000ULL, .va_end = 0xFFFFFFFFFULL, .vm_context_cntl = 0xABCD
+    };
+    assert(rdna3_mes_build_add_queue(&mes, &q, &hw, packet) == RDNA3_OK);
     assert(packet[0] == (1u | (2u << 4) | (64u << 12)));
-    assert(packet[16] == 0 && packet[17] == 1 && packet[18] == 0x1234);
-    assert(packet[19] == 0 && packet[20] == 4); /* MQD address */
-    assert(packet[21] == 8 && packet[22] == 5); /* wptr address */
+    /* union MESAPI__ADD_QUEUE offsets */
+    assert(u64at(packet + 2) == 0x600001007ULL);
+    assert(u64at(packet + 4) == 0 && u64at(packet + 6) == 0xFFFFFFFFFULL);
+    assert(u64at(packet + 8) == 100000 && u64at(packet + 12) == 10000);
+    assert(u64at(packet + 10) == 0x700002000ULL && u64at(packet + 14) == 0x800003000ULL);
+    assert(packet[16] == 1 && packet[17] == 1 && packet[18] == 0x1238 / 4);
+    assert(u64at(packet + 19) == 0x400000000ULL && u64at(packet + 21) == 0x500000008ULL);
     assert(packet[27] == RDNA3_MES_QUEUE_COMPUTE);
-    assert(packet[36] == (4u << 1));
-    assert(packet[48] == 2 && packet[49] == 3); /* pipe / queue IDs */
-    assert(rdna3_mes_build_add_queue(&mes, &(rdna3_mes_queue_t){.queue_type = 99}, packet) == RDNA3_E_INVAL);
+    assert(packet[35] == 0xABCD && packet[36] == 0);
+    assert(rdna3_mes_build_add_queue(&mes, &q, &(rdna3_mes_queue_hw_t){0}, packet) == RDNA3_E_INVAL);
 
     /* SET_HW_RESOURCES must fail on incomplete initialization. */
     {
@@ -330,6 +342,7 @@ int main(void)
     static rdna3_gmc_t gmc;
     memset(&gmc, 0, sizeof(gmc));
     gmc.ready = 1;
+    gmc.vm_context_cntl = 0x00BEEF07u;
     assert(rdna3_vm_pt_init(&c, &gmc.vm[3]) == RDNA3_OK); /* VMID 4 */
     uint64_t pt_iova = gmc.vm[3].tables[0].iova;
     assert(pt_iova != 0);
@@ -404,9 +417,31 @@ int main(void)
     bad = uq; bad.doorbell_index = 2u << 20;                 assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
     bad = uq; bad.doorbell_index = 0xFFFFFFF8u;              assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_INVAL);
     bad = uq; bad.doorbell_index = RDNA3_MES_DOORBELL_OFFSET; assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_REJECT);
+    bad = uq; bad.doorbell_index = RDNA3_MES_KIQ_DOORBELL_OFFSET; assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_REJECT);
     assert(mes.compute_mapped == 0);                          /* nothing leaked through */
 
+    const uint32_t maps_before = fwm.maps, unmaps_before = fwm.unmaps;
     assert(rdna3_mes_add_queue(&c, &mes, &gmc, &uq) == RDNA3_OK);
+    assert(fwm.maps == maps_before + 2);
+    /* MES sees GART addresses of the user's pages and the flagged physical VM root. */
+    {
+        void *mqd_cpu = NULL, *wptr_cpu = NULL;
+        assert(rdna3_dma_get(&c, mqd_slot, &mqd_cpu) == RDNA3_OK);
+        assert(rdna3_dma_get(&c, wptr_slot, &wptr_cpu) == RDNA3_OK);
+        assert(at(u64at(fwm.last + 19)) == mqd_cpu);
+        assert(at(u64at(fwm.last + 21)) == (uint8_t*)wptr_cpu + 8);
+        assert(u64at(fwm.last + 19) != uq.mqd_iova);
+        assert(u64at(fwm.last + 2) ==
+               (pt_iova | RDNA3_PTE_VALID | RDNA3_PTE_SYSTEM | RDNA3_PTE_SNOOPED));
+        assert(u64at(fwm.last + 10) == mes.mes_ring_gpu + (10 + 3) * 4096ull); /* VMID 4 */
+        assert(u64at(fwm.last + 14) == mes.mes_ring_gpu + (10 + 7) * 4096ull); /* slot 0 */
+        assert(fwm.last[18] == 0x1238 / 4 && fwm.last[35] == 0x00BEEF07u);
+    }
+    const uint64_t gang = u64at(fwm.last + 14);
+    assert(rdna3_mes_queue_suspend(&c, &mes, RDNA3_MES_QUEUE_COMPUTE, 2, 3, 0) == RDNA3_OK);
+    assert(u64at(fwm.last + 2) == gang && fwm.last[11] == 0x1238 / 4 && fwm.last[6] == 1);
+    assert(rdna3_mes_queue_resume(&c, &mes, RDNA3_MES_QUEUE_COMPUTE, 2, 3, 0) == RDNA3_OK);
+    assert(u64at(fwm.last + 2) == gang && fwm.last[8] == 0x1238 / 4);
     assert(rdna3_dma_free(&c, mqd_slot) == RDNA3_E_REJECT);
     assert(rdna3_dma_free(&c, wptr_slot) == RDNA3_E_REJECT);
     /* The page-table root is owned by the GMC VM context, not a user DMA slot: it is never
@@ -419,7 +454,22 @@ int main(void)
     assert(rdna3_mes_add_queue(&c, &mes, &gmc, &bad) == RDNA3_E_REJECT); /* double-map doorbell */
     assert(rdna3_mes_remove_queue(&c, &mes, RDNA3_MES_QUEUE_COMPUTE, 9, 9) == RDNA3_E_NOENT); /* remove non-existent */
     assert(rdna3_mes_remove_queue(&c, &mes, RDNA3_MES_QUEUE_COMPUTE, 2, 3) == RDNA3_OK);
+    assert(u64at(fwm.last + 2) == gang && fwm.last[1] == 0x1238 / 4);
+    assert(fwm.unmaps == unmaps_before + 2);
     assert(mes.compute_mapped == 0);
+
+    /* A failed second mapping leaves no mapping or pin behind. */
+    fwm.fail_map_at = (int)fwm.maps + 2;
+    assert(rdna3_mes_add_queue(&c, &mes, &gmc, &uq) == RDNA3_E_NOSPC);
+    assert(fwm.maps - maps_before == fwm.unmaps - unmaps_before);
+    fwm.fail_map_at = 0;
+
+    /* A reserved (CREATED) record is not overwritten by another queue. */
+    assert(rdna3_mes_queue_create(&mes, RDNA3_MES_QUEUE_COMPUTE, 1, 1, 4, 0) == RDNA3_OK);
+    assert(rdna3_mes_add_queue(&c, &mes, &gmc, &uq) == RDNA3_OK);
+    assert(mes.queues[0].state == RDNA3_MES_QSTATE_CREATED && mes.queues[1].used);
+    assert(rdna3_mes_remove_queue(&c, &mes, RDNA3_MES_QUEUE_COMPUTE, 2, 3) == RDNA3_OK);
+    assert(rdna3_mes_queue_destroy(&c, &mes, RDNA3_MES_QUEUE_COMPUTE, 1, 1, 0) == RDNA3_OK);
     assert(rdna3_dma_free(&c, mqd_slot) == RDNA3_OK);
     assert(rdna3_dma_free(&c, wptr_slot) == RDNA3_OK);
 
@@ -546,6 +596,9 @@ int main(void)
         assert(rdna3_mes_queue_count(&mes3, &qcount) == RDNA3_OK);
         assert(qcount == 0);
         assert(rdna3_mes_remove_queues_for_vmid(&c, &mes3, 1) == RDNA3_E_NOENT);
+        assert(rdna3_mes_add_queue(&c, &mes3, &gmc, &q1) == RDNA3_OK);
+        assert(rdna3_mes_stop(&c, &mes3) == RDNA3_OK);
+        assert(fwm.maps == fwm.unmaps);
         assert(rdna3_dma_free(&c, qslot_mqd) == RDNA3_OK);
         assert(rdna3_dma_free(&c, qslot_wptr) == RDNA3_OK);
     }

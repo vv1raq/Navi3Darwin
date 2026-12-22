@@ -64,11 +64,14 @@ typedef struct {
     uint32_t base[2];                /* register bases (dwords) by base index */
 } rdna3_hub_t;
 
+#define RDNA3_VM_PAGES    (1ull << 36)  /* 48-bit space in 4 KB pages */
+
 typedef struct {
     uint8_t       ready;
     RDNA3GMCInfo  info;
     uint32_t      l2_cntl3_default[RDNA3_NUM_HUBS];
     rdna3_hub_t   hub[RDNA3_NUM_HUBS];
+    uint32_t      vm_context_cntl;   /* VM_CONTEXT1_CNTL as programmed; MES ADD_QUEUE needs it */
     uint64_t      scratch_pa;        /* default page of the system aperture */
     rdna3_table_t dummy;             /* target of faulting accesses */
     rdna3_table_t gart;              /* GART page table */

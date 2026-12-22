@@ -386,8 +386,9 @@ queue via PM4 `MAP_QUEUES`, then `SET_HW_RESOURCES(_1)` and
 including the staged images. See [MES_BOOT.md](MES_BOOT.md).
 
 Limitations: not validated on physical hardware (tests use a mock HAL); the RLC
-must already be running; `ADD_QUEUE`, the log buffer and the scheduler MQD still
-pass DMA IOVAs rather than GART/GPUVM addresses.
+must already be running; the log buffer and the scheduler MQD still pass DMA IOVAs.
+`ADD_QUEUE` gets GART addresses for the MQD, wptr and per-process / per-queue
+context pages, and the VM root as a physical address with PTE flags.
 
 The driver exposes `kRDNA3LoadGCFirmware` for user-space uploads of RLC/PFP/ME/MEC/MES blobs. Full real-hardware bring-up remains incomplete and gated by `RDNA3Bringup`; no firmware blob is committed to the repository.
 

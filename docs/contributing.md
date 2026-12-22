@@ -118,7 +118,6 @@ tester needs them; see [docs/DRIVER.md](DRIVER.md#firmware-catalog).
 
 ## 6) MES
 - **MES HW bring-up** (`driver/core/rdna3_mes.c`): register/sequence verification on real GC 11.x, boot/submission error handling. **[HW]**
-- **KIQ/pipe1 API**: a separate packet submission path via the KIQ ring (KIQ boot exists, but the submission API is missing).
 - **SET_HW_RESOURCES_1 gating**: proper gating based on firmware version/capabilities, rather than just timeout/submission error.
 - **MES Logs**: interrupt-driven/async log reading and parsing (currently only buffer alloc/program/readback).
 - **Queue lifecycle**: a full userspace-facing lifecycle (create/map/unmap/destroy/suspend/resume) tied to the process/VMID; integration into N48N/IOUserClient.

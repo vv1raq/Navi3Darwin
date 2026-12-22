@@ -8,7 +8,6 @@
 #define CNTL5_DEFAULT     0x00003fe0u
 #define NUM_CONTEXTS      16u
 #define NUM_INV_ENGINES   18u
-#define VM_PAGES          (1ull << 36)  /* 48-bit space in 4 KB pages */
 
 #define FM(reg, f)          RDNA3_M_##reg##__##f
 #define FS(reg, f)          RDNA3_S_##reg##__##f
@@ -122,8 +121,10 @@ static void program_caches(io_t* io, uint32_t cntl3)
     wr(io, HR_VM_L2_CNTL5, 0, v);
 }
 
-static void program_contexts(io_t* io)
+/* Returns the CONTEXT1_CNTL value written, the same for contexts 1..15. */
+static uint32_t program_contexts(io_t* io)
 {
+    uint32_t context1 = 0;
     const rdna3_hub_t* h = io->h;
     uint32_t cd = stride(h, HR_VM_CONTEXT0_CNTL, HR_VM_CONTEXT1_CNTL);
     uint32_t ad = stride(h, HR_VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32,
@@ -160,11 +161,12 @@ static void program_contexts(io_t* io)
         SET(v, VM_CONTEXT1_CNTL, WRITE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
         SET(v, VM_CONTEXT1_CNTL, EXECUTE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
         wr(io, HR_VM_CONTEXT1_CNTL, n * cd, v);
+        if (!n) context1 = v;
         set_root(io, n + 1, 0);
         wr(io, HR_VM_CONTEXT1_PAGE_TABLE_START_ADDR_LO32, n * ad, 0);
         wr(io, HR_VM_CONTEXT1_PAGE_TABLE_START_ADDR_LO32, n * ad + 1, 0);        /* HI32 */
-        wr(io, HR_VM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32, n * ad, LO(VM_PAGES - 1));
-        wr(io, HR_VM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32, n * ad + 1, HI(VM_PAGES - 1));
+        wr(io, HR_VM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32, n * ad, LO(RDNA3_VM_PAGES - 1));
+        wr(io, HR_VM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32, n * ad + 1, HI(RDNA3_VM_PAGES - 1));
     }
 
     uint32_t ed = stride(h, HR_VM_INVALIDATE_ENG0_ADDR_RANGE_LO32,
@@ -191,6 +193,7 @@ static void program_contexts(io_t* io)
     SET(v, VM_L2_PROTECTION_FAULT_CNTL, CRASH_ON_NO_RETRY_FAULT, 0);
     SET(v, VM_L2_PROTECTION_FAULT_CNTL, CRASH_ON_RETRY_FAULT, 0);
     wr(io, HR_VM_L2_PROTECTION_FAULT_CNTL, 0, v);
+    return context1;
 }
 
 /* ---------- TLB invalidation ---------- */
@@ -565,7 +568,8 @@ int rdna3_gmc_init(rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_gmc_config_t* cf
         io_t io = { c, &g->hub[h], 0 };
         program_apertures(&io, g);
         program_caches(&io, g->l2_cntl3_default[h]);
-        program_contexts(&io);
+        const uint32_t cntl = program_contexts(&io);
+        if (h == RDNA3_HUB_GFX) g->vm_context_cntl = cntl;
         rc = io.rc;
     }
     if (!rc) {

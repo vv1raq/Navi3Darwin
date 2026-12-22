@@ -38,7 +38,7 @@ This document is the canonical snapshot of what Navi3Darwin supports. Update it 
 | SDMA | SDMA0 queue0 ring/fence/packets | partial | `RDNA3Bringup` | no | Host-tested; no HW copy proof. |
 | IH | MSI/workloop, ring0 drain/overflow, handlers | bringup-gated | `RDNA3Bringup` | no | Mock-tested; MSI untested. |
 | IH | Ring1 retry, doorbell RPTR, storm throttle | partial | `RDNA3Bringup` | no | Minimal ack/clear only. |
-| MES | Pipe0/KIQ boot, SET_HW_RESOURCES, ADD/REMOVE_QUEUE | partial | `RDNA3Bringup` | no | No scheduler MQD/VMID mask programming. |
+| MES | Pipe0/KIQ boot, command queues, SET_HW_RESOURCES, ADD/REMOVE/SUSPEND/RESUME | bringup-gated | `RDNA3Bringup` | no | Mock-tested only; no TLB invalidation for MES-assigned VMIDs. |
 | DCN | Probe/readback (pipes/OTG/HUBP/HPD) | supported | - | no | Read-only. |
 | DCN | Scanout/page flip (lock+address+status) | bringup-gated | `RDNA3Bringup` | no | Linear safe path; tiled/DCC unknown-span. |
 | DCN | Modeset/DCCG/DMUB/AUX/EDID/link-train | bringup-gated | `RDNA3_DCN_BRINGUP_*` | no | Minimal/unverified. |

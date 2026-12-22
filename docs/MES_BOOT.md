@@ -68,8 +68,11 @@ pipe-0 scheduler and pipe-1 KIQ boot,
 - Bring-up mode only; no physical-GPU validation in this repository (tests use a
   mock register/DMA HAL).
 - Direct load assumes the RLC is already running; this is not checked.
-- `ADD_QUEUE`, `SET_LOG_BUFFER` and the optional scheduler MQD still pass DMA
-  IOVAs rather than GART/GPUVM addresses.
+- `SET_LOG_BUFFER` and the optional scheduler MQD still pass DMA IOVAs rather
+  than GART addresses.
+- MES runs user queues under VMIDs it assigns from 8..15, while the driver
+  invalidates TLBs for its own VMIDs 1..7. Unmapping memory from a VM with a
+  live queue can leave stale translations.
 - `SET_HW_RESOURCES_1` is submitted when requested by caller/kext; no firmware
   version gate beyond normal submit/timeout behavior.
 - Logging is a buffer alloc/map/program/readback path; no interrupt-driven log

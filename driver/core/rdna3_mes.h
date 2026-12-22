@@ -22,6 +22,7 @@ extern "C" {
 #define RDNA3_MES_WB_FENCE_OFF RDNA3_MES_WB_API_FENCE_OFF
 /* Software-owned: wptr of the last completed submission. */
 #define RDNA3_MES_WB_RETIRED_OFF 32u
+#define RDNA3_MES_WB_SUSPEND_FENCE_OFF 40u
 #define RDNA3_MES_DEFAULT_TIMEOUT_MS 2100u
 
 /* MES v11 scheduler opcodes (mes_v11_api_def.h). */
@@ -149,6 +150,8 @@ typedef struct {
         uint64_t wptr_iova;
         uint32_t gang_id;           /* returned/used for suspend/resume when available */
         uint32_t reserved0;
+        uint64_t mqd_gart, wptr_gart;      /* GART mappings held while MAPPED */
+        uint32_t mqd_pages, wptr_pages;
     } queues[RDNA3_MES_MAX_QUEUES];
 } rdna3_mes_t;
 
@@ -156,12 +159,23 @@ typedef struct {
     rdna3_mes_queue_type_t queue_type;
     uint32_t pipe_id;
     uint32_t queue_id;
-    uint32_t doorbell_index; /* byte offset expected by MES API */
+    uint32_t doorbell_index; /* byte offset in the doorbell BAR */
     uint64_t mqd_iova;
     uint64_t wptr_iova;
     uint64_t page_table_iova;
     uint32_t vmid;
 } rdna3_mes_queue_t;
+
+/* What MES itself is told about a queue; resolved by the driver, never taken from user space. */
+typedef struct {
+    uint64_t mqd_gpu;           /* GART */
+    uint64_t wptr_gpu;          /* GART */
+    uint64_t page_table_base;   /* physical address of the VM root with PTE flags */
+    uint64_t process_ctx_gpu;   /* GART, one page per VMID */
+    uint64_t gang_ctx_gpu;      /* GART, one page per queue */
+    uint64_t va_end;            /* last page number of the VM */
+    uint32_t vm_context_cntl;
+} rdna3_mes_queue_hw_t;
 
 int rdna3_mes_probe(rdna3_core_t* c, rdna3_mes_t* mes);
 /* Stage one image for direct loading: RDNA3_MES_PIPE_SCH takes gc_*_mes_2.bin,
@@ -225,6 +239,7 @@ int rdna3_mes_build_set_hw_resources(rdna3_core_t* c,
 int rdna3_mes_set_hw_resources(rdna3_core_t* c, rdna3_mes_t* mes);
 int rdna3_mes_build_add_queue(rdna3_mes_t* mes,
                               const rdna3_mes_queue_t* queue,
+                              const rdna3_mes_queue_hw_t* hw,
                               uint32_t packet[RDNA3_MES_API_FRAME_DWORDS]);
 /* The queue fields are untrusted. Rejected with RDNA3_E_INVAL unless: type/pipe/queue are in
  * range, doorbell_index is an 8-byte aligned slot inside the doorbell BAR, and
