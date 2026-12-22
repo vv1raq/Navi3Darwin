@@ -269,7 +269,7 @@ fn print_usage() {
     eprintln!("  rdna3ctl wait-ring <ring> <head> [timeout_ms]");
     eprintln!("  rdna3ctl submit <ring> [--wait <head> --timeout <ms>]");
     eprintln!("  rdna3ctl fw <psp_sos.bin> [vram-offset]");
-    eprintln!("  rdna3ctl fw-gc <rlc|pfp|me|mec|mes> <file.bin>");
+    eprintln!("  rdna3ctl fw-gc <rlc|pfp|me|mec|mes|mes_kiq> <file.bin>");
     eprintln!("  rdna3ctl gfx-smoke --bringup [timeout_ms]       (destructive/hw)");
     eprintln!("  rdna3ctl sdma-smoke <inst> --bringup [timeout_ms] (destructive/hw)");
     eprintln!("  rdna3ctl reset --yes                  GFX/CP soft reset (destructive)");

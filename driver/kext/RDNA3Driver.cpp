@@ -372,8 +372,8 @@ bool RDNA3Driver::init(OSDictionary* dict)
     }
     ivars->gfx.ring_slot = 0xFFFFFFFFu;
     ivars->ihLogBudget = RDNA3_IH_LOG_BUDGET;
-    ivars->mes.mes_fw_slot = 0xFFFFFFFFu;
-    ivars->mes.mes_data_slot = 0xFFFFFFFFu;
+    ivars->mes.fw[0].slot = ivars->mes.fw[0].data_slot = 0xFFFFFFFFu;
+    ivars->mes.fw[1].slot = ivars->mes.fw[1].data_slot = 0xFFFFFFFFu;
     ivars->mes.mes_ring_slot = 0xFFFFFFFFu;
     return true;
 }
@@ -1118,73 +1118,23 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
 
     rdna3_fw_kind_t fwKind = (rdna3_fw_kind_t)kind;
     int rc;
-    if (fwKind == RDNA3_FW_MES) {
-        /* Reloading replaces the staged firmware/ring buffers, so stop the running scheduler first. */
-        rc = rdna3_mes_stop(&ivars->core, &ivars->mes);
+    if (fwKind == RDNA3_FW_MES || fwKind == RDNA3_FW_MES_KIQ) {
+        const uint32_t pipe = fwKind == RDNA3_FW_MES ? RDNA3_MES_PIPE_SCH : RDNA3_MES_PIPE_KIQ;
+        /* Reloading a live scheduler: stop it first (this drops both staged images). */
+        rc = 0;
+        if (ivars->mes.booted || ivars->mes.running)
+            rc = rdna3_mes_stop(&ivars->core, &ivars->mes);
+        if (!rc) rc = rdna3_mes_load_fw(&ivars->core, &ivars->mes, pipe, slot, size);
         if (rc) {
-            LOG("MES: stop before reload failed: %d", rc);
-            return K(rc);
-        }
-        ivars->mes.running = 0;
-        ivars->mes.booted = 0;
-        ivars->mes.kiq_running = 0;
-        ivars->mes.kiq_booted = 0;
-
-        rc = rdna3_mes_load_fw(&ivars->core, &ivars->mes, slot, size);
-        if (!rc)
-            rc = rdna3_mes_init_ring(&ivars->core, &ivars->mes,
-                                     RDNA3_GFX_RING_SIZE);
-        if (!rc)
-            rc = rdna3_mes_init_kiq_ring(&ivars->core, &ivars->mes,
-                                         RDNA3_GFX_RING_SIZE);
-        if (!rc) {
-            uint8_t doorbellBar = 0;
-            if (rdna3_ring_find_doorbell_bar(&ivars->core, &doorbellBar) != RDNA3_OK) {
-                LOG("MES: doorbell BAR not found (no usable BAR2/doorbell mapping; mmio_bar=%u vram_bar=%u)",
-                    ivars->core.mmio_bar, ivars->core.vram_bar);
-                rc = RDNA3_E_UNSUPP;
-            } else {
-                LOG("MES: using doorbell BAR%u (size %llu KB) offsets mes=0x%x kiq=0x%x",
-                    doorbellBar, (unsigned long long)(ivars->core.doorbell_bar_size >> 10),
-                    RDNA3_MES_DOORBELL_OFFSET, RDNA3_MES_KIQ_DOORBELL_OFFSET);
-                rc = rdna3_mes_set_doorbell(&ivars->mes, doorbellBar,
-                                            RDNA3_MES_DOORBELL_OFFSET);
-                if (!rc)
-                    rc = rdna3_mes_set_kiq_doorbell(&ivars->mes, doorbellBar,
-                                                    RDNA3_MES_KIQ_DOORBELL_OFFSET);
-                if (rc)
-                    LOG("MES: doorbell configuration failed on BAR%u: %d", doorbellBar, rc);
-            }
-        }
-        if (!rc) {
-            (void)rdna3_mes_configure_vmid_masks(&ivars->mes, &ivars->gmc);
-            (void)rdna3_mes_init_scheduler_mqd(&ivars->core, &ivars->mes);
-            (void)rdna3_mes_init_log_buffer(&ivars->core, &ivars->mes, RDNA3_MES_LOG_DEFAULT_SIZE);
-        }
-        if (!rc)
-            rc = rdna3_mes_start(&ivars->core, &ivars->mes);
-        if (!rc) {
-            /* Best-effort post-boot programming (non-fatal). */
-            int rc2 = rdna3_mes_set_scheduling_config(&ivars->core, &ivars->mes);
-            if (rc2) LOG("MES: SET_SCHEDULING_CONFIG failed: %d", rc2);
-            rc2 = rdna3_mes_set_hw_resources_1(&ivars->core, &ivars->mes);
-            if (rc2) LOG("MES: SET_HW_RESOURCES_1 failed: %d", rc2);
-            if (ivars->mes.log_slot != 0xFFFFFFFFu) {
-                rc2 = rdna3_mes_set_log_buffer(&ivars->core, &ivars->mes);
-                if (rc2) LOG("MES: SET_LOG_BUFFER failed: %d", rc2);
-            }
-            LOG("MES: pipes booted (sch=%u kiq=%u) from 0x%llx (ucode 0x%08x, data 0x%08x) hw1=%u sched=%u log=%u",
-                (unsigned)ivars->mes.booted, (unsigned)ivars->mes.kiq_booted,
-                ivars->mes.mes_uc_start_addr, ivars->mes.mes_ucode_version,
-                ivars->mes.mes_data_version, (unsigned)ivars->mes.hw_resources_1_set,
-                (unsigned)ivars->mes.scheduling_config_set, (unsigned)ivars->mes.log_enabled);
-        } else {
-            LOG("MES: firmware load/start failed: %d (rolling back MES state)", rc);
-            (void)rdna3_mes_stop(&ivars->core, &ivars->mes);
-            ivars->mes.running = 0;
-            ivars->mes.booted = 0;
-            ivars->mes.kiq_running = 0;
-            ivars->mes.kiq_booted = 0;
+            LOG("MES: staging pipe %u firmware failed: %d", pipe, rc);
+        } else if (ivars->mes.fw[0].size && ivars->mes.fw[1].size) {
+            /* Both images present, in either upload order: start. */
+            int db = rdna3_nbio_doorbell_init(&ivars->core);
+            if (db) LOG("MES: doorbell routing not programmed: %d", db);
+            rdna3_gfx_mapper_t mapper = { ivars, MapGfxFw, UnmapGfxFw };
+            rc = rdna3_mes_start(&ivars->core, &ivars->mes, &mapper);
+            if (rc) LOG("MES: direct start failed: %d", rc);
+            else LOG("MES: scheduler ready, version 0x%x", ivars->mes.sched_version);
         }
     } else if (PSPLoadRequested() &&
                (fwKind == RDNA3_FW_PFP || fwKind == RDNA3_FW_ME || fwKind == RDNA3_FW_MEC ||
@@ -1517,7 +1467,7 @@ IOReturn RDNA3Driver::setPowerState(unsigned long powerStateOrdinal, IOService* 
             if (ivars->coreReady) {
                 (void)rdna3_mes_stop(&ivars->core, &ivars->mes);
                 ivars->mes.running = 0; ivars->mes.booted = 0;
-                ivars->mes.kiq_running = 0; ivars->mes.kiq_booted = 0;
+                ivars->mes.kiq_booted = 0;
                 (void)rdna3_gfx_stop(&ivars->core, &ivars->gfx);
                 if (ivars->sdma.num_instances > 0)
                     (void)rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
@@ -1636,8 +1586,6 @@ void RDNA3Driver::stop(IOService* provider)
     ivars->mes.ready = 0;
     ivars->mes.running = 0;
     ivars->mes.booted = 0;
-    ivars->mes.kiq_ready = 0;
-    ivars->mes.kiq_running = 0;
     ivars->mes.kiq_booted = 0;
 
     ivars->ringsCreated = false;
@@ -2242,13 +2190,13 @@ kern_return_t RDNA3Driver::GetMesStatus(void* out)
     if (!DriverReady(ivars) || !out) return kIOReturnNotReady;
     RDNA3MesStatus ms = {};
     ms.ready = ivars->mes.ready; ms.booted = ivars->mes.booted; ms.running = ivars->mes.running; ms.hwResourcesSet = ivars->mes.hw_resources_set;
-    ms.kiqReady = ivars->mes.kiq_ready; ms.kiqBooted = ivars->mes.kiq_booted; ms.kiqRunning = ivars->mes.kiq_running;
+    ms.kiqReady = (ivars->mes.fw[RDNA3_MES_PIPE_KIQ].size != 0); ms.kiqBooted = ivars->mes.kiq_booted; ms.kiqRunning = ivars->mes.running;
     (void)rdna3_mes_queue_count(&ivars->mes, &ms.queueCount);
-    ms.ucodeVersion = ivars->mes.mes_ucode_version; ms.dataVersion = ivars->mes.mes_data_version;
+    ms.ucodeVersion = ivars->mes.fw[RDNA3_MES_PIPE_SCH].version; ms.dataVersion = ivars->mes.fw[RDNA3_MES_PIPE_SCH].data_version;
     ms.ringSize = ivars->mes.mes_ring_size; ms.ringIova = ivars->mes.mes_ring_iova; ms.wptr = ivars->mes.mes_wptr; ms.nextFence = ivars->mes.next_fence;
     ms.hwResources1Set = ivars->mes.hw_resources_1_set; ms.schedulingConfigSet = ivars->mes.scheduling_config_set;
     ms.logEnabled = ivars->mes.log_enabled; ms.logSize = ivars->mes.log_size;
-    ms.kiqHwResourcesSet = ivars->mes.kiq_hw_resources_set; ms.schqInitialized = ivars->mes.schq_initialized;
+    ms.kiqHwResourcesSet = 0; /* the KIQ takes PM4 only */ ms.schqInitialized = ivars->mes.schq_initialized;
     *(RDNA3MesStatus*)out = ms;
     return kIOReturnSuccess;
 }
@@ -2376,7 +2324,6 @@ kern_return_t RDNA3Driver::GPURecovery()
     /* MES state is not rebuilt here; user space must reload MES firmware. */
     ivars->mes.running = 0;
     ivars->mes.booted = 0;
-    ivars->mes.kiq_running = 0;
     ivars->mes.kiq_booted = 0;
     int gfxRc = rdna3_gfx_stop(&ivars->core, &ivars->gfx);
     if (gfxRc) {

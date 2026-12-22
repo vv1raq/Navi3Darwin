@@ -146,8 +146,8 @@ bool RDNA3Driver::init()
     if (ivars) {
         ivars->gfx.ring_slot = 0xFFFFFFFFu;
         ivars->ihLogBudget = RDNA3_IH_LOG_BUDGET;
-        ivars->mes.mes_fw_slot = 0xFFFFFFFFu;
-        ivars->mes.mes_data_slot = 0xFFFFFFFFu;
+        ivars->mes.fw[0].slot = ivars->mes.fw[0].data_slot = 0xFFFFFFFFu;
+        ivars->mes.fw[1].slot = ivars->mes.fw[1].data_slot = 0xFFFFFFFFu;
         ivars->mes.mes_ring_slot = 0xFFFFFFFFu;
     }
     return ivars != nullptr;
@@ -637,32 +637,22 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
 
     rdna3_fw_kind_t fwKind = (rdna3_fw_kind_t)kind;
     int rc;
-    if (fwKind == RDNA3_FW_MES) {
-        /* Reloading replaces the staged firmware/ring buffers, so stop the running scheduler first. */
-        rc = rdna3_mes_stop(&ivars->core, &ivars->mes);
-        if (rc) return K(rc);
-        rc = rdna3_mes_load_fw(&ivars->core, &ivars->mes, slot, size);
-        if (!rc)
-            rc = rdna3_mes_init_ring(&ivars->core, &ivars->mes,
-                                     RDNA3_GFX_RING_SIZE);
-        if (!rc) {
-            uint8_t doorbellBar = 0;
-            if (rdna3_ring_find_doorbell_bar(&ivars->core, &doorbellBar) != RDNA3_OK) {
-                LOG("MES: doorbell BAR not found");
-                rc = RDNA3_E_UNSUPP;
-            } else {
-                rc = rdna3_mes_set_doorbell(&ivars->mes, doorbellBar,
-                                            RDNA3_MES_DOORBELL_OFFSET);
-            }
-        }
-        if (!rc)
-            rc = rdna3_mes_start(&ivars->core, &ivars->mes);
-        if (!rc) {
-            LOG("MES: pipe 0 booted from 0x%llx (ucode 0x%08x, data 0x%08x)",
-                ivars->mes.mes_uc_start_addr, ivars->mes.mes_ucode_version,
-                ivars->mes.mes_data_version);
-        } else {
-            LOG("MES: firmware load/start failed: %d", rc);
+    if (fwKind == RDNA3_FW_MES || fwKind == RDNA3_FW_MES_KIQ) {
+        const uint32_t pipe = fwKind == RDNA3_FW_MES ? RDNA3_MES_PIPE_SCH : RDNA3_MES_PIPE_KIQ;
+        /* Reloading a live scheduler: stop it first (this drops both staged images). */
+        rc = 0;
+        if (ivars->mes.booted || ivars->mes.running)
+            rc = rdna3_mes_stop(&ivars->core, &ivars->mes);
+        if (!rc) rc = rdna3_mes_load_fw(&ivars->core, &ivars->mes, pipe, slot, size);
+        if (rc) {
+            LOG("MES: staging pipe %u firmware failed: %d", pipe, rc);
+        } else if (ivars->mes.fw[0].size && ivars->mes.fw[1].size) {
+            int db = rdna3_nbio_doorbell_init(&ivars->core);
+            if (db) LOG("MES: doorbell routing not programmed: %d", db);
+            rdna3_gfx_mapper_t mapper = { ivars, MapGfxFw, UnmapGfxFw };
+            rc = rdna3_mes_start(&ivars->core, &ivars->mes, &mapper);
+            if (rc) LOG("MES: direct start failed: %d", rc);
+            else LOG("MES: scheduler ready, version 0x%x", ivars->mes.sched_version);
         }
     } else {
         rc = rdna3_gfx_load_ucode(&ivars->core, &ivars->gfx,
@@ -1317,12 +1307,12 @@ kern_return_t RDNA3Driver::GetMesStatus(void* out)
     ms.booted = ivars->mes.booted;
     ms.running = ivars->mes.running;
     ms.hwResourcesSet = ivars->mes.hw_resources_set;
-    ms.kiqReady = ivars->mes.kiq_ready;
+    ms.kiqReady = (ivars->mes.fw[RDNA3_MES_PIPE_KIQ].size != 0);
     ms.kiqBooted = ivars->mes.kiq_booted;
-    ms.kiqRunning = ivars->mes.kiq_running;
+    ms.kiqRunning = ivars->mes.running;
     (void)rdna3_mes_queue_count(&ivars->mes, &ms.queueCount);
-    ms.ucodeVersion = ivars->mes.mes_ucode_version;
-    ms.dataVersion = ivars->mes.mes_data_version;
+    ms.ucodeVersion = ivars->mes.fw[RDNA3_MES_PIPE_SCH].version;
+    ms.dataVersion = ivars->mes.fw[RDNA3_MES_PIPE_SCH].data_version;
     ms.ringSize = ivars->mes.mes_ring_size;
     ms.ringIova = ivars->mes.mes_ring_iova;
     ms.wptr = ivars->mes.mes_wptr;
@@ -1331,7 +1321,7 @@ kern_return_t RDNA3Driver::GetMesStatus(void* out)
     ms.schedulingConfigSet = ivars->mes.scheduling_config_set;
     ms.logEnabled = ivars->mes.log_enabled;
     ms.logSize = ivars->mes.log_size;
-    ms.kiqHwResourcesSet = ivars->mes.kiq_hw_resources_set;
+    ms.kiqHwResourcesSet = 0; /* the KIQ takes PM4 only */
     ms.schqInitialized = ivars->mes.schq_initialized;
     *(RDNA3MesStatus*)out = ms;
     return kIOReturnSuccess;

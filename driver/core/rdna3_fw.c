@@ -226,7 +226,8 @@ int rdna3_fw_validate(rdna3_fw_kind_t kind, const uint8_t* data, uint32_t len,
             out->crc_ok = out->crc32 != 0 && out->crc32 == out->crc32_computed;
             return RDNA3_OK;
         }
-        case RDNA3_FW_MES: {
+        case RDNA3_FW_MES:
+        case RDNA3_FW_MES_KIQ: {
             /* MES can be delivered as RS64 (GC11) or as a common ucode image. */
             rdna3_fw_rs64_t rs64;
             int rc = rdna3_fw_parse_rs64(data, len, &rs64);
@@ -431,6 +432,7 @@ const char* rdna3_fw_kind_name(rdna3_fw_kind_t kind)
         case RDNA3_FW_PFP:  return "pfp";
         case RDNA3_FW_ME:   return "me";
         case RDNA3_FW_MES:  return "mes";
+        case RDNA3_FW_MES_KIQ: return "mes_kiq";
         case RDNA3_FW_VCN:  return "vcn";
         case RDNA3_FW_IMU:  return "imu";
         default:            return "?";
@@ -455,7 +457,8 @@ static int fw_catalog_version(const rdna3_fw_catalog_t* cat, rdna3_fw_kind_t kin
         case RDNA3_FW_PFP:
         case RDNA3_FW_ME:
         case RDNA3_FW_IMU:
-        case RDNA3_FW_MES:  *out = &cat->gc;   return RDNA3_OK;
+        case RDNA3_FW_MES:
+        case RDNA3_FW_MES_KIQ: *out = &cat->gc; return RDNA3_OK;
         case RDNA3_FW_VCN:  *out = &cat->vcn;  return RDNA3_OK;
         default: return RDNA3_E_NOENT;
     }
@@ -493,7 +496,8 @@ static int fw_name_fmt(rdna3_fw_kind_t kind, const char** fmt)
         case RDNA3_FW_MEC:  *fmt = "gc_%u_%u_%u_mec.bin"; return RDNA3_OK;
         case RDNA3_FW_PFP:  *fmt = "gc_%u_%u_%u_pfp.bin"; return RDNA3_OK;
         case RDNA3_FW_ME:   *fmt = "gc_%u_%u_%u_me.bin"; return RDNA3_OK;
-        case RDNA3_FW_MES:  *fmt = "gc_%u_%u_%u_mes.bin"; return RDNA3_OK;
+        case RDNA3_FW_MES:  *fmt = "gc_%u_%u_%u_mes_2.bin"; return RDNA3_OK;
+        case RDNA3_FW_MES_KIQ: *fmt = "gc_%u_%u_%u_mes1.bin"; return RDNA3_OK;
         case RDNA3_FW_VCN:  *fmt = "vcn_%u_%u_%u.bin"; return RDNA3_OK;
         case RDNA3_FW_IMU:  *fmt = "gc_%u_%u_%u_imu.bin"; return RDNA3_OK;
         default: return RDNA3_E_NOENT;

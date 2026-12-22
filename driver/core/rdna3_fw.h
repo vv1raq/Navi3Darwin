@@ -48,9 +48,10 @@ typedef enum {
     RDNA3_FW_MEC,       /* gc_<ip>_mec.bin */
     RDNA3_FW_PFP,       /* gc_<ip>_pfp.bin */
     RDNA3_FW_ME,        /* gc_<ip>_me.bin */
-    RDNA3_FW_MES,       /* gc_<ip>_mes.bin */
+    RDNA3_FW_MES,       /* gc_<ip>_mes_2.bin, scheduler pipe */
     RDNA3_FW_VCN,       /* vcn_<ip>.bin */
     RDNA3_FW_IMU,       /* gc_<ip>_imu.bin */
+    RDNA3_FW_MES_KIQ,   /* gc_<ip>_mes1.bin, KIQ pipe */
     RDNA3_FW_KIND_COUNT
 } rdna3_fw_kind_t;
 

@@ -375,25 +375,19 @@ amdgpu normally loads GC 11 firmware through the PSP or RLC autoload rather than
 
 Legacy v1 PFP/ME/MEC images are not supported: `rdna3_gfx_load_ucode()` answers `RDNA3_E_UNSUPP` before touching any register (the CP is not halted and the load stage does not advance). The old v1 path only wrote the jump table, without copying the image or programming the instruction cache base, so it could not run on hardware while still reporting success. GC 11 firmware in linux-firmware is RS64 only.
 
-`rdna3_mes_load_fw()` parses the actual `mes_firmware_header_v1_0` layout (instruction and data segments have independent offsets, sizes, versions, and start addresses), validates both ranges, and stages the instruction payload plus the fixed 512 KiB MES data image in separate DMA allocations. `rdna3_mes_init_ring()` allocates one pinned DMA buffer with layout `[ring][writeback page][scheduler context page]` (4 KiB WB + 4 KiB driver-owned scheduler context), zeroes it, and records ring/WB/scheduler-context IOVAs. `rdna3_mes_set_doorbell()` records the MES pipe-0 ring doorbell (BAR2, `AMDGPU_NAVI10_DOORBELL_MES_RING0` = 0x00B, byte offset `RDNA3_MES_DOORBELL_OFFSET`).
+**MES.** Direct loading takes two `mes_firmware_header_v1_0` images, staged with
+`rdna3_mes_load_fw()`: `gc_*_mes_2.bin` for the scheduler pipe (kind `mes`) and
+`gc_*_mes1.bin` for the KIQ pipe (kind `mes_kiq`), in either order. Once both are
+present the driver calls `rdna3_mes_start()`, which maps them into GART, programs
+the `CP_MES_*` windows of each pipe, starts both pipes and runs
+`rdna3_mes_hw_init()` (shared with the PSP path): KIQ HQD by registers, scheduler
+queue via PM4 `MAP_QUEUES`, then `SET_HW_RESOURCES(_1)` and
+`QUERY_SCHEDULER_STATUS`. Any failure halts MES and releases everything,
+including the staged images. See [MES_BOOT.md](MES_BOOT.md).
 
-`rdna3_mes_start()` installs the staged instruction/data images through the GC 11.0 `CP_MES_*` instruction/data cache windows (GRBM ME=3/pipe=0 selection), invalidates and primes the instruction cache, programs the program counter, releases pipe 0, and requires `MINSTRET_LO` to advance before treating boot as successful. After boot it submits `MES_SCH_API_SET_HW_RESOURCES` (MES v11, opcode 0, 64-dword frame) on the MES ring and waits for API + QUERY_SCHEDULER_STATUS ring fences; on submission failure the engine is disabled and state is rolled back. `rdna3_mes_build_set_hw_resources()` / `rdna3_mes_set_hw_resources()` are exposed for tests/bring-up use.
-
-**Actually implemented (MES, this revision):**
-- `rdna3_mes_probe()`: GC 11.0 + base index 1 discovery.
-- `rdna3_mes_load_fw()`: MES v1.0 firmware header parse/validation; staged instruction/data DMA buffers.
-- `rdna3_mes_init_ring()`: ring + WB + scheduler-context DMA allocation (pinned).
-- `rdna3_mes_set_doorbell()`: 8-byte-aligned doorbell BAR/byte offset.
-- `rdna3_mes_start()`: pipe-0 backdoor boot (CP_MES windows/cache/PC/reset) + MINSTRET proof + `SET_HW_RESOURCES` submission.
-- `rdna3_mes_build_set_hw_resources()`: packet built only from verified driver data (ring/WB/scheduler-context IOVAs from driver DMA, GC/MMHUB/OSSSYS bases from IP discovery; missing IP bases zeroed). No userspace addresses/IDs. Flags set for conservative bring-up: `disable_reset`, `use_different_vmid_compute`, `disable_mes_log`, `enable_level_process_quantum_check`, `enable_reg_active_poll`; `oversubscription_timer=50`; VMID/HQD/doorbell/log fields zero.
-- `rdna3_mes_set_hw_resources()`: submits SET_HW_RESOURCES on the running pipe-0 ring (api_status dword 50).
-- `rdna3_mes_build_add_queue()` / `rdna3_mes_add_queue()` / `rdna3_mes_remove_queue()`: MES v11 ADD_QUEUE/REMOVE_QUEUE packet build + ring submission with fence wait.
-- Queue parameter validation before ADD_QUEUE submission: queue type/topology range (GFX 2 pipes x 2 queues; compute 4 pipes x 8 queues), 8-byte-aligned doorbell inside BAR and not MES/used doorbell, MQD/wptr/page-table inside user DMA slots (not MES/ring/CP-ring buffers), no overlaps. VMID must be a registered GMC GPUVM context (VMID 1..7, in-use) and page_table_iova must match that VMID's registered root page table; slots are pinned before submit.
-- `rdna3_mes_hw_stop()` / `rdna3_mes_stop()`: engine stop before DMA free/unpin.
-
-The dext's `kRDNA3LoadGCFirmware` MES path runs `load_fw` -> `init_ring` -> `set_doorbell` -> `start` (stopping any already-booted scheduler before replacing its DMA buffers).
-
-**Important MES limitations:** only scheduler pipe 0 is used; KIQ pipe 1 is intentionally held reset. Bring-up mode only. Not validated on physical RDNA 3 hardware; tests use a mock register/DMA HAL (`tests/test_mes.c`). DMA IOVAs must be GPU-visible and GC/MMHUB/OSSSYS base availability depends on IP discovery on the target ASIC. `SET_HW_RESOURCES_1`, scheduler MQD initialization, `SET_SCHEDULING_CONFIG`, logging buffers, and per-process GART mapping / SET_HW_RESOURCES VMID-mask programming are not implemented; ADD_QUEUE requires a registered GMC VMID (1..7) and its registered root page table, and encodes that VMID as the queue GPUVM context (not a debug-only tag) while SET_HW_RESOURCES VMID masks remain zero in bring-up. The queue transport test uses mock doorbell/firmware completion and is not proof of hardware queue mapping. `rdna3_mes_set_running()` remains a compatibility guard that only accepts `running = 1` after a verified boot.
+Limitations: not validated on physical hardware (tests use a mock HAL); the RLC
+must already be running; `ADD_QUEUE`, the log buffer and the scheduler MQD still
+pass DMA IOVAs rather than GART/GPUVM addresses.
 
 The driver exposes `kRDNA3LoadGCFirmware` for user-space uploads of RLC/PFP/ME/MEC/MES blobs. Full real-hardware bring-up remains incomplete and gated by `RDNA3Bringup`; no firmware blob is committed to the repository.
 

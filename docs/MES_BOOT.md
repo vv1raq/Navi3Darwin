@@ -1,7 +1,7 @@
-# GC 11.0 MES bring-up (pipe 0 + optional KIQ pipe 1)
+# GC 11.0 MES bring-up (scheduler pipe 0 + KIQ pipe 1)
 
 This revision implements GC 11.0 MES bring-up in the mock-hardware core:
-pipe-0 scheduler boot, optional KIQ (pipe 1) boot with a separate ring/doorbell,
+pipe-0 scheduler and pipe-1 KIQ boot,
 `SET_HW_RESOURCES`, `SET_SCHEDULING_CONFIG`, `SET_HW_RESOURCES_1`, and
 `SET_LOG_BUFFER` submission paths.
 
@@ -13,22 +13,16 @@ pipe-0 scheduler boot, optional KIQ (pipe 1) boot with a separate ring/doorbell,
   (v1.0), validates header/offset/size/version fields, copies instruction and
   data segments into separate pinned DMA buffers, records ucode/data IOVAs,
   sizes, start addresses and versions.
-- MES scheduler ring setup (`rdna3_mes_init_ring`): allocates one pinned DMA
-  buffer with layout `[ring][writeback page][scheduler context page]` (4 KiB WB
-  + 4 KiB scheduler context), zeroes it, stores ring IOVA/size and
-  scheduler-context IOVA.
-- KIQ ring setup (`rdna3_mes_init_kiq_ring` / `rdna3_mes_set_kiq_doorbell`):
-  optional pipe-1 ring with the same DMA layout and a separate doorbell.
-- MES doorbell configuration (`rdna3_mes_set_doorbell`): stores BAR + byte
-  offset (must be 8-byte aligned). The dext path uses BAR2
-  `AMDGPU_NAVI10_DOORBELL_MES_RING0` (`RDNA3_MES_DOORBELL_OFFSET`); KIQ uses
-  `RDNA3_MES_KIQ_DOORBELL_OFFSET`.
-- Pipe boot (`rdna3_mes_start`): selects ME=3/pipe=0 via `GRBM_GFX_CNTL`,
-  programs CP_MES instruction/data windows and program counter, invalidates/
-  primes instruction cache, releases pipe 0, and requires `CP_MES_MINSTRET_LO`
-  to advance before treating boot as successful. If a KIQ ring+doorbell is
-  configured, pipe 1 is programmed with the same firmware image and released
-  together with pipe 0.
+- Direct load (`rdna3_mes_start`): needs both images, staged with
+  `rdna3_mes_load_fw` (pipe 0: `gc_*_mes_2.bin`, pipe 1: `gc_*_mes1.bin`;
+  firmware kinds `mes` and `mes_kiq`, uploaded in either order). It maps all
+  images into GART (data 64 KB aligned), programs the CP_MES windows per pipe,
+  primes the instruction cache on the second load, starts both pipes and calls
+  `rdna3_mes_hw_init`.
+- Command queues, shared with the PSP path (`rdna3_mes_hw_init`): KIQ HQD by
+  registers, scheduler queue through a PM4 `MAP_QUEUES` on the KIQ, then
+  `SET_HW_RESOURCES(_1)` and `QUERY_SCHEDULER_STATUS` on the scheduler ring.
+  The KIQ never receives MES API frames.
 - VMID/GART resource configuration (`rdna3_mes_configure_vmid_masks`): programs
   `vmid_mask_gfxhub/mmhub` and `paging_vmid` from GMC state (VMID0 + VMIDs 1..7
   when GMC is ready; zeroes when not ready). The configured values are used by
@@ -66,16 +60,16 @@ pipe-0 scheduler boot, optional KIQ (pipe 1) boot with a separate ring/doorbell,
 - Per-process queue management helpers: `rdna3_mes_queue_count()` and
   `rdna3_mes_remove_queues_for_vmid()` (removes all mapped queues for a VMID).
 - Stop (`rdna3_mes_stop`/`rdna3_mes_hw_stop`): disables MES engine (both pipes)
-  before freeing/unpinning DMA buffers, including KIQ ring, scheduler MQD and
-  log buffer.
+  before unmapping and freeing DMA buffers, including firmware, queues,
+  scheduler MQD and log buffer.
 
 ## Limitations
 
 - Bring-up mode only; no physical-GPU validation in this repository (tests use a
   mock register/DMA HAL).
-- KIQ pipe 1 is booted with a separate ring/doorbell when configured; there is
-  no separate KIQ submission API yet (scheduler ring is used for scheduler API
-  packets).
+- Direct load assumes the RLC is already running; this is not checked.
+- `ADD_QUEUE`, `SET_LOG_BUFFER` and the optional scheduler MQD still pass DMA
+  IOVAs rather than GART/GPUVM addresses.
 - `SET_HW_RESOURCES_1` is submitted when requested by caller/kext; no firmware
   version gate beyond normal submit/timeout behavior.
 - Logging is a buffer alloc/map/program/readback path; no interrupt-driven log

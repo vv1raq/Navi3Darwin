@@ -83,16 +83,16 @@ typedef struct {
     uint8_t gfx_mapped;
     uint8_t compute_mapped;
     uint8_t sdma_mapped;
-    uint32_t mes_fw_slot;       /* staged instruction image DMA slot */
-    uint64_t mes_fw_iova;       /* staged instruction image GPU address */
-    uint32_t mes_fw_size;
-    uint32_t mes_data_slot;
-    uint64_t mes_data_iova;
-    uint32_t mes_data_size;
-    uint64_t mes_uc_start_addr;
-    uint64_t mes_data_start_addr;
-    uint32_t mes_ucode_version;
-    uint32_t mes_data_version;
+    struct {
+        uint32_t slot, data_slot;      /* staged instruction / data images (DMA slots) */
+        uint64_t iova, data_iova;
+        uint32_t size, data_size;
+        uint64_t uc_start, data_start;
+        uint32_t version, data_version;
+        uint64_t gpu, data_gpu;        /* GART addresses, set by rdna3_mes_start() */
+        uint64_t data_map;             /* unaligned base of the data mapping */
+        uint32_t pages, data_pages;
+    } fw[2];                           /* indexed by RDNA3_MES_PIPE_* */
     uint32_t mes_ring_slot;
     uint64_t mes_ring_iova;
     uint32_t mes_ring_size;
@@ -104,20 +104,7 @@ typedef struct {
     uint32_t doorbell_offset; /* byte offset in doorbell BAR, not an index */
     uint8_t doorbell_configured;
 
-    /* KIQ (pipe 1) scheduler ring. Optional; when configured it is booted together with pipe 0. */
-    uint8_t  kiq_ready;
     uint8_t  kiq_booted;
-    uint8_t  kiq_running;
-    uint8_t  kiq_hw_resources_set;
-    uint32_t kiq_ring_slot;
-    uint64_t kiq_ring_iova;
-    uint32_t kiq_ring_size;
-    uint64_t kiq_wptr;
-    uint64_t kiq_next_fence;
-    uint64_t kiq_sch_ctx_iova;
-    uint8_t  kiq_doorbell_bar;
-    uint32_t kiq_doorbell_offset;
-    uint8_t  kiq_doorbell_configured;
 
     /* Scheduler MQD (driver-owned). Used for pipe 0 scheduler context bring-up. */
     uint32_t schq_mqd_slot;
@@ -125,7 +112,7 @@ typedef struct {
     uint32_t schq_mqd_size;
     uint8_t  schq_initialized;
 
-    /* Set by rdna3_mes_hw_init(). mes_ring_gpu == 0 means the ring is addressed by IOVA. */
+    /* Set by rdna3_mes_hw_init(). */
     uint64_t mes_ring_gpu;
     rdna3_gfx_mapper_t mapper;
     uint32_t mapped_pages;
@@ -177,15 +164,10 @@ typedef struct {
 } rdna3_mes_queue_t;
 
 int rdna3_mes_probe(rdna3_core_t* c, rdna3_mes_t* mes);
-int rdna3_mes_load_fw(rdna3_core_t* c, rdna3_mes_t* mes,
+/* Stage one image for direct loading: RDNA3_MES_PIPE_SCH takes gc_*_mes_2.bin,
+ * RDNA3_MES_PIPE_KIQ takes gc_*_mes1.bin. Rejected while the engine holds mappings. */
+int rdna3_mes_load_fw(rdna3_core_t* c, rdna3_mes_t* mes, uint32_t pipe,
                       uint32_t dma_slot, uint32_t blob_size);
-int rdna3_mes_init_ring(rdna3_core_t* c, rdna3_mes_t* mes,
-                        uint32_t ring_size);
-/* Configure the MES scheduler ring doorbell after platform doorbell discovery. */
-int rdna3_mes_set_doorbell(rdna3_mes_t* mes, uint8_t bar, uint32_t byte_offset);
-/* Backdoor-load the staged MES firmware through CP_MES instruction/data cache
- * windows, release MES pipe 0, and require MINSTRET to advance before returning OK.
- * Uses GC 11.0 register base index 1 and ME=3/pipe=0 selection. */
 /* Start MES pipes 0/1 on firmware the PSP loaded. Byte start addresses come from the mes_2 and
  * mes1 headers. Sets booted/kiq_booted only; rdna3_mes_hw_init() creates the queues. */
 int rdna3_mes_boot_psp(rdna3_core_t* c, rdna3_mes_t* mes, uint64_t sch_start, uint64_t kiq_start);
@@ -198,13 +180,12 @@ int rdna3_mes_hw_init(rdna3_core_t* c, rdna3_mes_t* mes, const rdna3_gfx_mapper_
 /* NBIO 4.3: enable the doorbell aperture and route GC and SDMA doorbells. */
 int rdna3_nbio_doorbell_init(rdna3_core_t* c);
 
-int rdna3_mes_start(rdna3_core_t* c, rdna3_mes_t* mes);
+/* Direct (non-PSP) bring-up with both images staged: map them into GART, program the
+ * CP_MES instruction/data windows, start both pipes, then rdna3_mes_hw_init().
+ * On failure everything, including the staged images, is released. */
+int rdna3_mes_start(rdna3_core_t* c, rdna3_mes_t* mes, const rdna3_gfx_mapper_t* mapper);
 /* Stop the hardware scheduler before releasing its DMA buffers. */
 int rdna3_mes_hw_stop(rdna3_core_t* c, rdna3_mes_t* mes);
-
-/* Configure KIQ (pipe 1) scheduler ring / doorbell. Optional. */
-int rdna3_mes_init_kiq_ring(rdna3_core_t* c, rdna3_mes_t* mes, uint32_t ring_size);
-int rdna3_mes_set_kiq_doorbell(rdna3_mes_t* mes, uint8_t bar, uint32_t byte_offset);
 
 /* Program VMID masks/GART-related HW resource fields from GMC state.
  * The masks are applied to the next SET_HW_RESOURCES submission. */
@@ -268,12 +249,6 @@ int rdna3_mes_stop(rdna3_core_t* c, rdna3_mes_t* mes);
  * Returns RDNA3_OK if registers are readable; sets cntl_out/minstret_out when non-NULL. */
 int rdna3_mes_hw_status(rdna3_core_t* c, const rdna3_mes_t* mes,
                         uint32_t* cntl_out, uint32_t* minstret_out);
-
-/* KIQ (pipe 1) submission path. Requires a booted KIQ ring+doorbell. */
-int rdna3_mes_kiq_submit(rdna3_core_t* c, rdna3_mes_t* mes,
-                         uint32_t packet[RDNA3_MES_API_FRAME_DWORDS],
-                         uint32_t status_dword);
-int rdna3_mes_kiq_set_hw_resources(rdna3_core_t* c, rdna3_mes_t* mes);
 
 /* SET_HW_RESOURCES_1 gating/capability. Returns 1 if supported/should be sent. */
 int rdna3_mes_hw_resources_1_supported(const rdna3_mes_t* mes);
