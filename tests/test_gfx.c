@@ -563,6 +563,9 @@ static void test_rlc_v24_tap_delays(rdna3_core_t* c)
     rdna3_dma_free(c, slot);
 }
 
+/* Helper to release CSIB (exposed from rdna3_gfx.c static) */
+static void gfx_csib_release(rdna3_core_t* c, rdna3_gfx_t* gfx);
+
 static void test_csib_load(rdna3_core_t* c)
 {
     rdna3_gfx_t gfx;
@@ -610,23 +613,6 @@ static void test_csib_load(rdna3_core_t* c)
     gfx_csib_release(c, &gfx);
     assert(gfx.csib_slot == 0xFFFFFFFFu && gfx.csib_gpu == 0 && gfx.csib_dw == 0);
     rdna3_dma_free(c, slot);
-}
-
-/* Helper to release CSIB (exposed from rdna3_gfx.c static) */
-static void gfx_csib_release(rdna3_core_t* c, rdna3_gfx_t* gfx)
-{
-    if (!c || !gfx) return;
-    if (gfx->csib_gpu && gfx->csib_npages && gfx->mapper.unmap)
-        gfx->mapper.unmap(gfx->mapper.ctx, gfx->csib_gpu, gfx->csib_npages);
-    if (gfx->csib_slot < RDNA3_MAX_DMA) {
-        (void)rdna3_dma_unpin(c, gfx->csib_slot);
-        (void)rdna3_dma_free(c, gfx->csib_slot);
-    }
-    gfx->csib_slot = 0xFFFFFFFFu;
-    gfx->csib_gpu = 0;
-    gfx->csib_dw = 0;
-    gfx->csib_npages = 0;
-    gfx->rlc_csib_loaded = 0;
 }
 
 static void test_full_sequence_smoke_submit(void)
