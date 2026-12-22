@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "rdna3_core.h"
 #include "rdna3_gmc.h"
+#include "rdna3_gfx.h"   /* rdna3_gfx_mapper_t */
 
 #ifdef __cplusplus
 extern "C" {
@@ -19,6 +20,8 @@ extern "C" {
 #define RDNA3_MES_WB_RING_FENCE_OFF 24u
 /* Backwards-compatible name for the API completion fence. */
 #define RDNA3_MES_WB_FENCE_OFF RDNA3_MES_WB_API_FENCE_OFF
+/* Software-owned: wptr of the last completed submission. */
+#define RDNA3_MES_WB_RETIRED_OFF 32u
 #define RDNA3_MES_DEFAULT_TIMEOUT_MS 2100u
 
 /* MES v11 scheduler opcodes (mes_v11_api_def.h). */
@@ -122,6 +125,12 @@ typedef struct {
     uint32_t schq_mqd_size;
     uint8_t  schq_initialized;
 
+    /* Set by rdna3_mes_hw_init(). mes_ring_gpu == 0 means the ring is addressed by IOVA. */
+    uint64_t mes_ring_gpu;
+    rdna3_gfx_mapper_t mapper;
+    uint32_t mapped_pages;
+    uint32_t sched_version;     /* CP_MES_GP3_LO of pipe 0 */
+
     /* MES event/log buffer (driver-owned DMA). */
     uint32_t log_slot;
     uint64_t log_iova;
@@ -178,8 +187,16 @@ int rdna3_mes_set_doorbell(rdna3_mes_t* mes, uint8_t bar, uint32_t byte_offset);
  * windows, release MES pipe 0, and require MINSTRET to advance before returning OK.
  * Uses GC 11.0 register base index 1 and ME=3/pipe=0 selection. */
 /* Start MES pipes 0/1 on firmware the PSP loaded. Byte start addresses come from the mes_2 and
- * mes1 headers. Sets booted/kiq_booted only: no HQD is programmed, so nothing can be submitted. */
+ * mes1 headers. Sets booted/kiq_booted only; rdna3_mes_hw_init() creates the queues. */
 int rdna3_mes_boot_psp(rdna3_core_t* c, rdna3_mes_t* mes, uint64_t sch_start, uint64_t kiq_start);
+
+/* After rdna3_mes_boot_psp(): create the command queues and initialise the scheduler
+ * (mes_v11_0_hw_init): KIQ HQD by registers, scheduler queue through MAP_QUEUES,
+ * SET_HW_RESOURCES(_1), QUERY_SCHEDULER_STATUS. Needs the doorbell aperture enabled.
+ * Sets running on success. rdna3_mes_stop() releases everything. */
+int rdna3_mes_hw_init(rdna3_core_t* c, rdna3_mes_t* mes, const rdna3_gfx_mapper_t* mapper);
+/* NBIO 4.3: enable the doorbell aperture and route GC and SDMA doorbells. */
+int rdna3_nbio_doorbell_init(rdna3_core_t* c);
 
 int rdna3_mes_start(rdna3_core_t* c, rdna3_mes_t* mes);
 /* Stop the hardware scheduler before releasing its DMA buffers. */

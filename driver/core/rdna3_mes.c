@@ -52,6 +52,8 @@
 #define MES_IC_OP_PRIME_ICACHE         (1u << 4)
 
 #define MES_BOOT_TIMEOUT_MS            100u
+#define RDNA3_NBIO_SDMA_DOORBELL       0x200u  /* RDNA3_SDMA_DOORBELL_INDEX0 */
+#define MES_AGG_DOORBELL               0x400u  /* dword index, unused by other rings */
 #define MES_MIBOUND_BYTES              0x200000u
 #define MES_MDBOUND_BYTES              0x80000u
 
@@ -986,7 +988,7 @@ static int mes_build_set_hw_resources_for_ring(rdna3_core_t* c,
                                                 uint32_t packet[RDNA3_MES_API_FRAME_DWORDS])
 {
     if (!c || !mes || !packet) return RDNA3_E_INVAL;
-    if (!mes->ready || !sch_ctx_iova || !ring_iova || !ring_size)
+    if ((!mes->ready && !mes->booted) || !sch_ctx_iova || !ring_iova || !ring_size)
         return RDNA3_E_NOTREADY;
     if ((ring_iova & 0xFFFu) || (sch_ctx_iova & 0xFFFu))
         return RDNA3_E_INVAL;
@@ -998,6 +1000,13 @@ static int mes_build_set_hw_resources_for_ring(rdna3_core_t* c,
     packet[2] = mes->vmid_mask_gfxhub;
     packet[3] = mes->gds_size;
     packet[4] = mes->paging_vmid;
+
+    /* HQDs the firmware may use (amdgpu_mes_init): gfx queue 0 and compute queues 0-1
+     * stay with the driver. */
+    for (uint32_t i = 0; i < 4u; i++) packet[5 + i] = 0xCu;      /* compute_hqd_mask */
+    packet[13] = 0x2u;                                           /* gfx_hqd_mask */
+    packet[15] = packet[16] = 0xFCu;                             /* sdma_hqd_mask */
+    for (uint32_t i = 0; i < 5u; i++) packet[17 + i] = MES_AGG_DOORBELL + 2u * i;
 
     /* Driver-owned DMA addresses only (ring/WB/scheduler context). */
     put64(packet, 22, sch_ctx_iova);
@@ -1038,9 +1047,12 @@ int rdna3_mes_build_set_hw_resources(rdna3_core_t* c,
     if (!c || !mes || !packet) return RDNA3_E_INVAL;
     if (mes->mes_ring_slot >= RDNA3_MAX_DMA || !mes->doorbell_configured)
         return RDNA3_E_NOTREADY;
+    /* With a GART-mapped ring the scheduler context follows the writeback page. */
+    const uint64_t gpu = mes->mes_ring_gpu;
     return mes_build_set_hw_resources_for_ring(c, mes,
-                                               mes->mes_sch_ctx_iova,
-                                               mes->mes_ring_iova,
+                                               gpu ? gpu + mes->mes_ring_size + RDNA3_MES_WB_SIZE
+                                                   : mes->mes_sch_ctx_iova,
+                                               gpu ? gpu : mes->mes_ring_iova,
                                                mes->mes_ring_size,
                                                packet);
 }
@@ -1129,7 +1141,8 @@ static int mes_submit_wait_ring(rdna3_core_t* c, rdna3_mes_t* mes,
     const uint32_t frame_dwords = RDNA3_MES_API_FRAME_DWORDS;
     const uint32_t ring_dwords = ring_size / sizeof(uint32_t);
     /* MES v11 ring pointers are 64-bit dword counters (see amdgpu MES ring funcs). */
-    uint64_t rptr = __atomic_load_n((volatile uint64_t*)(void*)(wb + RDNA3_MES_WB_RPTR_OFF),
+    /* The HQD runs with NO_UPDATE_RPTR, so space is tracked by completed fences. */
+    uint64_t rptr = __atomic_load_n((volatile uint64_t*)(void*)(wb + RDNA3_MES_WB_RETIRED_OFF),
                                     __ATOMIC_ACQUIRE);
     if (*wptr < rptr || *wptr - rptr + frame_dwords * 2u > ring_dwords)
         return RDNA3_E_NOSPC;
@@ -1156,8 +1169,8 @@ static int mes_submit_wait_ring(rdna3_core_t* c, rdna3_mes_t* mes,
      * It must follow the API packet in the same ring submission. */
     uint32_t query[RDNA3_MES_API_FRAME_DWORDS] = {0};
     query[0] = MES_HEADER(MES_SCH_API_QUERY_SCHEDULER_STATUS);
-    put64(query, 1u, ring_fence_addr);
-    put64(query, 3u, fence);
+    put64(query, 2u, ring_fence_addr);   /* dword 1 is mes_healthy */
+    put64(query, 4u, fence);
     uint32_t second = (uint32_t)(*wptr % ring_dwords);
     memcpy(ring + (size_t)second * sizeof(uint32_t), query,
            frame_dwords * sizeof(uint32_t));
@@ -1174,8 +1187,11 @@ static int mes_submit_wait_ring(rdna3_core_t* c, rdna3_mes_t* mes,
             (volatile uint64_t*)(void*)(wb + RDNA3_MES_WB_API_FENCE_OFF), __ATOMIC_ACQUIRE);
         uint64_t ring_done = __atomic_load_n(
             (volatile uint64_t*)(void*)(wb + RDNA3_MES_WB_RING_FENCE_OFF), __ATOMIC_ACQUIRE);
-        if (api_done == fence && ring_done == fence)
+        if (api_done == fence && ring_done == fence) {
+            __atomic_store_n((volatile uint64_t*)(void*)(wb + RDNA3_MES_WB_RETIRED_OFF),
+                             *wptr, __ATOMIC_RELEASE);
             return RDNA3_OK;
+        }
         if (elapsed == MES_RING_TIMEOUT_MS) break;
         if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
     }
@@ -1188,7 +1204,9 @@ static int mes_submit_wait(rdna3_core_t* c, rdna3_mes_t* mes,
 {
     if (!mes) return RDNA3_E_INVAL;
     return mes_submit_wait_ring(c, mes,
-                                mes->mes_ring_slot, mes->mes_ring_iova, mes->mes_ring_size,
+                                mes->mes_ring_slot,
+                                mes->mes_ring_gpu ? mes->mes_ring_gpu : mes->mes_ring_iova,
+                                mes->mes_ring_size,
                                 &mes->mes_wptr, &mes->next_fence,
                                 mes->doorbell_bar, mes->doorbell_offset,
                                 mes->running, mes->doorbell_configured,
@@ -1739,11 +1757,20 @@ int rdna3_mes_hw_status(rdna3_core_t* c, const rdna3_mes_t* mes,
     return RDNA3_OK;
 }
 
+static int mes_hqd_disable(rdna3_core_t* c, const rdna3_mes_t* mes);
+
 int rdna3_mes_stop(rdna3_core_t* c, rdna3_mes_t* mes)
 {
     if (!c || !mes) return RDNA3_E_INVAL;
     int stop_rc = rdna3_mes_hw_stop(c, mes);
     if (stop_rc) return stop_rc; /* keep every DMA pin if firmware may still be fetching */
+    if (mes->mapped_pages) {
+        stop_rc = mes_hqd_disable(c, mes);
+        if (stop_rc) return stop_rc;
+        mes->mapper.unmap(mes->mapper.ctx, mes->mes_ring_gpu, mes->mapped_pages);
+        mes->mapped_pages = 0;
+        mes->mes_ring_gpu = 0;
+    }
     for (uint32_t i = 0; i < RDNA3_MES_MAX_QUEUES; i++) if (mes->queues[i].used) {
         (void)rdna3_dma_unpin(c, mes->queues[i].mqd_slot);
         (void)rdna3_dma_unpin(c, mes->queues[i].wptr_slot);
@@ -1795,4 +1822,269 @@ int rdna3_mes_stop(rdna3_core_t* c, rdna3_mes_t* mes)
     mes->gfx_mapped = mes->compute_mapped = mes->sdma_mapped = 0;
     memset(mes->queues, 0, sizeof(mes->queues));
     return RDNA3_OK;
+}
+
+/* ---- command queues on PSP-loaded firmware (mes_v11_0_hw_init) -------------------------- */
+
+/* GC register base index 0 (CP_HQD_*, doorbell ranges). */
+#define MES_HQD_MQD_BASE_ADDR          0x1fa9u
+#define MES_HQD_ACTIVE                 0x1fabu
+#define MES_HQD_VMID                   0x1facu
+#define MES_HQD_PERSISTENT_STATE       0x1fadu
+#define MES_HQD_PQ_BASE                0x1fb1u
+#define MES_HQD_PQ_RPTR_REPORT_ADDR    0x1fb4u
+#define MES_HQD_PQ_WPTR_POLL_ADDR      0x1fb6u
+#define MES_HQD_PQ_DOORBELL_CONTROL    0x1fb8u
+#define MES_HQD_PQ_CONTROL             0x1fbau
+#define MES_HQD_MQD_CONTROL            0x1fcbu
+#define MES_MEC_DOORBELL_RANGE_LOWER   0x1dfcu
+#define MES_MEC_DOORBELL_RANGE_UPPER   0x1dfdu
+/* GC register base index 1. */
+#define MES_REG_RLC_CP_SCHEDULERS      0x098au
+#define MES_REG_SCRATCH_REG0           0x2040u
+#define MES_REG_CP_MES_GP3_LO          0x2849u
+
+enum { PG_RING, PG_WB, PG_SCH_CTX, PG_MQD, PG_EOP,
+       PG_KIQ_RING, PG_KIQ_WB, PG_KIQ_MQD, PG_KIQ_EOP, PG_CLEANER, PG_COUNT };
+
+static int gc0_write(rdna3_core_t* c, uint32_t base0, uint32_t reg, uint32_t v)
+{
+    return rdna3_reg_write(c, (base0 + reg) * 4u, v) ? RDNA3_E_IO : RDNA3_OK;
+}
+
+static int mes_gc_base0(rdna3_core_t* c, uint32_t* base0)
+{
+    const RDNA3IPEntry* gc = NULL;
+    if (rdna3_ip_find(c, RDNA3_HWID_GC, 0, &gc) || !gc) return RDNA3_E_NOENT;
+    *base0 = gc->base[0];
+    return RDNA3_OK;
+}
+
+static int mes_hqd_disable(rdna3_core_t* c, const rdna3_mes_t* mes)
+{
+    uint32_t base0 = 0;
+    int rc = mes_gc_base0(c, &base0);
+    for (uint32_t pipe = 0; !rc && pipe < 2u; pipe++) {
+        rc = mes_select_pipe(c, mes, pipe);
+        if (!rc) rc = gc0_write(c, base0, MES_HQD_PQ_DOORBELL_CONTROL, 0);
+        if (!rc) rc = gc0_write(c, base0, MES_HQD_ACTIVE, 0);
+    }
+    (void)mes_restore_grbm_selection(c, mes);
+    return rc;
+}
+
+/* mes_v11_0_mqd_init(): struct v11_compute_mqd, by dword index. */
+static void mes_fill_mqd(uint32_t* mqd, uint64_t mqd_gpu, uint64_t ring_gpu, uint64_t wb_gpu,
+                         uint64_t eop_gpu, uint32_t doorbell_index)
+{
+    memset(mqd, 0, 4096u);
+    mqd[0] = 0xC0310800u;
+    mqd[11] = 1u;                                   /* compute_pipelinestat_enable */
+    mqd[23] = mqd[24] = mqd[26] = mqd[27] = 0xFFFFFFFFu;
+    mqd[32] = 7u;                                   /* compute_misc_reserved */
+    put64(mqd, 128, mqd_gpu);
+    mqd[130] = 1u;                                  /* cp_hqd_active */
+    mqd[132] = 0x0be05501u;                         /* persistent_state, PRELOAD_SIZE 0x55 */
+    put64(mqd, 136, ring_gpu >> 8);
+    put64(mqd, 139, wb_gpu + RDNA3_MES_WB_RPTR_OFF);
+    put64(mqd, 141, wb_gpu + RDNA3_MES_WB_WPTR_OFF);
+    mqd[143] = (doorbell_index << 2) | (1u << 30);  /* DOORBELL_OFFSET, DOORBELL_EN */
+    /* 4 KB queue; NO_UPDATE_RPTR, UNORD_DISPATCH, PRIV_STATE, KMD_QUEUE */
+    mqd[145] = 0xD8308009u;
+    mqd[149] = 0x00300000u;                         /* cp_hqd_ib_control */
+    mqd[162] = 0x00000100u;                         /* cp_mqd_control, VMID 0 */
+    put64(mqd, 165, eop_gpu >> 8);
+    mqd[167] = 8u;                                  /* 2 KB EOP buffer */
+}
+
+/* mes_v11_0_queue_init_register() for the KIQ (ME 3, pipe 1). */
+static int mes_kiq_queue_load(rdna3_core_t* c, const rdna3_mes_t* mes, uint32_t base0,
+                              const uint32_t* mqd)
+{
+    int rc = mes_select_pipe(c, mes, RDNA3_MES_PIPE_KIQ);
+#define W(reg, v) do { if (!rc) rc = gc0_write(c, base0, (reg), (v)); } while (0)
+    W(MES_HQD_VMID, 0);
+    W(MES_HQD_PQ_DOORBELL_CONTROL, 0);
+    W(MES_HQD_MQD_BASE_ADDR, mqd[128]);
+    W(MES_HQD_MQD_BASE_ADDR + 1u, mqd[129]);
+    W(MES_HQD_MQD_CONTROL, 0);
+    W(MES_HQD_PQ_BASE, mqd[136]);
+    W(MES_HQD_PQ_BASE + 1u, mqd[137]);
+    W(MES_HQD_PQ_RPTR_REPORT_ADDR, mqd[139]);
+    W(MES_HQD_PQ_RPTR_REPORT_ADDR + 1u, mqd[140]);
+    W(MES_HQD_PQ_CONTROL, mqd[145]);
+    W(MES_HQD_PQ_WPTR_POLL_ADDR, mqd[141]);
+    W(MES_HQD_PQ_WPTR_POLL_ADDR + 1u, mqd[142]);
+    W(MES_HQD_PQ_DOORBELL_CONTROL, mqd[143]);
+    W(MES_HQD_PERSISTENT_STATE, mqd[132]);
+    W(MES_HQD_ACTIVE, 1u);
+#undef W
+    int rc2 = mes_restore_grbm_selection(c, mes);
+    return rc ? rc : rc2;
+}
+
+/* PM4 on the KIQ: MAP_QUEUES for the scheduler queue (gfx11_kiq_map_queues), then a scratch
+ * register write as proof that the packets were executed. */
+static int mes_kiq_map_scheduler(rdna3_core_t* c, const rdna3_mes_t* mes, uint8_t* kiq_ring,
+                                 uint8_t* kiq_wb, uint64_t mqd_gpu, uint64_t wptr_gpu)
+{
+    const uint32_t scratch = mes->gc_base1 + MES_REG_SCRATCH_REG0;
+    if (scratch < 0xC000u) return RDNA3_E_DATA;   /* not in the UCONFIG range */
+    uint32_t* r = (uint32_t*)(void*)kiq_ring;
+    for (uint32_t i = 0; i < 256u; i++) r[i] = 0xFFFF1000u;   /* PM4 NOP */
+    r[0] = 0xC005A200u;                                       /* MAP_QUEUES */
+    r[1] = (2u << 18) | (5u << 26) | (1u << 29);              /* ME 2, engine MES, 1 queue */
+    r[2] = RDNA3_MES_DOORBELL_INDEX << 2;
+    put64(r, 3, mqd_gpu);
+    put64(r, 5, wptr_gpu);
+    r[7] = 0xC0017900u;                                       /* SET_UCONFIG_REG */
+    r[8] = scratch - 0xC000u;
+    r[9] = 0xDEADBEEFu;
+
+    int rc = mes_reg_write(c, mes, MES_REG_SCRATCH_REG0, 0xCAFEDEADu);
+    if (rc) return rc;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n((volatile uint64_t*)(void*)(kiq_wb + RDNA3_MES_WB_WPTR_OFF), 256u,
+                     __ATOMIC_RELEASE);
+    rc = rdna3_bar_write64(c, c->doorbell_bar, RDNA3_MES_KIQ_DOORBELL_OFFSET, 256u);
+    for (uint32_t i = 0; !rc && i < MES_RING_TIMEOUT_MS; i++) {
+        uint32_t v = 0;
+        rc = mes_reg_read(c, mes, MES_REG_SCRATCH_REG0, &v);
+        if (!rc && v == 0xDEADBEEFu) return RDNA3_OK;
+        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1u);
+    }
+    return rc ? rc : RDNA3_E_TIMEDOUT;
+}
+
+int rdna3_mes_hw_init(rdna3_core_t* c, rdna3_mes_t* mes, const rdna3_gfx_mapper_t* mapper)
+{
+    if (!c || !mes || !mapper || !mapper->map || !mapper->unmap) return RDNA3_E_INVAL;
+    if (!mes->booted || !mes->kiq_booted) return RDNA3_E_NOTREADY;
+    if (mes->running || mes->mapped_pages) return RDNA3_E_REJECT;
+    if (c->doorbell_bar == 0xFF || !c->hal.dma_cpu) return RDNA3_E_UNSUPP;
+
+    uint32_t base0 = 0, slot = 0, version = 0;
+    uint64_t iova = 0, gpu = 0;
+    void* opaque = NULL;
+    int rc = mes_gc_base0(c, &base0);
+    if (rc) return rc;
+    rc = rdna3_dma_alloc(c, PG_COUNT * 4096u, &slot, &iova);
+    if (rc) return rc;
+    if ((rc = rdna3_dma_get(c, slot, &opaque))) { rdna3_dma_free(c, slot); return rc; }
+    uint8_t* cpu = (uint8_t*)c->hal.dma_cpu(c->hal.ctx, opaque);
+    if (!cpu) { rdna3_dma_free(c, slot); return RDNA3_E_UNSUPP; }
+    memset(cpu, 0, PG_COUNT * 4096u);
+    if (rdna3_dma_pin(c, slot)) { rdna3_dma_free(c, slot); return RDNA3_E_NOSPC; }
+    if ((rc = mapper->map(mapper->ctx, iova, PG_COUNT, &gpu))) {
+        (void)rdna3_dma_unpin(c, slot);
+        rdna3_dma_free(c, slot);
+        return rc;
+    }
+
+    /* From here rdna3_mes_stop() owns the block. */
+    mes->mapper = *mapper;
+    mes->mapped_pages = PG_COUNT;
+    mes->mes_ring_slot = slot;
+    mes->mes_ring_iova = iova;
+    mes->mes_ring_gpu = gpu;
+    mes->mes_ring_size = 4096u;
+    mes->mes_sch_ctx_iova = iova + PG_SCH_CTX * 4096u;
+    mes->mes_wptr = 0;
+    mes->next_fence = 0;
+    mes->doorbell_bar = c->doorbell_bar;
+    mes->doorbell_offset = RDNA3_MES_DOORBELL_OFFSET;
+    mes->doorbell_configured = 1;
+
+#define PG_GPU(p) (gpu + (uint64_t)(p) * 4096u)
+#define PG_CPU(p) (cpu + (size_t)(p) * 4096u)
+#define TRY(x) do { rc = (x); if (rc) goto fail; } while (0)
+    mes_fill_mqd((uint32_t*)(void*)PG_CPU(PG_MQD), PG_GPU(PG_MQD), PG_GPU(PG_RING),
+                 PG_GPU(PG_WB), PG_GPU(PG_EOP), RDNA3_MES_DOORBELL_INDEX);
+    mes_fill_mqd((uint32_t*)(void*)PG_CPU(PG_KIQ_MQD), PG_GPU(PG_KIQ_MQD), PG_GPU(PG_KIQ_RING),
+                 PG_GPU(PG_KIQ_WB), PG_GPU(PG_KIQ_EOP), RDNA3_MES_KIQ_DOORBELL_INDEX);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+
+    TRY(mes_select_pipe(c, mes, RDNA3_MES_PIPE_SCH));
+    TRY(mes_reg_read(c, mes, MES_REG_CP_MES_GP3_LO, &version));
+    TRY(mes_restore_grbm_selection(c, mes));
+    mes->sched_version = version;
+
+    /* CP doorbell window: KIQ .. last user queue (amdgpu navi10 doorbell layout). */
+    TRY(gc0_write(c, base0, MES_MEC_DOORBELL_RANGE_LOWER, 0));
+    TRY(gc0_write(c, base0, MES_MEC_DOORBELL_RANGE_UPPER, (0x8Au * 2u) << 2));
+    /* Tell the RLC which queue is the KIQ: ME 3, pipe 1, queue 0. */
+    {
+        uint32_t v = 0;
+        TRY(mes_reg_read(c, mes, MES_REG_RLC_CP_SCHEDULERS, &v));
+        v = (v & 0xFFFFFF00u) | (3u << 5) | (1u << 3) | 0x80u;
+        TRY(mes_reg_write(c, mes, MES_REG_RLC_CP_SCHEDULERS, v));
+    }
+    TRY(mes_kiq_queue_load(c, mes, base0, (const uint32_t*)(void*)PG_CPU(PG_KIQ_MQD)));
+    TRY(mes_kiq_map_scheduler(c, mes, PG_CPU(PG_KIQ_RING), PG_CPU(PG_KIQ_WB),
+                              PG_GPU(PG_MQD), PG_GPU(PG_WB) + RDNA3_MES_WB_WPTR_OFF));
+    mes->running = 1;
+
+    uint32_t packet[RDNA3_MES_API_FRAME_DWORDS];
+    mes->vmid_mask_mmhub = mes->vmid_mask_gfxhub = 0xFF00u; /* VMIDs 1..7 stay with the driver */
+    TRY(mes_build_set_hw_resources_for_ring(c, mes, PG_GPU(PG_SCH_CTX), PG_GPU(PG_RING),
+                                            4096u, packet));
+    TRY(mes_submit_wait(c, mes, packet, 50u));
+    mes->hw_resources_set = 1;
+    if ((version & 0xFFFu) >= 0x52u) {
+        memset(packet, 0, sizeof(packet));
+        packet[0] = MES_HEADER(MES_SCH_API_SET_HW_RESOURCES_1);
+        packet[7] = 1u;                              /* enable_mes_info_ctx */
+        put64(packet, 13, PG_GPU(PG_CLEANER));       /* cleaner_shader_fence_mc_addr */
+        TRY(mes_submit_wait(c, mes, packet, 1u));
+        mes->hw_resources_1_set = 1;
+    }
+    memset(packet, 0, sizeof(packet));
+    packet[0] = MES_HEADER(MES_SCH_API_QUERY_SCHEDULER_STATUS);
+    TRY(mes_submit_wait(c, mes, packet, 2u));
+    return RDNA3_OK;
+fail:
+    (void)mes_restore_grbm_selection(c, mes);
+    (void)rdna3_mes_stop(c, mes);
+    return rc;
+#undef TRY
+#undef PG_CPU
+#undef PG_GPU
+}
+
+/* ---- NBIO 4.3 doorbells ------------------------------------------------------------------ */
+
+/* NBIO registers above the 512 KB BAR are reached through the RSMU index/data pair. */
+static int nbio_rw(rdna3_core_t* c, const RDNA3IPEntry* nbio, uint32_t reg, uint32_t* v, int write)
+{
+    const uint32_t index = nbio->base[1] * 4u, data = (nbio->base[1] + 1u) * 4u;
+    uint32_t tmp = 0;
+    if (rdna3_reg_write(c, index, reg * 4u) || rdna3_reg_read(c, index, &tmp)) return RDNA3_E_IO;
+    if (write) return rdna3_reg_write(c, data, *v) ? RDNA3_E_IO : RDNA3_OK;
+    return rdna3_reg_read(c, data, v) ? RDNA3_E_IO : RDNA3_OK;
+}
+
+int rdna3_nbio_doorbell_init(rdna3_core_t* c)
+{
+    const RDNA3IPEntry* n = NULL;
+    if (!c) return RDNA3_E_INVAL;
+    if (rdna3_ip_find(c, RDNA3_HWID_NBIF, 0, &n) || !n) return RDNA3_E_NOENT;
+    if (n->major != 4 || n->minor != 3 || n->numBase < 4u) return RDNA3_E_UNSUPP;
+
+    const uint32_t aper = n->base[2] + 0x00c0u;   /* RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN */
+    const uint32_t s2a0 = n->base[3] + 0x4f7640u; /* S2A_DOORBELL_ENTRY_0_CTRL */
+    uint32_t v = 0;
+    int rc = nbio_rw(c, n, aper, &v, 0);
+    if (rc) return rc;
+    if (v == 0xFFFFFFFFu) return RDNA3_E_NODEV;
+    v |= 1u;
+    if ((rc = nbio_rw(c, n, aper, &v, 1))) return rc;
+    v = 0x30000007u;                                      /* GC (nbio_v4_3_gc_doorbell_init) */
+    if ((rc = nbio_rw(c, n, s2a0, &v, 1))) return rc;
+    v = 0x3000000du;
+    if ((rc = nbio_rw(c, n, s2a0 + 3u, &v, 1))) return rc;
+    /* SDMA: enable, AWID 0xe, window at dword 0x200, 20 entries per instance. */
+    if ((rc = nbio_rw(c, n, s2a0 + 2u, &v, 0))) return rc;
+    v &= ~((0x1Fu << 1) | 1u | (0x3FFu << 7) | (0xFFu << 17) | (0xFu << 28));
+    v |= 1u | (0xEu << 1) | (RDNA3_NBIO_SDMA_DOORBELL << 7) | (40u << 17) | (0x3u << 28);
+    return nbio_rw(c, n, s2a0 + 2u, &v, 1);
 }

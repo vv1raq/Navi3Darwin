@@ -1424,10 +1424,25 @@ void RDNA3Driver::StartFirmware()
     if (!ivars->pspFwLoaded) return;
     const rdna3_psp_boot_info_t& b = ivars->pspBoot;
 
+    int rc = rdna3_nbio_doorbell_init(&ivars->core);
+    if (rc) LOG("FW: doorbell routing not programmed: %d", rc);
+
     // amdgpu brings up MES before the graphics ring.
-    int rc = rdna3_mes_boot_psp(&ivars->core, &ivars->mes, b.mes_start, b.mes_kiq_start);
+    rc = rdna3_mes_boot_psp(&ivars->core, &ivars->mes, b.mes_start, b.mes_kiq_start);
+    if (!rc) {
+        rdna3_gfx_mapper_t mapper = { ivars, MapGfxFw, UnmapGfxFw };
+        rc = rdna3_mes_hw_init(&ivars->core, &ivars->mes, &mapper);
+    }
     if (rc) LOG("FW: MES did not start: %d", rc);
-    else LOG("FW: MES pipes 0/1 executing (no command queue yet)");
+    else LOG("FW: MES scheduler ready, version 0x%x", ivars->mes.sched_version);
+
+    // SDMA0 was started by InitRings(); check that its firmware executes.
+    if (ivars->ringsCreated && ivars->sdma.ring[0].enabled) {
+        uint64_t sdmaFence = 0;
+        rc = rdna3_sdma_smoke_copy(&ivars->core, &ivars->sdma, 0, 100, &sdmaFence);
+        if (rc) LOG("FW: SDMA0 wrote no fence: %d", rc);
+        else LOG("FW: SDMA0 running");
+    }
 
     if (!ivars->ringsCreated) { LOG("FW: no rings, CP not started"); return; }
     rc = rdna3_gfx_adopt_psp(&ivars->core, &ivars->gfx, &b.pfp, &b.me, &b.mec);

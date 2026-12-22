@@ -73,7 +73,7 @@ static void mes_mock_complete_ring(uint8_t* dma, uint64_t dma_size, uint64_t v)
     }
     uint64_t api_value = (uint64_t)ring[first + status + 2] |
                          ((uint64_t)ring[first + status + 3] << 32);
-    uint64_t ring_value = (uint64_t)ring[second + 3] | ((uint64_t)ring[second + 4] << 32);
+    uint64_t ring_value = (uint64_t)ring[second + 4] | ((uint64_t)ring[second + 5] << 32);
     *(uint64_t*)(void*)(wb + RDNA3_MES_WB_API_FENCE_OFF) = api_value;
     *(uint64_t*)(void*)(wb + RDNA3_MES_WB_RING_FENCE_OFF) = ring_value;
     ++g_fence_value;
@@ -129,6 +129,101 @@ static void df(void* c, void* op) {
 static void* dc(void* c, void* op) { (void)c; return op; }
 static void put32(uint8_t* p, uint32_t v) { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); p[2]=(uint8_t)(v>>16); p[3]=(uint8_t)(v>>24); }
 
+/* ---- firmware model for rdna3_mes_hw_init(): sees only GPU addresses ---- */
+#define GPU_BIAS 0x7000000000ull
+static struct { uint8_t* cpu; uint64_t gpu; uint32_t pages, maps, unmaps; int kiq_dead;
+                uint32_t scratch, version, ops[64], nops; uint64_t done; } fwm;
+static int fwm_map(void* x, uint64_t iova, uint32_t n, uint64_t* gpu)
+{
+    (void)x; (void)iova;
+    fwm.cpu = g_last_dma; fwm.pages = n; fwm.maps++;
+    fwm.gpu = *gpu = GPU_BIAS;
+    return 0;
+}
+static void fwm_unmap(void* x, uint64_t gpu, uint32_t n)
+{ (void)x; assert(gpu == fwm.gpu && n == fwm.pages); fwm.unmaps++; }
+static void* at(uint64_t gpu)
+{
+    assert(gpu >= fwm.gpu && gpu < fwm.gpu + fwm.pages * 4096ull);
+    return fwm.cpu + (gpu - fwm.gpu);
+}
+static uint64_t u64at(const uint32_t* p) { return p[0] | ((uint64_t)p[1] << 32); }
+static int fwm_read(void* x, uint8_t b, uint32_t o, uint32_t* v)
+{
+    (void)x; (void)b; *v = 0;
+    if (o == (0xA000u + 0x282Au) * 4u) *v = g_mes_started ? 2u : 1u;
+    if (o == (0xA000u + 0x2040u) * 4u) *v = fwm.scratch;
+    if (o == (0xA000u + 0x2849u) * 4u) *v = fwm.version;
+    return 0;
+}
+static int fwm_write(void* x, uint8_t b, uint32_t o, uint32_t v)
+{
+    (void)x; (void)b;
+    if (o == (0xA000u + 0x2807u) * 4u && (v & (1u << 2))) g_mes_started = 1;
+    if (o == (0xA000u + 0x2040u) * 4u) fwm.scratch = v;
+    return 0;
+}
+static int fwm_doorbell(void* x, uint8_t b, uint32_t o, uint64_t wptr)
+{
+    (void)x; (void)b;
+    if (o == RDNA3_MES_KIQ_DOORBELL_OFFSET) {
+        const uint32_t* r = at(GPU_BIAS + 5u * 4096u);
+        const uint32_t* mqd = at(u64at(r + 3));
+        if (fwm.kiq_dead) return 0;
+        assert(wptr == 256 && r[0] == 0xC005A200u && r[2] == RDNA3_MES_DOORBELL_INDEX << 2);
+        assert(mqd[0] == 0xC0310800u && u64at(mqd + 136) << 8 == GPU_BIAS);
+        assert(r[7] == 0xC0017900u && r[8] == 0xC040u - 0xC000u);
+        fwm.scratch = r[9];
+    } else if (o == RDNA3_MES_DOORBELL_OFFSET) {
+        const uint32_t* ring = at(GPU_BIAS);
+        for (; fwm.done < wptr; fwm.done += 64) {
+            const uint32_t* f = ring + fwm.done % 1024;
+            uint32_t op = (f[0] >> 4) & 0xFF;
+            uint32_t st = op == 0 ? 50 : op == 19 ? 1 : 2;
+            assert(op == 0 || op == 19 || op == 11);
+            if (op == 0) { /* offsets as in union MESAPI_SET_HW_RESOURCES */
+                assert(f[1] == 0xFF00 && f[5] == 0xC && f[13] == 2 && f[15] == 0xFC);
+                assert(u64at(f + 22) == GPU_BIAS + 2 * 4096);
+            }
+            if (fwm.nops < 64) fwm.ops[fwm.nops++] = op;
+            *(uint64_t*)at(u64at(f + st)) = u64at(f + st + 2);
+        }
+    }
+    return 0;
+}
+
+static void test_hw_init(rdna3_core_t* c)
+{
+    rdna3_hal_t saved = c->hal;
+    c->hal.mmio_read32 = fwm_read; c->hal.mmio_write32 = fwm_write;
+    c->hal.mmio_write64 = fwm_doorbell;
+    c->ip[0].base[1] = 0xA000; c->mmio_size = 512u << 10;
+    rdna3_gfx_mapper_t map = { NULL, fwm_map, fwm_unmap };
+
+    rdna3_mes_t m;
+    assert(rdna3_mes_probe(c, &m) == RDNA3_OK);
+    assert(rdna3_mes_hw_init(c, &m, &map) == RDNA3_E_NOTREADY);
+    g_mes_started = 0;
+    assert(rdna3_mes_boot_psp(c, &m, 0x3000, 0x5000) == RDNA3_OK);
+    fwm.version = 0x70;
+    assert(rdna3_mes_hw_init(c, &m, &map) == RDNA3_OK);
+    assert(m.running && m.hw_resources_set && m.hw_resources_1_set);
+    /* Each command is followed by QUERY_SCHEDULER_STATUS (11). */
+    const uint32_t want[] = { 0, 11, 19, 11, 11, 11 };
+    assert(fwm.nops == 6 && !memcmp(fwm.ops, want, sizeof(want)));
+    for (int i = 0; i < 20; i++) assert(rdna3_mes_set_hw_resources(c, &m) == RDNA3_OK); /* wraps */
+    assert(rdna3_mes_hw_init(c, &m, &map) == RDNA3_E_REJECT);
+    assert(rdna3_mes_stop(c, &m) == RDNA3_OK && fwm.unmaps == 1);
+
+    /* A silent KIQ: the error is reported and everything is released. */
+    assert(rdna3_mes_probe(c, &m) == RDNA3_OK);
+    g_mes_started = 0; fwm.kiq_dead = 1; fwm.done = 0;
+    assert(rdna3_mes_boot_psp(c, &m, 0x3000, 0x5000) == RDNA3_OK);
+    assert(rdna3_mes_hw_init(c, &m, &map) == RDNA3_E_TIMEDOUT);
+    assert(!m.running && !m.booted && fwm.unmaps == 2);
+    c->hal = saved; c->ip[0].base[1] = 0x3000; g_mes_started = 0;
+}
+
 int main(void)
 {
     rdna3_hal_t h = {
@@ -166,6 +261,8 @@ int main(void)
         assert(rdna3_mes_boot_psp(&c, &m, 0x3000, 0x5000) == RDNA3_E_REJECT);
         g_mes_started = 0;
     }
+
+    test_hw_init(&c);
 
     static rdna3_mes_t mes;
     assert(rdna3_mes_probe(&c, &mes) == RDNA3_OK);
