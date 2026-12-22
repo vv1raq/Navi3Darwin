@@ -16,7 +16,7 @@
  * of the DMU block from IP discovery, never hard-coded.
  *
  * Cold DP bring-up (DMUB, PHY via VBIOS commands, MPC, DIO) is at the end of this header.
- * Not covered: DCCG clock tree, HUBBUB watermarks/DLG/TTU, DPP/OPP setup, HDMI.
+ * Not covered: DML (watermark values, HUBP DLG/TTU), global display clocks, power gating, HDMI.
  *
  * Unverified on hardware. If DCN is clock/power gated, reads may return all ones
  * (RDNA3_E_NODEV) or stall on some boards. */
@@ -378,22 +378,46 @@ typedef struct {
     uint8_t  dig;                /* DIG front end / DP stream encoder */
     uint8_t  phy;                /* 0 = UNIPHYA */
     uint8_t  aux_inst, hpd_inst;
-    uint8_t  pll_id;             /* ATOM PLL id, board specific (VBIOS object table) */
-    uint8_t  encoder_obj_id;     /* ATOM encoder object id, board specific */
     uint8_t  connector_obj_id;   /* board specific */
     uint8_t  lane_count;         /* 1, 2 or 4 */
     uint8_t  link_rate;          /* DPCD code: 0x06, 0x0A, 0x14, 0x1E */
     uint32_t pixclk_100hz;
     uint8_t  bpc;                /* 8 only */
+    uint32_t dprefclk_khz;       /* DP DTO reference clock, board/SMU specific */
 } rdna3_dcn_dp_config_t;
 
 /* MPC: dpp -> MPCC[dpp] -> OPP[opp], opaque single layer. */
 int rdna3_dcn_mpc_connect(rdna3_core_t* c, uint32_t dpp, uint32_t opp, uint32_t bringup_flags);
 
-/* Cold DP path: pixel clock, encoder setup, PHY enable, link training, DP M/N, stream on.
+/* Cold DP path: DP DTO pixel clock, encoder setup, PHY enable, link training, DP M/N, stream on.
  * The OTG/HUBP must already be programmed (rdna3_dcn_set_mode). */
 int rdna3_dcn_dp_enable(rdna3_core_t* c, rdna3_dcn_dmub_t* dmub, const rdna3_dcn_dp_config_t* cfg,
                         uint32_t bringup_flags);
+
+/* ---- Pipe setup: clocks, watermarks, DPP, OPP. Call before rdna3_dcn_dp_enable(). ---- */
+
+/* Per-pipe DPPCLK DTO: phase/modulo = dppclk_khz/ref_dppclk_khz. Both come from the clock owner. */
+int rdna3_dcn_dccg_set_dppclk(rdna3_core_t* c, uint32_t dpp, uint32_t dppclk_khz, uint32_t ref_dppclk_khz,
+                              uint32_t bringup_flags);
+
+/* All times in ns. There are no defaults: the values depend on memory clocks and the mode
+ * (amdgpu computes them with DML, which is not ported). */
+typedef struct {
+    uint32_t urgent_ns, urgent_latency_ns;
+    uint32_t sr_enter_ns, sr_exit_ns;
+    uint32_t uclk_pstate_ns, fclk_pstate_ns;
+    uint32_t frac_urg_bw_nom, frac_urg_bw_flip; /* raw register values */
+} rdna3_dcn_watermarks_t;
+
+/* Writes the same values to watermark sets A-D. */
+int rdna3_dcn_hubbub_set_watermarks(rdna3_core_t* c, const rdna3_dcn_watermarks_t* wm, uint32_t refclk_mhz,
+                                    uint32_t bringup_flags);
+
+/* 1:1 ARGB8888 pipe: scaler and colour management bypassed. */
+int rdna3_dcn_dpp_setup(rdna3_core_t* c, uint32_t dpp, uint32_t width, uint32_t height, uint32_t bringup_flags);
+
+/* RGB 8 bpc output, no ODM combine. */
+int rdna3_dcn_opp_setup(rdna3_core_t* c, uint32_t opp, uint32_t width, uint32_t bringup_flags);
 
 #ifdef __cplusplus
 }

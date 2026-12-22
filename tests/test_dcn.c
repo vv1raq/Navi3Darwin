@@ -11,6 +11,7 @@
 
 #define DCN_BASE 0x0034C0u            /* base[2] of the DMU block, dwords */
 #define BYTE(reg) ((DCN_BASE + (reg)) * 4u)
+#define DCCG(reg) (0x34u + (reg))            /* base[1] of the DMU block */
 
 static uint16_t g_cmd;
 static uint32_t g_regs[0x80000 / 4];
@@ -329,19 +330,40 @@ static void test_dmub_boot(void)
     /* Cold DP path: the mock sink reports zero capabilities, so training is refused and
      * the PHY is switched off again. Checks the DMUB command stream. */
     rdna3_dcn_dp_config_t k = { .otg = 1, .opp = 1, .dpp = 1, .dig = 1, .phy = 2, .lane_count = 4,
-                                .link_rate = 0x0A, .pixclk_100hz = 1485000, .bpc = 8 };
+                                .link_rate = 0x0A, .pixclk_100hz = 1485000, .bpc = 8, .dprefclk_khz = 600000 };
     g_regs[BYTE(RDNA3_DCN_AUX_SW_STATUS(0)) / 4] = RDNA3_DCN_M_AUX_SW_STATUS__AUX_SW_DONE |
         (1u << RDNA3_DCN_S_AUX_SW_STATUS__AUX_SW_REPLY_BYTE_COUNT);
     assert(rdna3_dcn_dp_enable(&g_core, &d, &k, 0) == RDNA3_E_INVAL);
     assert(rdna3_dcn_dp_enable(&g_core, &d, &k, RDNA3_DCN_BRINGUP_ALL) == RDNA3_E_UNSUPP);
-    assert(ring[0] == 128 && ring[1] == 2);     /* SET_PIXEL_CLOCK */
-    assert(ring[64 + 1] == 0);                  /* DIGX_ENCODER_CONTROL */
-    assert(ring[128 + 1] == 1 && ring[128 + 4] == 2 && ring[128 + 5] == 1); /* PHY enable */
-    assert(ring[192 + 1] == 1 && ring[192 + 5] == 0);                       /* PHY disable */
-    assert(d.wptr == 4 * RDNA3_DCN_DMUB_CMD_SIZE);
+    assert(ring[0] == 128 && ring[1] == 0);    /* DIGX_ENCODER_CONTROL */
+    assert(ring[64 + 1] == 1 && ring[64 + 4] == 2 && ring[64 + 5] == 1); /* PHY enable */
+    assert(ring[128 + 1] == 1 && ring[128 + 5] == 0);                    /* PHY disable */
+    assert(d.wptr == 3 * RDNA3_DCN_DMUB_CMD_SIZE);
+    assert(g_regs[DCCG(RDNA3_DCN_DP_DTO_PHASE(1))] == 148500000u);
+    assert(g_regs[DCCG(RDNA3_DCN_DP_DTO_MODULO(1))] == 600000000u);
     k.lane_count = 1; k.link_rate = 0x06;       /* 1080p60 does not fit RBR x1 */
     assert(rdna3_dcn_dp_enable(&g_core, &d, &k, RDNA3_DCN_BRINGUP_ALL) == RDNA3_E_INVAL);
     g_dmub_alive = 0;
+}
+
+static void test_pipe_setup(void)
+{
+    rdna3_dcn_watermarks_t w = { 4000, 4000, 8000, 7000, 20000, 20000, 0x100, 0x100 };
+    setup(1, 3, 2, 4);
+    assert(rdna3_dcn_dccg_set_dppclk(&g_core, 1, 300000, 600000, 0) == RDNA3_E_INVAL);
+    assert(rdna3_dcn_hubbub_set_watermarks(&g_core, &w, 100, 0) == RDNA3_E_INVAL);
+    assert(g_writes == 0);
+    assert(rdna3_dcn_dccg_set_dppclk(&g_core, 1, 300000, 600000, RDNA3_DCN_BRINGUP_DCCG) == RDNA3_OK);
+    assert(g_regs[DCCG(RDNA3_DCN_DPPCLK_DTO_PARAM(1))] == (128u | (255u << 16)));
+    assert(g_regs[DCCG(RDNA3_DCN_DPPCLK_DTO_CTRL)] == 0x10u);
+    assert(rdna3_dcn_hubbub_set_watermarks(&g_core, &w, 100, RDNA3_DCN_BRINGUP_MODESET) == RDNA3_OK);
+    for (uint32_t s = 0; s < 4; s++)
+        assert(g_regs[BYTE(RDNA3_DCN_DCHUBBUB_ARB_DATA_URGENCY_WATERMARK(s)) / 4] == 400u);
+    assert(rdna3_dcn_dpp_setup(&g_core, 1, 1920, 1080, RDNA3_DCN_BRINGUP_MODESET) == RDNA3_OK);
+    assert(g_regs[BYTE(RDNA3_DCN_MPC_SIZE(1)) / 4] == (1920u | (1080u << 16)));
+    assert(g_regs[BYTE(RDNA3_DCN_SCL_MODE(1)) / 4] == 6u);
+    assert(rdna3_dcn_opp_setup(&g_core, 1, 1920, RDNA3_DCN_BRINGUP_MODESET) == RDNA3_OK);
+    assert(g_regs[BYTE(RDNA3_DCN_OPTC_WIDTH_CONTROL(1)) / 4] == 1920u);
 }
 
 static void test_aux_dpcd_edid(void)
@@ -383,11 +405,11 @@ static void test_link_train(void)
 static void test_dccg_init(void)
 {
     setup(1, 3, 2, 3);
-    g_regs[BYTE(RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2) / 4] = RDNA3_DCN_M_DCCG_GATE_DISABLE_CNTL2__DISPCLK_DCCG_GATE_DISABLE | 0x2;
+    g_regs[DCCG(RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2)] = RDNA3_DCN_M_DCCG_GATE_DISABLE_CNTL2__DISPCLK_DCCG_GATE_DISABLE | 0x2;
     assert(rdna3_dcn_dccg_init(&g_core, 0) == RDNA3_E_INVAL);
     assert(rdna3_dcn_dccg_init(&g_core, RDNA3_DCN_BRINGUP_DCCG) == RDNA3_OK);
-    assert((g_regs[BYTE(RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2) / 4] & RDNA3_DCN_M_DCCG_GATE_DISABLE_CNTL2__DISPCLK_DCCG_GATE_DISABLE) == 0);
-    assert(g_regs[BYTE(RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2) / 4] & 0x2);
+    assert((g_regs[DCCG(RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2)] & RDNA3_DCN_M_DCCG_GATE_DISABLE_CNTL2__DISPCLK_DCCG_GATE_DISABLE) == 0);
+    assert(g_regs[DCCG(RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2)] & 0x2);
 }
 
 static void test_page_flip_vblank_hpd_outputs(void)
@@ -583,6 +605,7 @@ int main(void)
     test_tiling_dcc();
     test_set_mode();
     test_dmub_boot();
+    test_pipe_setup();
     test_aux_dpcd_edid();
     test_link_train();
     test_dccg_init();

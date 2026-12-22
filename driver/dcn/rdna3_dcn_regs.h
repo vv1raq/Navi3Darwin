@@ -237,4 +237,36 @@
 #define RDNA3_DCN_DP_DPHY_CNTL(i) (0x2117u + (i) * 0x100u)
 #define RDNA3_DCN_DP_DPHY_TRAINING_PATTERN_SEL(i) (0x2118u + (i) * 0x100u)
 
+
+/* ---- DCCG (base index 1), HUBBUB, DPP, OPP, OPTC (base index 2) ---- */
+#define RDNA3_DCN_DCCG_BASE_IDX 1
+#define RDNA3_DCN_DPPCLK_DTO_CTRL 0x00b6u
+#define RDNA3_DCN_DCHUBBUB_ARB_SAT_LEVEL 0x04fau
+#define RDNA3_DCN_DCHUBBUB_ARB_DF_REQ_OUTSTAND 0x04f9u
+#define RDNA3_DCN_DPPCLK_DTO_PARAM(i) (0x0099u + (i) * 0x1u)
+#define RDNA3_DCN_OTG_PIXEL_RATE_CNTL(i) (0x0080u + (i) * 0x4u)
+#define RDNA3_DCN_DP_DTO_PHASE(i) (0x0081u + (i) * 0x4u)
+#define RDNA3_DCN_DP_DTO_MODULO(i) (0x0082u + (i) * 0x4u)
+#define RDNA3_DCN_DCHUBBUB_ARB_DATA_URGENCY_WATERMARK(i) (0x04feu + (i) * 0x9u)
+#define RDNA3_DCN_DCHUBBUB_ARB_REFCYC_PER_TRIP_TO_MEMORY(i) (0x0500u + (i) * 0x9u)
+#define RDNA3_DCN_DCHUBBUB_ARB_ALLOW_SR_ENTER_WATERMARK(i) (0x0501u + (i) * 0x9u)
+#define RDNA3_DCN_DCHUBBUB_ARB_ALLOW_SR_EXIT_WATERMARK(i) (0x0502u + (i) * 0x9u)
+#define RDNA3_DCN_DCHUBBUB_ARB_UCLK_PSTATE_CHANGE_WATERMARK(i) (0x0503u + (i) * 0x9u)
+#define RDNA3_DCN_DCHUBBUB_ARB_FCLK_PSTATE_CHANGE_WATERMARK(i) (0x0504u + (i) * 0x9u)
+#define RDNA3_DCN_DCHUBBUB_ARB_FRAC_URG_BW_NOM(i) (0x0505u + (i) * 0x9u)
+#define RDNA3_DCN_DCHUBBUB_ARB_FRAC_URG_BW_FLIP(i) (0x0506u + (i) * 0x9u)
+#define RDNA3_DCN_DPP_CONTROL(i) (0x0cc5u + (i) * 0x16bu)
+#define RDNA3_DCN_CNVC_SURFACE_PIXEL_FORMAT(i) (0x0ccfu + (i) * 0x16bu)
+#define RDNA3_DCN_FORMAT_CONTROL(i) (0x0cd0u + (i) * 0x16bu)
+#define RDNA3_DCN_SCL_MODE(i) (0x0cfbu + (i) * 0x16bu)
+#define RDNA3_DCN_RECOUT_START(i) (0x0d11u + (i) * 0x16bu)
+#define RDNA3_DCN_RECOUT_SIZE(i) (0x0d12u + (i) * 0x16bu)
+#define RDNA3_DCN_MPC_SIZE(i) (0x0d13u + (i) * 0x16bu)
+#define RDNA3_DCN_CM_CONTROL(i) (0x0d20u + (i) * 0x16bu)
+#define RDNA3_DCN_OPP_PIPE_CONTROL(i) (0x188cu + (i) * 0x5au)
+#define RDNA3_DCN_FMT_CONTROL(i) (0x1840u + (i) * 0x5au)
+#define RDNA3_DCN_FMT_BIT_DEPTH_CONTROL(i) (0x1841u + (i) * 0x5au)
+#define RDNA3_DCN_OPPBUF_CONTROL(i) (0x1884u + (i) * 0x5au)
+#define RDNA3_DCN_OPTC_WIDTH_CONTROL(i) (0x1aceu + (i) * 0x10u)
+
 #endif

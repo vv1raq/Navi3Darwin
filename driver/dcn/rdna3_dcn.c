@@ -259,17 +259,27 @@ static int check_bringup(uint32_t flags, uint32_t need)
     return (flags & need) == need ? RDNA3_OK : RDNA3_E_INVAL;
 }
 
-int rdna3_dcn_dccg_init(rdna3_core_t* c, uint32_t bringup_flags)
+static int dccg_base(const rdna3_core_t* c, uint32_t* base)
 {
     dcn_loc_t l;
-    uint32_t v;
+    const RDNA3IPEntry* e;
+    int rc = dcn_locate(c, &l);
+    if (rc) return rc;
+    if ((rc = rdna3_ip_find(c, RDNA3_HWID_DMU, 0, &e))) return rc;
+    *base = e->base[RDNA3_DCN_DCCG_BASE_IDX];
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_dccg_init(rdna3_core_t* c, uint32_t bringup_flags)
+{
+    uint32_t base, v;
     int rc;
     if ((rc = check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_DCCG))) return rc;
-    if ((rc = dcn_locate(c, &l))) return rc;
+    if ((rc = dccg_base(c, &base))) return rc;
     /* Minimal: ungate DISPCLK DCCG gate (clear disable bit). Real init is board/clk dependent. */
-    if ((rc = rd(c, l.base, RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2, &v))) return rc;
+    if ((rc = rd(c, base, RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2, &v))) return rc;
     v &= ~RDNA3_DCN_M_DCCG_GATE_DISABLE_CNTL2__DISPCLK_DCCG_GATE_DISABLE;
-    return wr(c, l.base, RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2, v);
+    return wr(c, base, RDNA3_DCN_DCCG_GATE_DISABLE_CNTL2, v);
 }
 
 static int dcn_wait_aux_done(rdna3_core_t* c, uint32_t base, uint32_t inst, uint32_t* status_out)
@@ -1204,7 +1214,7 @@ int rdna3_dcn_mpc_connect(rdna3_core_t* c, uint32_t dpp, uint32_t opp, uint32_t 
 
 /* ---- DIO / PHY ---- */
 
-enum { VB_ENCODER = 0, VB_TRANSMITTER = 1, VB_PIXEL_CLOCK = 2 };
+enum { VB_ENCODER = 0, VB_TRANSMITTER = 1 };
 enum { TX_DISABLE = 0, TX_ENABLE = 1, TX_VSEMPH = 11 };
 
 static int phy_transmitter(rdna3_core_t* c, uint32_t base, rdna3_dcn_dmub_t* d,
@@ -1268,7 +1278,8 @@ int rdna3_dcn_dp_enable(rdna3_core_t* c, rdna3_dcn_dmub_t* d, const rdna3_dcn_dp
     if (!d->ready) return RDNA3_E_NOTREADY;
     if (k->otg >= RDNA3_DCN_MAX_PIPES || k->opp >= RDNA3_DCN_MAX_PIPES || k->dpp >= RDNA3_DCN_MAX_PIPES ||
         k->dig > 4 || k->phy > 4 || k->aux_inst >= RDNA3_DCN_MAX_AUX || k->hpd_inst >= RDNA3_DCN_MAX_HPD ||
-        k->bpc != 8 || !k->pixclk_100hz ||
+        k->bpc != 8 || !k->pixclk_100hz || k->pixclk_100hz > 40000000u ||
+        !k->dprefclk_khz || k->dprefclk_khz > 4000000u ||
         (k->lane_count != 1 && k->lane_count != 2 && k->lane_count != 4) ||
         (k->link_rate != 0x06 && k->link_rate != 0x0A && k->link_rate != 0x14 && k->link_rate != 0x1E))
         return RDNA3_E_INVAL;
@@ -1281,11 +1292,13 @@ int rdna3_dcn_dp_enable(rdna3_core_t* c, rdna3_dcn_dmub_t* d, const rdna3_dcn_dp
     /* OPTC: one segment from this OPP, other segments unused. */
     TRY(wr(c, l.base, RDNA3_DCN_OPTC_DATA_SOURCE(k->otg), 0xFFF00000u | ((uint32_t)k->opp << 16)));
 
-    /* set_pixel_clock_parameter_v1_7 */
-    uint8_t pc[16] = {0};
-    memcpy(pc, &k->pixclk_100hz, 4);
-    pc[4] = k->pll_id; pc[5] = k->encoder_obj_id; pc[6] = 0 /* DP */; pc[8] = k->otg;
-    TRY(dmub_vbios(c, l.base, d, VB_PIXEL_CLOCK, pc, sizeof(pc)));
+    /* Pixel clock from the DP DTO (amdgpu dcn3x_program_pix_clk). */
+    uint32_t dccg;
+    TRY(dccg_base(c, &dccg));
+    TRY(wr(c, dccg, RDNA3_DCN_DP_DTO_PHASE(k->otg), k->pixclk_100hz * 100u));
+    TRY(wr(c, dccg, RDNA3_DCN_DP_DTO_MODULO(k->otg), k->dprefclk_khz * 1000u));
+    /* DP_DTO_ENABLE, PIPE_DTO_SRC_SEL = DP DTO */
+    TRY(rmw(c, dccg, RDNA3_DCN_OTG_PIXEL_RATE_CNTL(k->otg), 0x3000u, 0x1000u | 0x10u));
 
     /* dig_encoder_stream_setup_parameters_v1_5 */
     uint8_t es[12] = {0};
@@ -1325,4 +1338,83 @@ int rdna3_dcn_dp_enable(rdna3_core_t* c, rdna3_dcn_dmub_t* d, const rdna3_dcn_dp
 fail:
     (void)phy_transmitter(c, l.base, d, k, TX_DISABLE, 0);
     return rc;
+}
+
+/* ---- DCCG / HUBBUB / DPP / OPP ---- */
+
+int rdna3_dcn_dccg_set_dppclk(rdna3_core_t* c, uint32_t dpp, uint32_t dppclk_khz, uint32_t ref_dppclk_khz,
+                              uint32_t bringup_flags)
+{
+    uint32_t base;
+    int rc;
+    TRY(check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_DCCG));
+    if (!c || dpp >= RDNA3_DCN_MAX_PIPES || !dppclk_khz || !ref_dppclk_khz || dppclk_khz > ref_dppclk_khz)
+        return RDNA3_E_INVAL;
+    TRY(dccg_base(c, &base));
+    uint32_t phase = (uint32_t)((255ull * dppclk_khz + ref_dppclk_khz - 1u) / ref_dppclk_khz);
+    TRY(wr(c, base, RDNA3_DCN_DPPCLK_DTO_PARAM(dpp), phase | (255u << 16)));
+    return rmw(c, base, RDNA3_DCN_DPPCLK_DTO_CTRL, 0, 1u << (dpp * 4u));
+}
+
+static uint32_t wm_cycles(uint32_t ns, uint32_t refclk_mhz, uint32_t max)
+{
+    uint64_t v = (uint64_t)ns * refclk_mhz / 1000u;
+    return v > max ? max : (uint32_t)v;
+}
+
+int rdna3_dcn_hubbub_set_watermarks(rdna3_core_t* c, const rdna3_dcn_watermarks_t* w, uint32_t refclk_mhz,
+                                    uint32_t bringup_flags)
+{
+    dcn_loc_t l;
+    int rc;
+    TRY(check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_MODESET));
+    if (!c || !w || !refclk_mhz || refclk_mhz > 1000u || !w->urgent_ns || !w->urgent_latency_ns ||
+        !w->sr_enter_ns || !w->sr_exit_ns || !w->uclk_pstate_ns || !w->fclk_pstate_ns)
+        return RDNA3_E_INVAL;
+    TRY(dcn_locate(c, &l));
+    for (uint32_t s = 0; s < 4; s++) {
+        TRY(wr(c, l.base, RDNA3_DCN_DCHUBBUB_ARB_DATA_URGENCY_WATERMARK(s), wm_cycles(w->urgent_ns, refclk_mhz, 0x3fff)));
+        TRY(wr(c, l.base, RDNA3_DCN_DCHUBBUB_ARB_REFCYC_PER_TRIP_TO_MEMORY(s), wm_cycles(w->urgent_latency_ns, refclk_mhz, 0x3fff)));
+        TRY(wr(c, l.base, RDNA3_DCN_DCHUBBUB_ARB_ALLOW_SR_ENTER_WATERMARK(s), wm_cycles(w->sr_enter_ns, refclk_mhz, 0xffff)));
+        TRY(wr(c, l.base, RDNA3_DCN_DCHUBBUB_ARB_ALLOW_SR_EXIT_WATERMARK(s), wm_cycles(w->sr_exit_ns, refclk_mhz, 0xffff)));
+        TRY(wr(c, l.base, RDNA3_DCN_DCHUBBUB_ARB_UCLK_PSTATE_CHANGE_WATERMARK(s), wm_cycles(w->uclk_pstate_ns, refclk_mhz, 0xffff)));
+        TRY(wr(c, l.base, RDNA3_DCN_DCHUBBUB_ARB_FCLK_PSTATE_CHANGE_WATERMARK(s), wm_cycles(w->fclk_pstate_ns, refclk_mhz, 0xffff)));
+        TRY(wr(c, l.base, RDNA3_DCN_DCHUBBUB_ARB_FRAC_URG_BW_NOM(s), w->frac_urg_bw_nom));
+        TRY(wr(c, l.base, RDNA3_DCN_DCHUBBUB_ARB_FRAC_URG_BW_FLIP(s), w->frac_urg_bw_flip));
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_dcn_dpp_setup(rdna3_core_t* c, uint32_t dpp, uint32_t width, uint32_t height, uint32_t bringup_flags)
+{
+    dcn_loc_t l;
+    int rc;
+    TRY(check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_MODESET));
+    if (!c || dpp >= RDNA3_DCN_MAX_PIPES || !width || !height || width > 0x3fffu || height > 0x3fffu)
+        return RDNA3_E_INVAL;
+    TRY(dcn_locate(c, &l));
+    TRY(rmw(c, l.base, RDNA3_DCN_DPP_CONTROL(dpp), 0, 0x10u /* DPP_CLOCK_ENABLE */));
+    TRY(wr(c, l.base, RDNA3_DCN_CNVC_SURFACE_PIXEL_FORMAT(dpp), RDNA3_DCN_FMT_ARGB8888));
+    /* expansion, alpha, CNVC bypass off; identity crossbar */
+    TRY(rmw(c, l.base, RDNA3_DCN_FORMAT_CONTROL(dpp), 0x3F003111u, 0));
+    TRY(wr(c, l.base, RDNA3_DCN_CM_CONTROL(dpp), 1u /* CM_BYPASS */));
+    TRY(rmw(c, l.base, RDNA3_DCN_SCL_MODE(dpp), 0x7u, 6u /* DSCL_BYPASS */));
+    TRY(wr(c, l.base, RDNA3_DCN_RECOUT_START(dpp), 0));
+    TRY(wr(c, l.base, RDNA3_DCN_RECOUT_SIZE(dpp), width | (height << 16)));
+    return wr(c, l.base, RDNA3_DCN_MPC_SIZE(dpp), width | (height << 16));
+}
+
+int rdna3_dcn_opp_setup(rdna3_core_t* c, uint32_t opp, uint32_t width, uint32_t bringup_flags)
+{
+    dcn_loc_t l;
+    int rc;
+    TRY(check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_MODESET));
+    if (!c || opp >= RDNA3_DCN_MAX_PIPES || !width || width > 0x1fffu) return RDNA3_E_INVAL;
+    TRY(dcn_locate(c, &l));
+    TRY(rmw(c, l.base, RDNA3_DCN_OPP_PIPE_CONTROL(opp), 0, 1u /* OPP_PIPE_CLOCK_EN */));
+    TRY(wr(c, l.base, RDNA3_DCN_FMT_CONTROL(opp), 0));           /* RGB */
+    TRY(wr(c, l.base, RDNA3_DCN_FMT_BIT_DEPTH_CONTROL(opp), 0)); /* no dithering/truncation */
+    TRY(rmw(c, l.base, RDNA3_DCN_OPPBUF_CONTROL(opp), 0x0FF73FFFu, width));
+    /* OPTC instance matches the OPP in this one-to-one pipe mapping. */
+    return rmw(c, l.base, RDNA3_DCN_OPTC_WIDTH_CONTROL(opp), 0x1FFFu, width);
 }

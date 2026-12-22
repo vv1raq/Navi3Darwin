@@ -29,7 +29,7 @@ Core work:
 - **GMC / GPUVM** — apertures, GART, page tables, VMIDs and TLB flush.
 - **GC 11 command processor** — load and start the RLC, load PFP/ME/MEC (RS64) firmware, set up one graphics ring; MES pipe-0 boot.
 - **RADV backend** — kernel side of the N48N user client used by the patched Mesa (see below).
-- **DCN 3.2 display (boot + bringup)** — read back firmware-lit framebuffers (all pipes), stable scanout/page-flip path (address update under SURFACE_UPDATE_LOCK, flip status), polled vblank status/wait, modesetting for linear buffers (OTG timing + HUBP surface programming, bringup-gated), HPD sense/read, DP AUX/DPCD/EDID read, minimal DP link-training state machine, and logical output enumeration. Cold DP bring-up (DMUB boot, PHY through DMUB VBIOS commands, MPC, DIO, link training) is implemented but unverified on hardware; DCCG clocks, HUBBUB watermarks, DPP/OPP setup and HDMI are still missing.
+- **DCN 3.2 display (boot + bringup)** — read back firmware-lit framebuffers (all pipes), stable scanout/page-flip path (address update under SURFACE_UPDATE_LOCK, flip status), polled vblank status/wait, modesetting for linear buffers (OTG timing + HUBP surface programming, bringup-gated), HPD sense/read, DP AUX/DPCD/EDID read, minimal DP link-training state machine, and logical output enumeration. Cold DP bring-up (DMUB boot, PHY through DMUB VBIOS commands, MPC, DIO, link training) is implemented but unverified on hardware; per-pipe DPPCLK/DP DTO, watermark writes and DPP/OPP setup are included; DML, HUBP DLG/TTU, power gating and HDMI are still missing.
 - **Read-only default** — no hardware writes unless explicitly enabled.
 
 ## What Is Needed
