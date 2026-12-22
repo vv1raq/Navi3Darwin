@@ -196,41 +196,51 @@ int rdna3_psp_load_slot(rdna3_core_t* c, uint32_t slot, uint32_t blob_size)
     return rdna3_psp_load_sos(c, aligned, fw.sos_size);
 }
 
+static int psp_vram_window_ok(const rdna3_core_t* c, uint64_t off, uint64_t span, uint64_t align)
+{
+    if (!c || !c->vram_aperture_valid || !c->vram_visible) return RDNA3_E_NOENT;
+    if (!span || off > UINT64_MAX - span) return RDNA3_E_INVAL;
+    if (off < RDNA3_VRAM_RESERVED_PREFIX) return RDNA3_E_INVAL;
+    if (off + span > c->vram_visible) return RDNA3_E_NOSPC;
+    /* MMIO BAR writes use 32-bit byte offsets. */
+    if (off + span > 0x100000000ull) return RDNA3_E_NOSPC;
+    if (align && (off & (align - 1u))) return RDNA3_E_INVAL;
+    {
+        uint64_t mc = c->vram_fb_start + off;
+        if (mc < c->vram_fb_start) return RDNA3_E_INVAL;
+        if (align && (mc & (align - 1u))) return RDNA3_E_INVAL;
+    }
+    if (c->vram_layout) {
+        rdna3_vram_region_t conflict;
+        int rc = rdna3_vram_layout_check_visible(c->vram_layout, off, span, &conflict);
+        if (rc == RDNA3_OK) return RDNA3_OK;
+        return (rc == RDNA3_E_NOSPC) ? RDNA3_E_NOSPC : rc;
+    }
+    for (uint32_t i = 0; i < c->vram_reserved_count && i < 4u; i++) {
+        uint64_t rstart = c->vram_reserved[i].offset;
+        uint64_t rsize = c->vram_reserved[i].size;
+        if (!rsize || rstart > UINT64_MAX - rsize) continue;
+        if (off < rstart + rsize && rstart < off + span) return RDNA3_E_NOSPC;
+    }
+    return RDNA3_OK;
+}
+
 int rdna3_psp_select_vram_offset(const rdna3_core_t* c, uint32_t size,
                                  uint64_t* out_offset)
 {
     if (!c || !out_offset) return RDNA3_E_INVAL;
+    *out_offset = 0;
     if (size == 0 || size > RDNA3_FW_MAX_SIZE) return RDNA3_E_INVAL;
     if (!c->vram_aperture_valid || !c->vram_visible) return RDNA3_E_NOENT;
 
     uint64_t span = ((uint64_t)size + 3u) & ~3ull;
-    uint64_t off = RDNA3_VRAM_RESERVED_PREFIX;
-    /* Try a handful of 1MB-aligned slots above the reserved prefix. */
-    for (uint32_t tries = 0; tries < 64; tries++, off += RDNA3_PSP_FW_ALIGN) {
-        if (off + span > c->vram_visible) return RDNA3_E_NOSPC;
-        if (off + span > 0x100000000ull) return RDNA3_E_NOSPC;
-        uint64_t mc = c->vram_fb_start + off;
-        if (mc < c->vram_fb_start) return RDNA3_E_NOSPC;
-        if (mc & (RDNA3_PSP_FW_ALIGN - 1u)) continue;
-
-        int conflict = 0;
-        if (c->vram_layout) {
-            rdna3_vram_region_t reg;
-            int rc = rdna3_vram_layout_check_visible(c->vram_layout, off, span, &reg);
-            if (rc == RDNA3_OK) { *out_offset = off; return RDNA3_OK; }
-            /* Overlap -> try next slot; other errors are fatal. */
-            if (rc != RDNA3_E_NOSPC) return rc;
-            conflict = 1;
-            (void)reg;
-        } else {
-            for (uint32_t i = 0; i < c->vram_reserved_count && i < 4u; i++) {
-                uint64_t rstart = c->vram_reserved[i].offset;
-                uint64_t rsize = c->vram_reserved[i].size;
-                if (!rsize || rstart > UINT64_MAX - rsize) continue;
-                if (off < rstart + rsize && rstart < off + span) { conflict = 1; break; }
-            }
-        }
-        if (!conflict) { *out_offset = off; return RDNA3_OK; }
+    /* Scan 1MB-aligned windows above reserved prefix inside visible BAR0 window. */
+    for (uint64_t off = RDNA3_VRAM_RESERVED_PREFIX; ; off += RDNA3_PSP_FW_ALIGN) {
+        if (off > 0x100000000ull - span || off >= c->vram_visible) break;
+        int rc = psp_vram_window_ok(c, off, span, RDNA3_PSP_FW_ALIGN);
+        if (rc == RDNA3_OK) { *out_offset = off; return RDNA3_OK; }
+        if (rc != RDNA3_E_NOSPC) return rc;
+        if (off > UINT64_MAX - RDNA3_PSP_FW_ALIGN) break;
     }
     return RDNA3_E_NOSPC;
 }
@@ -239,27 +249,31 @@ int rdna3_psp_select_tmr_offset(const rdna3_core_t* c, uint32_t size, uint64_t* 
 {
     const uint64_t floor = 64ull << 20, margin = 96ull << 20, step = RDNA3_PSP_TMR_ALIGN;
     if (!c || !out_offset || !size) return RDNA3_E_INVAL;
-    if (!c->vram_aperture_valid) return RDNA3_E_NOENT;
+    *out_offset = 0;
+    if (!c->vram_aperture_valid || !c->vram_visible) return RDNA3_E_NOENT;
     /* MMIO writes through the BAR take 32-bit offsets. */
     uint64_t top = c->vram_visible > 0x100000000ull ? 0x100000000ull : c->vram_visible;
-    if (top < margin + floor + size) return RDNA3_E_NOSPC;
-    for (uint64_t off = (top - margin - size) & ~(step - 1u); off >= floor; off -= step) {
-        if ((c->vram_fb_start + off) & (step - 1u)) return RDNA3_E_INVAL;
-        int busy = 0;
-        if (c->vram_layout) {
-            rdna3_vram_region_t reg;
-            int rc = rdna3_vram_layout_check_visible(c->vram_layout, off, size, &reg);
-            if (rc && rc != RDNA3_E_NOSPC) return rc;
-            busy = rc != 0;
+    uint64_t span = ((uint64_t)size + (step - 1u)) & ~(step - 1u);
+    if (span < size) return RDNA3_E_INVAL;
+    if (top < margin + floor + span) return RDNA3_E_NOSPC;
+    for (uint64_t off = (top - margin - span) & ~(step - 1u);; off -= step) {
+        uint64_t mc = c->vram_fb_start + off;
+        if (mc < c->vram_fb_start) return RDNA3_E_INVAL;
+        if (off + span > top) { if (off < floor + step) break; continue; }
+        /* Prefer 1MB-aligned MC for TMR; some PSP firmwares require it. */
+        if (mc & (step - 1u)) {
+            if (off < floor + step) break;
+            continue;
         }
-        for (uint32_t i = 0; i < c->vram_reserved_count && i < 4u; i++) {
-            uint64_t s = c->vram_reserved[i].offset, n = c->vram_reserved[i].size;
-            if (n && off < s + n && s < off + size) busy = 1;
-        }
-        if (!busy) { *out_offset = off; return RDNA3_OK; }
+        int rc = psp_vram_window_ok(c, off, span, 0);
+        if (rc == RDNA3_OK) { *out_offset = off; return RDNA3_OK; }
+        if (rc != RDNA3_E_NOSPC) return rc;
+        if (off < floor + step) break;
     }
     return RDNA3_E_NOSPC;
 }
+
+int rdna3_psp_load_fw_vram(rdna3_core_t* c, rdna3_psp_ring_t* r, rdna3_fw_kind_t kind, uint32_t slot, uint32_t blob_size, uint64_t vram_offset);
 
 int rdna3_psp_load_firmware(rdna3_core_t* c, rdna3_fw_kind_t kind,
                             uint32_t slot, uint32_t blob_size,
@@ -281,15 +295,27 @@ int rdna3_psp_load_firmware(rdna3_core_t* c, rdna3_fw_kind_t kind,
     if (rc) return rc;
 
     if (kind == RDNA3_FW_SOS) {
-        if (vram_offset && c->vram_aperture_valid)
-            return rdna3_psp_load_vram(c, slot, blob_size, vram_offset);
+        /* Prefer VRAM staging when aperture is available; fallback to system DMA slot. */
+        if (c->vram_aperture_valid && c->vram_visible && c->hal.mmio_write32) {
+            rc = rdna3_psp_load_vram(c, slot, blob_size, vram_offset);
+            if (rc == RDNA3_OK) return RDNA3_OK;
+            /* Fallback to system-memory path when VRAM staging is impossible. */
+            if (rc != RDNA3_E_NOSPC && rc != RDNA3_E_INVAL && rc != RDNA3_E_NOENT)
+                return rc;
+        }
         return rdna3_psp_load_slot(c, slot, blob_size);
     }
 
-    /* Non-SOS packages: validated here. Actual loading is performed by the
-     * owning engine (GFX RS64/RLC, MES, SDMA ucode) or by PSP ring commands
-     * (SMU/VCN/ASD/TMR context) which are not implemented in this bring-up driver. */
-    return RDNA3_E_UNSUPP;
+    /* Non-SOS: perform actual PSP LOAD_IP_FW via a transient KM ring.
+     * Caller-managed long-lived rings should use rdna3_psp_load_fw_vram(). */
+    {
+        rdna3_psp_ring_t ring;
+        memset(&ring, 0, sizeof(ring));
+        rc = rdna3_psp_ring_init(c, &ring);
+        if (!rc) rc = rdna3_psp_load_fw_vram(c, &ring, kind, slot, blob_size, vram_offset);
+        (void)rdna3_psp_ring_destroy(c, &ring);
+        return rc;
+    }
 }
 
 /* One dword of little-endian firmware data, zero padded past `size`. */
@@ -355,30 +381,13 @@ int rdna3_psp_load_vram(rdna3_core_t* c, uint32_t slot, uint32_t blob_size,
      * aligned MC address (C2PMSG_36 stores addr >> 20). Round the transfer up
      * to a dword because the copy writes whole dwords, zero padded at the end. */
     uint64_t span = ((uint64_t)fw.sos_size + 3u) & ~3ull;
-    if (vram_offset < RDNA3_VRAM_RESERVED_PREFIX) return RDNA3_E_INVAL;
-
-    /* Single source of truth: consult the VRAM reservation layout when present. */
-    if (c->vram_layout) {
-        rdna3_vram_region_t conflict;
-        rc = rdna3_vram_layout_check_visible(c->vram_layout, vram_offset, span, &conflict);
-        if (rc) return rc; /* clear conflict/bounds error; do not write VRAM */
-    } else {
-        /* Fallback for callers without GMC layout (legacy/manual mode). */
-        for (uint32_t i = 0; i < c->vram_reserved_count && i < 4u; i++) {
-            uint64_t rstart = c->vram_reserved[i].offset;
-            uint64_t rsize = c->vram_reserved[i].size;
-            if (!rsize || rstart > UINT64_MAX - rsize) continue;
-            if (vram_offset < rstart + rsize && rstart < vram_offset + span)
-                return RDNA3_E_NOSPC;
-        }
-        if (vram_offset >= c->vram_visible) return RDNA3_E_NOSPC;
-        if (span > c->vram_visible - vram_offset) return RDNA3_E_NOSPC;
+    if (vram_offset == 0) {
+        rc = rdna3_psp_select_vram_offset(c, (uint32_t)span, &vram_offset);
+        if (rc) return rc;
     }
-    if (vram_offset + span > 0x100000000ull) return RDNA3_E_NOSPC;
 
-    uint64_t mc = c->vram_fb_start + vram_offset;
-    if (mc < c->vram_fb_start) return RDNA3_E_INVAL;      /* overflow */
-    if (mc & (RDNA3_PSP_FW_ALIGN - 1u)) return RDNA3_E_INVAL;
+    rc = psp_vram_window_ok(c, vram_offset, span, RDNA3_PSP_FW_ALIGN);
+    if (rc) return rc;
 
     /* Record PSP staging in the layout so subsequent checks see it as reserved. */
     if (c->vram_layout) {
@@ -387,6 +396,7 @@ int rdna3_psp_load_vram(rdna3_core_t* c, uint32_t slot, uint32_t blob_size,
         if (rc) return rc;
     }
 
+    uint64_t mc = c->vram_fb_start + vram_offset;
     const uint8_t* src = base + fw.sos_offset;
     if ((rc = vram_write(c, vram_offset, src, fw.sos_size))) return rc;
     if ((rc = vram_verify(c, vram_offset, src, fw.sos_size))) return rc;
@@ -679,20 +689,6 @@ int rdna3_psp_tmr_init(rdna3_core_t* c, rdna3_psp_ring_t* r)
     return RDNA3_OK;
 }
 
-static uint32_t psp_fw_type_for(rdna3_fw_kind_t kind, uint32_t instance)
-{
-    (void)instance;
-    switch (kind) {
-        case RDNA3_FW_SDMA: return RDNA3_GFX_FW_TYPE_SDMA0; /* instance handled by caller */
-        case RDNA3_FW_SMU:  return RDNA3_GFX_FW_TYPE_SMU;
-        case RDNA3_FW_VCN:  return RDNA3_GFX_FW_TYPE_VCN;
-        case RDNA3_FW_RLC:  return RDNA3_GFX_FW_TYPE_RLC_G;
-        case RDNA3_FW_PFP:  return RDNA3_GFX_FW_TYPE_CP_PFP;
-        case RDNA3_FW_ME:   return RDNA3_GFX_FW_TYPE_CP_ME;
-        case RDNA3_FW_MEC:  return RDNA3_GFX_FW_TYPE_CP_MEC;
-        default: return 0xFFFFFFFFu;
-    }
-}
 
 int rdna3_psp_load_ip_fw(rdna3_core_t* c, rdna3_psp_ring_t* r,
                          uint64_t fw_mc, uint32_t fw_size, uint32_t fw_type)
@@ -791,59 +787,6 @@ int rdna3_psp_load_imu(rdna3_core_t* c, rdna3_psp_ring_t* r,
     return rc;
 }
 
-int rdna3_psp_load_fw_vram(rdna3_core_t* c, rdna3_psp_ring_t* r,
-                           rdna3_fw_kind_t kind, uint32_t slot, uint32_t blob_size,
-                           uint64_t vram_offset)
-{
-    if (!c || !r) return RDNA3_E_INVAL;
-    if (kind == RDNA3_FW_SOS) return rdna3_psp_load_vram(c, slot, blob_size, vram_offset);
-
-    if (!r->initialized) {
-        int rc = rdna3_psp_ring_init(c, r);
-        if (rc) return rc;
-    }
-    int rc = rdna3_psp_tmr_init(c, r);
-    if (rc) return rc;
-
-    /* Stage firmware to VRAM (1MB aligned) and issue LOAD_IP_FW. */
-    if (slot >= RDNA3_MAX_DMA || !c->dma[slot].used) return RDNA3_E_INVAL;
-    if (blob_size == 0 || blob_size > c->dma[slot].size) return RDNA3_E_INVAL;
-    if (!c->hal.dma_cpu || !c->hal.mmio_write32) return RDNA3_E_UNSUPP;
-    if (!c->vram_aperture_valid || !c->vram_visible) return RDNA3_E_NOENT;
-
-    void* opaque = NULL;
-    rc = rdna3_dma_get(c, slot, &opaque);
-    if (rc) return rc;
-    uint8_t* basebuf = c->hal.dma_cpu(c->hal.ctx, opaque);
-    if (!basebuf) return RDNA3_E_NOMEM;
-
-    rdna3_fw_info_t info;
-    rc = rdna3_fw_validate(kind, basebuf, blob_size, &info);
-    if (rc) return rc;
-
-    /* Copy whole blob to VRAM (aligned). */
-    uint64_t span = ((uint64_t)blob_size + 3u) & ~3ull;
-    if (vram_offset == 0) {
-        rc = rdna3_psp_select_vram_offset(c, (uint32_t)span, &vram_offset);
-        if (rc) return rc;
-    }
-    if (vram_offset < RDNA3_VRAM_RESERVED_PREFIX) return RDNA3_E_INVAL;
-    if (vram_offset + span > c->vram_visible) return RDNA3_E_NOSPC;
-    uint64_t mc = c->vram_fb_start + vram_offset;
-    if (mc & (RDNA3_PSP_FW_ALIGN - 1u)) return RDNA3_E_INVAL;
-
-    for (uint32_t i = 0; i < blob_size; i += 4) {
-        uint32_t w = (uint32_t)basebuf[i] | ((uint32_t)basebuf[i+1] << 8) |
-                     ((uint32_t)basebuf[i+2] << 16) | ((uint32_t)basebuf[i+3] << 24);
-        rc = c->hal.mmio_write32(c->hal.ctx, c->info.barIndex[0], (uint32_t)(vram_offset + i), w);
-        if (rc) return RDNA3_E_IO;
-    }
-
-    uint32_t fw_type = psp_fw_type_for(kind, 0);
-    if (fw_type == 0xFFFFFFFFu) return RDNA3_E_UNSUPP;
-    return rdna3_psp_load_ip_fw(c, r, mc, blob_size, fw_type);
-}
-
 /* ---------------- Full firmware load ---------------- */
 
 #define PSP_MAX_SEGMENTS 48u
@@ -926,6 +869,81 @@ static int plan_rlc(psp_plan_t* p, const rdna3_psp_image_t* img)
         if (list[i].s.size) rc = plan_add(p, img, list[i].s.offset, list[i].s.size, list[i].type);
     return rc;
 }
+
+static int psp_plan_one(psp_plan_t* p, rdna3_fw_kind_t kind, const rdna3_psp_image_t* img)
+{
+    memset(p, 0, sizeof(*p));
+    switch (kind) {
+        case RDNA3_FW_SDMA:   return plan_sdma(p, img);
+        case RDNA3_FW_SMU:    return plan_whole(p, img, RDNA3_GFX_FW_TYPE_SMU);
+        case RDNA3_FW_VCN:    return plan_whole(p, img, RDNA3_GFX_FW_TYPE_VCN);
+        case RDNA3_FW_RLC:    return plan_rlc(p, img);
+        case RDNA3_FW_PFP:    return plan_rs64(p, img, RDNA3_GFX_FW_TYPE_RS64_PFP, RDNA3_GFX_FW_TYPE_RS64_PFP_P0_STACK, 2);
+        case RDNA3_FW_ME:     return plan_rs64(p, img, RDNA3_GFX_FW_TYPE_RS64_ME, RDNA3_GFX_FW_TYPE_RS64_ME_P0_STACK, 2);
+        case RDNA3_FW_MEC:    return plan_rs64(p, img, RDNA3_GFX_FW_TYPE_RS64_MEC, RDNA3_GFX_FW_TYPE_RS64_MEC_P0_STACK, 4);
+        case RDNA3_FW_MES:    return plan_mes(p, img, RDNA3_GFX_FW_TYPE_CP_MES, RDNA3_GFX_FW_TYPE_MES_STACK);
+        case RDNA3_FW_MES_KIQ:return plan_mes(p, img, RDNA3_GFX_FW_TYPE_CP_MES_KIQ, RDNA3_GFX_FW_TYPE_MES_KIQ_STACK);
+        case RDNA3_FW_IMU: {
+            rdna3_fw_imu_t imu;
+            int rc = rdna3_fw_parse_imu(img->data, img->len, &imu);
+            if (!rc) rc = plan_add(p, img, imu.iram_offset, imu.iram_size, RDNA3_GFX_FW_TYPE_IMU_I);
+            if (!rc) rc = plan_add(p, img, imu.dram_offset, imu.dram_size, RDNA3_GFX_FW_TYPE_IMU_D);
+            return rc;
+        }
+        default: return RDNA3_E_UNSUPP;
+    }
+}
+
+int rdna3_psp_load_fw_vram(rdna3_core_t* c, rdna3_psp_ring_t* r,
+                           rdna3_fw_kind_t kind, uint32_t slot, uint32_t blob_size,
+                           uint64_t vram_offset)
+{
+    if (!c || !r) return RDNA3_E_INVAL;
+    if (kind == RDNA3_FW_SOS) return rdna3_psp_load_vram(c, slot, blob_size, vram_offset);
+
+    if (slot >= RDNA3_MAX_DMA || !c->dma[slot].used) return RDNA3_E_INVAL;
+    if (blob_size == 0 || blob_size > c->dma[slot].size) return RDNA3_E_INVAL;
+    if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
+    void* opaque = NULL;
+    int rc = rdna3_dma_get(c, slot, &opaque);
+    if (rc) return rc;
+    uint8_t* basebuf = c->hal.dma_cpu(c->hal.ctx, opaque);
+    if (!basebuf) return RDNA3_E_NOMEM;
+
+    rdna3_fw_info_t info;
+    rc = rdna3_fw_validate(kind, basebuf, blob_size, &info);
+    if (rc) return rc;
+
+    if (!r->initialized) {
+        rc = rdna3_psp_ring_init(c, r);
+        if (rc) return rc;
+    }
+    rc = rdna3_psp_tmr_init(c, r);
+    if (rc) return rc;
+
+    /* RS64/IMU have specialized segment loaders. */
+    if (kind == RDNA3_FW_PFP || kind == RDNA3_FW_ME || kind == RDNA3_FW_MEC)
+        return rdna3_psp_load_rs64(c, r, kind, slot, blob_size);
+    if (kind == RDNA3_FW_IMU)
+        return rdna3_psp_load_imu(c, r, slot, blob_size);
+
+    /* SDMA/SMU/VCN/RLC/MES: load via PSP LOAD_IP_FW segments from DMA buffers.
+     * VRAM BAR0 staging is not required for these (DMA/GART-visible addresses
+     * are used). vram_offset is accepted for API compatibility but not used. */
+    (void)vram_offset;
+    {
+        rdna3_psp_image_t img = { basebuf, blob_size };
+        psp_plan_t plan;
+        rc = psp_plan_one(&plan, kind, &img);
+        if (rc) return rc;
+        for (uint32_t i = 0; i < plan.n; i++) {
+            rc = psp_load_segment(c, r, plan.s[i].data, plan.s[i].size, plan.s[i].type);
+            if (rc) return rc;
+        }
+        return RDNA3_OK;
+    }
+}
+
 
 static int plan_build(psp_plan_t* p, const rdna3_psp_fw_set_t* s)
 {

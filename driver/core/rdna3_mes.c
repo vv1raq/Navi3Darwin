@@ -520,6 +520,7 @@ int rdna3_mes_init_scheduler_mqd(rdna3_core_t* c, rdna3_mes_t* mes)
     if (rdna3_dma_pin(c, slot)) { rdna3_dma_free(c, slot); return RDNA3_E_NOSPC; }
     mes->schq_mqd_slot = slot;
     mes->schq_mqd_iova = iova;
+    mes->schq_mqd_gpu = iova; /* identity by default; hw_init may remap via GART */
     mes->schq_mqd_size = RDNA3_MES_SCHQ_MQD_SIZE;
     mes->schq_initialized = 1;
     return RDNA3_OK;
@@ -536,6 +537,7 @@ int rdna3_mes_init_log_buffer(rdna3_core_t* c, rdna3_mes_t* mes, uint32_t size)
     }
     mes->log_slot = 0xFFFFFFFFu;
     mes->log_iova = 0;
+    mes->log_gpu = 0;
     mes->log_size = 0;
     mes->log_enabled = 0;
 
@@ -552,6 +554,7 @@ int rdna3_mes_init_log_buffer(rdna3_core_t* c, rdna3_mes_t* mes, uint32_t size)
     if (rdna3_dma_pin(c, slot)) { rdna3_dma_free(c, slot); return RDNA3_E_NOSPC; }
     mes->log_slot = slot;
     mes->log_iova = iova;
+    mes->log_gpu = iova; /* identity by default; hw_init may remap via GART */
     mes->log_size = size;
     return RDNA3_OK;
 }
@@ -680,7 +683,7 @@ int rdna3_mes_build_set_log_buffer(const rdna3_mes_t* mes,
     packet[0] = MES_HEADER(MES_SCH_API_SET_LOG_BUFFER);
     /* MESAPI__SET_LOGGING_BUFFER: header(1), log_type(1), logging_buffer_addr(2), number_of_entries(1), interrupt_entry(1), api_status(4) */
     packet[1] = 0; /* log_type: GFX queue type as conservative default */
-    put64(packet, 2, mes->log_iova);
+    put64(packet, 2, mes->log_gpu ? mes->log_gpu : mes->log_iova);
     /* number of entries: derive from buffer size minus header, entry size is 32 bytes. */
     {
         uint32_t header_bytes = 32u; /* MES_LOG_ENTRY_HEADER is 32 bytes (4+4+8+8+8) */
@@ -780,9 +783,9 @@ int rdna3_mes_build_set_hw_resources_1(rdna3_core_t* c,
      */
     /* api_status filled by submit at dword 1 */
     packet[5] = 0; packet[6] = 0; /* timestamp */
-    if (mes->schq_mqd_iova && mes->schq_mqd_size) {
+    if ((mes->schq_mqd_gpu || mes->schq_mqd_iova) && mes->schq_mqd_size) {
         packet[7] = 1u; /* enable_mes_info_ctx */
-        put64(packet, 8, mes->schq_mqd_iova);
+        put64(packet, 8, mes->schq_mqd_gpu ? mes->schq_mqd_gpu : mes->schq_mqd_iova);
         packet[10] = mes->schq_mqd_size;
         packet[11] = 100u; /* mes_kiq_unmap_timeout ms, conservative default */
     } else {
@@ -859,9 +862,9 @@ static int mes_build_set_hw_resources_for_ring(rdna3_core_t* c,
     flags |= (1u << 10); /* enable_reg_active_poll */
     packet[54] = flags;
     packet[55] = 50u; /* oversubscription_timer */
-    if (mes->log_iova) {
+    if (mes->log_gpu || mes->log_iova) {
         /* event_intr_history_gpu_mc_ptr (dwords 58..59) points to log buffer when available. */
-        put64(packet, 58, mes->log_iova);
+        put64(packet, 58, mes->log_gpu ? mes->log_gpu : mes->log_iova);
     }
     return RDNA3_OK;
 }

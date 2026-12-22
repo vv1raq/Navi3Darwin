@@ -110,6 +110,7 @@ typedef struct {
     /* Scheduler MQD (driver-owned). Used for pipe 0 scheduler context bring-up. */
     uint32_t schq_mqd_slot;
     uint64_t schq_mqd_iova;
+    uint64_t schq_mqd_gpu;  /* GART/identity-mapped address used in MES packets */
     uint32_t schq_mqd_size;
     uint8_t  schq_initialized;
 
@@ -122,6 +123,7 @@ typedef struct {
     /* MES event/log buffer (driver-owned DMA). */
     uint32_t log_slot;
     uint64_t log_iova;
+    uint64_t log_gpu;         /* GART/identity-mapped address used in MES packets */
     uint32_t log_size;
     uint8_t  log_enabled;
     uint32_t log_seqnum;      /* last parsed log sequence number (async drain cursor) */
