@@ -123,6 +123,7 @@ enum {
     RDNA3_GFX_CMD_ID_LOAD_IP_FW  = 0x00000006u,
     RDNA3_GFX_CMD_ID_DESTROY_TMR = 0x00000007u,
     RDNA3_GFX_CMD_ID_SETUP_VMR   = 0x00000009u,
+    RDNA3_GFX_CMD_ID_LOAD_TOC    = 0x00000020u,
     RDNA3_GFX_CMD_ID_AUTOLOAD_RLC= 0x00000021u,
 };
 
@@ -142,7 +143,17 @@ enum {
     RDNA3_GFX_FW_TYPE_RLC_P  = 25,
     RDNA3_GFX_FW_TYPE_RLC_IRAM = 26,
     RDNA3_GFX_FW_TYPE_SDMA0_JT = 31,
+    RDNA3_GFX_FW_TYPE_RLC_V = 7,
+    RDNA3_GFX_FW_TYPE_GLOBAL_TAP_DELAYS = 27, /* SE0 = 28, SE1 = 29 */
+    RDNA3_GFX_FW_TYPE_CP_MES = 33,
+    RDNA3_GFX_FW_TYPE_MES_STACK = 34,
+    RDNA3_GFX_FW_TYPE_RLC_DRAM_BOOT = 48,
     RDNA3_GFX_FW_TYPE_DMUB = 51,
+    RDNA3_GFX_FW_TYPE_SE2_TAP_DELAYS = 65,    /* SE3 = 66 */
+    RDNA3_GFX_FW_TYPE_SDMA_TH0 = 71,
+    RDNA3_GFX_FW_TYPE_SDMA_TH1 = 72,
+    RDNA3_GFX_FW_TYPE_CP_MES_KIQ = 81,
+    RDNA3_GFX_FW_TYPE_MES_KIQ_STACK = 82,
     RDNA3_GFX_FW_TYPE_IMU_I = 68,
     RDNA3_GFX_FW_TYPE_IMU_D = 69,
     RDNA3_GFX_FW_TYPE_RS64_PFP = 87,
@@ -218,6 +229,7 @@ typedef struct {
     uint64_t tmr_voff;
     uint32_t ring_size;
     uint32_t fence_value;
+    uint32_t tmr_size;     /* 0 = RDNA3_PSP_TMR_SIZE; set from the TOC before tmr_init */
     uint8_t  alloc_mask;   /* which *_slot fields own a DMA buffer (slot 0 is valid) */
     /* Optional: maps DMA buffers into the GPU address space. Set before
      * rdna3_psp_ring_init(); without it the bus address is used as is. */
@@ -249,6 +261,26 @@ int rdna3_psp_load_imu(rdna3_core_t* c, rdna3_psp_ring_t* r,
  * inst_const block (PSP header and signature included) is submitted as GFX_FW_TYPE_DMUB.
  * Ring and TMR must be ready. RDNA3_E_REJECT means the PSP refused the image. */
 int rdna3_psp_load_dmub(rdna3_core_t* c, rdna3_psp_ring_t* r, const uint8_t* fw, uint32_t fw_len);
+
+/* One image of the full load: the complete .bin file. */
+typedef struct { const uint8_t* data; uint32_t len; } rdna3_psp_image_t;
+typedef struct {
+    rdna3_psp_image_t sos;      /* psp_*_sos.bin, only its TOC is used */
+    rdna3_psp_image_t smu;      /* optional */
+    rdna3_psp_image_t sdma, pfp, me, mec, mes, mes_kiq, imu, rlc;  /* required */
+    rdna3_psp_image_t vcn;      /* optional */
+} rdna3_psp_fw_set_t;
+
+/* Load every image through the PSP in amdgpu's order (SMU, SDMA, CP, MES, IMU, RLC), issue
+ * AUTOLOAD_RLC, load VCN, then wait for the RLC bootloader. All images are parsed before
+ * anything is sent. The ring must be ready and the TMR not yet set up. Starts no queues.
+ * Needs IP discovery. On failure *failed_type (may be NULL) is the rejected fw type, or 0. */
+int rdna3_psp_load_all(rdna3_core_t* c, rdna3_psp_ring_t* r, const rdna3_psp_fw_set_t* set,
+                       uint32_t* failed_type);
+
+/* VRAM offset for a TMR of `size` bytes: searched downward, 96 MB below the visible end,
+ * never under 64 MB so the boot framebuffer at the start of VRAM is left alone. */
+int rdna3_psp_select_tmr_offset(const rdna3_core_t* c, uint32_t size, uint64_t* out_offset);
 
 /* High-level: ensure ring+TMR are ready, stage firmware into VRAM, and load via PSP. */
 int rdna3_psp_load_fw_vram(rdna3_core_t* c, rdna3_psp_ring_t* r,

@@ -34,6 +34,7 @@ public:
     int  EnsurePSPRing();
     void ProbeSMU();
     void InitGMC();
+    void LoadAllFirmware();
     void LoadDMUB();
     kern_return_t OpenNative(void* server);
     kern_return_t CopyNativeMemory(void* dmaHandle, IOMemoryDescriptor** mem);

@@ -24,6 +24,7 @@ This document is the canonical snapshot of what Navi3Darwin supports. Update it 
 | PSP | SOS parse/CRC/catalog | supported | - | no | v1/v2/v2.3 headers; CRC32. |
 | PSP | SOS stage to VRAM + boot | bringup-gated | `RDNA3Bringup` | no | Needs safe VRAM offset; BAR0 window limit. |
 | PSP | KM ring, SETUP_TMR, LOAD_IP_FW for RS64 PFP/ME/MEC (kext) | partial | `RDNA3Bringup`+`RDNA3PSPLoad` | no | Mock-tested; no IMU/RLC autoload, CP is not started this way. |
+| PSP | Full load (SMU/SDMA/CP/MES/IMU/RLC/VCN) + RLC autoload; DMUB authentication | bringup-gated | `RDNA3Bringup`+`RDNA3PSPLoad` (+`RDNA3PSPLoadAll`) | no | Mock-tested; no queues started after autoload. |
 | GFX | IMU load/start (direct), IMU_I/IMU_D via PSP | bringup-gated | `RDNA3Bringup` | no | Mock-tested; no RLC RAM programming or autoload. |
 | SMU | v13 mailbox read-only probe | bringup-gated | `RDNA3Bringup` | no | No clock/power changes. |
 | GMC/VM | Aperture probe, GART, VMID 1..7, TLB flush | bringup-gated | `RDNA3Bringup` | no | Mock-tested only. |

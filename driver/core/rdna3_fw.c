@@ -342,23 +342,19 @@ int rdna3_fw_parse_rlc(const uint8_t* data, uint32_t len, rdna3_fw_rlc_t* out)
     if (out->header_minor >= 1) header = 72u;
     if (out->header_minor >= 2) header = 172u;
     if (out->header_minor >= 3) header = 204u;
-    if (out->header_minor >= 4) header = 260u; /* v2.4 adds tap delays */
+    if (out->header_minor >= 4) header = 244u; /* v2.4 adds tap delays */
     if (len < (header < len ? header : COMMON_HEADER_SIZE) || le32(data + 0) != len) return RDNA3_E_DATA;
     if (len < 44u) return RDNA3_E_DATA;
 
     int rc = rlc_segment(len, 44u, le32(data + 24), le32(data + 20), &out->g);
     if (rc) return rc;
 
-    /* v2.0+ save/restore list control + GPM */
-    if (len >= 60u) {
-        rc = rlc_segment_opt(len, 60u, le32(data + 48), le32(data + 44), &out->sr_cntl);
-        if (rc) return rc;
-        rc = rlc_segment_opt(len, 60u, le32(data + 56), le32(data + 52), &out->sr_gpm);
-        if (rc) return rc;
-    }
-    /* v2.1+ SRM list */
-    if (out->header_minor >= 1 && len >= 68u) {
-        rc = rlc_segment_opt(len, 68u, le32(data + 64), le32(data + 60), &out->sr_srm);
+    /* v2.1+ save/restore lists (offsets from struct rlc_firmware_header_v2_1) */
+    if (out->header_minor >= 1) {
+        if (len < 156u) return RDNA3_E_DATA;
+        rc = rlc_segment_opt(len, 156u, le32(data + 120), le32(data + 116), &out->sr_cntl);
+        if (!rc) rc = rlc_segment_opt(len, 156u, le32(data + 136), le32(data + 132), &out->sr_gpm);
+        if (!rc) rc = rlc_segment_opt(len, 156u, le32(data + 152), le32(data + 148), &out->sr_srm);
         if (rc) return rc;
     }
 
@@ -377,15 +373,12 @@ int rdna3_fw_parse_rlc(const uint8_t* data, uint32_t len, rdna3_fw_rlc_t* out)
         if (rc) return rc;
     }
     if (out->header_minor >= 4) {
-        /* v2.4 tap delays (offsets/sizes at tail of header; best-effort parse). */
-        if (len >= 268u) {
-            (void)rlc_segment_opt(len, 268u, le32(data + 216), le32(data + 212), &out->global_tap_delays);
-            (void)rlc_segment_opt(len, 268u, le32(data + 224), le32(data + 220), &out->se0_tap_delays);
-            (void)rlc_segment_opt(len, 268u, le32(data + 232), le32(data + 228), &out->se1_tap_delays);
-            (void)rlc_segment_opt(len, 268u, le32(data + 240), le32(data + 236), &out->se2_tap_delays);
-            (void)rlc_segment_opt(len, 268u, le32(data + 248), le32(data + 244), &out->se3_tap_delays);
-            (void)rlc_segment_opt(len, 268u, le32(data + 256), le32(data + 252), &out->se0_se1_global_tap_delays);
-            (void)rlc_segment_opt(len, 268u, le32(data + 264), le32(data + 260), &out->se2_se3_global_tap_delays);
+        if (len < 244u) return RDNA3_E_DATA;
+        rdna3_fw_segment_t* tap[5] = { &out->global_tap_delays, &out->se0_tap_delays,
+                                       &out->se1_tap_delays, &out->se2_tap_delays, &out->se3_tap_delays };
+        for (uint32_t i = 0; i < 5u; i++) {
+            rc = rlc_segment_opt(len, 244u, le32(data + 208u + 8u * i), le32(data + 204u + 8u * i), tap[i]);
+            if (rc) return rc;
         }
     }
 

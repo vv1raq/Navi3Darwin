@@ -67,6 +67,7 @@ struct RDNA3Driver::IVars {
     rdna3_mes_t   mes;
     rdna3_dcn_dmub_t dmub;                  // ready only after LoadDMUB()
     rdna3_psp_ring_t psp_ring;              // KM ring + TMR, created on first PSP load
+    bool          pspOwnsFirmware;          // LoadAllFirmware() ran: no direct loads
     bool          ihReady;                  // the IH ring is enabled and the handler may run
     bool          ihMemoryLeaked;           // IH disable failed: DMA memory must not be freed
     uint32_t      ihLogBudget;              // rate limit for fault logging
@@ -502,6 +503,7 @@ bool RDNA3Driver::start(IOService* provider)
     if (BringupRequested()) {
         if (InitPSP()) {
             InitGMC();
+            LoadAllFirmware();
             ProbeSMU();
             LoadDMUB();
         } else {
@@ -1108,6 +1110,7 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
     if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
     if (kind >= RDNA3_FW_KIND_COUNT) return kIOReturnBadArgument;
+    if (ivars->pspOwnsFirmware) return kIOReturnExclusiveAccess;
 
     rdna3_fw_kind_t fwKind = (rdna3_fw_kind_t)kind;
     int rc;
@@ -1352,6 +1355,61 @@ bool RequestKextResource(const char* name, uint8_t** data, uint32_t* len)
     return r.data != nullptr;
 }
 } // namespace
+
+// Gated by RDNA3Bringup + RDNA3PSPLoad + RDNA3PSPLoadAll. Images come from Contents/Resources.
+// Not fatal. Loads firmware only: CP, MES, SDMA and VCN queues are not started.
+void RDNA3Driver::LoadAllFirmware()
+{
+    if (getProperty("RDNA3PSPLoadAll") != kOSBooleanTrue || !PSPLoadRequested()) return;
+    if (!ivars->gmc.ready) { LOG("FW: GMC not ready, not loading"); return; }
+
+    static const struct { uint32_t hwid; const char* fmt; bool required; } files[] = {
+        { RDNA3_HWID_MP0,   "psp_%u_%u_%u_sos.bin",   true  },
+        { RDNA3_HWID_MP1,   "smu_%u_%u_%u.bin",       false },
+        { RDNA3_HWID_SDMA0, "sdma_%u_%u_%u.bin",      true  },
+        { RDNA3_HWID_GC,    "gc_%u_%u_%u_pfp.bin",    true  },
+        { RDNA3_HWID_GC,    "gc_%u_%u_%u_me.bin",     true  },
+        { RDNA3_HWID_GC,    "gc_%u_%u_%u_mec.bin",    true  },
+        { RDNA3_HWID_GC,    "gc_%u_%u_%u_mes_2.bin",  true  },
+        { RDNA3_HWID_GC,    "gc_%u_%u_%u_mes1.bin",   true  },
+        { RDNA3_HWID_GC,    "gc_%u_%u_%u_imu.bin",    true  },
+        { RDNA3_HWID_GC,    "gc_%u_%u_%u_rlc.bin",    true  },
+        { RDNA3_HWID_VCN,   "vcn_%u_%u_%u.bin",       false },
+    };
+    rdna3_psp_fw_set_t set = {};
+    rdna3_psp_image_t* img[] = { &set.sos, &set.smu, &set.sdma, &set.pfp, &set.me, &set.mec,
+                                 &set.mes, &set.mes_kiq, &set.imu, &set.rlc, &set.vcn };
+    uint8_t* buf[11] = {};
+    uint32_t len[11] = {};
+    bool complete = true;
+    for (uint32_t i = 0; complete && i < 11; i++) {
+        const RDNA3IPEntry* e = nullptr;
+        char name[40] = "?";
+        bool got = false;
+        if (!rdna3_ip_find(&ivars->core, files[i].hwid, 0, &e)) {
+            snprintf(name, sizeof(name), files[i].fmt, e->major, e->minor, e->revision);
+            got = RequestKextResource(name, &buf[i], &len[i]);
+        }
+        if (got) { img[i]->data = buf[i]; img[i]->len = len[i]; }
+        else if (files[i].required) { LOG("FW: missing %s", name); complete = false; }
+        else LOG("FW: optional %s not loaded", name);
+    }
+    if (complete) {
+        // Not EnsurePSPRing(): the TOC must set the TMR size before the TMR exists.
+        ivars->psp_ring.mapper.ctx = ivars;
+        ivars->psp_ring.mapper.map = MapGfxFw;
+        ivars->psp_ring.mapper.unmap = UnmapGfxFw;
+        uint32_t type = 0;
+        int rc = rdna3_psp_ring_init(&ivars->core, &ivars->psp_ring);
+        if (!rc) rc = rdna3_psp_load_all(&ivars->core, &ivars->psp_ring, &set, &type);
+        // After any attempt the direct loaders must not overwrite what the PSP owns.
+        ivars->pspOwnsFirmware = true;
+        if (rc) LOG("FW: full load failed %d (type %u, status 0x%x)", rc, type, ivars->core.psp_info.status);
+        else LOG("FW: PSP loaded all firmware, RLC autoload complete");
+    }
+    for (uint32_t i = 0; i < 11; i++)
+        if (buf[i]) IOFree(buf[i], len[i]);
+}
 
 // Gated by RDNA3Bringup + RDNA3DMUBLoad. Restarting DMCUB may drop the boot display.
 // Not fatal. Runs before registerService().

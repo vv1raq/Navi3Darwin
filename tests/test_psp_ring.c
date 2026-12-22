@@ -12,10 +12,10 @@
 #define MP0(r) (((0x16000u + (r)) * 4u) / 4u)
 
 static uint32_t regs[0x80000 / 4];
-static uint8_t* bufs[64];
-static uint64_t iovas[64];
+static uint8_t* bufs[256];
+static uint64_t iovas[256];
 static int live, nbuf, ncmd;
-static uint32_t types[16], wptrs[16], fail_status;
+static uint32_t types[64], wptrs[64], fail_status;
 
 static uint8_t* at(uint64_t gpu)
 {
@@ -36,10 +36,11 @@ static int wr(void* x, uint8_t b, uint32_t o, uint32_t v)
         uint32_t end = v ? v * 4 : RDNA3_PSP_RING_SIZE;
         const uint8_t* f = ring + end - 64;
         uint8_t* cmd = at(le(f));
-        assert(le(cmd) == 0 && ncmd < 16);
+        assert(le(cmd) == 0 && ncmd < 64);
         types[ncmd] = le(cmd + 8) == RDNA3_GFX_CMD_ID_LOAD_IP_FW ? le(cmd + 28 + 12) : 1000 + le(cmd + 8);
         wptrs[ncmd++] = v;
         memcpy(cmd + 864, &fail_status, 4);
+        if (le(cmd + 8) == RDNA3_GFX_CMD_ID_LOAD_TOC) { uint32_t t = 0x680000u; memcpy(cmd + 880, &t, 4); }
         memcpy(at(le(f + 12)), f + 20, 4);
     }
     regs[o / 4] = v;
@@ -47,7 +48,7 @@ static int wr(void* x, uint8_t b, uint32_t o, uint32_t v)
 }
 static int da(void* x, uint64_t size, void** o, uint64_t* iova)
 {
-    (void)x; assert(nbuf < 64);
+    (void)x; assert(nbuf < 256);
     bufs[nbuf] = calloc(1, size); iovas[nbuf] = 0x100000u * (uint64_t)(nbuf + 1);
     *o = bufs[nbuf]; *iova = iovas[nbuf]; nbuf++; live++;
     return 0;
@@ -60,6 +61,80 @@ static int cw16(void* c, uint16_t o, uint16_t v) { (void)c; (void)o; (void)v; re
 static int cr32(void* c, uint16_t o, uint32_t* v) { (void)c; (void)o; *v = 0; return 0; }
 static int cw32(void* c, uint16_t o, uint32_t v) { (void)c; (void)o; (void)v; return 0; }
 static int bar(void* c, uint8_t i, uint8_t* x, uint64_t* s, uint8_t* t) { (void)c; if (x) *x = i; if (s) *s = 1 << 20; if (t) *t = 0; return 0; }
+
+static void put(uint8_t* p, uint32_t off, uint32_t v) { memcpy(p + off, &v, 4); }
+static rdna3_psp_image_t mk(uint8_t* p, uint32_t len, uint32_t major)
+{
+    memset(p, 0, len); put(p, 0, len); put(p, 8, major);
+    return (rdna3_psp_image_t){ p, len };
+}
+
+/* Every image, amdgpu order, AUTOLOAD_RLC right after RLC_G, VCN last. */
+static void test_load_all(rdna3_core_t* c)
+{
+    static uint8_t sos[256], smu[128], sdma[256], pfp[512], me[512], mec[512], mes[256], kiq[256],
+                   imu[128], rlc[1024], vcn[128];
+    rdna3_psp_fw_set_t set;
+    memset(&set, 0, sizeof(set));
+    set.sos = mk(sos, 256, 2);                       /* v2.0, one TOC descriptor */
+    put(sos, 24, 128); put(sos, 32, 1); put(sos, 36, 4); put(sos, 44, 0); put(sos, 48, 64);
+    set.smu = mk(smu, 128, 1); put(smu, 20, 64); put(smu, 24, 64);
+    set.vcn = mk(vcn, 128, 1); put(vcn, 20, 64); put(vcn, 24, 64);
+    set.sdma = mk(sdma, 256, 2); put(sdma, 24, 128); put(sdma, 36, 32); put(sdma, 48, 160); put(sdma, 52, 32);
+    uint8_t* rs[3] = { pfp, me, mec };
+    rdna3_psp_image_t* ri[3] = { &set.pfp, &set.me, &set.mec };
+    const uint32_t rhdr[] = { 352, 256, 2, 0xb, 1, 96, 256, 0, 1, 64, 256, 32, 320, 0x3000, 0 };
+    for (int i = 0; i < 3; i++) { memcpy(rs[i], rhdr, sizeof(rhdr)); *ri[i] = (rdna3_psp_image_t){ rs[i], 352 }; }
+    set.mes = mk(mes, 256, 1); set.mes_kiq = mk(kiq, 256, 1);
+    for (int i = 0; i < 2; i++) { uint8_t* m = i ? kiq : mes; put(m, 36, 32); put(m, 40, 128); put(m, 48, 32); put(m, 52, 160); }
+    const uint32_t ihdr[] = { 72, 48, 1, 0, 7, 24, 48, 0, 16, 0, 8, 0 };
+    memset(imu, 0, sizeof(imu)); memcpy(imu, ihdr, sizeof(ihdr)); set.imu = (rdna3_psp_image_t){ imu, 72 };
+    set.rlc = mk(rlc, 1024, 0x00030002u);            /* v2.3 */
+    put(rlc, 20, 32); put(rlc, 24, 256);             /* RLC_G */
+    put(rlc, 116, 16); put(rlc, 120, 320); put(rlc, 132, 16); put(rlc, 136, 336); put(rlc, 148, 16); put(rlc, 152, 352);
+    put(rlc, 156, 16); put(rlc, 160, 368); put(rlc, 164, 16); put(rlc, 168, 384);
+    put(rlc, 180, 16); put(rlc, 184, 400); put(rlc, 196, 16); put(rlc, 200, 416);
+
+    c->ip_info.numIPs = 2; c->ip[1].hwID = RDNA3_HWID_GC; c->ip[1].numBase = 2;
+    c->ip[1].base[0] = 0x1000u; c->ip[1].base[1] = 0x2000u;
+    regs[0x2000u + 0x4e82u] = 0x80000000u;
+
+    static rdna3_psp_ring_t r;
+    uint32_t type = 9;
+    assert(rdna3_psp_load_all(c, &r, &set, &type) == RDNA3_E_NOTREADY && type == 0);
+    ncmd = 0; fail_status = 0; regs[MP0(RDNA3_MP0_SMN_C2PMSG_67)] = 0;
+    assert(rdna3_psp_ring_init(c, &r) == RDNA3_OK);
+    /* A bad image is found before anything is sent. */
+    set.rlc.len--;
+    assert(rdna3_psp_load_all(c, &r, &set, &type) == RDNA3_E_DATA && ncmd == 0);
+    set.rlc.len++;
+    assert(rdna3_psp_load_all(c, &r, &set, &type) == RDNA3_OK);
+    assert(r.tmr_size == 0x700000u);
+    const uint32_t want[] = { 1032, 1005, 18, 71, 72, 87, 90, 91, 88, 92, 93, 89, 94, 95, 96, 97,
+                              33, 34, 81, 82, 68, 69, 22, 20, 21, 26, 48, 25, 7, 8, 1033, 13 };
+    assert(ncmd == (int)(sizeof(want) / 4));
+    for (int i = 0; i < ncmd; i++) assert(types[i] == want[i]);
+    assert(rdna3_psp_ring_destroy(c, &r) == RDNA3_OK);
+
+    assert(rdna3_psp_ring_init(c, &r) == RDNA3_OK);
+    fail_status = 7; ncmd = 0;
+    assert(rdna3_psp_load_all(c, &r, &set, &type) == RDNA3_E_REJECT && ncmd == 1);
+    assert(rdna3_psp_ring_destroy(c, &r) == RDNA3_OK);
+}
+
+/* Regression: the TMR is larger than the 1 MB firmware staging limit. */
+static void test_tmr_offset(void)
+{
+    static rdna3_core_t v;
+    uint64_t off = 0;
+    v.vram_aperture_valid = 1; v.vram_visible = 256u << 20;
+    assert(rdna3_psp_select_tmr_offset(&v, RDNA3_PSP_TMR_SIZE, &off) == RDNA3_OK);
+    assert(off == (156ull << 20));
+    v.vram_reserved_count = 1; v.vram_reserved[0].offset = off; v.vram_reserved[0].size = 1u << 20;
+    assert(rdna3_psp_select_tmr_offset(&v, RDNA3_PSP_TMR_SIZE, &off) == RDNA3_OK && off == (152ull << 20));
+    v.vram_visible = 128u << 20;
+    assert(rdna3_psp_select_tmr_offset(&v, RDNA3_PSP_TMR_SIZE, &off) == RDNA3_E_NOSPC);
+}
 
 int main(void)
 {
@@ -116,6 +191,9 @@ int main(void)
 
     assert(rdna3_psp_ring_destroy(&c, &r) == RDNA3_OK);
     assert(live == 1); /* only the caller's firmware slot */
+    fail_status = 0;
+    test_load_all(&c);
+    test_tmr_offset();
     puts("psp_ring: OK");
     return 0;
 }
