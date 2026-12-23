@@ -98,6 +98,9 @@ public:
     void Lock();
     void Unlock();
 
+    static void rdna3_notify_event(RDNA3Driver* self, uint8_t type, uint8_t source,
+                                   uint64_t counter, uint64_t* last, bool coalesce);
+
 public:
     struct IVars;
 private:

@@ -878,7 +878,7 @@ void RDNA3Driver::StopIH()
     if (rdna3_ih_stop(&ivars->core, ih)) LOG("IH: stop failed; memory kept");
 }
 
-static inline void rdna3_notify_event(RDNA3Driver* self, uint8_t type, uint8_t source,
+void RDNA3Driver::rdna3_notify_event(RDNA3Driver* self, uint8_t type, uint8_t source,
                                        uint64_t counter, uint64_t* last, bool coalesce)
 {
     if (!self || !self->ivars || self->ivars->stopping) return;
@@ -1574,9 +1574,11 @@ void RDNA3Driver::stop(IOService* provider)
     ivars->gfx.wb_gpu = 0;
     ivars->gfx_ring_gart = 0;
     ivars->gfx_ring_gart_pages = 0;
-    ivars->gfx_ring.ctx = nullptr;
-    ivars->sdma_emit.ctx = nullptr;
-    for (uint32_t i = 0; i < 4; i++) {
+    ivars->gfx_ring.core = nullptr;
+    ivars->gfx_ring.gfx = nullptr;
+    ivars->sdma_emit.core = nullptr;
+    ivars->sdma_emit.sdma = nullptr;
+    for (uint32_t i = 0; i < RDNA3_SDMA_MAX_INSTANCES; i++) {
         ivars->sdma.ring[i].ring_gpu = 0;
         ivars->sdma.ring[i].wb_gpu = 0;
         ivars->sdma.ring[i].enabled = 0;
@@ -2118,6 +2120,8 @@ kern_return_t RDNA3Driver::GetIHStats(void* out)
     *(RDNA3IHStats*)out = shared;
     return kIOReturnSuccess;
 }
+
+static void DumpEngineState(RDNA3Driver::IVars* ivars, const char* why);
 
 kern_return_t RDNA3Driver::GfxSmoke(uint32_t timeoutMs, uint64_t* fenceOut)
 {

@@ -11,6 +11,7 @@ extern "C" {
 
 #define RDNA3_SDMA_RING_SIZE (64u << 10)
 #define RDNA3_SDMA_WB_SIZE   4096u
+#define RDNA3_SDMA_MAX_INSTANCES 2u
 
 /* Writeback page layout (SDMA): rptr is a 64-bit byte counter written by HW.
  * Software reads it as dword rptr by shifting >> 2. wptr shadow is written as
