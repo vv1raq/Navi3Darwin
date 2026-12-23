@@ -20,6 +20,7 @@ public:
                                          IOMemoryDescriptor** memory) override;
 
     RDNA3Driver* driver() const { return fDriver; }
+    task_t task() const { return fTask; }
 
 private:
     RDNA3Driver* fDriver = nullptr;

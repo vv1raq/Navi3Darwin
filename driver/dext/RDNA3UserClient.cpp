@@ -32,6 +32,8 @@ kern_return_t IMPL(RDNA3UserClient, Start)
 
 kern_return_t IMPL(RDNA3UserClient, Stop)
 {
+    if (ivars && ivars->driver)
+        (void)ivars->driver->MesRemoveQueuesForOwner((uint64_t)(uintptr_t)this);
     OSSafeReleaseNULL(ivars->driver);
     return Stop(provider, SUPERDISPATCH);
 }
@@ -163,6 +165,12 @@ static kern_return_t sLoadGCFirmware(OSObject* t, void*, IOUserClientMethodArgum
                                 (uint32_t)a->scalarInput[2]);
 }
 
+static uint64_t mesOwnerFromClient(OSObject* t)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, t);
+    return (uint64_t)(uintptr_t)uc;
+}
+
 static kern_return_t sMesMapQueue(OSObject* t, void*, IOUserClientMethodArguments* a)
 {
     return D(t)->MesMapQueue((uint32_t)a->scalarInput[0],
@@ -172,14 +180,16 @@ static kern_return_t sMesMapQueue(OSObject* t, void*, IOUserClientMethodArgument
                              (uint64_t)a->scalarInput[4],
                              (uint64_t)a->scalarInput[5],
                              (uint64_t)a->scalarInput[6],
-                             (uint32_t)a->scalarInput[7]);
+                             (uint32_t)a->scalarInput[7],
+                             mesOwnerFromClient(t));
 }
 
 static kern_return_t sMesRemoveQueue(OSObject* t, void*, IOUserClientMethodArguments* a)
 {
     return D(t)->MesRemoveQueue((uint32_t)a->scalarInput[0],
                                 (uint32_t)a->scalarInput[1],
-                                (uint32_t)a->scalarInput[2]);
+                                (uint32_t)a->scalarInput[2],
+                                mesOwnerFromClient(t));
 }
 
 static kern_return_t sMesCreateQueue(OSObject* t, void*, IOUserClientMethodArguments* a)

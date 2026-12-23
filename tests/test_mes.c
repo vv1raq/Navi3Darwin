@@ -5,9 +5,11 @@
 
 #include "rdna3_mes.h"
 #include "rdna3_discovery.h"
+#include "rdna3_gmc_regs.h"
 
 static uint64_t g_next_iova = 0x2000000;
 static int g_mes_started;
+static int g_tlb_ack_mode; /* when set, mmio reads return 1 to satisfy TLB SEM/ACK polls */
 
 static int cfg_r(void* c, uint16_t o, uint16_t* v) { (void)c; if (o == 0) *v = 0x1002; else if (o == 2) *v = 0x747E; else *v = 0; return 0; }
 static int cfg_w(void* c, uint16_t o, uint16_t v) { (void)c; (void)o; (void)v; return 0; }
@@ -77,6 +79,7 @@ static int fwm_read(void* x, uint8_t b, uint32_t o, uint32_t* v)
     if (o == (0xA000u + 0x282Au) * 4u) *v = g_mes_started ? 2u : 1u;
     if (o == (0xA000u + 0x2040u) * 4u) *v = fwm.scratch;
     if (o == (0xA000u + 0x2849u) * 4u) *v = fwm.version;
+    if (g_tlb_ack_mode) *v = 0x00FFFFFFu; /* non-0xFFFFFFFF value with ACK/SEM bits set */
     return 0;
 }
 static void lo(uint64_t* r, uint32_t v) { *r = (*r & ~0xFFFFFFFFull) | v; }
@@ -631,6 +634,102 @@ int main(void)
     }
 
     assert(rdna3_mes_stop(&c, &mes3) == RDNA3_OK);
+
+    /* ---- lifecycle/ownership/TLB/log negative cases ---- */
+    {
+        static rdna3_mes_t lm;
+        rdna3_gmc_t lgmc;
+        memset(&lgmc, 0, sizeof(lgmc));
+        lgmc.ready = 1;
+        lgmc.vm_context_cntl = 0x1234;
+        assert(rdna3_vm_pt_init(&c, &lgmc.vm[0]) == RDNA3_OK); /* VMID 1 */
+        assert(rdna3_mes_probe(&c, &lm) == RDNA3_OK);
+        fwm_reset();
+        stage_fw(&c, &lm, RDNA3_MES_PIPE_SCH);
+        stage_fw(&c, &lm, RDNA3_MES_PIPE_KIQ);
+        assert(rdna3_mes_start(&c, &lm, &map) == RDNA3_OK);
+        (void)rdna3_mes_configure_vmid_masks(&lm, &lgmc);
+
+        uint32_t mqd_slot2=0,wptr_slot2=0; uint64_t mqd2=0,wptr2=0;
+        assert(rdna3_dma_alloc(&c, 4096, &mqd_slot2, &mqd2) == RDNA3_OK);
+        assert(rdna3_dma_alloc(&c, 4096, &wptr_slot2, &wptr2) == RDNA3_OK);
+        rdna3_mes_queue_t ql = {
+            .queue_type = RDNA3_MES_QUEUE_COMPUTE,
+            .pipe_id = 0, .queue_id = 1, .doorbell_index = 0x300,
+            .mqd_iova = mqd2, .wptr_iova = wptr2 + 8,
+            .page_table_iova = lgmc.vm[0].tables[0].iova, .vmid = 1,
+            .pasid = 42
+        };
+
+        /* create/map/submit(unmap)/destroy */
+        assert(rdna3_mes_queue_create(&lm, RDNA3_MES_QUEUE_COMPUTE, 0, 1, 1, 42) == RDNA3_OK);
+        assert(rdna3_mes_queue_map(&c, &lm, &lgmc, &ql, 42) == RDNA3_OK);
+        /* wrong owner */
+        assert(rdna3_mes_queue_suspend(&c, &lm, RDNA3_MES_QUEUE_COMPUTE, 0, 1, 99) == RDNA3_E_REJECT);
+        assert(rdna3_mes_queue_resume(&c, &lm, RDNA3_MES_QUEUE_COMPUTE, 0, 1, 99) == RDNA3_E_REJECT);
+        assert(rdna3_mes_queue_unmap(&c, &lm, RDNA3_MES_QUEUE_COMPUTE, 0, 1, 99) == RDNA3_E_REJECT);
+        /* suspend/resume ok */
+        assert(rdna3_mes_queue_suspend(&c, &lm, RDNA3_MES_QUEUE_COMPUTE, 0, 1, 42) == RDNA3_OK);
+        assert(rdna3_mes_queue_resume(&c, &lm, RDNA3_MES_QUEUE_COMPUTE, 0, 1, 42) == RDNA3_OK);
+        assert(rdna3_mes_queue_unmap(&c, &lm, RDNA3_MES_QUEUE_COMPUTE, 0, 1, 42) == RDNA3_OK);
+        /* double unmap / use-after-destroy */
+        assert(rdna3_mes_queue_unmap(&c, &lm, RDNA3_MES_QUEUE_COMPUTE, 0, 1, 42) == RDNA3_E_NOTREADY);
+        assert(rdna3_mes_queue_destroy(&c, &lm, RDNA3_MES_QUEUE_COMPUTE, 0, 1, 42) == RDNA3_OK);
+        assert(rdna3_mes_queue_destroy(&c, &lm, RDNA3_MES_QUEUE_COMPUTE, 0, 1, 42) == RDNA3_E_NOENT);
+        assert(rdna3_mes_queue_suspend(&c, &lm, RDNA3_MES_QUEUE_COMPUTE, 0, 1, 42) == RDNA3_E_NOENT);
+
+        /* TLB invalidation for MES VMID (VMID 1 -> HW VMID 8). */
+        lgmc.hub[RDNA3_HUB_GFX].regs = rdna3_regs_gc_11_0_0;
+        lgmc.hub[RDNA3_HUB_MM].regs  = rdna3_regs_mmhub_3_0_0;
+        lgmc.hub[RDNA3_HUB_GFX].base[0] = 0x1000;
+        lgmc.hub[RDNA3_HUB_MM].base[0]  = 0x2000;
+        lm.gmc = &lgmc;
+        g_tlb_ack_mode = 1;
+        assert(rdna3_mes_queue_create(&lm, RDNA3_MES_QUEUE_COMPUTE, 0, 2, 1, 77) == RDNA3_OK);
+        ql.queue_id = 2; ql.doorbell_index = 0x308; ql.pasid = 77;
+        assert(rdna3_mes_queue_map(&c, &lm, &lgmc, &ql, 77) == RDNA3_OK);
+        assert(rdna3_mes_queue_unmap(&c, &lm, RDNA3_MES_QUEUE_COMPUTE, 0, 2, 77) == RDNA3_OK); /* triggers TLB flush */
+        assert(rdna3_mes_queue_destroy(&c, &lm, RDNA3_MES_QUEUE_COMPUTE, 0, 2, 77) == RDNA3_OK);
+        g_tlb_ack_mode = 0;
+
+        /* close/owner cleanup */
+        assert(rdna3_mes_queue_create(&lm, RDNA3_MES_QUEUE_COMPUTE, 0, 3, 1, 88) == RDNA3_OK);
+        ql.queue_id = 3; ql.doorbell_index = 0x310; ql.pasid = 88;
+        assert(rdna3_mes_queue_map(&c, &lm, &lgmc, &ql, 88) == RDNA3_OK);
+        assert(rdna3_mes_remove_queues_for_owner(&c, &lm, 88) == RDNA3_OK);
+        assert(rdna3_mes_queue_count(&lm, &(uint32_t){0}) == RDNA3_OK);
+
+        /* log drain / IRQ / overflow / partial / wrap */
+        assert(rdna3_mes_init_log_buffer(&c, &lm, RDNA3_MES_LOG_DEFAULT_SIZE) == RDNA3_OK);
+        /* fabricate log header+entries in DMA slot */
+        {
+            void* op = NULL;
+            assert(rdna3_dma_get(&c, lm.log_slot, &op) == RDNA3_OK);
+            uint8_t* cpu = (uint8_t*)c.hal.dma_cpu(c.hal.ctx, op);
+            memset(cpu, 0, lm.log_size);
+            /* header: first_free_entry_index=2, wraparound_count=1 */
+            put32(cpu + 0, 2); /* first_free_entry_index */
+            put32(cpu + 4, 1); /* wraparound_count */
+            /* entry 0 valid */
+            put32(cpu + 32 + 0, 1);  /* seq */
+            put32(cpu + 32 + 4, 2);  /* op */
+            /* entry 1 partial/zero-ish but with seq -> treated as valid */
+            put32(cpu + 32 + 32 + 0, 2);
+            put32(cpu + 32 + 32 + 4, 3);
+            lm.log_enabled = 1;
+            assert(rdna3_mes_irq_handle(&c, &lm) == RDNA3_OK);
+            rdna3_mes_log_event_t ev[4] = {0};
+            uint32_t got = 0;
+            assert(rdna3_mes_log_drain(&c, &lm, ev, 4, &got) == RDNA3_OK);
+            assert(got >= 1);
+            assert(ev[0].seqnum == 1);
+        }
+
+        assert(rdna3_mes_stop(&c, &lm) == RDNA3_OK);
+        rdna3_vm_pt_fini(&c, &lgmc.vm[0]);
+        assert(rdna3_dma_free(&c, mqd_slot2) == RDNA3_OK);
+        assert(rdna3_dma_free(&c, wptr_slot2) == RDNA3_OK);
+    }
 
     rdna3_vm_pt_fini(&c, &gmc.vm[0]);
     rdna3_vm_pt_fini(&c, &gmc.vm[3]);

@@ -52,8 +52,9 @@ public:
     kern_return_t LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t kind) LOCALONLY;
     kern_return_t MesMapQueue(uint32_t type, uint32_t pipe, uint32_t queue,
                               uint32_t doorbell, uint64_t mqd, uint64_t wptr,
-                              uint64_t pt, uint32_t vmid) LOCALONLY;
-    kern_return_t MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t queue) LOCALONLY;
+                              uint64_t pt, uint32_t vmid, uint64_t owner) LOCALONLY;
+    kern_return_t MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t queue, uint64_t owner) LOCALONLY;
+    kern_return_t MesRemoveQueuesForOwner(uint64_t owner) LOCALONLY;
     kern_return_t MesCreateQueue(uint32_t type, uint32_t pipe, uint32_t queue,
                                  uint32_t vmid, uint64_t owner) LOCALONLY;
     kern_return_t MesDestroyQueue(uint32_t type, uint32_t pipe, uint32_t queue,

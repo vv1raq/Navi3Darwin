@@ -409,6 +409,12 @@ bool RDNA3Driver::InitIH()
     rc = rdna3_ih_install_default_handlers(&ivars->ih);
     if (rc) { LOG("IH: handler setup failed: %d", rc); StopIH(); return false; }
 
+    /* Bind MES so IH can drain MES logs asynchronously. */
+    rdna3_ih_set_mes(&ivars->ih, &ivars->mes,
+                     [](rdna3_core_t* c, void* mes) {
+                         (void)rdna3_mes_irq_handle(c, (rdna3_mes_t*)mes);
+                     });
+
     // 3. With the GMC up the PSP owns IH_CHICKEN (see rdna3_ih.h), so address the ring through
     //    the GART; without it fall back to the bus address.
     if (ivars->gmc.ready) {
@@ -931,8 +937,10 @@ kern_return_t RDNA3Driver::GetRingHead(uint32_t ringIndex, uint32_t* wptr)
 
 kern_return_t RDNA3Driver::MesMapQueue(uint32_t type, uint32_t pipe, uint32_t queue,
                                        uint32_t doorbell, uint64_t mqd,
-                                       uint64_t wptr, uint64_t pt, uint32_t vmid)
+                                       uint64_t wptr, uint64_t pt, uint32_t vmid,
+                                       uint64_t owner)
 {
+    if (owner == 0) return kIOReturnBadArgument;
     rdna3_mes_queue_t q = {};
     q.queue_type = (rdna3_mes_queue_type_t)type;
     q.pipe_id = pipe;
@@ -942,22 +950,27 @@ kern_return_t RDNA3Driver::MesMapQueue(uint32_t type, uint32_t pipe, uint32_t qu
     q.wptr_iova = wptr;
     q.page_table_iova = pt;
     q.vmid = vmid;
-    /* owner=0: legacy/internal caller; ownership is enforced by new lifecycle API. */
-    int rc = rdna3_mes_queue_map(&ivars->core, &ivars->mes, &ivars->gmc, &q, 0);
+    q.pasid = (uint32_t)owner;
+    int rc = rdna3_mes_queue_map(&ivars->core, &ivars->mes, &ivars->gmc, &q, owner);
     return rc ? K(rc) : kIOReturnSuccess;
 }
 
-kern_return_t RDNA3Driver::MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t queue)
+kern_return_t RDNA3Driver::MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t queue, uint64_t owner)
 {
-    /* Unmap + destroy for legacy callers (owner=0 bypasses ownership check). */
+    if (owner == 0) return kIOReturnBadArgument;
     int rc = rdna3_mes_queue_unmap(&ivars->core, &ivars->mes,
-                                   (rdna3_mes_queue_type_t)type, pipe, queue, 0);
+                                   (rdna3_mes_queue_type_t)type, pipe, queue, owner);
     if (!rc)
         (void)rdna3_mes_queue_destroy(&ivars->core, &ivars->mes,
-                                      (rdna3_mes_queue_type_t)type, pipe, queue, 0);
-    else
-        rc = rdna3_mes_remove_queue(&ivars->core, &ivars->mes,
-                                    (rdna3_mes_queue_type_t)type, pipe, queue);
+                                      (rdna3_mes_queue_type_t)type, pipe, queue, owner);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::MesRemoveQueuesForOwner(uint64_t owner)
+{
+    if (!ivars || owner == 0) return kIOReturnBadArgument;
+    int rc = rdna3_mes_remove_queues_for_owner(&ivars->core, &ivars->mes, owner);
+    if (rc == RDNA3_E_NOENT) return kIOReturnSuccess;
     return rc ? K(rc) : kIOReturnSuccess;
 }
 

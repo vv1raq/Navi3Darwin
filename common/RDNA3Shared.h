@@ -9,7 +9,7 @@
 // - Unknown selectors return kIOReturnUnsupported.
 // - Struct outputs may grow; callers must accept outputSize >= expected size.
 #define RDNA3_ABI_MAJOR 1
-#define RDNA3_ABI_MINOR 0
+#define RDNA3_ABI_MINOR 1
 #define RDNA3_ABI_VERSION ((RDNA3_ABI_MAJOR << 16) | RDNA3_ABI_MINOR)
 
 #define RDNA3_MAX_BARS 6

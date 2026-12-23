@@ -8,7 +8,7 @@
 //!   `got >= expected_min` and treat unknown trailing bytes as reserved.
 
 pub const ABI_MAJOR: u16 = 1;
-pub const ABI_MINOR: u16 = 0;
+pub const ABI_MINOR: u16 = 1;
 
 pub const MAX_BARS: usize = 6;
 pub const MAX_DMA: usize = 16;
@@ -579,6 +579,14 @@ pub struct MesStatus {
     pub ring_iova: u64,
     pub wptr: u64,
     pub next_fence: u64,
+    /* ABI 1.1+ MES lifecycle/status extensions */
+    pub hw_resources_1_set: u32,
+    pub scheduling_config_set: u32,
+    pub log_enabled: u32,
+    pub log_size: u32,
+    pub kiq_hw_resources_set: u32,
+    pub schq_initialized: u32,
+    pub reserved: [u32; 2],
 }
 
 #[repr(C)]
@@ -866,7 +874,7 @@ mod tests {
     fn status_layouts_match_c() {
         assert_eq!(core::mem::size_of::<GfxStatus>(), 80);
         assert_eq!(core::mem::align_of::<GfxStatus>(), 8);
-        assert_eq!(core::mem::size_of::<MesStatus>(), 72);
+        assert_eq!(core::mem::size_of::<MesStatus>(), 104);
         assert_eq!(core::mem::align_of::<MesStatus>(), 8);
         assert_eq!(core::mem::size_of::<SdmaStatus>(), 88);
         assert_eq!(core::mem::align_of::<SdmaStatus>(), 8);

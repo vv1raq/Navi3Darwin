@@ -200,7 +200,8 @@ static void test_mec_start_and_status(void) {
     assert(rdna3_gfx_mec_start(&c, &gfx) == RDNA3_E_IO);
 }
 
-static void setup_mes_ready(rdna3_core_t* c, rdna3_gmc_t* gmc, rdna3_mes_t* mes, uint64_t* root_iova_out) {
+static void setup_mes_ready(rdna3_core_t* c, rdna3_gmc_t* gmc, rdna3_mes_t* mes,
+                            uint64_t* root_iova_out, uint32_t* root_slot_out, uint32_t* mes_ring_slot_out) {
     memset(gmc, 0, sizeof(*gmc));
     gmc->ready = 1;
     gmc->vm[0].used = 1;
@@ -211,6 +212,7 @@ static void setup_mes_ready(rdna3_core_t* c, rdna3_gmc_t* gmc, rdna3_mes_t* mes,
     gmc->vm[0].tables[0].cpu = (uint64_t*)cpu;
     gmc->vm[0].ntables = 1;
     if (root_iova_out) *root_iova_out = iova;
+    if (root_slot_out) *root_slot_out = slot;
 
     memset(mes, 0, sizeof(*mes));
     mes->ready = 1;
@@ -230,13 +232,15 @@ static void setup_mes_ready(rdna3_core_t* c, rdna3_gmc_t* gmc, rdna3_mes_t* mes,
     mes->mes_ring_size = 4096;
     mes->mapped_pages = mes_pages;
     mes->mapper.ctx = NULL; mes->mapper.map = map_cb; mes->mapper.unmap = unmap_cb;
+    if (mes_ring_slot_out) *mes_ring_slot_out = ring_slot;
 }
 
 static void test_compute_queue_fence_map_submit(void) {
     rdna3_core_t c; rdna3_gmc_t gmc; rdna3_mes_t mes;
     setup_core(&c); reset_mapper();
     uint64_t root_iova = 0;
-    setup_mes_ready(&c, &gmc, &mes, &root_iova);
+    uint32_t root_slot=0, mes_ring_slot=0;
+    setup_mes_ready(&c, &gmc, &mes, &root_iova, &root_slot, &mes_ring_slot);
 
     rdna3_gfx_mapper_t mapper = { NULL, map_cb, unmap_cb };
     rdna3_mes_computeq_t q;
@@ -265,12 +269,15 @@ static void test_compute_queue_fence_map_submit(void) {
 
     assert(rdna3_mes_computeq_unmap(&c, &mes, &q) == RDNA3_OK);
     assert(rdna3_mes_computeq_fini(&c, &mes, &q) == RDNA3_OK);
+    rdna3_dma_free(&c, mes_ring_slot);
+    rdna3_dma_free(&c, root_slot);
 }
 
 static void test_reset_during_work_and_recovery(void) {
     rdna3_core_t c; rdna3_gfx_t gfx; rdna3_gmc_t gmc; rdna3_mes_t mes;
     setup_core(&c); reset_mapper(); setup_gfx(&c, &gfx);
-    setup_mes_ready(&c, &gmc, &mes, NULL);
+    uint32_t root_slot=0, mes_ring_slot=0;
+    setup_mes_ready(&c, &gmc, &mes, NULL, &root_slot, &mes_ring_slot);
     rdna3_gfx_mapper_t mapper = { NULL, map_cb, unmap_cb };
 
     /* "Work": create/map compute queue. */
@@ -289,10 +296,13 @@ static void test_reset_during_work_and_recovery(void) {
     /* After reset queue is no longer mapped in MES; local queue can be unmapped/freed safely. */
     q.mapped = 0;
     assert(rdna3_mes_computeq_fini(&c, &mes, &q) == RDNA3_OK);
+    rdna3_dma_free(&c, mes_ring_slot);
+    rdna3_dma_free(&c, root_slot);
 
     /* Recovery: restart MES and recreate queue, then submit again. */
     memset(&mes, 0, sizeof(mes));
-    setup_mes_ready(&c, &gmc, &mes, NULL);
+    uint32_t root_slot2=0, mes_ring_slot2=0;
+    setup_mes_ready(&c, &gmc, &mes, NULL, &root_slot2, &mes_ring_slot2);
     rdna3_mes_computeq_t q2;
     assert(rdna3_mes_computeq_init(&c, &mes, &mapper, 0, 1, 1, 42, 0x240, 1024, &q2) == RDNA3_OK);
     assert(rdna3_mes_computeq_map(&c, &mes, &gmc, &q2) == RDNA3_OK);
@@ -301,12 +311,15 @@ static void test_reset_during_work_and_recovery(void) {
     assert(fence == 1);
     assert(rdna3_mes_computeq_unmap(&c, &mes, &q2) == RDNA3_OK);
     assert(rdna3_mes_computeq_fini(&c, &mes, &q2) == RDNA3_OK);
+    rdna3_dma_free(&c, mes_ring_slot2);
+    rdna3_dma_free(&c, root_slot2);
 }
 
 static void test_multiple_clients_and_error(void) {
     rdna3_core_t c; rdna3_gmc_t gmc; rdna3_mes_t mes;
     setup_core(&c); reset_mapper();
-    setup_mes_ready(&c, &gmc, &mes, NULL);
+    uint32_t root_slot=0, mes_ring_slot=0;
+    setup_mes_ready(&c, &gmc, &mes, NULL, &root_slot, &mes_ring_slot);
     rdna3_gfx_mapper_t mapper = { NULL, map_cb, unmap_cb };
 
     rdna3_mes_computeq_t q1, q2;
@@ -329,6 +342,8 @@ static void test_multiple_clients_and_error(void) {
     assert(rdna3_mes_computeq_unmap(&c, &mes, &q2) == RDNA3_OK);
     assert(rdna3_mes_computeq_fini(&c, &mes, &q1) == RDNA3_OK);
     assert(rdna3_mes_computeq_fini(&c, &mes, &q2) == RDNA3_OK);
+    rdna3_dma_free(&c, mes_ring_slot);
+    rdna3_dma_free(&c, root_slot);
 }
 
 int main(void) {

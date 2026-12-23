@@ -69,12 +69,21 @@ extern "C" {
 
 #define RDNA3_MES_LOG_DEFAULT_SIZE 4096u
 #define RDNA3_MES_SCHQ_MQD_SIZE 512u
+#define RDNA3_MES_LOG_EVENT_CAP 64u
 
 typedef enum {
     RDNA3_MES_QUEUE_GFX = 0,
     RDNA3_MES_QUEUE_COMPUTE = 1,
     RDNA3_MES_QUEUE_SDMA = 2
 } rdna3_mes_queue_type_t;
+
+typedef struct {
+    uint32_t seqnum;
+    uint32_t operation;
+    uint32_t result;        /* 0=success on firmware side, non-zero error */
+    uint64_t timestamp;
+    uint64_t context;
+} rdna3_mes_log_event_t;
 
 typedef struct {
     uint8_t ready;       /* firmware image parsed and validated */
@@ -128,6 +137,11 @@ typedef struct {
     uint8_t  log_enabled;
     uint32_t log_seqnum;      /* last parsed log sequence number (async drain cursor) */
     uint32_t log_rptr;        /* software read cursor in entries (async drain) */
+    uint32_t log_wraparound_seen;
+    uint32_t log_evt_head;
+    uint32_t log_evt_tail;
+    uint32_t log_evt_count;
+    rdna3_mes_log_event_t log_evt[RDNA3_MES_LOG_EVENT_CAP];
 
     /* HW resources configuration (programmed into SET_HW_RESOURCES). */
     uint32_t vmid_mask_mmhub;
@@ -137,6 +151,9 @@ typedef struct {
     uint8_t  hw_resources_1_set;
     uint8_t  scheduling_config_set;
 
+    /* Optional GMC for MES-VMID TLB invalidation (VMID 8..15). */
+    rdna3_gmc_t* gmc;
+
     struct {
         uint8_t  state;             /* RDNA3_MES_QSTATE_* */
         uint8_t  used;              /* mapped to HW (compat with existing code) */
@@ -145,6 +162,7 @@ typedef struct {
         uint32_t queue;
         uint32_t vmid;              /* registered GPUVM context (GMC VMID) */
         uint64_t owner;             /* userspace/process ownership tag (0 = kernel) */
+        uint32_t pasid;             /* PASID/process id hint (0 = kernel/internal) */
         uint32_t doorbell_offset;
         uint32_t mqd_slot, wptr_slot;
         uint64_t page_table_iova;   /* must match the registered VM root */
@@ -166,6 +184,8 @@ typedef struct {
     uint64_t wptr_iova;
     uint64_t page_table_iova;
     uint32_t vmid;
+    uint32_t pasid; /* optional; 0 = kernel/internal */
+    uint32_t reserved0;
 } rdna3_mes_queue_t;
 
 /* What MES itself is told about a queue; resolved by the driver, never taken from user space. */
@@ -272,13 +292,7 @@ int rdna3_mes_hw_resources_1_supported(const rdna3_mes_t* mes);
 
 /* MES log parsing (async-friendly). log_read copies raw bytes; log_drain parses
  * newly written MES log entries from the ring buffer header. */
-typedef struct {
-    uint32_t seqnum;
-    uint32_t operation;
-    uint32_t result;        /* 0=success on firmware side, non-zero error */
-    uint64_t timestamp;
-    uint64_t context;
-} rdna3_mes_log_event_t;
+
 
 int rdna3_mes_log_drain(rdna3_core_t* c, rdna3_mes_t* mes,
                         rdna3_mes_log_event_t* out, uint32_t max_events,

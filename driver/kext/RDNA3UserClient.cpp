@@ -24,6 +24,11 @@ bool RDNA3UserClient::start(IOService* provider)
 
 void RDNA3UserClient::stop(IOService* provider)
 {
+    if (fDriver) {
+        uint64_t owner = (uint64_t)(uintptr_t)fTask;
+        if (owner == 0) owner = (uint64_t)(uintptr_t)this;
+        (void)fDriver->MesRemoveQueuesForOwner(owner);
+    }
     OSSafeReleaseNULL(fDriver);
     IOUserClient::stop(provider);
 }
@@ -199,6 +204,15 @@ static IOReturn sLoadGCFirmware(OSObject* target, void*, IOExternalMethodArgumen
                                         (uint32_t)a->scalarInput[2]);
 }
 
+static uint64_t mesOwnerFromClient(RDNA3UserClient* uc)
+{
+    if (!uc) return 0;
+    task_t t = uc->task();
+    if (t) return (uint64_t)(uintptr_t)t;
+    /* Fallback: stable non-zero owner derived from client pointer. */
+    return (uint64_t)(uintptr_t)uc;
+}
+
 static IOReturn sMesMapQueue(OSObject* target, void*, IOExternalMethodArguments* a)
 {
     auto* uc = OSDynamicCast(RDNA3UserClient, target);
@@ -210,7 +224,8 @@ static IOReturn sMesMapQueue(OSObject* target, void*, IOExternalMethodArguments*
                                      (uint64_t)a->scalarInput[4],
                                      (uint64_t)a->scalarInput[5],
                                      (uint64_t)a->scalarInput[6],
-                                     (uint32_t)a->scalarInput[7]);
+                                     (uint32_t)a->scalarInput[7],
+                                     mesOwnerFromClient(uc));
 }
 
 static IOReturn sMesRemoveQueue(OSObject* target, void*, IOExternalMethodArguments* a)
@@ -219,7 +234,8 @@ static IOReturn sMesRemoveQueue(OSObject* target, void*, IOExternalMethodArgumen
     if (!uc || !uc->driver()) return kIOReturnNotAttached;
     return uc->driver()->MesRemoveQueue((uint32_t)a->scalarInput[0],
                                         (uint32_t)a->scalarInput[1],
-                                        (uint32_t)a->scalarInput[2]);
+                                        (uint32_t)a->scalarInput[2],
+                                        mesOwnerFromClient(uc));
 }
 
 static IOReturn sMesCreateQueue(OSObject* target, void*, IOExternalMethodArguments* a)
