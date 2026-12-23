@@ -73,6 +73,94 @@ static void* mt_query(void* arg){
 }
 
 
+
+static void dcn_reg_set(uint32_t reg_dw, uint32_t v) { regs[reg_dw] = v; }
+static uint32_t dcn_dw(uint32_t reg) { return (0x0034C0u + (reg)); }
+static void setup_dcn_pipe_for_n48n(void)
+{
+    core.ip[core.ip_info.numIPs].hwID = RDNA3_HWID_DMU;
+    core.ip[core.ip_info.numIPs].numBase = 3;
+    core.ip[core.ip_info.numIPs].major = 3; core.ip[core.ip_info.numIPs].minor = 2; core.ip[core.ip_info.numIPs].revision = 1;
+    core.ip[core.ip_info.numIPs].base[0] = 0x12; core.ip[core.ip_info.numIPs].base[1] = 0x34; core.ip[core.ip_info.numIPs].base[2] = 0x0034C0u;
+    core.ip_info.numIPs++;
+    core.vram_aperture_valid = 1; core.vram_fb_start = 0; core.vram_visible = (uint64_t)~0ull;
+    dcn_reg_set(dcn_dw(RDNA3_DCN_OTG_OTG_CONTROL(0)), 0x00010001u);
+    dcn_reg_set(dcn_dw(RDNA3_DCN_OTG_OTG_H_TOTAL(0)), 2200 - 1);
+    dcn_reg_set(dcn_dw(RDNA3_DCN_OTG_OTG_V_TOTAL(0)), 1125 - 1);
+    { uint32_t hs = 2200 - 88, vs = 1125 - 4;
+      dcn_reg_set(dcn_dw(RDNA3_DCN_OTG_OTG_H_BLANK_START_END(0)), hs | ((hs - 1920u) << 16));
+      dcn_reg_set(dcn_dw(RDNA3_DCN_OTG_OTG_V_BLANK_START_END(0)), vs | ((vs - 1080u) << 16)); }
+    dcn_reg_set(dcn_dw(RDNA3_DCN_HUBP_DCHUBP_CNTL(0)), 0);
+    dcn_reg_set(dcn_dw(RDNA3_DCN_HUBP_DCSURF_SURFACE_CONFIG(0)), RDNA3_DCN_FMT_ARGB8888);
+    dcn_reg_set(dcn_dw(RDNA3_DCN_HUBP_DCSURF_PRI_VIEWPORT_DIMENSION(0)), 1920u | (1080u << 16));
+    dcn_reg_set(dcn_dw(RDNA3_DCN_HUBPREQ_DCSURF_SURFACE_PITCH(0)), 2048u - 1);
+}
+
+
+
+static void test_scanout_dcn_state_machine(void)
+{
+    uint64_t out[4]; struct n48n_scan_query q; struct n48n_scan_reg reg; struct n48n_scan_status st;
+    rdna3_dcn_state_t dcn_sm; rdna3_dcn_mock_clock_t clk; rdna3_dcn_clock_if_t cif;
+    uint64_t bo_handle = 0, slot = 0, slot2 = 0, console_mc = 0, slot_mc = 0, slot2_mc = 0;
+
+    memset(regs, 0, sizeof(regs)); memset(&core, 0, sizeof(core)); memset(&gmc, 0, sizeof(gmc)); memset(&srv, 0, sizeof(srv)); memset(&cp, 0, sizeof(cp)); live = 0;
+    mock_setup(0); setup_dcn_pipe_for_n48n();
+    rdna3_dcn_mock_clock_init(&clk); rdna3_dcn_mock_clock_if(&clk, &cif); rdna3_dcn_state_init(&dcn_sm, &cif, 100);
+    { const uint64_t hello[2] = { 1, N48N_HELLO_F_MINOR }; assert(call(N48N_SEL_HELLO, hello, 2, 0, 0, out, 4, 0, 0) == RDNA3_KR_SUCCESS); }
+
+    { struct n48n_gem_create_in g = { 0x900000, 0x1000, N48N_GEM_DOMAIN_VRAM, 0 }; const rdna3_n48n_bo_t* bo;
+      uint64_t base_mc, align_off;
+      assert(call(N48N_SEL_BOCREATE, 0, 0, &g, sizeof(g), out, 4, 0, 0) == RDNA3_KR_SUCCESS);
+      bo_handle = out[0]; bo = rdna3_n48n_bo(&srv, bo_handle); assert(bo);
+      base_mc = bo->iova ? bo->iova : (core.vram_fb_start + bo->vram_offset);
+      align_off = (0x10000ull - (base_mc & 0xFFFFull)) & 0xFFFFull;
+      console_mc = base_mc + align_off;
+      dcn_reg_set(dcn_dw(RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS(0)), (uint32_t)console_mc);
+      dcn_reg_set(dcn_dw(RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH(0)), (uint32_t)(console_mc >> 32));
+      rdna3_n48n_scanout_set_mode(&srv, 1920, 1080, 2048, 60000, console_mc);
+      rdna3_n48n_scanout_bind_dcn_sm(&srv, &core, &dcn_sm, 0, 0);
+      assert(call(N48N_SEL_SCAN_QUERY, 0, 0, 0, 0, out, 4, &q, sizeof(q)) == RDNA3_KR_SUCCESS);
+      { uint64_t in[1] = { 0 }; assert(call(N48N_SEL_SCAN_ACQUIRE, in, 1, 0, 0, out, 4, 0, 0) == RDNA3_KR_SUCCESS); }
+      memset(&reg, 0, sizeof(reg)); reg.handle = bo_handle; reg.offset = align_off; reg.pitch_bytes = 2048 * 4; reg.format = N48N_SCAN_FMT_ARGB8888; reg.width = 1920; reg.height = 1080;
+      assert(call(N48N_SEL_SCAN_REGISTER, 0, 0, &reg, sizeof(reg), out, 4, 0, 0) == RDNA3_KR_SUCCESS); slot = out[0]; slot_mc = out[1]; }
+
+    { uint64_t in[2] = { slot, 0 }; assert(call(N48N_SEL_SCAN_PRESENT, in, 2, 0, 0, out, 4, 0, 0) == RDNA3_KR_SUCCESS); }
+    assert(dcn_sm.pipe[0].committed_mc == slot_mc);
+    assert(dcn_sm.pipe[0].last_good_mc == slot_mc);
+    assert(core.dcn_flip_count[0] >= 1);
+
+    { struct n48n_gem_create_in g2 = { 0x900000, 0x1000, N48N_GEM_DOMAIN_VRAM, 0 }; const rdna3_n48n_bo_t* bo2;
+      uint64_t o2[4], base2, align2;
+      assert(call(N48N_SEL_BOCREATE, 0, 0, &g2, sizeof(g2), o2, 4, 0, 0) == RDNA3_KR_SUCCESS);
+      bo2 = rdna3_n48n_bo(&srv, o2[0]); assert(bo2); base2 = bo2->iova ? bo2->iova : (core.vram_fb_start + bo2->vram_offset);
+      align2 = (0x10000ull - (base2 & 0xFFFFull)) & 0xFFFFull; slot2_mc = base2 + align2;
+      memset(&reg, 0, sizeof(reg)); reg.handle = o2[0]; reg.offset = align2; reg.pitch_bytes = 2048 * 4; reg.format = N48N_SCAN_FMT_ARGB8888; reg.width = 1920; reg.height = 1080;
+      assert(call(N48N_SEL_SCAN_REGISTER, 0, 0, &reg, sizeof(reg), out, 4, 0, 0) == RDNA3_KR_SUCCESS); slot2 = out[0]; slot2_mc = out[1]; }
+    { uint64_t in[2] = { slot2, 0 }; assert(call(N48N_SEL_SCAN_PRESENT, in, 2, 0, 0, out, 4, 0, 0) == RDNA3_KR_SUCCESS); }
+    assert(dcn_sm.pipe[0].committed_mc == slot2_mc);
+    assert(core.dcn_flip_count[0] >= 2);
+
+    /* Error path: pending bit causes timeout/busy and recovery restores last good. */
+    srv.scan.dcn_wait_vblank = 1;
+    dcn_reg_set(dcn_dw(RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(0)), RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_FLIP_PENDING);
+    { uint64_t in[2] = { slot, 0 }; uint32_t kr = call(N48N_SEL_SCAN_PRESENT, in, 2, 0, 0, out, 4, 0, 0);
+      assert(kr == RDNA3_KR_TIMEOUT || kr == RDNA3_KR_BUSY || kr == RDNA3_KR_ABORTED); }
+    assert(dcn_sm.pipe[0].committed_mc == dcn_sm.pipe[0].last_good_mc);
+    assert(dcn_sm.pipe[0].recovery_count >= 1);
+
+    dcn_reg_set(dcn_dw(RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(0)), 0);
+    srv.scan.dcn_wait_vblank = 0;
+    assert(call(N48N_SEL_SCAN_RELEASE, 0, 0, 0, 0, out, 4, 0, 0) == RDNA3_KR_SUCCESS);
+    assert(dcn_sm.pipe[0].committed_mc == console_mc);
+    assert(dcn_sm.pipe[0].scanout_mc == console_mc);
+    assert(call(N48N_SEL_SCAN_STATUS, 0, 0, 0, 0, out, 4, &st, sizeof(st)) == RDNA3_KR_SUCCESS);
+    assert(st.acquired == 0);
+
+    rdna3_n48n_close(&srv);
+    rdna3_gmc_fini(&core, &gmc);
+}
+
 int main(void)
 {
     uint64_t out[4];
@@ -398,6 +486,8 @@ int main(void)
     srv.fence.cpu[0] = 4;                                                    /* it retires after all */
     assert(rdna3_n48n_close(&srv) == RDNA3_OK);
     assert(rdna3_gmc_fini(&core, &gmc) == RDNA3_OK && live == 0);
+
+    test_scanout_dcn_state_machine();
     puts("n48n: OK");
     return 0;
 }

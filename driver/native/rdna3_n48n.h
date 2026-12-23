@@ -150,6 +150,7 @@ typedef struct {
     /* Optional real DCN binding (item 5): when set, present/acquire/release
      * program DCN hardware in addition to tracking software state. */
     rdna3_core_t* dcn_core;
+    void*         dcn_sm;      /* rdna3_dcn_state_t*, opaque to avoid header cycle */
     uint32_t      dcn_pipe;
     uint32_t      dcn_bound;
     uint32_t      dcn_wait_vblank; /* 1 = wait for flip/vblank on present */
@@ -184,6 +185,12 @@ typedef struct {
     uint32_t slot_flags[N48N_SCAN_MAX_SLOTS];
     uint32_t slot_presents[N48N_SCAN_MAX_SLOTS];
     uint32_t slot_latches[N48N_SCAN_MAX_SLOTS];
+    /* Optional real DCN binding (state machine). */
+    rdna3_core_t* dcn_core;
+    void*         dcn_sm;      /* rdna3_dcn_state_t* */
+    uint32_t      dcn_pipe;
+    uint32_t      dcn_bound;
+    uint32_t      dcn_wait_vblank;
 } rdna3_n48n_scanx_t;
 
 typedef struct {
@@ -257,6 +264,17 @@ void rdna3_n48n_scanout_set_mode(rdna3_n48n_t* s, uint32_t w, uint32_t h, uint32
  * Present programs a DCN page flip, Release restores console_mc. Pass core=NULL
  * to unbind. Must be called while serialized (same rules as other calls). */
 void rdna3_n48n_scanout_bind_dcn(rdna3_n48n_t* s, rdna3_core_t* core, uint32_t pipe, uint32_t wait_vblank);
+
+/* Bind scanout to a real DCN pipe + software state machine. Present uses
+ * rdna3_dcn_atomic_flip_sm() (tearing protection/timeout/recovery) and
+ * acquire/release update DCN state. Pass core/st=NULL to unbind. */
+void rdna3_n48n_scanout_bind_dcn_sm(rdna3_n48n_t* s, rdna3_core_t* core, rdna3_dcn_state_t* st,
+                                    uint32_t pipe, uint32_t wait_vblank);
+void rdna3_n48n_scanoutx_bind_dcn_sm(rdna3_n48n_t* s, rdna3_core_t* core, rdna3_dcn_state_t* st,
+                                     uint32_t pipe, uint32_t wait_vblank);
+/* Configure scanout instance 2 mode (software-tracked). */
+void rdna3_n48n_scanoutx_set_mode(rdna3_n48n_t* s, uint32_t w, uint32_t h, uint32_t pitch_px,
+                                  uint32_t refresh_mhz, uint64_t console_mc);
 
 /* Configure scanout instance 2 (ScanoutX / selectors 22..26). */
 void rdna3_n48n_scanoutx_set_mode(rdna3_n48n_t* s, uint32_t w, uint32_t h, uint32_t pitch_px,

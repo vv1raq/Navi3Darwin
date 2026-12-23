@@ -46,10 +46,15 @@ This document is the canonical snapshot of what Navi3Darwin supports. Update it 
 | MES | Compute queue MQD/ring/WB/doorbell + MES ADD_QUEUE map/unmap, compute submit/fence (MES/N48N path) | partial | `RDNA3Bringup` | no | Mock-tested core path (MQD init, GART map, ADD_QUEUE, doorbell ring, IB+fence completion, N48N COMPUTE emitter routing). No HW validation; no real HQD register programming beyond MES packet submission. |
 | DCN | Probe/readback (pipes/OTG/HUBP/HPD) | supported | - | no | Read-only. |
 | DCN | Scanout/page flip (lock+address+status) | bringup-gated | `RDNA3Bringup` | no | Linear safe path; tiled/DCC unknown-span. |
-| DCN | Modeset/DCCG/DMUB/AUX/EDID/link-train | bringup-gated | `RDNA3_DCN_BRINGUP_*` | no | Minimal/unverified. |
+| DCN | Modeset state machine (validate/DML-like calc/watermarks/timing/HUBP/OTG/MPC/DPP/OPP/HUBBUB) | partial | `RDNA3_DCN_BRINGUP_MODESET`/`_DCCG` | no | Mock-tested software path; conservative DML/watermark formulas, rollback on failure. No HW validation. |
+| DCN | DISPCLK/DPPCLK control via SMU interface | partial | `RDNA3_DCN_BRINGUP_DCCG` | no | Mock SMU clock interface for tests; no real SMU clock programming. |
+| DCN | DP/HDMI cold bring-up, DMUB messaging, EDID/AUX/link-training | partial | `RDNA3_DCN_BRINGUP_*` | no | DP link-train/AUX/EDID/DMUB helpers with error handling; HDMI is mock/software bring-up path (no PHY HDMI programming). No HW validation. |
+| DCN | Atomic page flip (vblank/tearing protection/timeout/recovery) | partial | `RDNA3Bringup` | no | Mock-tested state machine: rejects pending flip (tearing protection), timeout recovery restores last good surface. |
+| DCN | Hotplug IRQ handling, multi-output, cursor, planes, formats/tiling/DCC, MST/quirks | partial | `RDNA3_DCN_BRINGUP_*` | no | Software IRQ ingest/polling, output state, cursor/plane state machine; cursor HW regs unverified (UNSUPP). MST/quirks limited to contract/state (no full MST). |
 | N48N | Hello/Query/Regs/BO/VA/Ctx/Submit/Wait/ImportHost | supported (core) | - | no | Host/mock tested. |
-| N48N | Scanout/WSI selectors (software tracked) | partial | - | no | No real DCN programming. |
-| N48N | DAL/mode/metal-nub/scanout inst2 | unsupported | - | - | Returns unsupported. |
+| N48N | Scanout/WSI selectors (instance 1) | partial | - | no | Can be bound to real DCN state machine (acquire/register/present/status/release update DCN SM). Mock-tested. No HW validation. |
+| N48N | ScanoutX (instance 2) selectors | partial | `RDNA3_N48N_CAP_SCANX` | no | Software state + optional DCN state-machine binding; no HW validation. |
+| N48N | DAL/mode/metal-nub | unsupported | - | - | Returns unsupported/denied in portable core. |
 | Runtime | PM4 builder/proto/ABI layouts | supported | - | n/a | Unit tested. |
 | Runtime | MSL/AIR->SPIR-V translation (`accel`) | partial | feature `accel` | no | Subset compiler; spirv-val required. |
 | Runtime | Vulkan/RADV bridge (`accel`) | partial | feature `accel` | no | No AMD HW exercised. |
@@ -61,7 +66,8 @@ This document is the canonical snapshot of what Navi3Darwin supports. Update it 
 
 - No validation on real RDNA 3 hardware (all core paths mock-tested only).
 - No signed/notarized distributable; KEXT loading requires local signing/policy.
-- No graphics/display output guarantee; DCN cold bring-up incomplete.
+- No graphics/display output guarantee; DCN cold bring-up/modeset/page-flip paths are mock-tested software state machines only (no real DISPCLK/SMU programming, no HDMI PHY programming, no HW-validated DML/DMUB/PHY).
+- N48N scanout/scanx can drive DCN software state machine in mock tests; no real Metal present / HW scanout validation.
 - Mesa/RADV not built/run on macOS against this KEXT.
 - No stability guarantee; may hang/panic.
 

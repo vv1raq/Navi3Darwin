@@ -623,6 +623,92 @@ static void test_new_dcn_features(void)
     assert(rdna3_dcn_wait_flip_pending_clear(&g_core, 0, 10) == RDNA3_OK);
 }
 
+static void test_sm_modeset_flip_hotplug(void)
+{
+    rdna3_dcn_state_t st;
+    rdna3_dcn_mock_clock_t clk;
+    rdna3_dcn_timing_t tm;
+    rdna3_dcn_flip_status_t fs;
+    const uint64_t surf = FB_START + FB_VRAM_OFF;
+    const uint64_t surf2 = FB_START + 0x02000000ull;
+
+    setup(1, 3, 2, 3);
+    rdna3_dcn_mock_clock_init(&clk);
+    {
+        rdna3_dcn_clock_if_t cif;
+        rdna3_dcn_mock_clock_if(&clk, &cif);
+        rdna3_dcn_state_init(&st, &cif, 100);
+    }
+
+    memset(&tm, 0, sizeof(tm));
+    tm.h_active = W; tm.v_active = H;
+    tm.h_total = 2200; tm.v_total = 1125;
+    tm.pixel_format = RDNA3_DCN_FMT_ARGB8888;
+    tm.pitch_pixels = 2048;
+
+    /* Successful modeset. */
+    assert(rdna3_dcn_modeset_sm(&g_core, &st, 0, 0, &tm, surf, RDNA3_DCN_BRINGUP_ALL) == RDNA3_OK);
+    assert(st.pipe[0].state == RDNA3_DCN_PIPE_ENABLED);
+    assert(st.pipe[0].committed_mc == surf);
+    assert(st.pipe[0].last_good_mc == surf);
+    assert(st.pipe[0].modeset_count == 1);
+    assert(st.pipe[0].calc.valid == 1);
+    assert(clk.dispclk_calls >= 1);
+    assert(clk.dppclk_calls[0] >= 1);
+
+    /* Invalid mode rejected. */
+    {
+        rdna3_dcn_timing_t bad = tm;
+        bad.h_active = 0;
+        assert(rdna3_dcn_modeset_sm(&g_core, &st, 0, 0, &bad, surf, RDNA3_DCN_BRINGUP_ALL) == RDNA3_E_INVAL);
+        assert(st.pipe[0].state == RDNA3_DCN_PIPE_ENABLED); /* previous state preserved */
+        assert(st.pipe[0].committed_mc == surf);
+    }
+
+    /* Repeated modeset. */
+    assert(rdna3_dcn_modeset_sm(&g_core, &st, 0, 0, &tm, surf2, RDNA3_DCN_BRINGUP_ALL) == RDNA3_OK);
+    assert(st.pipe[0].modeset_count == 2);
+    assert(st.pipe[0].last_good_mc == surf2);
+    assert(st.pipe[0].committed_mc == surf2);
+
+    /* Atomic flip success. */
+    memset(&fs, 0, sizeof(fs));
+    assert(rdna3_dcn_atomic_flip_sm(&g_core, &st, 0, surf, 0, 0, &fs) == RDNA3_OK);
+    assert(st.pipe[0].committed_mc == surf);
+    assert(st.pipe[0].last_good_mc == surf);
+    assert(fs.current_mc == surf);
+
+    /* Flip timeout: force pending bit so wait cannot clear. */
+    g_regs[BYTE(RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(0)) / 4] = RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_FLIP_PENDING;
+    assert(rdna3_dcn_atomic_flip_sm(&g_core, &st, 0, surf2, 1, 2, &fs) == RDNA3_E_TIMEDOUT);
+    /* Recovery must restore last good surface. */
+    assert(st.pipe[0].last_good_mc == surf);
+    assert(st.pipe[0].committed_mc == surf);
+    assert(st.pipe[0].recovery_count >= 1);
+    assert(st.pipe[0].flip_timeouts >= 1);
+
+    /* Hotplug IRQ handling. */
+    g_regs[BYTE(RDNA3_DCN_HPD_DC_HPD_INT_STATUS(1)) / 4] = RDNA3_DCN_M_DC_HPD_INT_STATUS__DC_HPD_SENSE_DELAYED;
+    assert(rdna3_dcn_hotplug_irq_handle(&g_core, &st, (1u << 1), 1) == RDNA3_OK);
+    assert(st.output[1].connected == 1);
+    assert(st.output[1].hotplug_count >= 1);
+    assert(st.hotplug_irq_events >= 1);
+    /* Disconnect event. */
+    g_regs[BYTE(RDNA3_DCN_HPD_DC_HPD_INT_STATUS(1)) / 4] = 0;
+    assert(rdna3_dcn_hotplug_irq_handle(&g_core, &st, (1u << 1), 1) == RDNA3_OK);
+    assert(st.output[1].connected == 0);
+    assert(st.output[1].hotplug_count >= 2);
+
+    /* Invalid mode must not leave half-configured state: force DCCG init failure by bad bringup flag logic? */
+    /* Use bad clock to force failure before commit. */
+    clk.fail_dispclk = 1;
+    assert(rdna3_dcn_modeset_sm(&g_core, &st, 0, 0, &tm, surf2, RDNA3_DCN_BRINGUP_ALL) == RDNA3_E_REJECT);
+    /* Committed/last_good must remain the previous good surface. */
+    assert(st.pipe[0].last_good_mc == surf);
+    assert(st.pipe[0].committed_mc == surf);
+    clk.fail_dispclk = 0;
+}
+
 int main(void)
 {
     /* Shared ABI structs must match the core DCN structs exactly. */
@@ -656,6 +742,7 @@ int main(void)
     test_dccg_init();
     test_page_flip_vblank_hpd_outputs();
     test_new_dcn_features();
+    test_sm_modeset_flip_hotplug();
     puts("dcn: OK");
     return 0;
 }

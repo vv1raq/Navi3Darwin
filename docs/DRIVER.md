@@ -219,9 +219,15 @@ The IH is only set up in bring-up mode (`RDNA3Bringup`), because enabling it wri
 - `rdna3_dcn_aux_transfer()` / `rdna3_dcn_dpcd_read()` / `rdna3_dcn_edid_read()` provide bringup-gated DP AUX/DPCD/EDID readback (`RDNA3_DCN_BRINGUP_LINK`).
 - `rdna3_dcn_link_train_dp()` is a bringup-gated minimal DP link-training state machine over DPCD/AUX (CR/EQ/training-off writes). PHY register programming is board-specific and unverified.
 
+- `rdna3_dcn_modeset_sm()` is a software DCN state machine for mock bring-up: validates mode, computes conservative DML-like watermarks/timing/clock requirements, applies DISPCLK/DPPCLK through a mockable SMU clock interface (`rdna3_dcn_clock_if_t`), programs DCCG/DPP/OPP/MPC/HUBBUB/HUBP/OTG, commits state, and rolls back on failure (no half-configured committed state).
+- `rdna3_dcn_atomic_flip_sm()` adds atomic flip state with tearing protection (rejects pending flip when not waiting), optional vblank wait/timeout, and recovery to last known good surface on timeout/error.
+- `rdna3_dcn_dp_cold_bringup_sm()` / `rdna3_dcn_hdmi_cold_bringup_sm()` wrap DP/HDMI bring-up with DCN state updates and error handling; HDMI is a mock/software path (no real HDMI PHY programming).
+- `rdna3_dcn_hotplug_irq_handle()` ingests HPD IRQ/poll events into output state (connected/disconnected counters, IRQ status). Cursor/plane helpers keep software state; cursor HW MMIO remains UNVERIFIED/UNSUPP.
+- N48N scanout/scanoutX can bind to the DCN state machine (`rdna3_n48n_scanout_bind_dcn_sm()` / `rdna3_n48n_scanoutx_bind_dcn_sm()`): acquire/register/present/status/release update DCN state and present uses atomic flip/recovery path.
+
 All hardware write paths are gated by explicit `RDNA3_DCN_BRINGUP_*` flags (no implicit writes). Probe/readback and boot-framebuffer reuse remain available without bringup flags.
 
-Verified: mock register-file tests (`tests/test_dcn.c`): probe/readback, lock/HIGH/LOW/unlock ordering, scanout conflicts, tiling/DCC handling, modeset programming, DMUB boot sequence, AUX/DPCD/EDID, link training, DCCG, page flip status, polled vblank edge/timeout behavior, HPD read, output enumeration, pipe disable. Real hardware behavior is unverified (clock/power gating, DMUB SRAM/window requirements, AUX/HPD offsets, PHY/link training, atomic vblank/IRQ).
+Verified: mock register-file tests (`tests/test_dcn.c`): probe/readback, lock/HIGH/LOW/unlock ordering, scanout conflicts, tiling/DCC handling, modeset programming, DMUB boot sequence, AUX/DPCD/EDID, link training, DCCG, page flip status, polled vblank edge/timeout behavior, HPD read, output enumeration, pipe disable, DCN SM modeset/invalid-mode/timeout-recovery/hotplug/repeated modeset. N48N integration test (`tests/test_n48n.c`) verifies scanout present reaches DCN SM and DCN error recovery leaves no half-configured state. Real hardware behavior is unverified (clock/power gating, SMU clock programming, DMUB SRAM/window requirements, AUX/HPD offsets, PHY/link training, HDMI PHY, atomic vblank/IRQ).
 
 ## MES (GC 11.0)
 

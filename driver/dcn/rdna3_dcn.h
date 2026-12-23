@@ -436,6 +436,151 @@ int rdna3_dcn_dpp_setup(rdna3_core_t* c, uint32_t dpp, uint32_t width, uint32_t 
 /* RGB 8 bpc output, no ODM combine. */
 int rdna3_dcn_opp_setup(rdna3_core_t* c, uint32_t opp, uint32_t width, uint32_t bringup_flags);
 
+
+/* ---- Software state machine / mock-testable bring-up path ---- */
+
+typedef struct {
+    void* ctx;
+    /* Set display engine clock (kHz). Return RDNA3_OK / negative error. */
+    int (*set_dispclk_khz)(void* ctx, uint32_t khz);
+    /* Set DPP clock for a pipe (kHz). */
+    int (*set_dppclk_khz)(void* ctx, uint32_t pipe, uint32_t khz);
+    /* Optional: query current clocks. */
+    int (*get_dispclk_khz)(void* ctx, uint32_t* out_khz);
+    int (*get_dppclk_khz)(void* ctx, uint32_t pipe, uint32_t* out_khz);
+} rdna3_dcn_clock_if_t;
+
+typedef struct {
+    uint32_t dispclk_khz;
+    uint32_t dppclk_khz[RDNA3_DCN_MAX_PIPES];
+    uint32_t dispclk_calls;
+    uint32_t dppclk_calls[RDNA3_DCN_MAX_PIPES];
+    uint32_t fail_dispclk;
+    uint32_t fail_dppclk;
+    uint32_t min_dispclk_khz;
+    uint32_t min_dppclk_khz;
+} rdna3_dcn_mock_clock_t;
+
+void rdna3_dcn_mock_clock_init(rdna3_dcn_mock_clock_t* m);
+void rdna3_dcn_mock_clock_if(rdna3_dcn_mock_clock_t* m, rdna3_dcn_clock_if_t* out);
+
+/* Conservative software DML/watermark/timing calculation result (mock-testable). */
+typedef struct {
+    uint32_t pixel_clock_khz;
+    uint32_t dispclk_khz;
+    uint32_t dppclk_khz;
+    uint32_t refclk_mhz;
+    uint32_t bytes_per_pixel;
+    uint32_t bandwidth_kbps;
+    rdna3_dcn_watermarks_t wm;
+    uint8_t  valid;
+    uint8_t  _pad[3];
+} rdna3_dcn_mode_calc_t;
+
+int rdna3_dcn_calc_mode(const rdna3_dcn_timing_t* tm, uint32_t refclk_mhz, rdna3_dcn_mode_calc_t* out);
+
+typedef enum {
+    RDNA3_DCN_PIPE_OFF = 0,
+    RDNA3_DCN_PIPE_PROGRAMMED = 1,
+    RDNA3_DCN_PIPE_ENABLED = 2,
+    RDNA3_DCN_PIPE_ERROR = 3
+} rdna3_dcn_pipe_state_t;
+
+typedef struct {
+    uint8_t  state;          /* rdna3_dcn_pipe_state_t */
+    uint8_t  output_id;      /* logical output index, 0xFF = none */
+    uint8_t  connector_type; /* RDNA3_DCN_OUT_* */
+    uint8_t  link_trained;
+    uint32_t mode_w, mode_h, mode_pitch_px, mode_fmt;
+    uint64_t scanout_mc;
+    uint64_t pending_mc;
+    uint64_t committed_mc;
+    uint64_t last_good_mc;
+    uint32_t flip_pending;
+    uint32_t vsync_waits;
+    uint32_t flip_timeouts;
+    uint32_t flip_errors;
+    uint32_t tear_blocks;
+    uint32_t recovery_count;
+    uint32_t modeset_count;
+    rdna3_dcn_mode_calc_t calc;
+} rdna3_dcn_pipe_sm_t;
+
+typedef struct {
+    uint8_t  connected;
+    uint8_t  enabled;
+    uint8_t  link_trained;
+    uint8_t  type;           /* RDNA3_DCN_OUT_* */
+    uint8_t  aux_inst;
+    uint8_t  hpd_inst;
+    int8_t   pipe;           /* -1 none */
+    uint8_t  _pad;
+    uint32_t hotplug_count;
+    uint32_t irq_count;
+    uint32_t last_irq_status;
+} rdna3_dcn_output_sm_t;
+
+typedef struct {
+    uint32_t width, height, pitch_pixels, format;
+    uint64_t surface_mc;
+    int32_t  x, y;
+    uint8_t  enabled;
+    uint8_t  _pad[3];
+} rdna3_dcn_cursor_sm_t;
+
+#define RDNA3_DCN_MAX_PLANES 4u
+typedef struct {
+    uint32_t format, pitch_pixels, width, height;
+    uint64_t surface_mc;
+    uint8_t  enabled;
+    uint8_t  _pad[3];
+    rdna3_dcn_surface_layout_t layout;
+} rdna3_dcn_plane_sm_t;
+
+typedef struct {
+    uint8_t  initialized;
+    uint8_t  _pad[3];
+    rdna3_dcn_clock_if_t clock;
+    uint32_t refclk_mhz;
+    rdna3_dcn_pipe_sm_t pipe[RDNA3_DCN_MAX_PIPES];
+    rdna3_dcn_output_sm_t output[RDNA3_DCN_MAX_OUTPUTS];
+    rdna3_dcn_cursor_sm_t cursor[RDNA3_DCN_MAX_PIPES];
+    rdna3_dcn_plane_sm_t plane[RDNA3_DCN_MAX_PIPES][RDNA3_DCN_MAX_PLANES];
+    uint32_t hotplug_irq_events;
+    uint32_t modeset_failures;
+    uint32_t atomic_flip_failures;
+} rdna3_dcn_state_t;
+
+void rdna3_dcn_state_init(rdna3_dcn_state_t* st, const rdna3_dcn_clock_if_t* clock, uint32_t refclk_mhz);
+int rdna3_dcn_calc_mode(const rdna3_dcn_timing_t* tm, uint32_t refclk_mhz, rdna3_dcn_mode_calc_t* out);
+
+/* Full software modeset state machine: validate -> calc DML/watermarks/timing -> clocks (SMU)
+ * -> DCCG/DPPCLK -> DPP/OPP/MPC/HUBBUB/watermarks -> HUBP/OTG -> commit state.
+ * On failure rolls back to previous pipe state (no half-programmed committed state). */
+int rdna3_dcn_modeset_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pipe, uint32_t output_id,
+                         const rdna3_dcn_timing_t* tm, uint64_t mc_addr, uint32_t bringup_flags);
+
+/* Atomic page flip with vblank sync / tearing protection / timeout / recovery.
+ * If wait_vblank!=0, waits for pending clear; on timeout returns RDNA3_E_TIMEDOUT and
+ * performs recovery (restores last_good_mc when possible). */
+int rdna3_dcn_atomic_flip_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pipe, uint64_t mc_addr,
+                             uint32_t wait_vblank, uint32_t timeout_ms, rdna3_dcn_flip_status_t* out);
+
+/* DP/HDMI cold bring-up wrappers with error handling and state updates. */
+int rdna3_dcn_dp_cold_bringup_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, rdna3_dcn_dmub_t* dmub,
+                                 const rdna3_dcn_dp_config_t* cfg, uint32_t bringup_flags);
+int rdna3_dcn_hdmi_cold_bringup_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t output_id,
+                                   const rdna3_dcn_timing_t* tm, uint64_t mc_addr, uint32_t bringup_flags);
+
+/* Hotplug IRQ ingestion (software-side). Reads/acks HPD status and updates output state. */
+int rdna3_dcn_hotplug_irq_handle(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t hpd_mask, uint32_t ack);
+
+/* Cursor/plane state machine (mock-testable; HW programming best-effort/unverified). */
+int rdna3_dcn_cursor_set_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pipe,
+                            const rdna3_dcn_cursor_t* cur, uint32_t bringup_flags);
+int rdna3_dcn_plane_set_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pipe, uint32_t plane,
+                           const rdna3_dcn_plane_sm_t* pl, uint32_t bringup_flags);
+
 #ifdef __cplusplus
 }
 #endif
