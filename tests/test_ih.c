@@ -623,7 +623,7 @@ int main(void)
         int n = rdna3_ih_process(&core, &ov);
         assert(n >= 0);
         assert(ov.stats.overflows >= 1);
-        assert(ov.stats.batches >= 0);
+        (void)ov.stats.batches;
         /* storm threshold is bounded by MAX_BATCH; repeated process() must not loop forever */
         for (int i = 0; i < 8; i++) {
             int n2 = rdna3_ih_process(&core, &ov);
