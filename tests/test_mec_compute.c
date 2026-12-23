@@ -99,6 +99,10 @@ static void mock_delay_ms(void* ctx, uint32_t ms) {
         if (!g_dma[i].used || !g_dma[i].cpu || g_dma[i].size < 0x20) continue;
         /* Standalone WB at start */
         complete_wb(g_dma[i].cpu, g_dma[i].size, NULL, 0);
+        /* Ring+WB layout: WB at page 1 (MES hw init layout) */
+        if (g_dma[i].size >= 8192) {
+            complete_wb(g_dma[i].cpu + 4096, 4096, g_dma[i].cpu, 4096);
+        }
         /* Ring+WB layout: WB at end-4KB */
         if (g_dma[i].size > 4096) {
             uint8_t* wb = g_dma[i].cpu + g_dma[i].size - 4096;
@@ -216,14 +220,15 @@ static void setup_mes_ready(rdna3_core_t* c, rdna3_gmc_t* gmc, rdna3_mes_t* mes,
     mes->doorbell_configured = 1;
     mes->doorbell_bar = 2;
     mes->doorbell_offset = RDNA3_MES_DOORBELL_OFFSET;
-    /* MES ring buffer: [ring][wb] */
+    /* MES ring/context block (mock): large enough for PG_* context pages used by add_queue. */
     uint32_t ring_slot=0; uint64_t ring_iova=0; void* ring_cpu=NULL;
-    alloc_dma(c, 4096 + RDNA3_MES_WB_SIZE, &ring_slot, &ring_iova, &ring_cpu);
+    const uint32_t mes_pages = 128;
+    alloc_dma(c, mes_pages * 4096u, &ring_slot, &ring_iova, &ring_cpu);
     mes->mes_ring_slot = ring_slot;
     mes->mes_ring_iova = ring_iova;
     mes->mes_ring_gpu = ring_iova; /* identity for mock */
     mes->mes_ring_size = 4096;
-    mes->mapped_pages = (4096 + RDNA3_MES_WB_SIZE) / 4096;
+    mes->mapped_pages = mes_pages;
     mes->mapper.ctx = NULL; mes->mapper.map = map_cb; mes->mapper.unmap = unmap_cb;
 }
 

@@ -1228,9 +1228,14 @@ int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
         uint8_t* cpu = rc ? NULL : (uint8_t*)c->hal.dma_cpu(c->hal.ctx, opaque);
         if (!rc && !cpu) rc = RDNA3_E_UNSUPP;
         if (!rc) {
-            memset(cpu + (size_t)gang_page * 4096u, 0, 4096u);
-            if (!process_live) memset(cpu + (size_t)proc_page * 4096u, 0, 4096u);
-            __atomic_thread_fence(__ATOMIC_RELEASE);
+            const uint32_t need_pages = (gang_page > proc_page ? gang_page : proc_page) + 1u;
+            if (mes->mapped_pages < need_pages || !mes->mes_ring_gpu)
+                rc = RDNA3_E_NOTREADY;
+            else {
+                memset(cpu + (size_t)gang_page * 4096u, 0, 4096u);
+                if (!process_live) memset(cpu + (size_t)proc_page * 4096u, 0, 4096u);
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+            }
         }
     }
     hw.page_table_base = q->page_table_iova |
