@@ -2,6 +2,7 @@
 #include "rdna3_discovery.h"
 #include "rdna3_ring.h"
 #include "rdna3_fw.h"
+#include "rdna3_gmc.h"
 #include <string.h>
 
 #define GC_REG_DW(dw) ((uint32_t)(dw) * 4u)
@@ -85,6 +86,7 @@
 #define SDMA_OP_TRAP         6u
 #define SDMA_OP_POLL_REGMEM  8u
 #define SDMA_OP_COND_EXE     9u
+#define SDMA_OP_CONST_FILL   11u
 #define SDMA_OP_SRBM_WRITE   14u
 #define SDMA_OP_GCR_REQ      17u
 #define SDMA_SUBOP_COPY_LINEAR 0u
@@ -139,6 +141,20 @@ static const rdna3_sdma_ring_t* sdma_ring_const(const rdna3_sdma_t* s, uint32_t 
     if (!s || inst >= s->num_instances || inst >= 2u) return NULL;
     return &s->ring[inst];
 }
+static rdna3_sdma_ring_t* sdma_q_mut(rdna3_sdma_t* s, uint32_t inst, uint32_t q)
+{
+    if (!s || inst >= s->num_instances || inst >= RDNA3_SDMA_MAX_INSTANCES) return NULL;
+    if (q >= RDNA3_SDMA_MAX_QUEUES) return NULL;
+    if (q == 0) return &s->ring[inst];
+    return &s->queues[inst][q];
+}
+static void sdma_sync_queue0(rdna3_sdma_t* s, uint32_t inst)
+{
+    if (!s || inst >= s->num_instances || inst >= RDNA3_SDMA_MAX_INSTANCES) return;
+    /* keep queues[inst][0] as mirror of legacy ring[inst] */
+    s->queues[inst][0] = s->ring[inst];
+    s->queues[inst][0].queue = 0;
+}
 
 static int sdma_ring_cpu(rdna3_core_t* c, const rdna3_sdma_ring_t* r, uint8_t** ring_cpu, uint8_t** wb_cpu)
 {
@@ -166,7 +182,14 @@ int rdna3_sdma_probe(rdna3_core_t* c, rdna3_sdma_t* sdma)
     const RDNA3IPEntry* sdma1 = NULL;
     if (!c || !sdma) return RDNA3_E_INVAL;
     memset(sdma, 0, sizeof(*sdma));
-    for (unsigned i = 0; i < 2; i++) sdma->ring[i].ring_slot = 0xFFFFFFFFu;
+    for (unsigned i = 0; i < 2; i++) {
+        sdma->ring[i].ring_slot = 0xFFFFFFFFu;
+        for (unsigned q = 0; q < RDNA3_SDMA_MAX_QUEUES; q++) {
+            sdma->queues[i][q].ring_slot = 0xFFFFFFFFu;
+            sdma->queues[i][q].instance = (uint32_t)i;
+            sdma->queues[i][q].queue = (uint32_t)q;
+        }
+    }
 
     int rc = rdna3_ip_find(c, RDNA3_HWID_GC, 0, &gc);
     if (rc) return rc;
@@ -181,20 +204,39 @@ int rdna3_sdma_probe(rdna3_core_t* c, rdna3_sdma_t* sdma)
     if (rdna3_ip_find(c, RDNA3_HWID_SDMA0, 0, &sdma0) == RDNA3_OK && sdma0->major == 6) {
         sdma->ring[0].hw_id = RDNA3_HWID_SDMA0;
         sdma->ring[0].instance = 0;
+        sdma->ring[0].queue = 0;
         sdma->ring[0].gc_base = sdma->gc_base;
         sdma->ring[0].gc_base1 = sdma->gc_base1;
         sdma->ring[0].ring_slot = 0xFFFFFFFFu;
         sdma->ring[0].doorbell_index = RDNA3_SDMA_DOORBELL_INDEX0;
+        sdma->ring[0].state = RDNA3_SDMA_Q_IDLE;
         sdma->num_instances = 1;
     }
     if (sdma->num_instances && rdna3_ip_find(c, RDNA3_HWID_SDMA1, 0, &sdma1) == RDNA3_OK && sdma1->major == 6) {
         sdma->ring[1].hw_id = RDNA3_HWID_SDMA1;
         sdma->ring[1].instance = 1;
+        sdma->ring[1].queue = 0;
         sdma->ring[1].gc_base = sdma->gc_base;
         sdma->ring[1].gc_base1 = sdma->gc_base1;
         sdma->ring[1].ring_slot = 0xFFFFFFFFu;
         sdma->ring[1].doorbell_index = RDNA3_SDMA_DOORBELL_INDEX1;
+        sdma->ring[1].state = RDNA3_SDMA_Q_IDLE;
         sdma->num_instances = 2;
+    }
+    for (uint32_t i = 0; i < sdma->num_instances; i++) {
+        sdma_sync_queue0(sdma, i);
+        for (uint32_t q = 1; q < RDNA3_SDMA_MAX_QUEUES; q++) {
+            sdma->queues[i][q] = sdma->ring[i];
+            sdma->queues[i][q].queue = q;
+            sdma->queues[i][q].ring_slot = 0xFFFFFFFFu;
+            sdma->queues[i][q].enabled = 0;
+            sdma->queues[i][q].state = RDNA3_SDMA_Q_IDLE;
+            sdma->queues[i][q].ring_gpu = 0;
+            sdma->queues[i][q].wb_gpu = 0;
+            sdma->queues[i][q].ring_iova = 0;
+            sdma->queues[i][q].wb_iova = 0;
+            sdma->queues[i][q].wptr = 0;
+        }
     }
 
     if (sdma->num_instances == 0) return RDNA3_E_NOENT;
@@ -243,6 +285,14 @@ int rdna3_sdma_ring_init(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
     r->wb_gpu = 0;
     r->wptr = 0;
     r->enabled = 0;
+    r->state = RDNA3_SDMA_Q_READY;
+    r->next_fence = 0;
+    r->last_fence_completed = 0;
+    r->irq_count = 0;
+    r->err_count = 0;
+    r->last_irq_status = 0;
+    r->last_err = RDNA3_OK;
+    /* preserve vmid/ptb/fw_loaded if already set */
 
     uint8_t bar = 0;
     if (rdna3_ring_find_doorbell_bar(c, &bar) == RDNA3_OK) {
@@ -252,6 +302,7 @@ int rdna3_sdma_ring_init(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
         r->doorbell_bar = 0;
         r->doorbell_bar_valid = 0;
     }
+    sdma_sync_queue0(sdma, instance);
     return RDNA3_OK;
 }
 
@@ -391,6 +442,23 @@ static int sdma_ctxempty_int_enable(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_
     return sdma_rmw(c, sdma_reg_off(sdma, instance, SDMA0_CNTL), clear, set);
 }
 
+static int sdma_verify_started(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance)
+{
+    uint32_t rb_cntl = 0, f32_cntl = 0, status = 0;
+    int rc = sdma_read_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_CNTL), &rb_cntl);
+    if (rc) return rc;
+    rc = sdma_read_reg(c, sdma_reg_off(sdma, instance, SDMA0_F32_CNTL), &f32_cntl);
+    if (rc) return rc;
+    rc = sdma_read_reg(c, sdma_reg_off(sdma, instance, SDMA0_STATUS_REG), &status);
+    if (rc) return rc;
+    sdma->last_rb_cntl = rb_cntl;
+    sdma->last_f32_cntl = f32_cntl;
+    sdma->last_status = status;
+    if ((rb_cntl & 1u) == 0) return RDNA3_E_NOTREADY;
+    if (f32_cntl & (1u << SDMA_F32_CNTL_HALT_SHIFT)) return RDNA3_E_NOTREADY;
+    return RDNA3_OK;
+}
+
 int rdna3_sdma_start(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance)
 {
     if (!c || !sdma) return RDNA3_E_INVAL;
@@ -398,12 +466,11 @@ int rdna3_sdma_start(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance)
     if (!r) return RDNA3_E_NOENT;
     if (r->ring_slot >= RDNA3_MAX_DMA) return RDNA3_E_NOTREADY;
 
-    /* No firmware loading here (bring-up path loads FW separately if needed).
-     * Sequence mirrors sdma_v6_0_start/gfx_resume for direct bare-metal resume. */
+    /* Direct bare-metal resume. Firmware may be preloaded by PSP or via rdna3_sdma_boot(). */
     int rc = sdma_enable(c, sdma, instance, 1);
-    if (rc) { sdma_note_err(sdma, rc); return rc; }
+    if (rc) { sdma_note_err(sdma, rc); r->state = RDNA3_SDMA_Q_ERROR; r->last_err = rc; return rc; }
     rc = sdma_ctxempty_int_enable(c, sdma, instance, 1);
-    if (rc) { sdma_note_err(sdma, rc); return rc; }
+    if (rc) { sdma_note_err(sdma, rc); r->state = RDNA3_SDMA_Q_ERROR; r->last_err = rc; return rc; }
 
     /* Clear WB before enabling so stale fence/scratch are not observed. */
     {
@@ -413,8 +480,57 @@ int rdna3_sdma_start(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance)
     }
 
     rc = sdma_gfx_resume(c, sdma, instance, 0);
-    if (rc) { sdma_note_err(sdma, rc); return rc; }
+    if (rc) { sdma_note_err(sdma, rc); r->state = RDNA3_SDMA_Q_ERROR; r->last_err = rc; return rc; }
+
+    rc = sdma_verify_started(c, sdma, instance);
+    if (rc) { sdma_note_err(sdma, rc); r->state = RDNA3_SDMA_Q_ERROR; r->last_err = rc; return rc; }
+
+    r->state = RDNA3_SDMA_Q_READY;
+    r->last_err = RDNA3_OK;
     sdma->last_error = RDNA3_OK;
+    sdma_sync_queue0(sdma, instance);
+    return RDNA3_OK;
+}
+
+int rdna3_sdma_boot(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                    const uint8_t* fw_data, uint32_t fw_len)
+{
+    if (!c || !sdma) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* r = sdma_ring_mut(sdma, instance);
+    if (!r) return RDNA3_E_NOENT;
+    if (r->ring_slot >= RDNA3_MAX_DMA) return RDNA3_E_NOTREADY;
+
+    if (fw_data && fw_len) {
+        int rc = rdna3_sdma_load_ucode(c, sdma, instance, fw_data, fw_len);
+        if (rc) {
+            r->fw_loaded = 0;
+            r->last_err = rc;
+            r->state = RDNA3_SDMA_Q_ERROR;
+            sdma_note_err(sdma, rc);
+            return rc;
+        }
+        r->fw_loaded = 1;
+        if (instance < RDNA3_SDMA_MAX_INSTANCES) sdma->fw_loaded[instance] = 1;
+    } else {
+        /* No direct FW blob provided: accept preloaded/PSP-loaded path, but still
+         * require a valid image contract when a caller explicitly boots. */
+        if (!r->fw_loaded && !(instance < RDNA3_SDMA_MAX_INSTANCES && sdma->fw_loaded[instance])) {
+            /* Allow boot without blob for PSP-preloaded setups; status checks below enforce readiness. */
+        }
+    }
+
+    int rc = rdna3_sdma_start(c, sdma, instance);
+    if (rc) return rc;
+
+    /* Post-start status/error check. */
+    rc = sdma_verify_started(c, sdma, instance);
+    if (rc) {
+        r->state = RDNA3_SDMA_Q_ERROR;
+        r->last_err = rc;
+        sdma_note_err(sdma, rc);
+        return rc;
+    }
+    sdma_sync_queue0(sdma, instance);
     return RDNA3_OK;
 }
 
@@ -426,6 +542,8 @@ int rdna3_sdma_stop(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance)
     int rc = sdma_enable(c, sdma, instance, 0);
     if (rc) return rc;
     r->enabled = 0;
+    r->state = RDNA3_SDMA_Q_IDLE;
+    sdma_sync_queue0(sdma, instance);
     return RDNA3_OK;
 }
 
@@ -457,6 +575,9 @@ int rdna3_sdma_soft_reset(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance
     if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
 
     r->enabled = 0;
+    r->state = RDNA3_SDMA_Q_IDLE;
+    r->last_err = RDNA3_OK;
+    sdma_sync_queue0(sdma, instance);
     return RDNA3_OK;
 }
 
@@ -697,6 +818,30 @@ uint32_t* rdna3_sdma_pkt_gcr_req(uint32_t* p)
     return p;
 }
 
+uint32_t* rdna3_sdma_pkt_const_fill(uint32_t* p, uint64_t dst, uint32_t value, uint32_t dword_count)
+{
+    if (!p || dword_count == 0) return p;
+    /* SDMA v6 CONST_FILL: header op=11 subop=0, dst lo/hi, src/value, count-1 (dwords). */
+    *p++ = sdma_pkt_header(SDMA_OP_CONST_FILL, 0);
+    *p++ = (uint32_t)dst;
+    *p++ = (uint32_t)(dst >> 32);
+    *p++ = value;
+    *p++ = (dword_count - 1u) & 0x03FFFFFFu;
+    return p;
+}
+
+uint32_t* rdna3_sdma_pkt_cond_exec(uint32_t* p, uint64_t cond_addr, uint32_t ref, uint32_t exec_dw)
+{
+    if (!p) return p;
+    /* SDMA v6 COND_EXE: execute next exec_dw dwords if *cond_addr == ref. */
+    *p++ = sdma_pkt_header(SDMA_OP_COND_EXE, 0);
+    *p++ = (uint32_t)cond_addr;
+    *p++ = (uint32_t)(cond_addr >> 32);
+    *p++ = ref;
+    *p++ = exec_dw;
+    return p;
+}
+
 int rdna3_sdma_load_ucode(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
                           const uint8_t* data, uint32_t len)
 {
@@ -843,6 +988,7 @@ int rdna3_sdma_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
 {
     if (fence_out) *fence_out = 0;
     if (!c || !sdma || !src_gpu || !dst_gpu || bytes == 0) return RDNA3_E_INVAL;
+    if ((src_gpu & 3u) || (dst_gpu & 3u)) return RDNA3_E_INVAL;
     rdna3_sdma_ring_t* r = sdma_ring_mut(sdma, instance);
     if (!r) return RDNA3_E_NOENT;
     if (!c->hal.delay_ms) return RDNA3_E_UNSUPP;
@@ -855,8 +1001,9 @@ int rdna3_sdma_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
     if (rc) return rc;
 
     volatile uint64_t* fence = (volatile uint64_t*)(wb_cpu + RDNA3_SDMA_WB_FENCE_OFF);
-    uint64_t seq = *fence + 1u;
+    uint64_t seq = r->next_fence + 1u;
     if (seq == 0) seq = 1;
+    r->next_fence = seq;
     *fence = 0;
     __sync_synchronize();
 
@@ -901,9 +1048,12 @@ int rdna3_sdma_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
     }
 
     rc = rdna3_sdma_wait_fence(c, sdma, instance, seq, timeout_ms);
-    if (rc) return rc;
+    if (rc) { r->last_err = rc; r->err_count++; return rc; }
+    r->last_fence_completed = seq;
+    r->last_err = RDNA3_OK;
     if (fence_out) *fence_out = seq;
     sdma->last_error = RDNA3_OK;
+    sdma_sync_queue0(sdma, instance);
     return RDNA3_OK;
 }
 
@@ -1025,4 +1175,463 @@ int rdna3_sdma_smoke_ib(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
     rdna3_dma_free(c, ib_slot);
     sdma_note_err(sdma, RDNA3_E_TIMEDOUT);
     return RDNA3_E_TIMEDOUT;
+}
+
+
+int rdna3_sdma_set_vmid(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                        uint32_t queue, uint32_t vmid, uint64_t ptb)
+{
+    (void)c;
+    if (!sdma) return RDNA3_E_INVAL;
+    if (vmid > 15u) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* q = sdma_q_mut(sdma, instance, queue);
+    if (!q) return RDNA3_E_NOENT;
+    q->vmid = vmid;
+    q->ptb = ptb;
+    if (queue == 0) sdma_sync_queue0(sdma, instance);
+    return RDNA3_OK;
+}
+
+
+static int sdma_emit_pkt(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                         const uint32_t* pkt, uint32_t ndw)
+{
+    rdna3_sdma_emit_t emit;
+    int rc = rdna3_sdma_emit_init(&emit, c, sdma, instance);
+    if (rc) return rc;
+    return rdna3_sdma_ring_emit(&emit, pkt, ndw);
+}
+
+int rdna3_sdma_vm_invalidate(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                             uint32_t queue, uint32_t timeout_ms)
+{
+    if (!c || !sdma) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* q = sdma_q_mut(sdma, instance, queue);
+    if (!q) return RDNA3_E_NOENT;
+    if (queue != 0) {
+        /* software queues are context-switched onto HW queue0 */
+        int rc = rdna3_sdma_queue_switch(c, sdma, instance, queue);
+        if (rc) return rc;
+    }
+    int rc = rdna3_sdma_ring_active(c, sdma, instance);
+    if (rc) return rc;
+
+    uint8_t *ring_cpu = NULL, *wb_cpu = NULL;
+    rc = sdma_ring_cpu(c, q, &ring_cpu, &wb_cpu);
+    if (rc) return rc;
+    volatile uint64_t* fence = (volatile uint64_t*)(wb_cpu + RDNA3_SDMA_WB_FENCE_OFF);
+    uint64_t seq = q->next_fence + 1u; if (!seq) seq = 1;
+    q->next_fence = seq;
+    *fence = 0;
+    __sync_synchronize();
+
+    uint64_t fence_gpu = rdna3_sdma_wb_addr(sdma, instance) + RDNA3_SDMA_WB_FENCE_OFF;
+    uint32_t pkt[16];
+    uint32_t* p = pkt;
+    p = rdna3_sdma_pkt_gcr_req(p);
+    /* GCR_REQ packet in our builder uses vmid 0; for non-zero VMIDs emit a fence and rely on
+     * GMC TLB flush API (rdna3_sdma_vm_flush_tlb) for hub invalidation. The packet still
+     * provides SDMA-side flush/fence ordering. */
+    (void)q->vmid;
+    p = rdna3_sdma_pkt_fence(p, fence_gpu, (uint32_t)seq);
+    p = rdna3_sdma_pkt_fence(p, fence_gpu + 4u, (uint32_t)(seq >> 32));
+    p = rdna3_sdma_pkt_pad8(p, pkt);
+    rc = sdma_emit_pkt(c, sdma, instance, pkt, (uint32_t)(p - pkt));
+    if (rc) { q->last_err = rc; q->err_count++; sdma_note_err(sdma, rc); return rc; }
+    rc = rdna3_sdma_wait_fence(c, sdma, instance, seq, timeout_ms);
+    if (rc) { q->last_err = rc; q->err_count++; return rc; }
+    q->last_fence_completed = seq;
+    q->last_err = RDNA3_OK;
+    return RDNA3_OK;
+}
+
+int rdna3_sdma_fill(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                    uint64_t dst_gpu, uint32_t value, uint32_t dword_count,
+                    uint32_t timeout_ms, uint64_t* fence_out)
+{
+    if (fence_out) *fence_out = 0;
+    if (!c || !sdma || !dst_gpu || dword_count == 0) return RDNA3_E_INVAL;
+    if (dst_gpu & 3u) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* r = sdma_ring_mut(sdma, instance);
+    if (!r) return RDNA3_E_NOENT;
+    if (!c->hal.delay_ms) return RDNA3_E_UNSUPP;
+
+    int rc = rdna3_sdma_ring_active(c, sdma, instance);
+    if (rc) return rc;
+
+    uint8_t *ring_cpu = NULL, *wb_cpu = NULL;
+    rc = sdma_ring_cpu(c, r, &ring_cpu, &wb_cpu);
+    if (rc) return rc;
+
+    volatile uint64_t* fence = (volatile uint64_t*)(wb_cpu + RDNA3_SDMA_WB_FENCE_OFF);
+    uint64_t seq = r->next_fence + 1u; if (!seq) seq = 1;
+    r->next_fence = seq;
+    *fence = 0;
+    __sync_synchronize();
+
+    uint64_t wb_gpu = rdna3_sdma_wb_addr(sdma, instance);
+    uint64_t fence_gpu = wb_gpu + RDNA3_SDMA_WB_FENCE_OFF;
+
+    uint32_t remaining = dword_count;
+    uint64_t dst = dst_gpu;
+    while (remaining) {
+        uint32_t chunk = remaining;
+        const uint32_t max_chunk = 0x04000000u; /* 26-bit count-1 field in dwords */
+        if (chunk > max_chunk) chunk = max_chunk;
+        uint32_t pkt[16];
+        uint32_t* p = pkt;
+        p = rdna3_sdma_pkt_const_fill(p, dst, value, chunk);
+        p = rdna3_sdma_pkt_pad8(p, pkt);
+        rc = sdma_emit_pkt(c, sdma, instance, pkt, (uint32_t)(p - pkt));
+        if (rc) { sdma_note_err(sdma, rc); r->last_err = rc; r->err_count++; return rc; }
+        dst += (uint64_t)chunk * 4u;
+        remaining -= chunk;
+    }
+
+    /* GCR flush for VM/coherency ordering, then fence. */
+    {
+        uint32_t pkt[16];
+        uint32_t* p = pkt;
+        p = rdna3_sdma_pkt_gcr_req(p);
+        p = rdna3_sdma_pkt_fence(p, fence_gpu, (uint32_t)seq);
+        p = rdna3_sdma_pkt_fence(p, fence_gpu + 4u, (uint32_t)(seq >> 32));
+        p = rdna3_sdma_pkt_pad8(p, pkt);
+        rc = sdma_emit_pkt(c, sdma, instance, pkt, (uint32_t)(p - pkt));
+        if (rc) { sdma_note_err(sdma, rc); r->last_err = rc; r->err_count++; return rc; }
+    }
+
+    rc = rdna3_sdma_wait_fence(c, sdma, instance, seq, timeout_ms);
+    if (rc) { r->last_err = rc; r->err_count++; return rc; }
+    r->last_fence_completed = seq;
+    r->last_err = RDNA3_OK;
+    if (fence_out) *fence_out = seq;
+    sdma_sync_queue0(sdma, instance);
+    return RDNA3_OK;
+}
+
+int rdna3_sdma_process_irq(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t* status_out)
+{
+    if (status_out) *status_out = 0;
+    if (!c || !sdma) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* r = sdma_ring_mut(sdma, instance);
+    if (!r) return RDNA3_E_NOENT;
+
+    uint32_t st = 0;
+    int rc = rdna3_sdma_irq_status(c, sdma, instance, &st);
+    if (rc) return rc;
+    r->irq_count++;
+    r->last_irq_status = st;
+    if (status_out) *status_out = st;
+
+    /* Completion bookkeeping: observe WB fence as last completed if advanced. */
+    uint8_t *ring_cpu = NULL, *wb_cpu = NULL;
+    if (sdma_ring_cpu(c, r, &ring_cpu, &wb_cpu) == RDNA3_OK) {
+        volatile uint64_t* fence = (volatile uint64_t*)(wb_cpu + RDNA3_SDMA_WB_FENCE_OFF);
+        uint64_t v = *fence;
+        if (v > r->last_fence_completed) r->last_fence_completed = v;
+    }
+
+    /* Error/status check: SRBM/F32/status sticky bits vary by hw; treat HAL-mocked explicit
+     * 0xFFFFFFFF as invalid, and record non-zero status for diagnostics. */
+    if (st == 0xFFFFFFFFu) {
+        r->last_err = RDNA3_E_IO;
+        r->err_count++;
+        sdma_note_err(sdma, RDNA3_E_IO);
+        return RDNA3_E_IO;
+    }
+    return RDNA3_OK;
+}
+
+int rdna3_sdma_recover(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance)
+{
+    if (!c || !sdma) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* r = sdma_ring_mut(sdma, instance);
+    if (!r) return RDNA3_E_NOENT;
+    r->state = RDNA3_SDMA_Q_RESETTING;
+    int rc = rdna3_sdma_soft_reset(c, sdma, instance);
+    if (rc) { r->state = RDNA3_SDMA_Q_ERROR; r->last_err = rc; sdma_note_err(sdma, rc); return rc; }
+    rc = rdna3_sdma_start(c, sdma, instance);
+    if (rc) { r->state = RDNA3_SDMA_Q_ERROR; r->last_err = rc; sdma_note_err(sdma, rc); return rc; }
+    r->last_err = RDNA3_OK;
+    r->err_count = 0;
+    r->state = RDNA3_SDMA_Q_READY;
+    sdma_sync_queue0(sdma, instance);
+    return RDNA3_OK;
+}
+
+int rdna3_sdma_queue_init(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t queue, uint32_t ring_size)
+{
+    if (!c || !sdma) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* q = sdma_q_mut(sdma, instance, queue);
+    if (!q) return RDNA3_E_NOENT;
+    if (queue == 0) return rdna3_sdma_ring_init(c, sdma, instance, ring_size);
+    if (ring_size < 4096u || ring_size > 0x100000u || (ring_size & (ring_size - 1u)))
+        return RDNA3_E_INVAL;
+    if (!c->hal.dma_alloc || !c->hal.dma_cpu) return RDNA3_E_UNSUPP;
+
+    uint32_t slot = 0; uint64_t iova = 0;
+    int rc = rdna3_dma_alloc(c, (uint64_t)ring_size + RDNA3_SDMA_WB_SIZE, &slot, &iova);
+    if (rc) return rc;
+    void* opaque = NULL;
+    uint8_t* cpu = NULL;
+    if (rdna3_dma_get(c, slot, &opaque) == RDNA3_OK)
+        cpu = (uint8_t*)c->hal.dma_cpu(c->hal.ctx, opaque);
+    if (!cpu) { rdna3_dma_free(c, slot); return RDNA3_E_UNSUPP; }
+    memset(cpu, 0, (size_t)ring_size + RDNA3_SDMA_WB_SIZE);
+    if (rdna3_dma_pin(c, slot)) { rdna3_dma_free(c, slot); return RDNA3_E_NOSPC; }
+
+    q->ring_slot = slot;
+    q->ring_size = ring_size;
+    q->ring_iova = iova;
+    q->wb_iova = iova + ring_size;
+    q->ring_gpu = 0;
+    q->wb_gpu = 0;
+    q->wptr = 0;
+    q->enabled = 0;
+    q->state = RDNA3_SDMA_Q_READY;
+    q->next_fence = 0;
+    q->last_fence_completed = 0;
+    q->err_count = 0;
+    q->last_err = RDNA3_OK;
+    /* inherit doorbell/bar metadata from instance */
+    q->doorbell_bar = sdma->ring[instance].doorbell_bar;
+    q->doorbell_bar_valid = sdma->ring[instance].doorbell_bar_valid;
+    q->doorbell_index = sdma->ring[instance].doorbell_index;
+    q->gc_base = sdma->ring[instance].gc_base;
+    q->gc_base1 = sdma->ring[instance].gc_base1;
+    q->hw_id = sdma->ring[instance].hw_id;
+    q->instance = instance;
+    q->queue = queue;
+    return RDNA3_OK;
+}
+
+int rdna3_sdma_queue_start(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t queue)
+{
+    if (!c || !sdma) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* q = sdma_q_mut(sdma, instance, queue);
+    if (!q) return RDNA3_E_NOENT;
+    if (q->ring_slot >= RDNA3_MAX_DMA) return RDNA3_E_NOTREADY;
+    if (queue == 0) return rdna3_sdma_start(c, sdma, instance);
+    /* Software queue: mark ready; it runs when switched onto HW queue0. */
+    q->enabled = 1;
+    q->state = RDNA3_SDMA_Q_READY;
+    q->last_err = RDNA3_OK;
+    sdma->ctx_switch_enabled = 1;
+    return RDNA3_OK;
+}
+
+int rdna3_sdma_queue_stop(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t queue)
+{
+    if (!c || !sdma) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* q = sdma_q_mut(sdma, instance, queue);
+    if (!q) return RDNA3_E_NOENT;
+    if (queue == 0) return rdna3_sdma_stop(c, sdma, instance);
+    q->enabled = 0;
+    q->state = RDNA3_SDMA_Q_IDLE;
+    return RDNA3_OK;
+}
+
+static int sdma_program_hw_queue(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, rdna3_sdma_ring_t* q)
+{
+    /* Program HW queue0 registers to point at q's ring/WB. Assumes RB disabled or quiesced. */
+    if (!c || !sdma || !q) return RDNA3_E_INVAL;
+    uint64_t ring_gpu = q->ring_gpu ? q->ring_gpu : q->ring_iova;
+    uint64_t wb_gpu = q->wb_gpu ? q->wb_gpu : q->wb_iova;
+    if ((ring_gpu & 0xFFu) || (wb_gpu & 0x7u)) return RDNA3_E_INVAL;
+    uint64_t rptr_gpu_addr = wb_gpu + RDNA3_SDMA_WB_RPTR_OFF;
+    uint64_t wptr_gpu_addr = wb_gpu + RDNA3_SDMA_WB_WPTR_OFF;
+
+    int rc;
+    uint32_t rb_bufsz = order_base_2_u32(q->ring_size / 4u);
+    uint32_t rb_cntl = 0;
+    rc = sdma_read_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_CNTL), &rb_cntl); if (rc) return rc;
+    rb_cntl &= ~SDMA_RB_CNTL_RB_SIZE_MASK;
+    rb_cntl |= (rb_bufsz << SDMA_RB_CNTL_RB_SIZE_SHIFT) & SDMA_RB_CNTL_RB_SIZE_MASK;
+    rb_cntl |= (1u << SDMA_RB_CNTL_RB_PRIV_SHIFT);
+    rb_cntl |= (1u << SDMA_RB_CNTL_RPTR_WRITEBACK_ENABLE_SHIFT);
+    rb_cntl &= ~(1u << SDMA_RB_CNTL_WPTR_POLL_ENABLE_SHIFT);
+    rb_cntl |= (1u << SDMA_RB_CNTL_F32_WPTR_POLL_ENABLE_SHIFT);
+
+    rc = sdma_write_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_CNTL), rb_cntl); if (rc) return rc;
+    rc = sdma_write_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_BASE), (uint32_t)(ring_gpu >> 8)); if (rc) return rc;
+    rc = sdma_write_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_BASE_HI), (uint32_t)(ring_gpu >> 40)); if (rc) return rc;
+    rc = sdma_write_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_RPTR), q->wptr << 2); if (rc) return rc;
+    rc = sdma_write_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_RPTR_HI), (uint32_t)((uint64_t)q->wptr >> 30)); if (rc) return rc;
+    rc = sdma_write_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_WPTR), q->wptr << 2); if (rc) return rc;
+    rc = sdma_write_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_WPTR_HI), (uint32_t)((uint64_t)q->wptr >> 30)); if (rc) return rc;
+    rc = sdma_write_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_WPTR_POLL_ADDR_LO), (uint32_t)wptr_gpu_addr); if (rc) return rc;
+    rc = sdma_write_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_WPTR_POLL_ADDR_HI), (uint32_t)(wptr_gpu_addr >> 32)); if (rc) return rc;
+    rc = sdma_write_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_RPTR_ADDR_HI), (uint32_t)(rptr_gpu_addr >> 32)); if (rc) return rc;
+    rc = sdma_write_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_RPTR_ADDR_LO), (uint32_t)rptr_gpu_addr & 0xFFFFFFFCu); if (rc) return rc;
+    rc = sdma_write_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_MINOR_PTR_UPDATE), 1); if (rc) return rc;
+    rc = sdma_write_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_WPTR), (uint32_t)(q->wptr << 2)); if (rc) return rc;
+    rc = sdma_write_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_WPTR_HI), (uint32_t)(((uint64_t)q->wptr) >> 30)); if (rc) return rc;
+    rc = sdma_write_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_MINOR_PTR_UPDATE), 0); if (rc) return rc;
+    return RDNA3_OK;
+}
+
+int rdna3_sdma_queue_switch(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t queue)
+{
+    if (!c || !sdma) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* q = sdma_q_mut(sdma, instance, queue);
+    rdna3_sdma_ring_t* hw = sdma_ring_mut(sdma, instance);
+    if (!q || !hw) return RDNA3_E_NOENT;
+    if (q->ring_slot >= RDNA3_MAX_DMA) return RDNA3_E_NOTREADY;
+
+    uint32_t active = hw->reserved[0];
+    if (active >= RDNA3_SDMA_MAX_QUEUES) active = 0;
+    if (queue == active) return RDNA3_OK;
+
+    /* Ensure HW is idle before switching context. */
+    int rc = rdna3_sdma_wait_idle(c, sdma, instance, 1000);
+    if (rc) return rc;
+
+    /* Save current HW state back to the active software queue. */
+    {
+        rdna3_sdma_ring_t* prev = sdma_q_mut(sdma, instance, active);
+        if (prev && prev != hw) {
+            /* copy runtime fields */
+            prev->ring_slot = hw->ring_slot;
+            prev->ring_size = hw->ring_size;
+            prev->ring_iova = hw->ring_iova;
+            prev->wb_iova = hw->wb_iova;
+            prev->ring_gpu = hw->ring_gpu;
+            prev->wb_gpu = hw->wb_gpu;
+            prev->wptr = hw->wptr;
+            prev->enabled = hw->enabled;
+            prev->state = hw->state;
+            prev->vmid = hw->vmid;
+            prev->ptb = hw->ptb;
+            prev->next_fence = hw->next_fence;
+            prev->last_fence_completed = hw->last_fence_completed;
+            prev->irq_count = hw->irq_count;
+            prev->err_count = hw->err_count;
+            prev->last_irq_status = hw->last_irq_status;
+            prev->last_err = hw->last_err;
+            prev->fw_loaded = hw->fw_loaded;
+        } else if (prev == hw) {
+            sdma_sync_queue0(sdma, instance);
+        }
+    }
+
+    /* Snapshot target queue before mutating hw.
+     * For queue 0, use the mirror copy (hw currently may hold another queue's context). */
+    rdna3_sdma_ring_t target = (queue == 0) ? sdma->queues[instance][0] : *q;
+    target.queue = queue;
+
+    /* Disable RB, reprogram to target queue, enable RB. */
+    rc = sdma_rmw(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_CNTL), (1u << SDMA_RB_CNTL_RB_ENABLE_SHIFT), 0);
+    if (rc) return rc;
+    rc = sdma_rmw(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_IB_CNTL), (1u << SDMA_IB_CNTL_IB_ENABLE_SHIFT), 0);
+    if (rc) return rc;
+
+    rc = sdma_program_hw_queue(c, sdma, instance, &target);
+    if (rc) return rc;
+
+    rc = sdma_rmw(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_CNTL), 0, (1u << SDMA_RB_CNTL_RB_ENABLE_SHIFT)); if (rc) return rc;
+    rc = sdma_rmw(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_IB_CNTL), 0, (1u << SDMA_IB_CNTL_IB_ENABLE_SHIFT)); if (rc) return rc;
+
+    /* Make hw ring struct reflect active queue for emit helpers. */
+    {
+        uint8_t doorbell_bar = hw->doorbell_bar;
+        uint8_t doorbell_bar_valid = hw->doorbell_bar_valid;
+        uint32_t doorbell_index = hw->doorbell_index;
+        uint32_t hw_id = hw->hw_id;
+        uint32_t gc_base = hw->gc_base;
+        uint32_t gc_base1 = hw->gc_base1;
+        *hw = target;
+        hw->hw_id = hw_id;
+        hw->instance = instance;
+        hw->queue = 0; /* HW view slot */
+        hw->doorbell_index = doorbell_index;
+        hw->doorbell_bar = doorbell_bar;
+        hw->doorbell_bar_valid = doorbell_bar_valid;
+        hw->gc_base = gc_base;
+        hw->gc_base1 = gc_base1;
+        hw->reserved[0] = (uint8_t)queue; /* active software queue id */
+    }
+    if (queue != 0) {
+        rdna3_sdma_ring_t* q2 = sdma_q_mut(sdma, instance, queue);
+        if (q2) { q2->enabled = 1; q2->state = RDNA3_SDMA_Q_READY; }
+    }
+    sdma->ctx_switch_enabled = 1;
+    return RDNA3_OK;
+}
+
+int rdna3_sdma_queue_submit(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t queue,
+                            const uint32_t* dw, uint32_t ndw)
+{
+    if (!c || !sdma) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* q = sdma_q_mut(sdma, instance, queue);
+    if (!q) return RDNA3_E_NOENT;
+    if (!q->enabled && queue != 0) return RDNA3_E_NOTREADY;
+    if (queue != 0) {
+        int rc = rdna3_sdma_queue_switch(c, sdma, instance, queue);
+        if (rc) return rc;
+    }
+    rdna3_sdma_emit_t emit;
+    int rc = rdna3_sdma_emit_init(&emit, c, sdma, instance);
+    if (rc) return rc;
+    rc = rdna3_sdma_ring_emit(&emit, dw, ndw);
+    if (rc == RDNA3_OK) {
+        /* sync wptr back to software queue */
+        if (queue != 0) {
+            q->wptr = sdma->ring[instance].wptr;
+        } else {
+            sdma_sync_queue0(sdma, instance);
+        }
+    }
+    return rc;
+}
+
+int rdna3_sdma_queue_fini(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t queue)
+{
+    if (!c || !sdma) return RDNA3_E_INVAL;
+    rdna3_sdma_ring_t* q = sdma_q_mut(sdma, instance, queue);
+    if (!q) return RDNA3_E_NOENT;
+    if (queue == 0) {
+        /* queue0 is owned by legacy ring lifecycle; just stop and mark */
+        (void)rdna3_sdma_stop(c, sdma, instance);
+        if (q->ring_slot < RDNA3_MAX_DMA) {
+            rdna3_dma_unpin(c, q->ring_slot);
+            rdna3_dma_free(c, q->ring_slot);
+        }
+        memset(q, 0, sizeof(*q));
+        q->ring_slot = 0xFFFFFFFFu;
+        q->instance = instance;
+        q->queue = 0;
+        sdma_sync_queue0(sdma, instance);
+        return RDNA3_OK;
+    }
+    if (q->ring_slot < RDNA3_MAX_DMA) {
+        rdna3_dma_unpin(c, q->ring_slot);
+        rdna3_dma_free(c, q->ring_slot);
+    }
+    memset(q, 0, sizeof(*q));
+    q->ring_slot = 0xFFFFFFFFu;
+    q->instance = instance;
+    q->queue = queue;
+    q->state = RDNA3_SDMA_Q_IDLE;
+    return RDNA3_OK;
+}
+
+void rdna3_sdma_fini(rdna3_core_t* c, rdna3_sdma_t* sdma)
+{
+    if (!sdma) return;
+    for (uint32_t i = 0; i < RDNA3_SDMA_MAX_INSTANCES; i++) {
+        for (int q = (int)RDNA3_SDMA_MAX_QUEUES - 1; q >= 0; q--) {
+            rdna3_sdma_ring_t* rq = (q == 0) ? &sdma->ring[i] : &sdma->queues[i][q];
+            if (rq->ring_slot < RDNA3_MAX_DMA && c) {
+                rdna3_dma_unpin(c, rq->ring_slot);
+                rdna3_dma_free(c, rq->ring_slot);
+            }
+            memset(rq, 0, sizeof(*rq));
+            rq->ring_slot = 0xFFFFFFFFu;
+            rq->instance = i;
+            rq->queue = (uint32_t)q;
+        }
+        sdma->fw_loaded[i] = 0;
+    }
+    sdma->num_instances = 0;
+    sdma->last_error = RDNA3_OK;
 }

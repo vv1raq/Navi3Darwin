@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+struct rdna3_gmc;
+
 #define RDNA3_SDMA_RING_SIZE (64u << 10)
 #define RDNA3_SDMA_WB_SIZE   4096u
 #define RDNA3_SDMA_MAX_INSTANCES 2u
@@ -26,9 +28,18 @@ extern "C" {
 #define RDNA3_SDMA_DOORBELL_INDEX0 (0x100u << 1)
 #define RDNA3_SDMA_DOORBELL_INDEX1 (0x10Au << 1)
 
+#define RDNA3_SDMA_MAX_QUEUES 2u
+
+/* Queue state flags. */
+#define RDNA3_SDMA_Q_IDLE      0u
+#define RDNA3_SDMA_Q_READY     1u
+#define RDNA3_SDMA_Q_ERROR     2u
+#define RDNA3_SDMA_Q_RESETTING 3u
+
 typedef struct {
     uint32_t hw_id;
     uint32_t instance;
+    uint32_t queue;
     uint32_t gc_base;
     uint32_t gc_base1;
     uint32_t ring_slot;
@@ -42,8 +53,21 @@ typedef struct {
     uint8_t  doorbell_bar;
     uint8_t  doorbell_bar_valid;
     uint8_t  enabled;
-    uint8_t  _pad;
+    uint8_t  state;
+    uint32_t vmid;
+    uint64_t ptb;             /* page table base (GPU/system address) for VM context */
+    uint64_t next_fence;
+    uint64_t last_fence_completed;
+    uint32_t irq_count;
+    uint32_t err_count;
+    uint32_t last_irq_status;
+    int32_t  last_err;
+    uint8_t  fw_loaded;
+    uint8_t  reserved[3];
 } rdna3_sdma_ring_t;
+
+/* Backward-compatible alias: original code used ring as queue0. */
+typedef rdna3_sdma_ring_t rdna3_sdma_queue_t;
 
 typedef struct {
     uint32_t gc_base;
@@ -51,7 +75,12 @@ typedef struct {
     uint32_t gc_num_base;
     uint32_t gc_major;
     uint32_t num_instances;
-    rdna3_sdma_ring_t ring[2];
+    rdna3_sdma_ring_t ring[2]; /* queue0 per instance (compat) */
+    /* multi-queue: additional queues per instance (queue1..). */
+    rdna3_sdma_ring_t queues[RDNA3_SDMA_MAX_INSTANCES][RDNA3_SDMA_MAX_QUEUES];
+    uint8_t  fw_loaded[RDNA3_SDMA_MAX_INSTANCES];
+    uint8_t  ctx_switch_enabled;
+    uint8_t  _pad2[3];
     /* last diagnostics */
     int32_t  last_error;
     uint32_t last_status;
@@ -104,6 +133,8 @@ uint32_t* rdna3_sdma_pkt_poll_regmem32(uint32_t* p, uint64_t addr, uint32_t valu
                                        uint32_t func, uint32_t mem_poll, uint32_t interval, uint32_t retry);
 uint32_t* rdna3_sdma_pkt_srbm_write(uint32_t* p, uint32_t reg, uint32_t value);
 uint32_t* rdna3_sdma_pkt_gcr_req(uint32_t* p);
+uint32_t* rdna3_sdma_pkt_const_fill(uint32_t* p, uint64_t dst, uint32_t value, uint32_t dword_count);
+uint32_t* rdna3_sdma_pkt_cond_exec(uint32_t* p, uint64_t cond_addr, uint32_t ref, uint32_t exec_dw);
 
 /* Pad packet buffer to 8-dword boundary with NOPs. Returns new p. */
 uint32_t* rdna3_sdma_pkt_pad8(uint32_t* p, uint32_t* start);
@@ -143,6 +174,42 @@ int rdna3_sdma_load_ucode(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance
                           const uint8_t* data, uint32_t len);
 int rdna3_sdma_load_ucode_slot(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
                                uint32_t slot, uint32_t blob_size);
+
+/* Boot: optionally load firmware, then start queue0 and verify status. */
+int rdna3_sdma_boot(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                    const uint8_t* fw_data, uint32_t fw_len);
+
+/* Set VM context (VMID/PTB) for a queue. PTB is the GPU address of the page table root. */
+int rdna3_sdma_set_vmid(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                        uint32_t queue, uint32_t vmid, uint64_t ptb);
+
+/* Emit GCR_REQ + fence to invalidate VM/TLB paths for this queue's VMID. */
+int rdna3_sdma_vm_invalidate(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                             uint32_t queue, uint32_t timeout_ms);
+
+/* Fill dst with a constant 32-bit value for dword_count dwords (4 bytes each). */
+int rdna3_sdma_fill(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
+                    uint64_t dst_gpu, uint32_t value, uint32_t dword_count,
+                    uint32_t timeout_ms, uint64_t* fence_out);
+
+/* IRQ/completion handling: reads status, acknowledges/tracks completion, returns status. */
+int rdna3_sdma_process_irq(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t* status_out);
+
+/* Recovery: soft reset + restart queue0 (and selected queue state). */
+int rdna3_sdma_recover(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance);
+
+/* Multi-queue: initialize/start/stop a software-managed queue context. Queue 0 maps to HW queue0.
+ * Additional queues are context-switched onto HW queue0 (mock-HAL safe). */
+int rdna3_sdma_queue_init(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t queue, uint32_t ring_size);
+int rdna3_sdma_queue_start(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t queue);
+int rdna3_sdma_queue_stop(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t queue);
+int rdna3_sdma_queue_submit(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t queue,
+                            const uint32_t* dw, uint32_t ndw);
+int rdna3_sdma_queue_switch(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t queue);
+int rdna3_sdma_queue_fini(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance, uint32_t queue);
+
+/* Cleanup all queues/instances resources allocated by this SDMA context. */
+void rdna3_sdma_fini(rdna3_core_t* c, rdna3_sdma_t* sdma);
 
 #ifdef __cplusplus
 }

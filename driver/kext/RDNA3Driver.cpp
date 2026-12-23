@@ -670,10 +670,11 @@ void RDNA3Driver::InitRings()
         if (rdna3_sdma_ring_init(&ivars->core, &ivars->sdma, 0, RDNA3_SDMA_RING_SIZE) == RDNA3_OK) {
             MapSdmaRing(ivars);
             (void)rdna3_sdma_emit_init(&ivars->sdma_emit, &ivars->core, &ivars->sdma, 0);
-            /* Start is best-effort; firmware may be required on real hardware. */
-            int src = rdna3_sdma_start(&ivars->core, &ivars->sdma, 0);
-            if (src) LOG("SDMA0 start skipped/failed: %d (firmware/hw bring-up may be required)", src);
-            else LOG("SDMA0 ring started");
+            /* Boot path: optional direct FW load (none here) + start + status/error checks.
+             * Firmware may be PSP-loaded later; failure is non-fatal for driver bring-up. */
+            int src = rdna3_sdma_boot(&ivars->core, &ivars->sdma, 0, nullptr, 0);
+            if (src) LOG("SDMA0 boot/start skipped/failed: %d (firmware/hw bring-up may be required)", src);
+            else LOG("SDMA0 ring started (status verified)");
             sdmaReady = true;
         } else {
             LOG("SDMA ring init failed");
@@ -2182,7 +2183,7 @@ kern_return_t RDNA3Driver::SdmaSmoke(uint32_t instance, uint32_t timeoutMs, uint
     uint64_t fence = 0;
     int rc = rdna3_sdma_smoke_copy(&ivars->core, &ivars->sdma, instance, timeout, &fence);
     if (rc) {
-        if (rc == RDNA3_E_TIMEDOUT) { (void)rdna3_sdma_soft_reset(&ivars->core, &ivars->sdma, instance); (void)rdna3_sdma_start(&ivars->core, &ivars->sdma, instance); }
+        if (rc == RDNA3_E_TIMEDOUT || rc == RDNA3_E_IO) { (void)rdna3_sdma_recover(&ivars->core, &ivars->sdma, instance); }
         return K(rc);
     }
     *fenceOut = fence;
@@ -2284,8 +2285,8 @@ kern_return_t RDNA3Driver::RecoverSource(uint32_t kind, uint32_t instance)
         return kIOReturnSuccess;
     }
     case 3:
-        /* MES queue-specific recovery is not fully wired; use global recovery. */
-        LOG("MES: source-specific recovery requested (instance=%u), falling back to GPURecovery", instance);
+        /* MES queue-specific recovery is not implemented; use full GPU recovery. */
+        LOG("MES: source-specific recovery requested (instance=%u), using GPURecovery", instance);
         return GPURecovery();
     default:
         return kIOReturnBadArgument;
@@ -2413,6 +2414,42 @@ kern_return_t RDNA3Driver::GPURecovery()
     if (InitIH()) {                                   /* optional: rings stay polled without it */
         for (uint32_t i = 0; i < ivars->core.nrings; i++)
             rdna3_ring_irq_attach(&ivars->core, i);
+    }
+
+    /* Reload firmware and restart engines after reset (PSP path). */
+    if (!firstErr && ivars->pspFwLoaded) {
+        const rdna3_psp_boot_info_t& b = ivars->pspBoot;
+        int rc = rdna3_nbio_doorbell_init(&ivars->core);
+        if (rc) { LOG("RECOVERY: doorbell init failed: %d", rc); firstErr = rc; }
+
+        if (!firstErr) {
+            rc = rdna3_mes_boot_psp(&ivars->core, &ivars->mes, b.mes_start, b.mes_kiq_start);
+            if (!rc) {
+                rdna3_gfx_mapper_t mapper = { ivars, MapGfxFw, UnmapGfxFw };
+                rc = rdna3_mes_hw_init(&ivars->core, &ivars->mes, &mapper);
+            }
+            if (rc) { LOG("RECOVERY: MES restart failed: %d", rc); firstErr = rc; }
+            else LOG("RECOVERY: MES restarted, version 0x%x", ivars->mes.sched_version);
+        }
+
+        if (!firstErr && ivars->gfx.ring_slot < RDNA3_MAX_DMA) {
+            rc = rdna3_gfx_adopt_psp(&ivars->core, &ivars->gfx, &b.pfp, &b.me, &b.mec);
+            if (!rc) rc = rdna3_gfx_start(&ivars->core, &ivars->gfx);
+            if (!rc) rc = rdna3_gfx_mec_start(&ivars->core, &ivars->gfx);
+            if (rc) { LOG("RECOVERY: GFX/MEC restart failed: %d (stage %u)", rc, (unsigned)ivars->gfx.fail_stage); firstErr = rc; }
+            else LOG("RECOVERY: GFX/MEC restarted");
+        } else if (!firstErr) {
+            LOG("RECOVERY: GFX ring not ready after rebuild");
+            firstErr = RDNA3_E_NOTREADY;
+        }
+
+        /* MES queues were dropped by stop/reset; clients must remap. */
+        if (!firstErr) {
+            /* no-op: state is clean */
+        }
+    } else if (!firstErr && !ivars->pspFwLoaded) {
+        /* Direct-load path: firmware must be reloaded by user space. */
+        LOG("RECOVERY: direct-load firmware not auto-reloaded (reload required)");
     }
 
     DumpEngineState(ivars, firstErr ? "recovery.end.error" : "recovery.end.ok");
