@@ -301,9 +301,12 @@ static int ih_ring_doorbell(rdna3_core_t* c, uint32_t doorbell_index, uint32_t r
     if (rdna3_ring_find_doorbell_bar(c, &bar) != RDNA3_OK) return RDNA3_E_NOENT;
     /* Validate mapping plausibly points at a doorbell BAR. */
     if (c->doorbell_bar == 0xFF || c->doorbell_bar_size == 0) return RDNA3_E_NOENT;
-    if (c->doorbell_bar_size && (uint64_t)(doorbell_index * 4u + 8u) > c->doorbell_bar_size)
+    if (c->doorbell_bar != bar) return RDNA3_E_DATA;
+    uint64_t off = (uint64_t)doorbell_index * 4u;
+    if (c->doorbell_bar_size && (off + 4u) > c->doorbell_bar_size)
         return RDNA3_E_NOSPC;
-    return rdna3_bar_write64(c, bar, doorbell_index * 4u, (uint64_t)rptr);
+    /* RPTR doorbell write (32-bit value). MMIO RPTR register remains the fallback. */
+    return rdna3_bar_write64(c, bar, (uint32_t)off, (uint64_t)rptr);
 }
 
 /* enable one ring; gpu_va selects MC_SPACE. */
@@ -483,7 +486,7 @@ static uint32_t ih_fault_status_reg(uint8_t hub, uint32_t* off_out)
 
 uint32_t rdna3_ih_read_l2_fault_status(rdna3_core_t* c, uint8_t hub)
 {
-    /* Best-effort: read/clear VM_L2_PROTECTION_FAULT_STATUS for the reporting hub.
+    /* Best-effort: read/clear VM_L2_PROTECTION_FAULT_STATUS for the selected hub.
      * hub 0 = GFXHUB (GC base), hub 1 = MMHUB (MMHUB base). */
     if (!c) return 0;
     const RDNA3IPEntry* ip = NULL;
@@ -503,6 +506,52 @@ uint32_t rdna3_ih_read_l2_fault_status(rdna3_core_t* c, uint8_t hub)
     return st;
 }
 
+uint32_t rdna3_ih_read_clear_both_fault_status(rdna3_core_t* c, rdna3_ih_ring_t* ih)
+{
+    /* Read/clear MMHUB and GFXHUB fault status. Either may latch independently. */
+    uint32_t gfx = rdna3_ih_read_l2_fault_status(c, 0);
+    uint32_t mm  = rdna3_ih_read_l2_fault_status(c, 1);
+    if (ih) {
+        if (gfx) ih->stats.last_gfxhub_fault_status = gfx;
+        if (mm)  ih->stats.last_mmhub_fault_status  = mm;
+    }
+    return (gfx ? 1u : 0u) | (mm ? 2u : 0u);
+}
+
+static uint64_t ih_fault_addr(const RDNA3IHEntry* e)
+{
+    if (!e) return 0;
+    return ((uint64_t)e->context[0] << 12) | (((uint64_t)e->context[1] & 0xFu) << 44);
+}
+
+static int ih_retry_cam_match(const rdna3_ih_retry_cam_t* cam,
+                              uint8_t hub, uint16_t pasid, uint8_t vmid,
+                              uint8_t node_id, uint64_t addr)
+{
+    if (!cam || !cam->valid) return 0;
+    return cam->hub == hub && cam->pasid == pasid && cam->vmid == vmid &&
+           cam->node_id == node_id && cam->addr == addr;
+}
+
+static uint32_t ih_retry_cam_index_from_newest(const rdna3_ih_ring_t* ih, uint32_t newest_index,
+                                               int* ok_out)
+{
+    if (ok_out) *ok_out = 0;
+    if (!ih) return 0;
+    uint32_t seen = 0;
+    for (uint32_t i = 0; i < RDNA3_IH_RETRY_CAM_MAX; i++) {
+        uint32_t idx = (ih->retry_cam_head + RDNA3_IH_RETRY_CAM_MAX - 1u - i) % RDNA3_IH_RETRY_CAM_MAX;
+        const rdna3_ih_retry_cam_t* e = &ih->retry_cam[idx];
+        if (!e->valid) continue;
+        if (seen == newest_index) {
+            if (ok_out) *ok_out = 1;
+            return idx;
+        }
+        seen++;
+    }
+    return 0;
+}
+
 static void ih_retry_cam_push(rdna3_ih_ring_t* ih, const rdna3_ih_retry_cam_t* cam)
 {
     if (!ih || !cam) return;
@@ -518,7 +567,7 @@ uint32_t rdna3_ih_retry_cam_pending(const rdna3_ih_ring_t* ih)
     uint32_t n = 0;
     for (uint32_t i = 0; i < RDNA3_IH_RETRY_CAM_MAX; i++) {
         const rdna3_ih_retry_cam_t* e = &ih->retry_cam[i];
-        if (e->valid && !e->serviced) n++;
+        if (e->valid && !e->replayed) n++;
     }
     return n;
 }
@@ -538,16 +587,30 @@ uint32_t rdna3_ih_retry_cam_snapshot(const rdna3_ih_ring_t* ih,
     return copied;
 }
 
+uint32_t rdna3_ih_retry_cam_replay_one(rdna3_ih_ring_t* ih, uint32_t newest_index)
+{
+    if (!ih) return 0;
+    int ok = 0;
+    uint32_t idx = ih_retry_cam_index_from_newest(ih, newest_index, &ok);
+    if (!ok) return 0;
+    rdna3_ih_retry_cam_t* e = &ih->retry_cam[idx];
+    if (!e->valid || e->replayed) return 0;
+    e->replayed = 1;
+    ih->stats.retry_cam_serviced++;
+    ih->stats.retry_cam_pending = rdna3_ih_retry_cam_pending(ih);
+    return 1;
+}
+
 uint32_t rdna3_ih_retry_cam_replay_all(rdna3_ih_ring_t* ih)
 {
     if (!ih) return 0;
     uint32_t n = 0;
     for (uint32_t i = 0; i < RDNA3_IH_RETRY_CAM_MAX; i++) {
         rdna3_ih_retry_cam_t* e = &ih->retry_cam[i];
-        if (e->valid && !e->serviced) {
+        if (e->valid && !e->replayed) {
             /* Software replay bookkeeping: the mapping must have been serviced by the
              * VM/fault handler before calling this. We mark the CAM entry replayed. */
-            e->serviced = 1;
+            e->replayed = 1;
             n++;
         }
     }
@@ -556,6 +619,27 @@ uint32_t rdna3_ih_retry_cam_replay_all(rdna3_ih_ring_t* ih)
         ih->stats.retry_cam_pending = rdna3_ih_retry_cam_pending(ih);
     }
     return n;
+}
+
+uint32_t rdna3_ih_retry_cam_clear_one(rdna3_ih_ring_t* ih, uint32_t newest_index)
+{
+    if (!ih) return 0;
+    int ok = 0;
+    uint32_t idx = ih_retry_cam_index_from_newest(ih, newest_index, &ok);
+    if (!ok) return 0;
+    rdna3_ih_retry_cam_t* e = &ih->retry_cam[idx];
+    if (!e->valid) return 0;
+    memset(e, 0, sizeof(*e));
+    ih->stats.retry_cam_pending = rdna3_ih_retry_cam_pending(ih);
+    return 1;
+}
+
+void rdna3_ih_retry_cam_clear_all(rdna3_ih_ring_t* ih)
+{
+    if (!ih) return;
+    memset(ih->retry_cam, 0, sizeof(ih->retry_cam));
+    ih->retry_cam_head = 0;
+    ih->stats.retry_cam_pending = 0;
 }
 
 void rdna3_ih_ack_retry_fault(rdna3_core_t* c, rdna3_ih_ring_t* ih, const RDNA3IHEntry* e)
@@ -567,34 +651,57 @@ void rdna3_ih_ack_retry_fault(rdna3_core_t* c, rdna3_ih_ring_t* ih, const RDNA3I
      * clear/replay the fault so translation can be retried. The exact CAM index registers are
      * ASIC-specific; we implement a safe software path that:
      *  - snapshots and W1C-clears VM_L2_PROTECTION_FAULT_STATUS for the reporting hub
+     *  - also reads/clears the peer hub (MMHUB/GFXHUB both covered)
      *  - records the fault in a software CAM ring (addr/vmid/pasid/client/node/timestamp)
-     *  - marks the CAM entry as serviced after status clear (best-effort replay)
+     *    as valid+acked, deduped to protect against repeated processing
+     *  - leaves replay to an explicit replay call after mapping/service is complete
      *
      * If a future HW-validated CAM register map is available, this function is the single
      * place to add CAM-index read + per-entry replay programming. */
     if (!c || !e) return;
     uint8_t hub = (e->client_id == RDNA3_IH_CLIENT_VMC) ? 1u : 0u;
     uint32_t st = rdna3_ih_read_l2_fault_status(c, hub);
+    /* Also clear/read the peer hub so MMHUB/GFXHUB status is not left latched. */
+    uint32_t peer = rdna3_ih_read_l2_fault_status(c, hub ? 0u : 1u);
     if (ih) {
-        if (hub == 0) ih->stats.last_gfxhub_fault_status = st ? st : ih->stats.last_gfxhub_fault_status;
-        else          ih->stats.last_mmhub_fault_status = st ? st : ih->stats.last_mmhub_fault_status;
+        if (hub == 0) {
+            if (st) ih->stats.last_gfxhub_fault_status = st;
+            if (peer) ih->stats.last_mmhub_fault_status = peer;
+        } else {
+            if (st) ih->stats.last_mmhub_fault_status = st;
+            if (peer) ih->stats.last_gfxhub_fault_status = peer;
+        }
+
+        const uint64_t addr = ih_fault_addr(e);
+        /* Dedupe: repeated delivery of the same pending fault must not create duplicate CAM work. */
+        for (uint32_t i = 0; i < RDNA3_IH_RETRY_CAM_MAX; i++) {
+            rdna3_ih_retry_cam_t* ex = &ih->retry_cam[i];
+            if (ih_retry_cam_match(ex, hub, e->pasid, e->vmid, e->node_id, addr) && !ex->replayed) {
+                ex->acked = 1;
+                if (st) ex->status = st;
+                ex->timestamp = e->timestamp;
+                for (uint32_t k = 0; k < 4; k++) ex->context[k] = e->context[k];
+                ih->stats.retry_cam_pending = rdna3_ih_retry_cam_pending(ih);
+                return;
+            }
+        }
 
         rdna3_ih_retry_cam_t cam;
         memset(&cam, 0, sizeof(cam));
         cam.valid = 1;
-        cam.serviced = 1; /* status W1C + software bookkeeping complete (best-effort) */
+        cam.acked = 1;
+        cam.replayed = 0;
         cam.hub = hub;
         cam.vmid = e->vmid;
         cam.pasid = e->pasid;
         cam.client_id = e->client_id;
         cam.source_id = e->source_id;
         cam.node_id = e->node_id;
-        cam.addr = ((uint64_t)e->context[0] << 12) | (((uint64_t)e->context[1] & 0xFu) << 44);
+        cam.addr = addr;
         cam.status = st;
         for (uint32_t i = 0; i < 4; i++) cam.context[i] = e->context[i];
         cam.timestamp = e->timestamp;
         ih_retry_cam_push(ih, &cam);
-        ih->stats.retry_cam_serviced++;
         ih->stats.retry_cam_pending = rdna3_ih_retry_cam_pending(ih);
     }
 }
@@ -610,16 +717,20 @@ static void ih_vm_fault(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e)
     ih->stats.last_vm_fault_hub = (e->client_id == RDNA3_IH_CLIENT_VMC) ? 1u : 0u;
     const int retry = (e->ring_id == 1 || e->vmid_type == 1);
     if (retry) {
-        /* Retry faults: ack() snapshots/clears status and records CAM. */
+        /* Retry faults: ack() snapshots/clears both hub statuses and records CAM (deduped). */
         ih->stats.vm_fault_retries++;
         rdna3_ih_ack_retry_fault(c, ih, e);
     } else {
-        uint32_t st = rdna3_ih_read_l2_fault_status(c, ih->stats.last_vm_fault_hub);
-        if (st) ih->stats.last_vm_fault_status = st;
+        /* Non-retry: read/clear both GFXHUB and MMHUB fault status to avoid leaving
+         * either hub latched; record reporting hub status as last fault status. */
+        uint32_t gfx = rdna3_ih_read_l2_fault_status(c, 0);
+        uint32_t mm  = rdna3_ih_read_l2_fault_status(c, 1);
+        if (gfx) ih->stats.last_gfxhub_fault_status = gfx;
+        if (mm)  ih->stats.last_mmhub_fault_status  = mm;
         if (ih->stats.last_vm_fault_hub == 0) {
-            if (st) ih->stats.last_gfxhub_fault_status = st;
+            if (gfx) ih->stats.last_vm_fault_status = gfx;
         } else {
-            if (st) ih->stats.last_mmhub_fault_status = st;
+            if (mm) ih->stats.last_vm_fault_status = mm;
         }
     }
 }
@@ -635,11 +746,21 @@ static void ih_sdma(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e)
 
 static void ih_mes(rdna3_core_t* c, void* ctx, const RDNA3IHEntry* e)
 {
-    (void)c;
     rdna3_ih_ring_t* ih = (rdna3_ih_ring_t*)ctx;
+    if (!ih) return;
     ih->stats.mes_irqs++;
     if (e) ih->stats.last_mes_source = e->source_id;
-    /* Queue-specific recovery is handled by the driver layer; core records the source. */
+    /* Non-blocking log drain; does not call back into IH. */
+    if (ih->mes && ih->mes_drain)
+        ih->mes_drain(c, ih->mes);
+}
+
+void rdna3_ih_set_mes(rdna3_ih_ring_t* ih, void* mes,
+                     void (*drain)(rdna3_core_t* c, void* mes))
+{
+    if (!ih) return;
+    ih->mes = mes;
+    ih->mes_drain = drain;
 }
 
 int rdna3_ih_install_default_handlers(rdna3_ih_ring_t* ih)

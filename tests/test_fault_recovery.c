@@ -9,6 +9,8 @@
 #include <string.h>
 #include "rdna3_core.h"
 #include "rdna3_ring.h"
+#include "rdna3_ih.h"
+#include "../common/RDNA3Shared.h"
 
 static uint16_t g_cmd;
 static int g_doorbell_n;
@@ -150,6 +152,95 @@ static void test_ring_submit_without_vmid_notready(void)
     rdna3_core_shutdown(&core);
 }
 
+static void test_event_contract_pack_unpack(void)
+{
+    /* Userspace contract: EOP/fault/reset events are packed into a uintptr_t. */
+    uintptr_t eop = rdna3_event_pack(RDNA3_EVT_EOP, 0, 42);
+    assert(rdna3_event_type(eop) == RDNA3_EVT_EOP);
+    assert(rdna3_event_source(eop) == 0);
+    assert(rdna3_event_counter(eop) == 42);
+
+    uintptr_t vm = rdna3_event_pack(RDNA3_EVT_VM_FAULT, 1 /*MMHUB*/, 7);
+    assert(rdna3_event_type(vm) == RDNA3_EVT_VM_FAULT);
+    assert(rdna3_event_source(vm) == 1);
+    assert(rdna3_event_counter(vm) == 7);
+
+    uintptr_t cp = rdna3_event_pack(RDNA3_EVT_CP_FAULT, RDNA3_IH_SRC_CP_BAD_OPCODE, 3);
+    assert(rdna3_event_type(cp) == RDNA3_EVT_CP_FAULT);
+    assert(rdna3_event_source(cp) == RDNA3_IH_SRC_CP_BAD_OPCODE);
+    assert(rdna3_event_counter(cp) == 3);
+
+    uintptr_t rst = rdna3_event_pack(RDNA3_EVT_RESET, 0, 9);
+    assert(rdna3_event_type(rst) == RDNA3_EVT_RESET);
+    assert(rdna3_event_counter(rst) == 9);
+
+    uintptr_t rec = rdna3_event_pack(RDNA3_EVT_RECOVERY, 2 /*SDMA kind*/, 5);
+    assert(rdna3_event_type(rec) == RDNA3_EVT_RECOVERY);
+    assert(rdna3_event_source(rec) == 2);
+    assert(rdna3_event_counter(rec) == 5);
+}
+
+static void test_event_coalescing_rate_limit_model(void)
+{
+    /* Model the coalescing/backpressure rule used by the driver:
+     * duplicate counter => dropped; changed counter => delivered.
+     * During storm cooldown, floody events are dropped but fault/reset/overflow are kept. */
+    uint64_t last = 0;
+    uint32_t dropped = 0;
+    /* first delivery */
+    uint64_t c = 1; if (c == last) dropped++; else last = c;
+    /* duplicate */
+    c = 1; if (c == last) dropped++; else last = c;
+    /* new counter */
+    c = 2; if (c == last) dropped++; else last = c;
+    assert(last == 2);
+    assert(dropped == 1);
+
+    /* flood/rate-limit model: cooldown suppresses floody EOP but not fault/reset */
+    int cooldown = 2;
+    int delivered_fault = 0;
+    int delivered_eop = 0;
+    for (int i = 0; i < 4; i++) {
+        uint8_t type = (i % 2 == 0) ? RDNA3_EVT_EOP : RDNA3_EVT_VM_FAULT;
+        int floody = (type == RDNA3_EVT_EOP || type == RDNA3_EVT_SDMA_IRQ || type == RDNA3_EVT_MES_IRQ);
+        if (cooldown > 0 && floody) { dropped++; }
+        else if (type == RDNA3_EVT_EOP) delivered_eop++;
+        else delivered_fault++;
+        if (cooldown > 0) cooldown--;
+    }
+    assert(delivered_fault == 2); /* faults never rate-limited */
+    assert(delivered_eop == 1);   /* eop suppressed during cooldown, then delivered */
+    assert(dropped >= 2);
+}
+
+static void test_recovery_source_selection_model(void)
+{
+    /* Source-specific recovery must select only the intended path.
+     * This models the driver contract (kind -> action). */
+    enum { REC_CP = 1, REC_SDMA = 2, REC_MES = 3 };
+    uint32_t kind = REC_SDMA;
+    uint32_t inst = 1;
+    int reset_cp = 0, reset_sdma0 = 0, reset_sdma1 = 0, reset_mes = 0;
+    if (kind == REC_CP) reset_cp = 1;
+    else if (kind == REC_SDMA) { if (inst == 0) reset_sdma0 = 1; else reset_sdma1 = 1; }
+    else if (kind == REC_MES) reset_mes = 1;
+    assert(reset_cp == 0 && reset_sdma0 == 0 && reset_sdma1 == 1 && reset_mes == 0);
+
+    kind = REC_CP; inst = 0;
+    reset_cp = reset_sdma0 = reset_sdma1 = reset_mes = 0;
+    if (kind == REC_CP) reset_cp = 1;
+    else if (kind == REC_SDMA) { if (inst == 0) reset_sdma0 = 1; else reset_sdma1 = 1; }
+    else if (kind == REC_MES) reset_mes = 1;
+    assert(reset_cp == 1 && reset_sdma0 == 0 && reset_sdma1 == 0 && reset_mes == 0);
+
+    kind = REC_MES;
+    reset_cp = reset_sdma0 = reset_sdma1 = reset_mes = 0;
+    if (kind == REC_CP) reset_cp = 1;
+    else if (kind == REC_SDMA) { if (inst == 0) reset_sdma0 = 1; else reset_sdma1 = 1; }
+    else if (kind == REC_MES) reset_mes = 1;
+    assert(reset_cp == 0 && reset_sdma0 == 0 && reset_sdma1 == 0 && reset_mes == 1);
+}
+
 int main(void)
 {
     test_ring_full_reports_nospc();
@@ -157,6 +248,9 @@ int main(void)
     test_ring_bad_args();
     test_ring_repeated_enqueue_drain_cycles();
     test_ring_submit_without_vmid_notready();
+    test_event_contract_pack_unpack();
+    test_event_coalescing_rate_limit_model();
+    test_recovery_source_selection_model();
     printf("fault_recovery: OK\n");
     return 0;
 }

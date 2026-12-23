@@ -39,6 +39,8 @@
 extern "C" {
 #endif
 
+struct rdna3_mes_t; /* forward decl */
+
 #define RDNA3_IH_ENTRY_DWORDS 8u
 #define RDNA3_IH_ENTRY_SIZE (RDNA3_IH_ENTRY_DWORDS * 4u)
 #define RDNA3_IH_RING_SIZE (256u << 10)
@@ -104,11 +106,18 @@ typedef struct {
 
 /* Software view of one retry page fault (CAM-style tracking). The hardware CAM is
  * ASIC-specific; this record captures the fault so the driver can service/replay it and
- * expose diagnostics. `serviced` is set once rdna3_ih_ack_retry_fault() has cleared the
- * hub fault status / performed best-effort replay bookkeeping. */
+ * expose diagnostics.
+ *
+ * Lifecycle (software model, no HW CAM programming):
+ *  - record/ack: fault observed on ring1 -> fault status snapshot+W1C clear, CAM entry
+ *    recorded as valid+acked (deduped by hub/vmid/pasid/addr/node).
+ *  - replay: software has fixed the mapping and requests replay bookkeeping -> replayed=1.
+ *  - clear: remove entry (or all) after replay or on reset.
+ * Repeated delivery of the same fault does not create duplicate pending CAM work. */
 typedef struct {
     uint8_t  valid;
-    uint8_t  serviced;
+    uint8_t  acked;         /* fault status snapshot/W1C clear performed */
+    uint8_t  replayed;      /* replay/mapping-fix bookkeeping completed */
     uint8_t  hub;           /* 0 = GFXHUB, 1 = MMHUB */
     uint8_t  vmid;
     uint16_t pasid;
@@ -116,7 +125,7 @@ typedef struct {
     uint8_t  source_id;
     uint8_t  node_id;
     uint8_t  _pad[3];
-    uint64_t addr;          /* faulting page address */
+    uint64_t addr;          /* faulting page address (48-bit) */
     uint32_t status;        /* VM_L2_PROTECTION_FAULT_STATUS snapshot */
     uint32_t context[4];    /* raw IH context dwords */
     uint64_t timestamp;
@@ -219,6 +228,8 @@ typedef struct {
     /* Retry CAM software tracking (ring1 page faults). */
     rdna3_ih_retry_cam_t retry_cam[RDNA3_IH_RETRY_CAM_MAX];
     uint32_t retry_cam_head;    /* next slot to overwrite when full */
+    void* mes;                  /* optional MES context */
+    void (*mes_drain)(rdna3_core_t* c, void* mes);
 } rdna3_ih_ring_t;
 
 /* Allocate ring 0 (ring_size bytes, power of two, >= 4096) with its writeback page and the
@@ -241,6 +252,10 @@ int rdna3_ih_register(rdna3_ih_ring_t* ih, uint8_t client, uint16_t source,
 
 /* CP EOP, CP faults and GPUVM faults (see rdna3_ih.c for what each one does). */
 int rdna3_ih_install_default_handlers(rdna3_ih_ring_t* ih);
+
+/* Bind MES instance for interrupt-driven log drain (optional). */
+void rdna3_ih_set_mes(rdna3_ih_ring_t* ih, void* mes,
+                     void (*drain)(rdna3_core_t* c, void* mes));
 
 /* Address the IH uses for the ring: ring_gpu if set, else the bus address. */
 uint64_t rdna3_ih_ring_addr(const rdna3_ih_ring_t* ih);
@@ -267,22 +282,37 @@ int rdna3_ih_process(rdna3_core_t* c, rdna3_ih_ring_t* ih);
  * Returns the status value (0 on unsupported/unavailable). */
 uint32_t rdna3_ih_read_l2_fault_status(rdna3_core_t* c, uint8_t hub);
 
-/* Full software retry-fault handling (best-effort):
- * - snapshots fault status (MMHUB/GFXHUB) and clears W1C status
- * - records the fault in the software retry CAM ring
- * - marks the CAM entry serviced (replay bookkeeping)
+/* Read and W1C-clear fault status for both hubs (GFXHUB then MMHUB).
+ * Returns bit0 if GFXHUB had status, bit1 if MMHUB had status. */
+uint32_t rdna3_ih_read_clear_both_fault_status(rdna3_core_t* c, rdna3_ih_ring_t* ih);
+
+/* Retry-fault handling (best-effort, no HW CAM programming):
+ * - snapshots/clears VM_L2_PROTECTION_FAULT_STATUS for the reporting hub and also
+ *   reads/clears the peer hub (MMHUB/GFXHUB both covered for diagnostics)
+ * - records the fault in the software retry CAM as valid+acked (deduped)
+ * - does NOT mark replayed; call rdna3_ih_retry_cam_replay_* after mapping fix
  * Safe to call from IH handler context; does not sleep. */
 void rdna3_ih_ack_retry_fault(rdna3_core_t* c, rdna3_ih_ring_t* ih, const RDNA3IHEntry* e);
 
-/* Return number of pending (valid && !serviced) retry CAM entries. */
+/* Return number of pending retry CAM entries (valid && !replayed). */
 uint32_t rdna3_ih_retry_cam_pending(const rdna3_ih_ring_t* ih);
 
 /* Copy out retry CAM entries (newest-first). Returns number copied. */
 uint32_t rdna3_ih_retry_cam_snapshot(const rdna3_ih_ring_t* ih,
                                      rdna3_ih_retry_cam_t* out, uint32_t max_out);
 
-/* Mark all valid retry CAM entries as serviced (software replay complete). Returns count. */
+/* Mark one pending CAM entry replayed (by snapshot index in newest-first order).
+ * Returns 1 if an entry was replayed, 0 otherwise. */
+uint32_t rdna3_ih_retry_cam_replay_one(rdna3_ih_ring_t* ih, uint32_t newest_index);
+
+/* Mark all valid pending retry CAM entries as replayed. Returns count. */
 uint32_t rdna3_ih_retry_cam_replay_all(rdna3_ih_ring_t* ih);
+
+/* Clear one CAM entry (by newest-first index). Returns 1 if cleared. */
+uint32_t rdna3_ih_retry_cam_clear_one(rdna3_ih_ring_t* ih, uint32_t newest_index);
+
+/* Clear all CAM entries and reset pending counters. */
+void rdna3_ih_retry_cam_clear_all(rdna3_ih_ring_t* ih);
 
 /* MSI/doorbell self-test diagnostics (no HW side effects except optional MMIO reads).
  * Returns 0 on success; fills out booleans/values when pointers are non-NULL. */

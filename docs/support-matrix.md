@@ -36,9 +36,13 @@ This document is the canonical snapshot of what Navi3Darwin supports. Update it 
 | GFX | RLC/PFP/ME/MEC load, CP start, MEC pipe start/status check | bringup-gated | `RDNA3Bringup` | no | RS64 path; MEC start verifies RS64_CNTL active/halt/reset status. Mock-tested; not HW-validated. |
 | GFX | Soft reset / recovery | bringup-gated | `RDNA3Bringup` | no | Engine reset only; microcode lost. KEXT `GPURecovery` stops engines, rebuilds rings/GART, reloads PSP firmware and restarts MES/GFX/MEC on PSP path (mock-tested). No HW validation. |
 | SDMA | SDMA v6.0 queue0 path: FW load/boot (direct ucode) + start status checks, linear copy/fill/fence/wait, GCR VM invalidation packet + VMID/PTB context, IRQ status/completion handling, timeout/recovery, software multi-queue/context switching | partial | `RDNA3Bringup` | no | End-to-end on mock HAL only; no real HW validation. |
-| IH | MSI/workloop, ring0 drain/overflow, handlers | bringup-gated | `RDNA3Bringup` | no | Mock-tested; MSI untested. |
-| IH | Ring1 retry, doorbell RPTR, storm throttle | partial | `RDNA3Bringup` | no | Minimal ack/clear only. |
-| MES | Pipe0/KIQ boot, command queues, SET_HW_RESOURCES, ADD/REMOVE/SUSPEND/RESUME | bringup-gated | `RDNA3Bringup` | no | Mock-tested only; no TLB invalidation for MES-assigned VMIDs. |
+| IH | MSI/workloop, ring0+ring1 drain/overflow, handlers, storm throttle | bringup-gated | `RDNA3Bringup` | no | Mock-tested core/KEXT paths; real MSI delivery still unvalidated on HW. |
+| IH | Retry CAM ack/replay/clear + dedupe (repeated fault protection) | partial | `RDNA3Bringup` | no | Software CAM model only (no HW CAM-index programming). Mock-tested. |
+| IH | MMHUB+GFXHUB VM_L2 fault status read/W1C clear | partial | `RDNA3Bringup` | no | Both hubs read/cleared on fault paths; mock-tested. No HW validation. |
+| IH | Doorbell RPTR (BAR2) with MMIO fallback + diagnostics | partial | `RDNA3Bringup` + `RDNA3IHUseDoorbell` | no | Stable BAR2 write when valid; MMIO RPTR always published as fallback. Mock-tested. |
+| Recovery | Source-specific recovery (CP/GFX, SDMA instance, MES path) | bringup-gated | `RDNA3Bringup` | no | Resets only selected path and notifies clients; MES restart requires PSP-booted state. Mock-tested primitives/contract; no HW validation. |
+| Events | EOP/fault/reset/recovery userspace contract + backpressure/rate limit | partial | n/a | no | Coalesced packed events, storm cooldown drops floody EOP/SDMA/MES notifications, counters exposed via IH stats. No HW validation. |
+| MES | Pipe0/KIQ boot, command queues, SET_HW_RESOURCES, ADD/REMOVE/SUSPEND/RESUME, queue lifecycle/ownership | bringup-gated | `RDNA3Bringup` | no | Mock-tested only. MES queue VMIDs are TLB-invalidated in software (VMID 8..15); no HW validation. |
 | MES | Compute queue MQD/ring/WB/doorbell + MES ADD_QUEUE map/unmap, compute submit/fence (MES/N48N path) | partial | `RDNA3Bringup` | no | Mock-tested core path (MQD init, GART map, ADD_QUEUE, doorbell ring, IB+fence completion, N48N COMPUTE emitter routing). No HW validation; no real HQD register programming beyond MES packet submission. |
 | DCN | Probe/readback (pipes/OTG/HUBP/HPD) | supported | - | no | Read-only. |
 | DCN | Scanout/page flip (lock+address+status) | bringup-gated | `RDNA3Bringup` | no | Linear safe path; tiled/DCC unknown-span. |

@@ -24,7 +24,7 @@ static uint16_t g_cmd;
 static int g_live_dma;
 static int g_fail_writes;           /* every register write fails */
 
-#define CNTL_LOG_MAX 64
+#define CNTL_LOG_MAX 256
 static uint32_t g_cntl_log[CNTL_LOG_MAX];
 static int g_cntl_n;
 
@@ -473,6 +473,195 @@ int main(void)
     assert(rdna3_ring_flag_hw(&core, RDNA3_RING_HW_GC, 0) == 1);
     assert(rdna3_ring_flag_hw(&core, RDNA3_RING_HW_SDMA0, kRDNA3RingFlagIrq) == 0);
     assert(rdna3_ring_flag_hw(NULL, RDNA3_RING_HW_GC, 1) == 0);
+
+    /* ---- retry CAM: dedupe / ack / replay / clear ---- */
+    {
+        rdna3_ih_ring_t r1;
+        memset(&r1, 0, sizeof(r1));
+        assert(rdna3_ih_init(&core, &r1, 4096, 0) == RDNA3_OK);
+        assert(rdna3_ih_init_ring1(&core, &r1, 4096, 0) == RDNA3_OK);
+        assert(rdna3_ih_install_default_handlers(&r1) == RDNA3_OK);
+        assert(rdna3_ih_enable(&core, &r1) == RDNA3_OK);
+
+        /* two identical retry faults must not create duplicate pending CAM work */
+        for (int rep = 0; rep < 2; rep++) {
+            uint8_t* e = r1.ring1_cpu + (rep * RDNA3_IH_ENTRY_SIZE);
+            memset(e, 0, RDNA3_IH_ENTRY_SIZE);
+            put32(e + 0, (3u<<24) /*vmid*/ | (1u<<16) /*ring_id*/ | (0u<<8) | RDNA3_IH_CLIENT_VMC);
+            put32(e + 12, 0x77); /* pasid */
+            put32(e + 16, 0xCAFEBABEu); /* addr low */
+            put32(e + 20, 0x2u);        /* addr high nibble */
+        }
+        __atomic_store_n(r1.ring1_wptr_cpu, 64u, __ATOMIC_RELEASE);
+        assert(rdna3_ih_process(&core, &r1) == 2);
+        assert(r1.stats.vm_faults == 2);
+        assert(r1.stats.vm_fault_retries == 2);
+        assert(rdna3_ih_retry_cam_pending(&r1) == 1); /* deduped */
+        rdna3_ih_retry_cam_t snap[4] = {};
+        assert(rdna3_ih_retry_cam_snapshot(&r1, snap, 4) == 1);
+        assert(snap[0].valid && snap[0].acked && !snap[0].replayed);
+        assert(snap[0].hub == 1 && snap[0].vmid == 3 && snap[0].pasid == 0x77);
+        assert(snap[0].addr == ((uint64_t)0xCAFEBABEu << 12 | ((uint64_t)0x2u << 44)));
+
+        /* a different fault becomes a second pending entry */
+        uint8_t* e2 = r1.ring1_cpu + 64;
+        memset(e2, 0, RDNA3_IH_ENTRY_SIZE);
+        put32(e2 + 0, (4u<<24) | (1u<<16) | (0u<<8) | RDNA3_IH_CLIENT_GFX);
+        put32(e2 + 12, 0x88);
+        put32(e2 + 16, 0x1000u);
+        put32(e2 + 20, 0x0u);
+        __atomic_store_n(r1.ring1_wptr_cpu, 96u, __ATOMIC_RELEASE);
+        assert(rdna3_ih_process(&core, &r1) == 1);
+        assert(rdna3_ih_retry_cam_pending(&r1) == 2);
+
+        /* replay one, then replay all remaining */
+        assert(rdna3_ih_retry_cam_replay_one(&r1, 0) == 1);
+        assert(rdna3_ih_retry_cam_pending(&r1) == 1);
+        assert(rdna3_ih_retry_cam_replay_one(&r1, 0) == 0); /* already replayed entry skipped by snapshot position */
+        uint32_t replayed = rdna3_ih_retry_cam_replay_all(&r1);
+        assert(replayed == 1);
+        assert(rdna3_ih_retry_cam_pending(&r1) == 0);
+        assert(r1.stats.retry_cam_serviced >= 2);
+
+        /* clear */
+        uint8_t* e3 = r1.ring1_cpu + 96;
+        memset(e3, 0, RDNA3_IH_ENTRY_SIZE);
+        put32(e3 + 0, (5u<<24) | (1u<<16) | (0u<<8) | RDNA3_IH_CLIENT_GFX);
+        put32(e3 + 12, 0x99);
+        put32(e3 + 16, 0x2000u);
+        __atomic_store_n(r1.ring1_wptr_cpu, 128u, __ATOMIC_RELEASE);
+        assert(rdna3_ih_process(&core, &r1) == 1);
+        assert(rdna3_ih_retry_cam_pending(&r1) == 1);
+        assert(rdna3_ih_retry_cam_clear_one(&r1, 0) == 1);
+        assert(rdna3_ih_retry_cam_pending(&r1) == 0);
+        rdna3_ih_retry_cam_clear_all(&r1);
+        assert(rdna3_ih_retry_cam_pending(&r1) == 0);
+
+        assert(rdna3_ih_stop(&core, &r1) == RDNA3_OK);
+    }
+
+    /* ---- MMHUB + GFXHUB fault status read/clear ---- */
+    {
+        /* Simulate latched fault status in both hub blocks. */
+        const uint32_t mmhub_base = 0x3000u;
+        core.ip[3].hwID = RDNA3_HWID_MMHUB;
+        core.ip[3].numBase = 1;
+        core.ip[3].base[0] = mmhub_base;
+        core.ip_info.numIPs = 4;
+
+        uint32_t gfx_reg = (GC_BASE + 0x00066Cu);
+        uint32_t mm_reg  = (mmhub_base + 0x00066Cu);
+        g_regs[gfx_reg] = 0xA5A50001u;
+        g_regs[mm_reg]  = 0x5A5A0002u;
+        uint32_t st_g = rdna3_ih_read_l2_fault_status(&core, 0);
+        uint32_t st_m = rdna3_ih_read_l2_fault_status(&core, 1);
+        assert(st_g == 0xA5A50001u);
+        assert(st_m == 0x5A5A0002u);
+        /* W1C: register was written back with read value */
+        assert(g_regs[gfx_reg] == 0xA5A50001u);
+        assert(g_regs[mm_reg]  == 0x5A5A0002u);
+
+        /* clear-all helper reads/clears both and updates stats */
+        g_regs[gfx_reg] = 0x11u;
+        g_regs[mm_reg]  = 0x22u;
+        rdna3_ih_ring_t tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        uint32_t both = rdna3_ih_read_clear_both_fault_status(&core, &tmp);
+        assert(both == 0x3u);
+        assert(tmp.stats.last_gfxhub_fault_status == 0x11u);
+        assert(tmp.stats.last_mmhub_fault_status == 0x22u);
+
+        /* restore IP table */
+        memset(&core.ip[3], 0, sizeof(core.ip[3]));
+        core.ip_info.numIPs = 3;
+    }
+
+    /* ---- doorbell BAR2/fallback diagnostics ---- */
+    {
+        rdna3_ih_ring_t db;
+        memset(&db, 0, sizeof(db));
+        /* No doorbell BAR classified in core => fallback expected. */
+        core.doorbell_bar = 0xFF;
+        core.doorbell_bar_size = 0;
+        assert(rdna3_ih_init(&core, &db, 4096, 0x20) == RDNA3_OK);
+        assert(rdna3_ih_enable(&core, &db) == RDNA3_OK);
+        assert(db.stats.doorbell_fallback == 1);
+        assert(db.stats.doorbell_mode == 1);
+        assert(rdna3_ih_stop(&core, &db) == RDNA3_OK);
+
+        /* Valid BAR2 mapping => no fallback. */
+        memset(&db, 0, sizeof(db));
+        core.doorbell_bar = 2;
+        core.doorbell_bar_size = 2ull << 20;
+        assert(rdna3_ih_init(&core, &db, 4096, 0x20) == RDNA3_OK);
+        assert(rdna3_ih_enable(&core, &db) == RDNA3_OK);
+        assert(db.stats.doorbell_fallback == 0);
+        assert(db.stats.doorbell_mode == 1);
+        /* process writes doorbell; should remain stable */
+        g_seen_n = 0;
+        assert(rdna3_ih_register(&db, 0x66, 0x01, record, &db) == RDNA3_OK);
+        uint8_t* e = db.ring_cpu;
+        memset(e, 0, RDNA3_IH_ENTRY_SIZE);
+        put32(e + 0, (0u<<24) | (0u<<16) | (0x01u<<8) | 0x66u);
+        __atomic_store_n(db.wptr_cpu, 32u, __ATOMIC_RELEASE);
+        assert(rdna3_ih_process(&core, &db) == 1);
+        assert(db.stats.doorbell_fallback == 0);
+        assert(rdna3_ih_stop(&core, &db) == RDNA3_OK);
+        core.doorbell_bar = 0xFF;
+        core.doorbell_bar_size = 0;
+    }
+
+    /* ---- overflow/flood are bounded (no infinite loop) ---- */
+    {
+        rdna3_ih_ring_t ov;
+        memset(&ov, 0, sizeof(ov));
+        assert(rdna3_ih_init(&core, &ov, 4096, 0) == RDNA3_OK);
+        assert(rdna3_ih_enable(&core, &ov) == RDNA3_OK);
+        /* simulate overflow: wptr has overflow bit */
+        __atomic_store_n(ov.wptr_cpu, (1u << 0), __ATOMIC_RELEASE); /* WPTR_RB_OVERFLOW */
+        g_regs[R(0x84)] = (1u << 0); /* wptr reg overflow */
+        int n = rdna3_ih_process(&core, &ov);
+        assert(n >= 0);
+        assert(ov.stats.overflows >= 1);
+        assert(ov.stats.batches >= 0);
+        /* storm threshold is bounded by MAX_BATCH; repeated process() must not loop forever */
+        for (int i = 0; i < 8; i++) {
+            int n2 = rdna3_ih_process(&core, &ov);
+            assert(n2 >= 0 && n2 <= (int)RDNA3_IH_MAX_BATCH);
+        }
+        assert(rdna3_ih_stop(&core, &ov) == RDNA3_OK);
+    }
+
+    /* ---- fault from each source ---- */
+    {
+        rdna3_ih_ring_t fs;
+        memset(&fs, 0, sizeof(fs));
+        assert(rdna3_ih_init(&core, &fs, 4096, 0) == RDNA3_OK);
+        assert(rdna3_ih_install_default_handlers(&fs) == RDNA3_OK);
+        assert(rdna3_ih_enable(&core, &fs) == RDNA3_OK);
+        /* CP EOP */
+        uint8_t* e = fs.ring_cpu;
+        memset(e, 0, RDNA3_IH_ENTRY_SIZE * 4);
+        put32(e + 0, (0u<<24) | (0u<<16) | (RDNA3_IH_SRC_CP_EOP<<8) | RDNA3_IH_CLIENT_GRBM_CP);
+        /* CP bad opcode */
+        uint8_t* e1 = e + RDNA3_IH_ENTRY_SIZE;
+        put32(e1 + 0, (0u<<24) | (0u<<16) | (RDNA3_IH_SRC_CP_BAD_OPCODE<<8) | RDNA3_IH_CLIENT_GRBM_CP);
+        /* SDMA0 */
+        uint8_t* e2 = e + RDNA3_IH_ENTRY_SIZE * 2;
+        put32(e2 + 0, (0u<<24) | (0u<<16) | (0u<<8) | RDNA3_IH_CLIENT_SDMA0);
+        /* MES */
+        uint8_t* e3 = e + RDNA3_IH_ENTRY_SIZE * 3;
+        put32(e3 + 0, (0u<<24) | (0u<<16) | (7u<<8) | RDNA3_IH_CLIENT_MES);
+        __atomic_store_n(fs.wptr_cpu, (uint32_t)(RDNA3_IH_ENTRY_SIZE * 4), __ATOMIC_RELEASE);
+        assert(rdna3_ih_process(&core, &fs) == 4);
+        assert(fs.stats.cp_eop == 1);
+        assert(fs.stats.cp_faults == 1);
+        assert(fs.stats.sdma_irqs == 1);
+        assert(fs.stats.last_sdma_client == RDNA3_IH_CLIENT_SDMA0);
+        assert(fs.stats.mes_irqs == 1);
+        assert(fs.stats.last_mes_source == 7);
+        assert(rdna3_ih_stop(&core, &fs) == RDNA3_OK);
+    }
 
     /* ---- teardown ---- */
     assert(rdna3_ih_disable(&core, &ih) == RDNA3_OK && !ih.enabled);

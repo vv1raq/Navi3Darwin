@@ -73,7 +73,7 @@ struct RDNA3Driver::IVars {
     bool          ihReady;                  // the IH ring is enabled and the handler may run
     bool          ihMemoryLeaked;           // IH disable failed: DMA memory must not be freed
     uint32_t      ihLogBudget;              // rate limit for fault logging
-    /* Notify backpressure/coalescing (InterruptOccurred only). */
+    /* Notify backpressure/coalescing/rate limiting (InterruptOccurred only). */
     uint64_t      notifyLastEop;
     uint64_t      notifyLastVmFault;
     uint64_t      notifyLastCpFault;
@@ -81,7 +81,9 @@ struct RDNA3Driver::IVars {
     uint64_t      notifyLastMes;
     uint64_t      notifyLastOverflow;
     uint64_t      notifyLastStorm;
+    uint64_t      notifyLastRecovery;
     uint32_t      notifyDropped;
+    uint32_t      notifyCooldown;           /* interrupt-drain windows to suppress floody events */
 };
 
 #ifndef kIOInterruptTypePCIMessaged
@@ -770,6 +772,12 @@ bool RDNA3Driver::InitIH()
     rc = rdna3_ih_install_default_handlers(&ivars->ih);
     if (rc) { LOG("IH: handler setup failed: %d", rc); StopIH(); return false; }
 
+    /* Bind MES so IH can drain MES logs asynchronously. */
+    rdna3_ih_set_mes(&ivars->ih, &ivars->mes,
+                     [](rdna3_core_t* c, void* mes) {
+                         (void)rdna3_mes_irq_handle(c, (rdna3_mes_t*)mes);
+                     });
+
     // 3. With the GMC up the PSP owns IH_CHICKEN (see rdna3_ih.h), so address the ring through
     //    the GART; without it fall back to the bus address.
     if (ivars->gmc.ready) {
@@ -884,12 +892,20 @@ void RDNA3Driver::rdna3_notify_event(RDNA3Driver* self, uint8_t type, uint8_t so
 {
     if (!self || !self->ivars || self->ivars->stopping) return;
     if (coalesce && *last == counter) {
-        if (self->ivars) self->ivars->notifyDropped++;
+        self->ivars->notifyDropped++;
         return;
     }
-    /* Backpressure: one notification per event type per drain window (counter changed).
-     * During storms we still emit (counter changed) but the storm throttle in the
-     * interrupt handler limits drain frequency. */
+    /* Rate limiting during interrupt storms: suppress high-frequency event types
+     * (EOP/SDMA/MES) while cooldown is active. Fault/overflow/reset/recovery/storm
+     * events are still delivered (coalesced by counter) so diagnostics are not lost. */
+    if (self->ivars->notifyCooldown > 0) {
+        const bool floody = (type == RDNA3_EVT_EOP || type == RDNA3_EVT_SDMA_IRQ || type == RDNA3_EVT_MES_IRQ);
+        if (floody) {
+            self->ivars->notifyDropped++;
+            /* Do not advance *last: deliver the next change after cooldown expires. */
+            return;
+        }
+    }
     *last = counter;
     self->messageClients(kRDNA3MessageEvent, (void*)rdna3_event_pack(type, source, counter));
 }
@@ -909,13 +925,16 @@ void RDNA3Driver::InterruptOccurred(OSObject* owner, IOInterruptEventSource* /*s
     if (n < 0) { LOG("IH: process failed: %d", n); return; }
 
     const rdna3_ih_stats_t& s = self->ivars->ih.stats;
+    if (self->ivars->notifyCooldown > 0) self->ivars->notifyCooldown--;
+
     /* Storm/flood throttling: if we drained at the batch limit repeatedly, back off by
-     * disabling the interrupt source briefly. The ring RPTR has already been published. */
+     * disabling the interrupt source briefly and rate-limiting floody notifications. */
     if (s.storms != before.storms && self->ivars->irqSource && !self->ivars->stopping) {
         self->ivars->irqSource->disable();
         /* Re-enable immediately after drain; hardware will re-signal if pending. */
         if (!self->ivars->stopping)
             self->ivars->irqSource->enable();
+        self->ivars->notifyCooldown = 32; /* suppress floody EOP/SDMA/MES notifications */
         rdna3_notify_event(self, RDNA3_EVT_STORM, 0, s.storms, &self->ivars->notifyLastStorm, true);
         if (self->ivars->ihLogBudget) {
             self->ivars->ihLogBudget--;
@@ -923,10 +942,15 @@ void RDNA3Driver::InterruptOccurred(OSObject* owner, IOInterruptEventSource* /*s
         }
     }
 
-    /* EOP wakeup: notify user clients that work completed. */
+    /* EOP wakeup: notify user clients that work completed. Coalesced/rate-limited. */
     if (s.cp_eop != before.cp_eop && !self->ivars->stopping) {
-        /* Legacy compat message + generic event. */
-        self->messageClients(kRDNA3MessageEop, (void*)(uintptr_t)s.cp_eop);
+        const bool suppress = (self->ivars->notifyCooldown > 0);
+        if (!suppress) {
+            /* Legacy compat message + generic event. */
+            self->messageClients(kRDNA3MessageEop, (void*)(uintptr_t)s.cp_eop);
+        } else {
+            self->ivars->notifyDropped++;
+        }
         rdna3_notify_event(self, RDNA3_EVT_EOP, 0, s.cp_eop, &self->ivars->notifyLastEop, true);
     }
 
@@ -1816,10 +1840,12 @@ kern_return_t RDNA3Driver::GetRingHead(uint32_t ringIndex, uint32_t* wptr)
 
 kern_return_t RDNA3Driver::MesMapQueue(uint32_t type, uint32_t pipe, uint32_t queue,
                                        uint32_t doorbell, uint64_t mqd,
-                                       uint64_t wptr, uint64_t pt, uint32_t vmid)
+                                       uint64_t wptr, uint64_t pt, uint32_t vmid,
+                                       uint64_t owner)
 {
     if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
+    if (owner == 0) return kIOReturnBadArgument;
     rdna3_mes_queue_t q = {};
     q.queue_type = (rdna3_mes_queue_type_t)type;
     q.pipe_id = pipe;
@@ -1829,22 +1855,21 @@ kern_return_t RDNA3Driver::MesMapQueue(uint32_t type, uint32_t pipe, uint32_t qu
     q.wptr_iova = wptr;
     q.page_table_iova = pt;
     q.vmid = vmid;
-    int rc = rdna3_mes_queue_map(&ivars->core, &ivars->mes, &ivars->gmc, &q, 0);
+    q.pasid = (uint32_t)owner;
+    int rc = rdna3_mes_queue_map(&ivars->core, &ivars->mes, &ivars->gmc, &q, owner);
     return rc ? K(rc) : kIOReturnSuccess;
 }
 
-kern_return_t RDNA3Driver::MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t queue)
+kern_return_t RDNA3Driver::MesRemoveQueue(uint32_t type, uint32_t pipe, uint32_t queue, uint64_t owner)
 {
     if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
+    if (owner == 0) return kIOReturnBadArgument;
     int rc = rdna3_mes_queue_unmap(&ivars->core, &ivars->mes,
-                                   (rdna3_mes_queue_type_t)type, pipe, queue, 0);
+                                   (rdna3_mes_queue_type_t)type, pipe, queue, owner);
     if (!rc)
         (void)rdna3_mes_queue_destroy(&ivars->core, &ivars->mes,
-                                      (rdna3_mes_queue_type_t)type, pipe, queue, 0);
-    else
-        rc = rdna3_mes_remove_queue(&ivars->core, &ivars->mes,
-                                    (rdna3_mes_queue_type_t)type, pipe, queue);
+                                      (rdna3_mes_queue_type_t)type, pipe, queue, owner);
     return rc ? K(rc) : kIOReturnSuccess;
 }
 
@@ -1885,6 +1910,15 @@ kern_return_t RDNA3Driver::MesResumeQueue(uint32_t type, uint32_t pipe, uint32_t
     if (!BringupRequested()) return kIOReturnUnsupported;
     int rc = rdna3_mes_queue_resume(&ivars->core, &ivars->mes,
                                     (rdna3_mes_queue_type_t)type, pipe, queue, owner);
+    return rc ? K(rc) : kIOReturnSuccess;
+}
+
+kern_return_t RDNA3Driver::MesRemoveQueuesForOwner(uint64_t owner)
+{
+    if (!ivars || owner == 0) return kIOReturnBadArgument;
+    if (!DriverReady(ivars)) return kIOReturnNotReady;
+    int rc = rdna3_mes_remove_queues_for_owner(&ivars->core, &ivars->mes, owner);
+    if (rc == RDNA3_E_NOENT) return kIOReturnSuccess;
     return rc ? K(rc) : kIOReturnSuccess;
 }
 
@@ -2259,24 +2293,34 @@ kern_return_t RDNA3Driver::GPUReset()
 }
 
 // Source-specific recovery (best-effort). kind: 1=CP/GFX, 2=SDMA, 3=MES.
+// Selects the faulting source, stops/resets only that path, and notifies interested clients.
 kern_return_t RDNA3Driver::RecoverSource(uint32_t kind, uint32_t instance)
 {
     if (!DriverReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
     if (ivars->recovering) return kIOReturnBusy;
     switch (kind) {
-    case 1:
-        /* CP/GFX fault: targeted GFX soft reset. */
-        return GPUReset();
+    case 1: {
+        /* CP/GFX fault: targeted GFX soft reset only (no SDMA/MES/GMC reset). */
+        LOG("RECOVERY: CP/GFX source recovery requested");
+        kern_return_t r = GPUReset();
+        messageClients(kRDNA3MessageEvent,
+                       (void*)rdna3_event_pack(RDNA3_EVT_RECOVERY, r == kIOReturnSuccess ? 0u : 1u,
+                                               (uint64_t)RDNA3_EVT_CP_FAULT));
+        return r;
+    }
     case 2: {
-        /* SDMA instance reset/restart (queue/engine scoped). */
+        /* SDMA instance reset/restart (engine-scoped). */
         if (instance >= RDNA3_SDMA_MAX_INSTANCES) return kIOReturnBadArgument;
         if (ivars->sdma.num_instances <= instance) return kIOReturnNotReady;
+        LOG("RECOVERY: SDMA%u source recovery requested", instance);
         int rc = rdna3_sdma_soft_reset(&ivars->core, &ivars->sdma, instance);
         if (rc) LOG("SDMA%u: soft reset failed during source recovery: %d", instance, rc);
         rc = rdna3_sdma_start(&ivars->core, &ivars->sdma, instance);
         if (rc) {
             LOG("SDMA%u: restart failed during source recovery: %d", instance, rc);
+            messageClients(kRDNA3MessageEvent,
+                           (void*)rdna3_event_pack(RDNA3_EVT_RECOVERY, 2u, (uint64_t)instance + 1));
             return K(rc);
         }
         LOG("SDMA%u: source-specific recovery complete", instance);
@@ -2284,10 +2328,36 @@ kern_return_t RDNA3Driver::RecoverSource(uint32_t kind, uint32_t instance)
                        (void*)rdna3_event_pack(RDNA3_EVT_RECOVERY, 0u, (uint64_t)instance + 1));
         return kIOReturnSuccess;
     }
-    case 3:
-        /* MES queue-specific recovery is not implemented; use full GPU recovery. */
-        LOG("MES: source-specific recovery requested (instance=%u), using GPURecovery", instance);
-        return GPURecovery();
+    case 3: {
+        /* MES: targeted stop/reset of MES scheduler path only (no GFX/SDMA/GMC reset). */
+        LOG("RECOVERY: MES source recovery requested (instance=%u)", instance);
+        int rc = rdna3_mes_stop(&ivars->core, &ivars->mes);
+        if (rc) LOG("MES: stop failed during source recovery: %d", rc);
+        ivars->mes.running = 0;
+        ivars->mes.booted = 0;
+        ivars->mes.kiq_booted = 0;
+        ivars->mes.hw_resources_set = 0;
+        ivars->mes.hw_resources_1_set = 0;
+        ivars->mes.schq_initialized = 0;
+        int restartRc = RDNA3_OK;
+        if (ivars->pspFwLoaded) {
+            const rdna3_psp_boot_info_t& b = ivars->pspBoot;
+            restartRc = rdna3_mes_boot_psp(&ivars->core, &ivars->mes, b.mes_start, b.mes_kiq_start);
+            if (!restartRc) {
+                rdna3_gfx_mapper_t mapper = { ivars, MapGfxFw, UnmapGfxFw };
+                restartRc = rdna3_mes_hw_init(&ivars->core, &ivars->mes, &mapper);
+            }
+            if (restartRc) LOG("MES: restart failed during source recovery: %d", restartRc);
+            else LOG("MES: source-specific recovery complete (restarted)");
+        } else {
+            LOG("MES: stopped; PSP firmware not loaded so restart requires firmware reload");
+        }
+        uint8_t src = (restartRc == RDNA3_OK) ? 0u : 3u;
+        messageClients(kRDNA3MessageEvent,
+                       (void*)rdna3_event_pack(RDNA3_EVT_RECOVERY, src,
+                                               (uint64_t)RDNA3_EVT_MES_IRQ));
+        return restartRc ? K(restartRc) : kIOReturnSuccess;
+    }
     default:
         return kIOReturnBadArgument;
     }
