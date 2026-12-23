@@ -317,6 +317,78 @@ int rdna3_mes_queue_lookup(const rdna3_mes_t* mes,
                            uint32_t* out_vmid, uint64_t* out_owner,
                            uint32_t* out_state);
 
+/* ---------- compute queue (MQD + ring + WB + doorbell) ---------- */
+
+#define RDNA3_MES_COMPUTE_RING_DEFAULT_DW 4096u
+#define RDNA3_MES_COMPUTE_WB_SIZE         4096u
+#define RDNA3_MES_COMPUTE_WB_RPTR_OFF     0x00u
+#define RDNA3_MES_COMPUTE_WB_WPTR_OFF     0x08u
+#define RDNA3_MES_COMPUTE_WB_FENCE_OFF    0x10u
+#define RDNA3_MES_COMPUTE_WB_SCRATCH_OFF  0x20u
+#define RDNA3_MES_COMPUTE_EOP_OFF         0x100u
+
+typedef struct {
+    uint32_t ring_slot;
+    uint32_t mqd_slot;
+    uint32_t wb_slot;
+    uint64_t ring_iova;
+    uint64_t mqd_iova;
+    uint64_t wb_iova;
+    uint64_t ring_gpu;
+    uint64_t mqd_gpu;
+    uint64_t wb_gpu;
+    uint64_t wptr_gpu;    /* WB wptr poll address */
+    uint64_t rptr_gpu;    /* WB rptr report address */
+    uint32_t ring_size;   /* bytes */
+    uint32_t wptr;        /* dwords, software shadow */
+    uint32_t doorbell_offset; /* byte offset in doorbell BAR */
+    uint32_t pipe;
+    uint32_t queue;
+    uint32_t vmid;
+    uint64_t owner;
+    uint32_t mapped;
+    uint32_t initialized;
+} rdna3_mes_computeq_t;
+
+/* Initialize a compute queue MQD/ring/WB in DMA memory and map it through GART.
+ * Does not submit ADD_QUEUE to MES. */
+int rdna3_mes_computeq_init(rdna3_core_t* c, rdna3_mes_t* mes,
+                            const rdna3_gfx_mapper_t* mapper,
+                            uint32_t pipe, uint32_t queue, uint32_t vmid, uint64_t owner,
+                            uint32_t doorbell_offset, uint32_t ring_dw,
+                            rdna3_mes_computeq_t* q);
+/* Free queue DMA/GART resources. Unmap from MES first if mapped. */
+int rdna3_mes_computeq_fini(rdna3_core_t* c, rdna3_mes_t* mes, rdna3_mes_computeq_t* q);
+
+/* Program/map the queue via MES ADD_QUEUE (creates HQD from MQD). */
+int rdna3_mes_computeq_map(rdna3_core_t* c, rdna3_mes_t* mes,
+                           const rdna3_gmc_t* gmc, rdna3_mes_computeq_t* q);
+/* Remove/unmap queue via MES and keep local DMA for reuse. */
+int rdna3_mes_computeq_unmap(rdna3_core_t* c, rdna3_mes_t* mes, rdna3_mes_computeq_t* q);
+
+/* Emit raw PM4 dwords to the compute ring and ring the doorbell. */
+int rdna3_mes_computeq_emit(rdna3_core_t* c, rdna3_mes_computeq_t* q,
+                            const uint32_t* dw, uint32_t ndw);
+/* Submit an IB + RELEASE_MEM fence to the compute queue WB and wait for completion. */
+int rdna3_mes_computeq_submit_ib(rdna3_core_t* c, rdna3_mes_computeq_t* q,
+                                 uint64_t ib_gpu, uint32_t ib_dw,
+                                 uint32_t timeout_ms, uint64_t* fence_out);
+int rdna3_mes_computeq_read_fence(rdna3_core_t* c, rdna3_mes_computeq_t* q, uint64_t* fence_out);
+int rdna3_mes_computeq_wait_fence(rdna3_core_t* c, rdna3_mes_computeq_t* q,
+                                  uint64_t value, uint32_t timeout_ms);
+
+typedef struct {
+    rdna3_core_t* core;
+    rdna3_mes_computeq_t* q;
+} rdna3_mes_computeq_emit_ctx_t;
+
+/* rdna3_n48n_ring_t.emit-compatible adapter; ctx must be rdna3_mes_computeq_emit_ctx_t*. */
+int rdna3_mes_computeq_emit_adapter(void* ctx, const uint32_t* dw, uint32_t ndw);
+
+/* Full recovery helper: stop MES HW, clear queue/ring state, reload/restart is
+ * performed by caller. Ensures no mapped queues remain tracked after a successful stop. */
+int rdna3_mes_reset(rdna3_core_t* c, rdna3_mes_t* mes);
+
 
 #ifdef __cplusplus
 }

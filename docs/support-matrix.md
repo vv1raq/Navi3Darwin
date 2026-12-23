@@ -33,12 +33,13 @@ This document is the canonical snapshot of what Navi3Darwin supports. Update it 
 | ReBAR | BAR0/ReBAR read/log | supported | - | no | |
 | ReBAR | Resize | bringup-gated | `RDNA3Bringup`+`RDNA3RebarResize` | no | Disabled by default; platform must support. |
 | Rings | GFX ring alloc/map/emit/doorbell | bringup-gated | `RDNA3Bringup` | no | CP must be started. |
-| GFX | RLC/PFP/ME/MEC load, CP start | bringup-gated | `RDNA3Bringup` | no | RS64 path; not HW-validated. |
-| GFX | Soft reset / recovery | bringup-gated | `RDNA3Bringup` | no | Engine reset only; microcode lost. |
+| GFX | RLC/PFP/ME/MEC load, CP start, MEC pipe start/status check | bringup-gated | `RDNA3Bringup` | no | RS64 path; MEC start verifies RS64_CNTL active/halt/reset status. Mock-tested; not HW-validated. |
+| GFX | Soft reset / recovery | bringup-gated | `RDNA3Bringup` | no | Engine reset only; microcode lost. KEXT `GPURecovery` stops engines, rebuilds rings/GART, reloads PSP firmware and restarts MES/GFX/MEC on PSP path (mock-tested). No HW validation. |
 | SDMA | SDMA v6.0 queue0 path: FW load/boot (direct ucode) + start status checks, linear copy/fill/fence/wait, GCR VM invalidation packet + VMID/PTB context, IRQ status/completion handling, timeout/recovery, software multi-queue/context switching | partial | `RDNA3Bringup` | no | End-to-end on mock HAL only; no real HW validation. |
 | IH | MSI/workloop, ring0 drain/overflow, handlers | bringup-gated | `RDNA3Bringup` | no | Mock-tested; MSI untested. |
 | IH | Ring1 retry, doorbell RPTR, storm throttle | partial | `RDNA3Bringup` | no | Minimal ack/clear only. |
 | MES | Pipe0/KIQ boot, command queues, SET_HW_RESOURCES, ADD/REMOVE/SUSPEND/RESUME | bringup-gated | `RDNA3Bringup` | no | Mock-tested only; no TLB invalidation for MES-assigned VMIDs. |
+| MES | Compute queue MQD/ring/WB/doorbell + MES ADD_QUEUE map/unmap, compute submit/fence (MES/N48N path) | partial | `RDNA3Bringup` | no | Mock-tested core path (MQD init, GART map, ADD_QUEUE, doorbell ring, IB+fence completion, N48N COMPUTE emitter routing). No HW validation; no real HQD register programming beyond MES packet submission. |
 | DCN | Probe/readback (pipes/OTG/HUBP/HPD) | supported | - | no | Read-only. |
 | DCN | Scanout/page flip (lock+address+status) | bringup-gated | `RDNA3Bringup` | no | Linear safe path; tiled/DCC unknown-span. |
 | DCN | Modeset/DCCG/DMUB/AUX/EDID/link-train | bringup-gated | `RDNA3_DCN_BRINGUP_*` | no | Minimal/unverified. |

@@ -1473,9 +1473,43 @@ int rdna3_gfx_mec_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
     v &= ~(MEC_RS64_INVALIDATE_ICACHE | MEC_RS64_PIPE_RESET_ALL | MEC_RS64_HALT);
     v |= MEC_RS64_PIPE_ACTIVE_ALL;
     rc = gfx_write_reg(c, gc_reg1(gfx, GC_CP_MEC_RS64_CNTL), v);
-    if (rc) return rc;
-    /* Readback best-effort. */
-    (void)gfx_read_reg(c, gc_reg1(gfx, GC_CP_MEC_RS64_CNTL), &gfx->last_mec_cntl);
+    if (rc) {
+        gfx_snapshot(c, gfx);
+        return rc;
+    }
+
+    /* Status check: MEC must no longer be halted/reset and pipes must be active. */
+    gfx->last_mec_cntl = 0;
+    rc = gfx_read_reg(c, gc_reg1(gfx, GC_CP_MEC_RS64_CNTL), &gfx->last_mec_cntl);
+    if (rc) {
+        gfx_snapshot(c, gfx);
+        return rc;
+    }
+    if (gfx->last_mec_cntl == 0xFFFFFFFFu) {
+        gfx_snapshot(c, gfx);
+        return RDNA3_E_NODEV;
+    }
+    if (gfx->last_mec_cntl & (MEC_RS64_HALT | MEC_RS64_PIPE_RESET_ALL)) {
+        gfx_snapshot(c, gfx);
+        return RDNA3_E_IO;
+    }
+    if ((gfx->last_mec_cntl & MEC_RS64_PIPE_ACTIVE_ALL) != MEC_RS64_PIPE_ACTIVE_ALL) {
+        gfx_snapshot(c, gfx);
+        return RDNA3_E_IO;
+    }
+
+    /* Best-effort: confirm MEC_CNTL is not left in a halted ME1/ME2 state. */
+    {
+        uint32_t mec_cntl = 0;
+        if (gfx_read_reg(c, gc_reg1(gfx, GC_CP_MEC_CNTL), &mec_cntl) == RDNA3_OK) {
+            if (mec_cntl & (CP_MEC_CNTL__MEC_ME1_HALT_MASK | CP_MEC_CNTL__MEC_ME2_HALT_MASK)) {
+                gfx->last_mec_cntl = mec_cntl;
+                gfx_snapshot(c, gfx);
+                return RDNA3_E_IO;
+            }
+        }
+    }
+
     return RDNA3_OK;
 }
 
