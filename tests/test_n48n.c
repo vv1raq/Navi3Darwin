@@ -161,6 +161,235 @@ static void test_scanout_dcn_state_machine(void)
     rdna3_gmc_fini(&core, &gmc);
 }
 
+static void test_mixed_submit_and_vcn(void)
+{
+    uint64_t out[4];
+    memset(regs, 0, sizeof(regs)); memset(&core, 0, sizeof(core)); memset(&gmc, 0, sizeof(gmc)); memset(&srv, 0, sizeof(srv)); memset(&cp, 0, sizeof(cp)); live = 0;
+    mock_setup(1);
+    rdna3_n48n_set_caps(&srv, 0);
+    rdna3_n48n_set_role(&srv, RDNA3_N48N_ROLE_PRIV);
+    const uint64_t hello[2] = { 1, N48N_HELLO_F_MINOR };
+    assert(call(N48N_SEL_HELLO, hello, 2, 0, 0, out, 4, 0, 0) == RDNA3_KR_SUCCESS);
+
+    struct n48n_ctx c = { .op = N48N_CTX_OP_ALLOC };
+    struct n48n_ctx cr = {0};
+    assert(call(N48N_SEL_CTX, 0, 0, &c, sizeof(c), 0, 0, &cr, sizeof(cr)) == 0);
+
+    struct n48n_gem_create_in g = { 0x4000, 4096, N48N_GEM_DOMAIN_GTT, 0 };
+    assert(call(N48N_SEL_BOCREATE, 0, 0, &g, sizeof(g), out, 4, 0, 0) == 0);
+    const uint32_t h = (uint32_t)out[0];
+    struct n48n_gem_va v = { .handle = h, .operation = N48N_VA_OP_MAP,
+        .flags = N48N_VM_PAGE_READABLE | N48N_VM_PAGE_WRITEABLE, .va_address = 0x400000, .map_size = 0x1000 };
+    assert(call(N48N_SEL_GEMVA, 0, 0, &v, sizeof(v), 0, 0, 0, 0) == 0);
+
+    rdna3_n48n_ring_t gfx_ring = { 0, cp_emit };
+    rdna3_n48n_ring_t sdma_ring = { 0, cp_emit };
+    rdna3_n48n_ring_t vcn_ring = { 0, cp_emit };
+    assert(rdna3_n48n_set_queue(&srv, N48N_HW_IP_GFX, 0, 0, &gfx_ring) == RDNA3_OK);
+    assert(rdna3_n48n_set_queue(&srv, N48N_HW_IP_SDMA, 0, 0, &sdma_ring) == RDNA3_OK);
+    assert(rdna3_n48n_set_queue(&srv, N48N_HW_IP_VCN_DEC, 0, 0, &vcn_ring) == RDNA3_OK);
+
+    /* Mixed GFX + SDMA submit (no fence) is accepted and routed in order. */
+    struct { struct n48n_cs_in h; struct n48n_cs_ib ib[2]; } mx = {0};
+    mx.h.abi = N48N_ABI_VERSION; mx.h.ctx_id = cr.op; mx.h.num_ibs = 2; mx.h.flags = 0;
+    mx.ib[0].va_start = 0x400000; mx.ib[0].ib_bytes = 16; mx.ib[0].ip_type = N48N_HW_IP_GFX;
+    mx.ib[1].va_start = 0x400000; mx.ib[1].ib_bytes = 16; mx.ib[1].ip_type = N48N_HW_IP_SDMA;
+    memset(&cp, 0, sizeof(cp));
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &mx, sizeof(mx), out, 1, 0, 0) == RDNA3_KR_SUCCESS);
+    assert(cp.calls >= 2); /* one emit per segment */
+
+    /* Mixed with fence: accepted (fence attached to last segment - SDMA here). */
+    memset(&cp, 0, sizeof(cp));
+    mx.h.flags = N48N_CS_HAS_FENCE; mx.h.fence_handle = h; mx.h.fence_offset = 0;
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &mx, sizeof(mx), out, 1, 0, 0) == RDNA3_KR_SUCCESS);
+    assert(cp.calls >= 2);
+
+    /* VCN submits are explicitly refused in portable core (no VCN fence path / no CPU fallback). */
+    struct { struct n48n_cs_in h; struct n48n_cs_ib ib; } vf = {0};
+    vf.h.abi = N48N_ABI_VERSION; vf.h.ctx_id = cr.op; vf.h.num_ibs = 1; vf.h.flags = N48N_CS_HAS_FENCE;
+    vf.h.fence_handle = h; vf.h.fence_offset = 0;
+    vf.ib.va_start = 0x400000; vf.ib.ib_bytes = 16; vf.ib.ip_type = N48N_HW_IP_VCN_DEC;
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &vf, sizeof(vf), out, 1, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    vf.h.flags = 0; vf.h.fence_handle = 0;
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &vf, sizeof(vf), out, 1, 0, 0) == RDNA3_KR_UNSUPPORTED);
+
+    /* Unknown queue is NOT_READY. */
+    vf.ib.ip_type = N48N_HW_IP_VCN_ENC;
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &vf, sizeof(vf), out, 1, 0, 0) == RDNA3_KR_NOT_READY);
+
+    rdna3_n48n_close(&srv);
+    rdna3_gmc_fini(&core, &gmc);
+}
+
+static void test_wait_timeout_cancel_and_cleanup(void)
+{
+    uint64_t out[4];
+    memset(regs, 0, sizeof(regs)); memset(&core, 0, sizeof(core)); memset(&gmc, 0, sizeof(gmc)); memset(&srv, 0, sizeof(srv)); memset(&cp, 0, sizeof(cp)); live = 0;
+    mock_setup(1);
+    const uint64_t hello[2] = { 1, N48N_HELLO_F_MINOR };
+    assert(call(N48N_SEL_HELLO, hello, 2, 0, 0, out, 4, 0, 0) == RDNA3_KR_SUCCESS);
+
+    struct n48n_ctx c = { .op = N48N_CTX_OP_ALLOC }; struct n48n_ctx cr = {0};
+    assert(call(N48N_SEL_CTX, 0, 0, &c, sizeof(c), 0, 0, &cr, sizeof(cr)) == 0);
+    struct n48n_gem_create_in g = { 0x4000, 4096, N48N_GEM_DOMAIN_GTT, 0 };
+    assert(call(N48N_SEL_BOCREATE, 0, 0, &g, sizeof(g), out, 4, 0, 0) == 0);
+    const uint32_t h = (uint32_t)out[0];
+    struct n48n_gem_va v = { .handle = h, .operation = N48N_VA_OP_MAP,
+        .flags = N48N_VM_PAGE_READABLE | N48N_VM_PAGE_WRITEABLE, .va_address = 0x400000, .map_size = 0x1000 };
+    assert(call(N48N_SEL_GEMVA, 0, 0, &v, sizeof(v), 0, 0, 0, 0) == 0);
+
+    struct { struct n48n_cs_in h; struct n48n_cs_ib ib; } cs = {0};
+    cs.h.abi = N48N_ABI_VERSION; cs.h.ctx_id = cr.op; cs.h.num_ibs = 1; cs.h.flags = N48N_CS_HAS_FENCE;
+    cs.h.fence_handle = h; cs.h.fence_offset = 0;
+    cs.ib.va_start = 0x400000; cs.ib.ib_bytes = 16; cs.ib.ip_type = N48N_HW_IP_GFX;
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0);
+    const uint64_t seq = out[0];
+
+    /* Poll timeout (0 ns) returns busy when not retired. */
+    cp_stall = 1;
+    uint64_t w0[3] = { seq, 0, 0 };
+    assert(call(N48N_SEL_WAITSEQ, w0, 3, 0, 0, out, 3, 0, 0) == 0);
+    assert(out[0] == 1 && out[2] == seq);
+
+    /* Sub-ms timeout rounds up and returns busy when not retired. */
+    uint64_t w1[3] = { seq, 1000, 0 }; /* 1us */
+    assert(call(N48N_SEL_WAITSEQ, w1, 3, 0, 0, out, 3, 0, 0) == 0);
+    assert(out[0] == 1);
+
+    /* Cancel/lost: mark lost, wait returns busy and submit is aborted. */
+    srv.lost = 1;
+    uint64_t w2[3] = { seq, 1000000, 0 };
+    assert(call(N48N_SEL_WAITSEQ, w2, 3, 0, 0, out, 3, 0, 0) == 0);
+    assert(out[0] == 1);
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == RDNA3_KR_ABORTED);
+
+    /* Cleanup on close while lost/busy: close reports timeout/leak contract. */
+    assert(rdna3_n48n_close(&srv) == RDNA3_E_TIMEDOUT);
+    /* simulate retirement after the fact for allocator cleanup in test harness */
+    srv.fence.cpu[0] = seq;
+    srv.lost = 0;
+    assert(rdna3_n48n_close(&srv) == RDNA3_OK);
+    rdna3_gmc_fini(&core, &gmc);
+}
+
+static void test_import_negative_and_cleanup(void)
+{
+    uint64_t out[4];
+    memset(regs, 0, sizeof(regs)); memset(&core, 0, sizeof(core)); memset(&gmc, 0, sizeof(gmc)); memset(&srv, 0, sizeof(srv)); memset(&cp, 0, sizeof(cp)); live = 0;
+    mock_setup(0);
+    const uint64_t hello[2] = { 1, N48N_HELLO_F_MINOR };
+    assert(call(N48N_SEL_HELLO, hello, 2, 0, 0, out, 4, 0, 0) == RDNA3_KR_SUCCESS);
+
+    /* No importer -> unsupported */
+    uint64_t in[4] = { 0x400000, 0x1000, 0, 0 };
+    assert(call(N48N_SEL_BO_IMPORT_HOST, in, 4, 0, 0, out, 4, 0, 0) == RDNA3_KR_UNSUPPORTED);
+
+    srv.importer.ctx = 0;
+    srv.importer.pin = mock_import_pin;
+    srv.importer.unpin = mock_import_unpin;
+    imp_pin_calls = imp_unpin_calls = 0;
+
+    /* Bad args: null host_va, misalign, zero size, oversize. */
+    uint64_t bad0[4] = { 0, 0x1000, 0, 0 };
+    uint64_t bad1[4] = { 0x1001, 0x1000, 0, 0 };
+    uint64_t bad2[4] = { 0x400000, 0, 0, 0 };
+    uint64_t bad3[4] = { 0x400000, (uint64_t)RDNA3_N48N_IMPORT_MAX_BO + 0x1000, 0, 0 };
+    assert(call(N48N_SEL_BO_IMPORT_HOST, bad0, 4, 0, 0, out, 4, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
+    assert(call(N48N_SEL_BO_IMPORT_HOST, bad1, 4, 0, 0, out, 4, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
+    assert(call(N48N_SEL_BO_IMPORT_HOST, bad2, 4, 0, 0, out, 4, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
+    assert(call(N48N_SEL_BO_IMPORT_HOST, bad3, 4, 0, 0, out, 4, 0, 0) == RDNA3_KR_BAD_ARGUMENT);
+
+    /* Successful import + free triggers unpin cleanup. */
+    uint64_t ok[4] = { 0x400000, 0x3000, 0, 0 };
+    assert(call(N48N_SEL_BO_IMPORT_HOST, ok, 4, 0, 0, out, 4, 0, 0) == RDNA3_KR_SUCCESS);
+    assert(out[1] == 0x3000 && out[3] == N48N_PLACED_HOST_IMPORT);
+    assert(imp_pin_calls == 1);
+    uint64_t h_imp = out[0];
+    assert(call(N48N_SEL_BOFREE, &h_imp, 1, 0, 0, 0, 0, 0, 0) == RDNA3_KR_SUCCESS);
+    assert(imp_unpin_calls == 1);
+
+    /* Close cleanup unpins remaining imports. */
+    uint64_t ok2[4] = { 0x500000, 0x2000, 0, 0 };
+    assert(call(N48N_SEL_BO_IMPORT_HOST, ok2, 4, 0, 0, out, 4, 0, 0) == RDNA3_KR_SUCCESS);
+    assert(imp_pin_calls == 2);
+    rdna3_n48n_close(&srv);
+    assert(imp_unpin_calls == 2);
+    rdna3_gmc_fini(&core, &gmc);
+}
+
+static void test_role_and_selector_restrictions(void)
+{
+    uint64_t out[4];
+    memset(regs, 0, sizeof(regs)); memset(&core, 0, sizeof(core)); memset(&gmc, 0, sizeof(gmc)); memset(&srv, 0, sizeof(srv)); memset(&cp, 0, sizeof(cp)); live = 0;
+    mock_setup(0);
+    const uint64_t hello[2] = { 1, N48N_HELLO_F_MINOR };
+    assert(call(N48N_SEL_HELLO, hello, 2, 0, 0, out, 4, 0, 0) == RDNA3_KR_SUCCESS);
+
+    rdna3_n48n_set_role(&srv, RDNA3_N48N_ROLE_APP);
+    uint64_t rr[3] = {0x100,1,0xFFFFFFFFu}; uint32_t rr_out[1]={0};
+    assert(call(N48N_SEL_READREGS, rr, 3, 0, 0, 0, 0, rr_out, sizeof(rr_out)) == RDNA3_KR_NOT_PRIVILEGED);
+
+    struct n48n_scan_query q;
+    assert(call(N48N_SEL_SCAN_QUERY, 0, 0, 0, 0, 0, 0, &q, sizeof(q)) == RDNA3_KR_NOT_PRIVILEGED);
+    uint64_t ain[1] = {0};
+    assert(call(N48N_SEL_SCAN_ACQUIRE, ain, 1, 0, 0, out, 2, 0, 0) == RDNA3_KR_NOT_PRIVILEGED);
+    uint64_t sx[2] = { N48N_SCANX_INSTANCE, 0 };
+    assert(call(N48N_SEL_SCANX_ACQUIRE, sx, 2, 0, 0, out, 3, 0, 0) == RDNA3_KR_NOT_PRIVILEGED);
+    uint64_t d[2] = { N48N_DAL_STEP_E1B, 0 }; struct n48n_dal_result dr;
+    assert(call(N48N_SEL_DAL_STEP, d, 2, 0, 0, 0, 0, &dr, sizeof(dr)) == RDNA3_KR_NOT_PRIVILEGED);
+    uint64_t mt[3] = { N48N_MODE_ROW_50, 0, 0 }; struct n48n_mode_result mr;
+    assert(call(N48N_SEL_MODE_TRIAL, mt, 3, 0, 0, 0, 0, &mr, sizeof(mr)) == RDNA3_KR_NOT_PRIVILEGED);
+    uint64_t mn[1] = {0};
+    assert(call(N48N_SEL_METAL_NUB_PUBLISH, mn, 1, 0, 0, out, 4, 0, 0) == RDNA3_KR_NOT_PRIVILEGED);
+
+    /* Allowed for APP */
+    struct n48n_info info;
+    assert(call(N48N_SEL_QUERYINFO, 0, 0, 0, 0, 0, 0, &info, sizeof(info)) == RDNA3_KR_SUCCESS);
+    assert((info.reserved[N48N_INFO_R_BUDGET_FLAGS] & N48N_BUDGET_APP) != 0);
+
+    rdna3_n48n_set_role(&srv, RDNA3_N48N_ROLE_PRIV);
+    /* DAL/mode/metal stable shaped refusals for privileged client */
+    rdna3_n48n_set_caps(&srv, 0);
+    assert(call(N48N_SEL_DAL_STEP, d, 2, 0, 0, 0, 0, &dr, sizeof(dr)) == RDNA3_KR_SUCCESS);
+    assert(dr.verdict == N48N_DAL_V_DENIED && dr.deny == N48N_MODE_D_NOT_ARMED);
+    assert(call(N48N_SEL_MODE_TRIAL, mt, 3, 0, 0, 0, 0, &mr, sizeof(mr)) == RDNA3_KR_SUCCESS);
+    assert(mr.verdict == N48N_MODE_V_DENIED);
+    uint64_t mh[2] = {0,0};
+    assert(call(N48N_SEL_MODE_HOLD, mh, 2, 0, 0, 0, 0, &mr, sizeof(mr)) == RDNA3_KR_SUCCESS);
+    assert(mr.verdict == N48N_MODE_V_DENIED && mr.deny == N48N_MODE_D_NOT_ARMED);
+    uint64_t rel[1] = {0};
+    assert(call(N48N_SEL_MODE_RELEASE, rel, 1, 0, 0, 0, 0, &mr, sizeof(mr)) == RDNA3_KR_SUCCESS);
+    assert(mr.verdict == N48N_MODE_V_DENIED && mr.deny == N48N_MODE_D_NOT_HELD);
+    /* metal nub: no cap => unsupported; cap => not ready; withdraw without publish => not found */
+    assert(call(N48N_SEL_METAL_NUB_PUBLISH, mn, 1, 0, 0, out, 4, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    rdna3_n48n_set_caps(&srv, RDNA3_N48N_CAP_METAL_NUB);
+    assert(call(N48N_SEL_METAL_NUB_PUBLISH, mn, 1, 0, 0, out, 4, 0, 0) == RDNA3_KR_NOT_READY);
+    assert(call(N48N_SEL_METAL_NUB_WITHDRAW, mn, 1, 0, 0, out, 1, 0, 0) == RDNA3_KR_NOT_FOUND);
+
+    /* bad shapes */
+    assert(call(N48N_SEL_DAL_STEP, 0, 0, 0, 0, 0, 0, &dr, sizeof(dr)) == RDNA3_KR_BAD_ARGUMENT);
+    assert(call(N48N_SEL_MODE_TRIAL, 0, 0, 0, 0, 0, 0, &mr, sizeof(mr)) == RDNA3_KR_BAD_ARGUMENT);
+
+    rdna3_n48n_close(&srv);
+    rdna3_gmc_fini(&core, &gmc);
+}
+
+static void test_scanout_lifecycle_cleanup(void)
+{
+    uint64_t out[4];
+    memset(regs, 0, sizeof(regs)); memset(&core, 0, sizeof(core)); memset(&gmc, 0, sizeof(gmc)); memset(&srv, 0, sizeof(srv)); memset(&cp, 0, sizeof(cp)); live = 0;
+    mock_setup(0);
+    const uint64_t hello[2] = { 1, N48N_HELLO_F_MINOR };
+    assert(call(N48N_SEL_HELLO, hello, 2, 0, 0, out, 4, 0, 0) == RDNA3_KR_SUCCESS);
+    rdna3_n48n_scanout_set_mode(&srv, 2560, 1440, 2560, 60000, 0xF0000000ull);
+    uint64_t ain[1] = {0};
+    assert(call(N48N_SEL_SCAN_ACQUIRE, ain, 1, 0, 0, out, 2, 0, 0) == RDNA3_KR_SUCCESS);
+    /* close must release scanout state cleanly (idempotent lifecycle) */
+    rdna3_n48n_close(&srv);
+    assert(srv.scan.acquired == 0);
+    rdna3_gmc_fini(&core, &gmc);
+}
+
 int main(void)
 {
     uint64_t out[4];
@@ -306,15 +535,22 @@ int main(void)
     assert((cp.last_dw[1] & 0x1Fu) == 0); /* 32-byte aligned base */
     assert(cp.last_dw[3] == 4); /* ib length in dwords */
 
-    /* VCN queue: register and submit with generic portable wrapper + CPU-side fence. */
+    /* VCN queue: explicit wrapper packet formation, but NO CPU fence fallback.
+     * Portable core returns a single explicit refusal for fenced VCN submits. */
     rdna3_n48n_ring_t vcn_ring = { 0, cp_emit };
     assert(rdna3_n48n_set_queue(&srv, N48N_HW_IP_VCN_DEC, 0, 0, &vcn_ring) == RDNA3_OK);
     cs.ib.ip_type = N48N_HW_IP_VCN_DEC;
     cs.ib.ip_instance = 0;
     cs.ib.ring = 0;
     memset(&cp, 0, sizeof(cp));
-    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0);
-    assert(out[0] > 0);
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    /* No-fence VCN submit is also explicitly refused in portable core (no VCN fence path). */
+    {
+        struct { struct n48n_cs_in h; struct n48n_cs_ib ib; } vnf = {0};
+        vnf.h.abi = N48N_ABI_VERSION; vnf.h.ctx_id = cs.h.ctx_id; vnf.h.num_ibs = 1; vnf.h.flags = 0;
+        vnf.ib.va_start = 0x300000; vnf.ib.ib_bytes = 16; vnf.ib.ip_type = N48N_HW_IP_VCN_DEC;
+        assert(call(N48N_SEL_SUBMIT, 0, 0, &vnf, sizeof(vnf), out, 1, 0, 0) == RDNA3_KR_UNSUPPORTED);
+    }
 
     /* Restore GFX submit shape for following checks. */
     cs.ib.ip_type = N48N_HW_IP_GFX;
@@ -477,17 +713,23 @@ int main(void)
 
     /* A GPU that never retires: wait reports busy and close leaks instead of freeing. */
     cp_stall = 1;
-    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0 && out[0] == 4);
-    const uint64_t w[3] = { 4, 5000000, 0 };
-    assert(call(N48N_SEL_WAITSEQ, w, 3, 0, 0, out, 3, 0, 0) == 0 && out[0] == 1 && out[1] == 3);
+    assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0);
+    const uint64_t stall_seq = out[0];
+    const uint64_t wstall[3] = { stall_seq, 5000000, 0 };
+    assert(call(N48N_SEL_WAITSEQ, wstall, 3, 0, 0, out, 3, 0, 0) == 0 && out[0] == 1 && out[1] == stall_seq - 1);
     const int before = live;
     assert(rdna3_n48n_close(&srv) == RDNA3_E_TIMEDOUT && live == before);
 
-    srv.fence.cpu[0] = 4;                                                    /* it retires after all */
+    srv.fence.cpu[0] = stall_seq;                                            /* it retires after all */
     assert(rdna3_n48n_close(&srv) == RDNA3_OK);
     assert(rdna3_gmc_fini(&core, &gmc) == RDNA3_OK && live == 0);
 
     test_scanout_dcn_state_machine();
+    test_mixed_submit_and_vcn();
+    test_wait_timeout_cancel_and_cleanup();
+    test_import_negative_and_cleanup();
+    test_role_and_selector_restrictions();
+    test_scanout_lifecycle_cleanup();
     puts("n48n: OK");
     return 0;
 }

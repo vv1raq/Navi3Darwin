@@ -57,12 +57,21 @@ static uint64_t retired(const rdna3_n48n_t* s)
 }
 
 /* Poll until `seq` retires or ms milliseconds pass. Returns non-zero if still busy. */
-static int wait_seq(const rdna3_n48n_t* s, uint64_t seq, uint64_t ms)
+static int wait_seq(const rdna3_n48n_t* s, uint64_t seq, uint64_t timeout_ns)
 {
+    /* Poll/timeout wait on the internal ring fence. Returns 1 if still busy.
+     * timeout_ns == 0 => poll. s->lost acts as cancellation (do not spin forever). */
+    if (retired(s) >= seq) return 0;
+    if (s->lost) return 1;
+    if (timeout_ns == 0 || !s->core->hal.delay_ms) return retired(s) < seq;
+
+    uint64_t ms = timeout_ns / 1000000ull;
+    if (ms == 0) ms = 1; /* sub-ms timeout: round up to one sleep tick */
     while (retired(s) < seq) {
-        if (s->lost) return 1; /* cancelled/lost: do not spin forever */
-        if (!ms-- || !s->core->hal.delay_ms) return retired(s) < seq;
+        if (s->lost) return 1;
+        if (ms == 0) return retired(s) < seq;
         s->core->hal.delay_ms(s->core->hal.ctx, 1);
+        ms--;
     }
     return 0;
 }
@@ -118,10 +127,27 @@ void rdna3_n48n_bind_mes(rdna3_n48n_t* s, rdna3_mes_t* mes, uint64_t owner_tag)
     s->mes_owner = owner_tag ? owner_tag : (uint64_t)s->vmid;
 }
 
+static uint32_t scan_release(rdna3_n48n_t* s, uint64_t* out);
+static uint32_t scanx_release(rdna3_n48n_t* s, uint64_t* out);
+
 static int n48n_close_locked(rdna3_n48n_t* s)
 {
     if (!s || !s->vmid) return RDNA3_E_INVAL;
-    if (wait_seq(s, s->seq, 2000)) return RDNA3_E_TIMEDOUT;     /* leak everything */
+    if (wait_seq(s, s->seq, 2000ull * 1000000ull)) return RDNA3_E_TIMEDOUT;     /* leak everything */
+
+    /* Lifecycle: release scanout instances (restores DCN console when bound) before teardown. */
+    if (s->scanx.acquired) {
+        uint64_t out[2] = {0,0};
+        (void)scanx_release(s, out);
+    }
+    if (s->scan.acquired) {
+        uint64_t out[2] = {0,0};
+        (void)scan_release(s, out);
+    }
+    s->metal_nub_published = 0;
+    s->metal_nub_id = 0;
+    s->mode_busy = 0;
+    s->mode_latched = 0;
 
     /* Security/lifecycle: remove any MES queues owned by this client before
      * tearing down VMID/GART so hardware does not retain stale queue state. */
@@ -273,6 +299,15 @@ static uint32_t bo_free(rdna3_n48n_t* s, uint64_t h)
     rdna3_n48n_bo_t* b = bo_of(s, h);
     if (!b) return RDNA3_KR_NOT_FOUND;
     if (s->lost) return RDNA3_KR_ABORTED;
+    /* Lifecycle: do not free a BO that is registered as an active scanout slot. */
+    if (s->scan.acquired) {
+        for (uint32_t i = 0; i < N48N_SCAN_MAX_SLOTS; i++)
+            if (s->scan.slot_used[i] && s->scan.slot_bo[i] == h) return RDNA3_KR_BUSY;
+    }
+    if (s->scanx.acquired) {
+        for (uint32_t i = 0; i < N48N_SCAN_MAX_SLOTS; i++)
+            if (s->scanx.slot_used[i] && s->scanx.slot_bo[i] == h) return RDNA3_KR_BUSY;
+    }
     for (uint32_t i = 0; i < RDNA3_N48N_MAX_MAPS; i++) {
         if (s->map[i].handle != h) continue;
         uint32_t kr = unmap_one(s, &s->map[i]);
@@ -280,7 +315,7 @@ static uint32_t bo_free(rdna3_n48n_t* s, uint64_t h)
     }
     if (b->gart) {
         /* the CP may still have a fence write pending into it */
-        if (wait_seq(s, s->seq, 2000)) return RDNA3_KR_BUSY;
+        if (wait_seq(s, s->seq, 2000ull * 1000000ull)) return RDNA3_KR_BUSY;
         if (rdna3_gart_unmap(s->core, s->gmc, b->gart, (uint32_t)(b->size / PAGE))) {
             s->lost = 1;
             return RDNA3_KR_ABORTED;
@@ -290,6 +325,8 @@ static uint32_t bo_free(rdna3_n48n_t* s, uint64_t h)
         int rc = rdna3_gmc_vram_free(s->gmc, b->vram_offset, b->size);
         if (rc) { s->lost = 1; return RDNA3_KR_ABORTED; }
     } else if (b->is_import) {
+        /* Imported pages may still be referenced by in-flight GPU work. */
+        if (wait_seq(s, s->seq, 2000ull * 1000000ull)) return RDNA3_KR_BUSY;
         if (s->importer.unpin)
             s->importer.unpin(s->importer.ctx, b->host_va, b->size, b->import_tbl.cpu, b->import_npages);
         rdna3_table_free(s->core, &b->import_tbl);
@@ -313,8 +350,11 @@ static uint32_t bo_import_host(rdna3_n48n_t* s, const uint64_t* sin, uint64_t* o
     const uint64_t flags = sin[2];
     const uint64_t gpu_va_in = sin[3];
 
+    if (s->lost) return RDNA3_KR_ABORTED;
     if (!s->importer.pin || !s->importer.unpin) return RDNA3_KR_UNSUPPORTED;
-    if (!size || (size & (PAGE - 1)) || (host_va & (PAGE - 1))) return RDNA3_KR_BAD_ARGUMENT;
+    /* Ownership boundary: portable core validates shape/range; platform importer
+     * must pin only caller-owned pages (IOKit IOMemoryDescriptor with task). */
+    if (host_va == 0 || !size || (size & (PAGE - 1)) || (host_va & (PAGE - 1))) return RDNA3_KR_BAD_ARGUMENT;
     if (size < PAGE || size > RDNA3_N48N_IMPORT_MAX_BO) return RDNA3_KR_BAD_ARGUMENT;
     if (host_va > UINT64_MAX - size) return RDNA3_KR_BAD_ARGUMENT;
     if (s->used_import > RDNA3_N48N_IMPORT_CAP - size) return RDNA3_KR_NO_RESOURCES;
@@ -679,9 +719,8 @@ static uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* s
         return RDNA3_KR_NOT_FOUND;
     if (s->lost) return RDNA3_KR_ABORTED;
 
-    /* Validate IBs and select a single target queue (all IBs in one submit must target same queue). */
-    const rdna3_n48n_ring_t* q = 0;
-    uint32_t q_ip = 0, q_inst = 0, q_ring = 0;
+    /* Validate IBs and ensure every referenced queue exists. Mixed queues are supported:
+     * IBs are emitted in order, segmented by (ip_type, ip_instance, ring). */
     const uint32_t accepted = N48N_IB_FLAG_PREAMBLE | N48N_IB_FLAG_PREEMPT |
                               N48N_IB_FLAG_TC_WB_NOT_INVALIDATE;
     for (uint32_t i = 0; i < h.num_ibs; i++) {
@@ -693,99 +732,109 @@ static uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* s
         if (!va_canon(ib.va_start) || (va & 3) || !ib.ib_bytes || (ib.ib_bytes & 3) ||
             ib.ib_bytes / 4 > RDNA3_N48N_IB_MAX_DW || !range_mapped(s, va, ib.ib_bytes))
             return RDNA3_KR_BAD_ARGUMENT;
-        if (i == 0) {
-            q_ip = ib.ip_type; q_inst = ib.ip_instance; q_ring = ib.ring;
-            q = find_queue(s, q_ip, q_inst, q_ring);
-            if (!q) {
-                /* Queue type is known but not registered in this driver instance. */
-                return RDNA3_KR_NOT_READY;
-            }
-        } else if (ib.ip_type != q_ip || ib.ip_instance != q_inst || ib.ring != q_ring) {
-            return RDNA3_KR_BAD_ARGUMENT; /* mixed queues in one submit are not supported */
+        if (!find_queue(s, ib.ip_type, ib.ip_instance, ib.ring)) {
+            /* Queue type is known but not registered in this driver instance. */
+            return RDNA3_KR_NOT_READY;
         }
+        /* VCN portable core: no CPU fence fallback and no hardware VCN fence packet.
+         * Without a real VCN fence path we cannot advance ring/submit fences safely,
+         * so VCN submits are explicitly refused (single stable refusal). */
+        if (ib.ip_type == N48N_HW_IP_VCN_DEC || ib.ip_type == N48N_HW_IP_VCN_ENC || ib.ip_type == N48N_HW_IP_VCN_JPEG)
+            return RDNA3_KR_UNSUPPORTED;
     }
-    if (!q || !q->emit) return RDNA3_KR_NOT_READY;
 
-    uint32_t pm4[RDNA3_N48N_PM4_MAX], *p = pm4;
-    const int gfx_pm4 = ip_uses_gfx_pm4(q_ip);
-    for (uint32_t i = 0; i < h.num_ibs; i++) {
-        struct n48n_cs_ib ib;
-        memcpy(&ib, (const uint8_t*)in + sizeof(h) + i * sizeof(ib), sizeof(ib));
-        const uint64_t va = ib.va_start & VA_MASK;
-        if (gfx_pm4) {
-            *p++ = PKT3(IT_INDIRECT_BUFFER, 2);
-            *p++ = (uint32_t)va;
-            *p++ = (uint32_t)(va >> 32);
-            *p++ = ib.ib_bytes / 4 | (s->vmid << 24);
-        } else if (q_ip == N48N_HW_IP_SDMA) {
-            /* SDMA IBs must start on 8-DW boundary. */
-            p = sdma_pad8(p, pm4);
-            p = sdma_indirect(p, va, ib.ib_bytes, s->vmid);
-        } else {
-            /* VCN_DEC/ENC/JPEG: generic IB wrapper (portable core).
-             * Real VCN engines use engine-specific IB commands; this wrapper emits a
-             * 4-DW record (cmd=0 IB, va_lo, va_hi, size_dw) so registered queue emitters
-             * can consume/reroute it, and sequencing/fences still work. */
-            *p++ = 0x00000000u; /* IB */
-            *p++ = (uint32_t)va;
-            *p++ = (uint32_t)(va >> 32);
-            *p++ = ib.ib_bytes / 4u;
+    rdna3_n48n_bo_t* fence_bo = 0;
+    if (h.flags & N48N_CS_HAS_FENCE) {
+        fence_bo = bo_of(s, h.fence_handle);
+        if (!fence_bo) return RDNA3_KR_NOT_FOUND;
+        if ((h.fence_offset & 7) || fence_bo->size > RDNA3_N48N_FENCE_BO_MAX ||
+            h.fence_offset > fence_bo->size - 8)
+            return RDNA3_KR_BAD_ARGUMENT;
+        if (fence_bo->is_vram) {
+            /* RELEASE_MEM uses a GART/system address; VRAM fence BOs are not supported. */
+            return RDNA3_KR_BAD_ARGUMENT;
+        }
+        if (!fence_bo->gart) {                      /* RELEASE_MEM runs in VMID 0 */
+            uint64_t pages[RDNA3_N48N_FENCE_BO_MAX / PAGE];
+            const uint32_t n = (uint32_t)(fence_bo->size / PAGE);
+            if (n == 0 || n > RDNA3_N48N_FENCE_BO_MAX / PAGE) return RDNA3_KR_BAD_ARGUMENT;
+            if (fence_bo->is_import) {
+                if (n > fence_bo->import_npages || !fence_bo->import_tbl.cpu) return RDNA3_KR_BAD_ARGUMENT;
+                for (uint32_t i = 0; i < n; i++) pages[i] = fence_bo->import_tbl.cpu[i];
+            } else {
+                for (uint32_t i = 0; i < n; i++) pages[i] = fence_bo->iova + i * PAGE;
+            }
+            int rc = rdna3_gart_map(s->core, s->gmc, pages, n, &fence_bo->gart);
+            if (rc) { fence_bo->gart = 0; return kr_of(rc); }
         }
     }
 
     const uint64_t seq = s->seq + 1;
-    uint64_t cpu_fence_addr = 0;
-    uint64_t cpu_fence_addr2 = 0;
-    if (h.flags & N48N_CS_HAS_FENCE) {
-        rdna3_n48n_bo_t* b = bo_of(s, h.fence_handle);
-        if (!b) return RDNA3_KR_NOT_FOUND;
-        if ((h.fence_offset & 7) || b->size > RDNA3_N48N_FENCE_BO_MAX ||
-            h.fence_offset > b->size - 8)
-            return RDNA3_KR_BAD_ARGUMENT;
-        if (b->is_vram) {
-            /* RELEASE_MEM uses a GART/system address; VRAM fence BOs are not supported. */
-            return RDNA3_KR_BAD_ARGUMENT;
-        }
-        if (!b->gart) {                      /* RELEASE_MEM runs in VMID 0 */
-            uint64_t pages[RDNA3_N48N_FENCE_BO_MAX / PAGE];
-            const uint32_t n = (uint32_t)(b->size / PAGE);
-            if (n == 0 || n > RDNA3_N48N_FENCE_BO_MAX / PAGE) return RDNA3_KR_BAD_ARGUMENT;
-            if (b->is_import) {
-                if (n > b->import_npages || !b->import_tbl.cpu) return RDNA3_KR_BAD_ARGUMENT;
-                for (uint32_t i = 0; i < n; i++) pages[i] = b->import_tbl.cpu[i];
+    uint32_t emitted_segments = 0;
+
+    /* Emit in-order segments. A segment is a maximal run of IBs targeting the same queue. */
+    for (uint32_t i = 0; i < h.num_ibs; ) {
+        struct n48n_cs_ib ib0;
+        memcpy(&ib0, (const uint8_t*)in + sizeof(h) + i * sizeof(ib0), sizeof(ib0));
+        const rdna3_n48n_ring_t* q = find_queue(s, ib0.ip_type, ib0.ip_instance, ib0.ring);
+        if (!q || !q->emit) return RDNA3_KR_NOT_READY;
+
+        uint32_t pm4[RDNA3_N48N_PM4_MAX], *p = pm4;
+        const int gfx_pm4 = ip_uses_gfx_pm4(ib0.ip_type);
+        const int is_sdma = (ib0.ip_type == N48N_HW_IP_SDMA);
+        uint32_t j = i;
+        for (; j < h.num_ibs; j++) {
+            struct n48n_cs_ib ib;
+            memcpy(&ib, (const uint8_t*)in + sizeof(h) + j * sizeof(ib), sizeof(ib));
+            if (ib.ip_type != ib0.ip_type || ib.ip_instance != ib0.ip_instance || ib.ring != ib0.ring)
+                break;
+            const uint64_t va = ib.va_start & VA_MASK;
+            if (gfx_pm4) {
+                *p++ = PKT3(IT_INDIRECT_BUFFER, 2);
+                *p++ = (uint32_t)va;
+                *p++ = (uint32_t)(va >> 32);
+                *p++ = ib.ib_bytes / 4 | (s->vmid << 24);
+            } else if (is_sdma) {
+                /* SDMA IBs must start on 8-DW boundary. */
+                p = sdma_pad8(p, pm4);
+                p = sdma_indirect(p, va, ib.ib_bytes, s->vmid);
             } else {
-                for (uint32_t i = 0; i < n; i++) pages[i] = b->iova + i * PAGE;
+                /* VCN is rejected during validation (no CPU fallback / no real fence path). */
+                return RDNA3_KR_UNSUPPORTED;
             }
-            int rc = rdna3_gart_map(s->core, s->gmc, pages, n, &b->gart);
-            if (rc) { b->gart = 0; return kr_of(rc); }
+            if ((uint32_t)(p - pm4) > RDNA3_N48N_PM4_MAX - 32u) return RDNA3_KR_BAD_ARGUMENT;
         }
-        if (gfx_pm4) p = release_mem(p, b->gart + h.fence_offset, seq);
-        else if (q_ip == N48N_HW_IP_SDMA) { p = sdma_pad8(p, pm4); p = sdma_fence64(p, b->gart + h.fence_offset, seq); }
-        else {
-            /* VCN portable wrapper: no real VCN fence packet; CPU-side fence write fallback. */
-            if (b->cpu) cpu_fence_addr = (uint64_t)(uintptr_t)((uint8_t*)b->cpu + h.fence_offset);
-            else return RDNA3_KR_UNSUPPORTED;
+
+        /* Attach fences to the last emitted segment so prior same-queue work is ordered.
+         * For mixed queues, callers requiring cross-queue ordering must use explicit sync;
+         * portable core documents this limitation. */
+        const int last_seg = (j == h.num_ibs);
+        if (last_seg) {
+            if (h.flags & N48N_CS_HAS_FENCE) {
+                if (gfx_pm4) p = release_mem(p, fence_bo->gart + h.fence_offset, seq);
+                else if (is_sdma) { p = sdma_pad8(p, pm4); p = sdma_fence64(p, fence_bo->gart + h.fence_offset, seq); }
+                else return RDNA3_KR_UNSUPPORTED; /* VCN fence unsupported (no CPU fallback) */
+            }
+            if (gfx_pm4) p = release_mem(p, s->fence_gart, seq);
+            else if (is_sdma) { p = sdma_pad8(p, pm4); p = sdma_fence64(p, s->fence_gart, seq); }
+            else return RDNA3_KR_UNSUPPORTED; /* VCN internal fence unsupported */
         }
-    }
-    if (gfx_pm4) p = release_mem(p, s->fence_gart, seq);
-    else if (q_ip == N48N_HW_IP_SDMA) { p = sdma_pad8(p, pm4); p = sdma_fence64(p, s->fence_gart, seq); }
-    else {
-        /* VCN portable wrapper: CPU-side internal fence update after emit. */
-        cpu_fence_addr2 = 1; /* sentinel: write internal fence */
+        if (is_sdma) p = sdma_pad8(p, pm4);
+
+        if ((uint32_t)(p - pm4) > RDNA3_N48N_PM4_MAX) return RDNA3_KR_BAD_ARGUMENT;
+        if (p == pm4) return RDNA3_KR_BAD_ARGUMENT;
+
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        int erc = q->emit(q->ctx, pm4, (uint32_t)(p - pm4));
+        if (erc) {
+            if (erc == RDNA3_E_NOTREADY) return RDNA3_KR_NOT_READY;
+            return RDNA3_KR_NO_RESOURCES;
+        }
+        emitted_segments++;
+        i = j;
     }
 
-    if (!gfx_pm4 && q_ip == N48N_HW_IP_SDMA) p = sdma_pad8(p, pm4);
-
-    if ((uint32_t)(p - pm4) > RDNA3_N48N_PM4_MAX) return RDNA3_KR_BAD_ARGUMENT;
-
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    int erc = q->emit(q->ctx, pm4, (uint32_t)(p - pm4));
-    if (erc) {
-        if (erc == RDNA3_E_NOTREADY) return RDNA3_KR_NOT_READY;
-        return RDNA3_KR_NO_RESOURCES;
-    }
-    if (cpu_fence_addr) __atomic_store_n((uint64_t*)(uintptr_t)cpu_fence_addr, seq, __ATOMIC_RELEASE);
-    if (cpu_fence_addr2) __atomic_store_n(&s->fence.cpu[0], seq, __ATOMIC_RELEASE);
+    if (!emitted_segments) return RDNA3_KR_BAD_ARGUMENT;
     s->seq = seq;
     *seq_out = seq;
     return RDNA3_KR_SUCCESS;
@@ -1616,7 +1665,7 @@ static uint32_t n48n_call_locked(rdna3_n48n_t* s, uint32_t sel,
         const uint64_t seq = sin[0] == N48N_SEQ_LAST ? s->seq : sin[0];
         if (seq > s->seq) return RDNA3_KR_BAD_ARGUMENT;
         const uint64_t ns = sin[1] > N48N_WAIT_CAP_NS ? N48N_WAIT_CAP_NS : sin[1];
-        sout[0] = (uint64_t)wait_seq(s, seq, ns / 1000000u);
+        sout[0] = (uint64_t)wait_seq(s, seq, ns);
         sout[1] = retired(s);
         sout[2] = s->seq;
         if (nsout) *nsout = 3;
@@ -1666,18 +1715,25 @@ static uint32_t n48n_call_locked(rdna3_n48n_t* s, uint32_t sel,
         return kr;
     }
     case N48N_SEL_DAL_STEP: {
-        /* Portable core: no DAL/SMU/DCN clock programming. Return a shaped DENIED result. */
+        /* Portable core contract (no HW validation / no DAL-SMU-DCN clock programming):
+         * selector is recognized and shape-validated, but execution is explicitly denied.
+         * This is a stable, documented refusal (not silent success, not UNSUPPORTED). */
         if (nsin != 2 || stinsz != 0 || ncap != 0 || ocap < sizeof(struct n48n_dal_result))
             return RDNA3_KR_BAD_ARGUMENT;
         struct n48n_dal_result r;
-        fill_dal_denied(&r, (uint32_t)sin[0], N48N_MODE_D_NOT_ARMED /* not armed in portable core */);
-        /* deny field in dal_result is generic; keep 0 and use verdict DENIED. */
-        r.deny = 0;
+        uint32_t step = (uint32_t)sin[0];
+        uint32_t deny = N48N_MODE_D_NOT_ARMED;
+        if (step < N48N_DAL_STEP_E1B || step > N48N_DAL_STEP_E4)
+            deny = N48N_MODE_D_BAD_ROW;
+        else if (sin[1] != 0)
+            deny = N48N_MODE_D_BAD_ROW;
+        fill_dal_denied(&r, step, deny);
         memcpy(stout, &r, sizeof(r));
         if (stoutsz) *stoutsz = sizeof(r);
         return RDNA3_KR_SUCCESS;
     }
     case N48N_SEL_MODE_TRIAL: {
+        /* Portable core contract: mode programming is not armed/available; return shaped DENIED. */
         if (nsin != 3 || stinsz != 0 || ncap != 0 || ocap < sizeof(struct n48n_mode_result))
             return RDNA3_KR_BAD_ARGUMENT;
         struct n48n_mode_result r;
@@ -1695,6 +1751,7 @@ static uint32_t n48n_call_locked(rdna3_n48n_t* s, uint32_t sel,
         return RDNA3_KR_SUCCESS;
     }
     case N48N_SEL_MODE_HOLD: {
+        /* Portable core contract: no hold/mode transition support; return shaped DENIED. */
         if (nsin != 2 || stinsz != 0 || ncap != 0 || ocap < sizeof(struct n48n_mode_result))
             return RDNA3_KR_BAD_ARGUMENT;
         struct n48n_mode_result r;
@@ -1711,6 +1768,7 @@ static uint32_t n48n_call_locked(rdna3_n48n_t* s, uint32_t sel,
         return RDNA3_KR_SUCCESS;
     }
     case N48N_SEL_MODE_RELEASE: {
+        /* Portable core contract: nothing is held; return shaped DENIED/NOT_HELD. */
         if (nsin != 1 || stinsz != 0 || ncap != 0 || ocap < sizeof(struct n48n_mode_result))
             return RDNA3_KR_BAD_ARGUMENT;
         struct n48n_mode_result r;
@@ -1718,20 +1776,24 @@ static uint32_t n48n_call_locked(rdna3_n48n_t* s, uint32_t sel,
         r.row = N48N_MODE_ROW_120;
         r.verdict = N48N_MODE_V_DENIED;
         r.deny = N48N_MODE_D_NOT_HELD;
-        if ((uint32_t)sin[0] & ~(uint32_t)N48N_REL_F_MASK) { r.deny = N48N_MODE_D_BAD_ROW; }
+        if ((uint32_t)sin[0] & ~(uint32_t)N48N_REL_F_MASK) r.deny = N48N_MODE_D_BAD_ROW;
         memcpy(stout, &r, sizeof(r));
         if (stoutsz) *stoutsz = sizeof(r);
         return RDNA3_KR_SUCCESS;
     }
     case N48N_SEL_METAL_NUB_PUBLISH: {
+        /* Portable core contract: nub publish is capability-gated and never auto-done.
+         * Without RDNA3_N48N_CAP_METAL_NUB -> UNSUPPORTED (feature not exposed).
+         * With cap but no platform metal-nub binding -> NOT_READY (explicit refusal). */
         if (nsin != 1 || stinsz != 0 || ncap < 4) return RDNA3_KR_BAD_ARGUMENT;
         if (sin[0] != 0) return RDNA3_KR_BAD_ARGUMENT;
         if (!(s->caps & RDNA3_N48N_CAP_METAL_NUB)) return RDNA3_KR_UNSUPPORTED;
         if (s->metal_nub_published) return RDNA3_KR_BUSY;
-        /* Portable core: no real accelerator/nub binding; report NOT_READY. */
         return RDNA3_KR_NOT_READY;
     }
     case N48N_SEL_METAL_NUB_WITHDRAW: {
+        /* Portable core contract: withdraw is idempotent only in the sense ABI states:
+         * NOT_FOUND when no nub was published. */
         if (nsin != 1 || stinsz != 0 || ncap < 1) return RDNA3_KR_BAD_ARGUMENT;
         if (sin[0] != 0) return RDNA3_KR_BAD_ARGUMENT;
         if (!s->metal_nub_published) return RDNA3_KR_NOT_FOUND;

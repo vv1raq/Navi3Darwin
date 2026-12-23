@@ -6,17 +6,25 @@
  *
  * Implemented selectors: Hello, QueryInfo, ReadRegs, BoCreate, BoFree, BoImportHost,
  * GemVa (map/unmap, incl. PRT/sparse flag), Ctx, Submit, WaitSeq, scanout/WSI
- * (Query/Acquire/Register/Present/Status/Release) with software-tracked
- * state and optional DCN hook points, and ScanoutX instance-2 selectors (22..26)
- * as software-tracked state gated by an explicit capability flag.
+ * (Query/Acquire/Register/Present/Status/Release) with software-tracked state and
+ * optional DCN hook points (bind_dcn_sm for real DCN page-flip/restore), and ScanoutX
+ * instance-2 selectors (22..26) as software-tracked state gated by RDNA3_N48N_CAP_SCANX
+ * with optional DCN hook points.
  * Host import requires an importer callback (platform wires IOMemoryDescriptor;
  * tests provide a mock) and validates alignment, ownership/lifecycle and per-client
- * caps (including scattered/non-contiguous page lists).
+ * caps (including scattered/non-contiguous page lists). Imported pages are pinned by
+ * importer and unpinned on BoFree/close (or leaked on unsafe busy-timeout close).
  *
- * DAL/mode-trial/metal-nub selectors (15..20) are handled as formally restricted in
- * this portable core: they validate shape and return ABI-shaped DENIED/NOT_READY
- * results (no DCN/SMU/DAL hardware sequencing here). Platform/kext code may replace
- * these with real implementations.
+ * DAL/mode-trial/metal-nub selectors (15..20) are explicitly restricted in this
+ * portable core (no HW validation, no DAL/SMU/DCN clock programming): they validate
+ * shape/args and return stable ABI-shaped DENIED/NOT_READY/NOT_FOUND/UNSUPPORTED
+ * results. Platform/kext code may replace these with real implementations.
+ *
+ * Submit supports mixed-queue IB batches routed by (ip_type, ip_instance, ring) and
+ * emits in-order segments. GFX/COMPUTE use PM4 INDIRECT_BUFFER; SDMA uses SDMA v6
+ * INDIRECT_BUFFER/FENCE packets. VCN (DEC/ENC/JPEG) uses an explicit portable wrapper
+ * packet emitted to a registered VCN queue; fenced VCN submits return UNSUPPORTED
+ * (no CPU fence fallback). Cross-queue fence ordering is not guaranteed by portable core.
  *
  * VRAM BOs use the GMC VRAM allocator when available; otherwise/system BOs use DMA.
  * Imported BOs are SYSTEM pages pinned by the importer and mapped per-page.

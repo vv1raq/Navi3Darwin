@@ -25,7 +25,7 @@ static int live, cp_stall;
 static rdna3_core_t core;
 static rdna3_gmc_t gmc;
 static rdna3_n48n_t srv;
-static struct { uint32_t ibs, ib_dw, vmid, first_dword; uint32_t sdma_packets; uint32_t sdma_fences; uint32_t last_op; uint32_t last_dw[64]; uint32_t last_n; } cp;
+static struct { uint32_t calls, ibs, ib_dw, vmid, first_dword; uint32_t sdma_packets; uint32_t sdma_fences; uint32_t last_op; uint32_t last_dw[64]; uint32_t last_n; } cp;
 
 static uint32_t at(unsigned h, int r) { return gmc.hub[h].base[gmc.hub[h].regs[r].idx] + gmc.hub[h].regs[r].off; }
 static int mr(void* c, uint8_t b, uint32_t o, uint32_t* v)
@@ -83,6 +83,7 @@ static uint32_t sdma_op_len(uint32_t op)
 static int cp_emit(void* c, const uint32_t* dw, uint32_t n)
 {
     (void)c;
+    cp.calls++;
     if (cp_stall) return 0;                     /* accepted, never executed */
     cp.last_n = n < 64 ? n : 64;
     for (uint32_t i = 0; i < cp.last_n; i++) cp.last_dw[i] = dw[i];
