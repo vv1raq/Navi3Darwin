@@ -1403,10 +1403,6 @@ int rdna3_mes_add_queue(rdna3_core_t* c, rdna3_mes_t* mes,
     return mes_add_queue_into_slot(c, mes, gmc, q, free_slot, 0, q->pasid);
 }
 
-int rdna3_mes_remove_queue(rdna3_core_t* c, rdna3_mes_t* mes,
-                           rdna3_mes_queue_type_t type,
-                           uint32_t pipe, uint32_t queue);
-
 static int mes_queue_owned_by(const rdna3_mes_t* mes, int idx, uint64_t owner)
 {
     if (idx < 0 || idx >= (int)RDNA3_MES_MAX_QUEUES) return 0;
