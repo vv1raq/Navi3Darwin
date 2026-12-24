@@ -242,11 +242,11 @@ static void test_wait_timeout_cancel_and_cleanup(void)
     cs.h.abi = N48N_ABI_VERSION; cs.h.ctx_id = cr.op; cs.h.num_ibs = 1; cs.h.flags = N48N_CS_HAS_FENCE;
     cs.h.fence_handle = h; cs.h.fence_offset = 0;
     cs.ib.va_start = 0x400000; cs.ib.ib_bytes = 16; cs.ib.ip_type = N48N_HW_IP_GFX;
+    cp_stall = 1;                       /* accepted but never retired (CP stalled) */
     assert(call(N48N_SEL_SUBMIT, 0, 0, &cs, sizeof(cs), out, 1, 0, 0) == 0);
     const uint64_t seq = out[0];
 
     /* Poll timeout (0 ns) returns busy when not retired. */
-    cp_stall = 1;
     uint64_t w0[3] = { seq, 0, 0 };
     assert(call(N48N_SEL_WAITSEQ, w0, 3, 0, 0, out, 3, 0, 0) == 0);
     assert(out[0] == 1 && out[2] == seq);

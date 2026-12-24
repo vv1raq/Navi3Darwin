@@ -134,6 +134,7 @@ static void add_ip(uint16_t id, uint8_t maj, uint32_t b0, uint32_t b1)
 
 static void mock_setup(int with_ring)
 {
+    cp_stall = 0;                                /* fresh mock: CP executes emits */
     core.hal.mmio_read32 = mr; core.hal.mmio_write32 = mw;
     core.hal.dma_alloc = da; core.hal.dma_free = df; core.hal.dma_cpu = dc; core.hal.delay_ms = dly;
     core.mmio_bar = 5; core.mmio_size = sizeof(regs);
