@@ -180,7 +180,7 @@ static int n48n_close_locked(rdna3_n48n_t* s)
     }
     int r = rdna3_gart_unmap(s->core, s->gmc, s->fence_gart, 1);
     if (r) rc = r;
-    else rdna3_table_free(s->core, &s->fence);
+    rdna3_table_free(s->core, &s->fence);
     memset(s, 0, sizeof(*s));
     return rc;
 }

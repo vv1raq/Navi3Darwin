@@ -607,7 +607,7 @@ static void test_csib_load(rdna3_core_t* c)
     for (uint32_t i = 0; i < csib_dwords; i++) {
         uint32_t v = 0;
         const uint8_t* p = (const uint8_t*)mapped_op + i * 4;
-        v = p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24);
+        v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
         assert(v == 0xDEADBEE0 + i);
     }
 
