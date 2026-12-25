@@ -1,18 +1,19 @@
 BUILD  := build
-INC    := -Icommon -Idriver/core -Idriver/smu -Idriver/gmc -Idriver/dcn -Idriver/native
+INC    := -Icommon -Idriver/core -Idriver/smu -Idriver/gmc -Idriver/dcn -Idriver/native -Iinclude -I.
 CFLAGS := -std=c11 -Wall -Wextra -Werror -pthread $(INC)
 
 CORE := driver/core/rdna3_core.c driver/core/rdna3_ring.c
 DISC := driver/core/rdna3_discovery.c
-HDRS := $(wildcard common/*.h driver/*/*.h)
+HDRS := $(wildcard common/*.h driver/*/*.h include/rdna3_regs/*.h generated/gfx11_regs.h)
 
-TESTS := core discovery smu rebar vm vram gmc psp psp_ring fw ring ih gfx sdma mes dcn n48n fuzz_negative fault_recovery imu mec_compute
+TESTS := core discovery smu rebar vm vm_matrix vram gmc psp psp_ring fw ring ih gfx sdma mes dcn n48n pm4 regs fuzz_negative fault_recovery imu mec_compute submit_e2e
 
 SRCS_core      := $(CORE)
 SRCS_discovery := $(CORE) $(DISC)
 SRCS_smu       := $(CORE) $(DISC) driver/smu/rdna3_smu.c
 SRCS_rebar     := $(CORE) driver/core/rdna3_rebar.c
 SRCS_vm        := driver/gmc/rdna3_vm.c
+SRCS_vm_matrix := $(CORE) driver/gmc/rdna3_vm.c
 SRCS_vram      := driver/gmc/rdna3_vram.c
 SRCS_gmc       := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c
 SRCS_psp := $(CORE) $(DISC) driver/gmc/rdna3_vram.c driver/core/rdna3_psp.c driver/core/rdna3_fw.c
@@ -20,6 +21,7 @@ SRCS_psp_ring := $(SRCS_psp)
 SRCS_fw  := $(CORE) $(DISC) driver/gmc/rdna3_vram.c driver/core/rdna3_psp.c driver/core/rdna3_fw.c
 SRCS_ring := $(CORE)
 SRCS_ih := $(CORE) $(DISC) driver/core/rdna3_ih.c
+SRCS_submit_e2e := $(CORE) $(DISC) driver/core/rdna3_ih.c driver/gmc/rdna3_vm.c
 SRCS_gfx := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c
 SRCS_imu := $(SRCS_gfx)
 SRCS_mec_compute := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/core/rdna3_mes.c driver/native/rdna3_n48n.c driver/dcn/rdna3_dcn.c
@@ -30,8 +32,10 @@ SRCS_n48n := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_mes.c driv
 
 SRCS_fuzz_negative := $(CORE) $(DISC) driver/core/rdna3_fw.c
 SRCS_fault_recovery := $(CORE)
+SRCS_pm4 :=
+SRCS_regs :=
 
-.PHONY: test test-c test-rust test-remu test-remu-build test-vulkan-soft test-negative package repro-build zip clean
+.PHONY: test test-c test-kext test-rust test-remu test-remu-build test-vulkan-soft test-negative package repro-build zip clean
 
 # Unified test workflow:
 #   test-c           C driver tests against the mock HAL/register layer (tests/)
@@ -170,3 +174,18 @@ metal-plugin-bundle: $(BUILD)
 # Convenience alias.
 .PHONY: build-metal-plugin
 build-metal-plugin: metal-plugin-bundle
+
+# --- KEXT mock (WSL2/Linux C++ compile + lifecycle/ABI tests) ---
+KEXT_CXX_SRCS := driver/kext/RDNA3Driver.cpp driver/kext/RDNA3UserClient.cpp driver/kext/RDNA3NativeClient.cpp mocks/xnu/mock_impl.cpp
+KEXT_C_SRCS := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_ih.c driver/core/rdna3_mes.c driver/core/rdna3_sdma.c driver/core/rdna3_rebar.c driver/gmc/rdna3_gmc.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c driver/smu/rdna3_smu.c driver/native/rdna3_n48n.c
+KEXT_C_OBJS := $(KEXT_C_SRCS:%.c=$(BUILD)/kext_%.o)
+
+$(BUILD)/kext_%.o: %.c $(HDRS) | $(BUILD)
+	@mkdir -p $(dir $@)
+	gcc -std=c11 -Wall -Wextra -Werror -pthread -Icommon -Idriver/core -Idriver/smu -Idriver/gmc -Idriver/dcn -Idriver/native -Iinclude -I. -c $< -o $@
+
+$(BUILD)/test_kext_mock: tests/test_kext_mock.cpp $(KEXT_CXX_SRCS) $(KEXT_C_OBJS) $(HDRS) | $(BUILD)
+	g++ -std=c++17 -Wall -Wextra -Werror -Wno-overloaded-virtual -Wno-unused-function -Wno-unused-variable -pthread -Imocks/xnu -Icommon -Idriver/core -Idriver/smu -Idriver/gmc -Idriver/dcn -Idriver/native -Idriver/kext -Iinclude -I. $(KEXT_CXX_SRCS) $(KEXT_C_OBJS) tests/test_kext_mock.cpp -o $@
+
+test-kext: $(BUILD)/test_kext_mock
+	$(BUILD)/test_kext_mock
