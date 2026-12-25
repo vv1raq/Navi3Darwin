@@ -14,6 +14,11 @@ crate-type = ["lib", "staticlib"]
 name = "rdna3ctl"
 path = "src/bin/rdna3ctl.rs"
 
+[[bin]]
+name = "metallib2gfx11"
+path = "src/bin/metallib2gfx11.rs"
+required-features = ["accel"]
+
 [[example]]
 name = "vk_smoke"
 path = "examples/vk_smoke.rs"

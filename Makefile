@@ -36,7 +36,7 @@ SRCS_fault_recovery := $(CORE)
 SRCS_pm4 :=
 SRCS_regs :=
 
-.PHONY: test test-c test-kext test-rust test-remu test-remu-build test-vulkan-soft test-negative package repro-build zip clean
+.PHONY: test test-c test-kext test-rust test-remu test-remu-build test-vulkan-soft test-negative package repro-build zip clean tools/metallib2gfx11
 
 # Unified test workflow:
 #   test-c           C driver tests against the mock HAL/register layer (tests/)
@@ -190,3 +190,11 @@ $(BUILD)/test_kext_mock: tests/test_kext_mock.cpp $(KEXT_CXX_SRCS) $(KEXT_C_OBJS
 
 test-kext: $(BUILD)/test_kext_mock
 	$(BUILD)/test_kext_mock
+
+# --- Layer 6: GFX11 ISA compiler CLI (WSL2/Linux/macOS) ---
+$(BUILD)/metallib2gfx11: $(BUILD)
+	cd runtime && cargo build --features accel --bin metallib2gfx11
+	cp runtime/target/debug/metallib2gfx11 $@ 2>/dev/null || cp ../Navi3Darwin-cargo-target/debug/metallib2gfx11 $@
+
+tools/metallib2gfx11: $(BUILD)/metallib2gfx11
+	@echo "Built $<"
