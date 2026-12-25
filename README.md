@@ -1,7 +1,9 @@
 ﻿# Navi3Darwin
 
 Experimental macOS driver for AMD RDNA 3 (Navi 3x) GPUs.
-## Main device: AMD RX 7800 XT
+
+**Main device: AMD RX 7800 XT**
+
 **Current version: 0.0.1 (pre-alpha, experimental).**
 
 ## Overview

@@ -7,37 +7,8 @@
 
 #define GC_REG_DW(dw) ((uint32_t)(dw) * 4u)
 
-/* GC/SDMA register dword offsets (gc_11_0_0_offset.h). */
-#define SDMA0_CNTL                        0x001cu
-#define SDMA0_SEM_WAIT_FAIL_TIMER_CNTL    0x0022u
-#define SDMA0_STATUS_REG                  0x0025u
-#define SDMA0_FREEZE                      0x002bu
-#define SDMA0_WATCHDOG_CNTL               0x002eu
-#define SDMA0_UTCL1_CNTL                  0x003cu
-#define SDMA0_UTCL1_PAGE                  0x003fu
-#define SDMA0_QUEUE0_RB_CNTL              0x0080u
-#define SDMA0_QUEUE0_RB_BASE              0x0081u
-#define SDMA0_QUEUE0_RB_BASE_HI           0x0082u
-#define SDMA0_QUEUE0_RB_RPTR              0x0083u
-#define SDMA0_QUEUE0_RB_RPTR_HI           0x0084u
-#define SDMA0_QUEUE0_RB_WPTR              0x0085u
-#define SDMA0_QUEUE0_RB_WPTR_HI           0x0086u
-#define SDMA0_QUEUE0_RB_RPTR_ADDR_HI      0x0088u
-#define SDMA0_QUEUE0_RB_RPTR_ADDR_LO      0x0089u
-#define SDMA0_QUEUE0_IB_CNTL              0x008au
-#define SDMA0_QUEUE0_DOORBELL             0x0092u
-#define SDMA0_QUEUE0_DOORBELL_OFFSET      0x00abu
-#define SDMA0_QUEUE0_PREEMPT              0x00b0u
-#define SDMA0_QUEUE0_RB_WPTR_POLL_ADDR_HI 0x00b2u
-#define SDMA0_QUEUE0_RB_WPTR_POLL_ADDR_LO 0x00b3u
-#define SDMA0_QUEUE0_MINOR_PTR_UPDATE     0x00b5u
-#define SDMA0_UCODE_ADDR                  0x5880u
-#define SDMA0_UCODE_DATA                  0x5881u
-#define SDMA0_BROADCAST_UCODE_ADDR        0x5886u
-#define SDMA0_BROADCAST_UCODE_DATA        0x5887u
-#define SDMA0_F32_CNTL                    0x589au
-
-#define SDMA1_REG_OFFSET          0x600u
+/* GC/SDMA register dword offsets - provided by generated gfx11_regs.h (via shims). */
+#include "rdna3_regs/sdma_regs.h" 
 #define SDMA1_HYP_DEC_REG_OFFSET  0x20u
 #define SDMA0_HYP_DEC_REG_START   0x5880u
 #define SDMA0_HYP_DEC_REG_END     0x589au

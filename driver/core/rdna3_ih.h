@@ -34,12 +34,11 @@
 
 #include <stdint.h>
 #include "rdna3_core.h"
+#include "rdna3_mes.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-struct rdna3_mes_t; /* forward decl */
 
 #define RDNA3_IH_ENTRY_DWORDS 8u
 #define RDNA3_IH_ENTRY_SIZE (RDNA3_IH_ENTRY_DWORDS * 4u)
