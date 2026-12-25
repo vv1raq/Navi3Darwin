@@ -57,6 +57,8 @@ public:
     kern_return_t BindRingVmid(uint32_t index, uint32_t vmid);
     kern_return_t Submit(uint32_t ringIndex, uint32_t slot, uint32_t dwordCount);
     kern_return_t GetRingHead(uint32_t ringIndex, uint32_t* wptr);
+    kern_return_t WaitFenceSlot(uint32_t slot, uint32_t offsetBytes, uint32_t want, uint32_t timeoutMs);
+    kern_return_t SignalFenceSlot(uint32_t slot, uint32_t offsetBytes, uint32_t value);
     kern_return_t LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t kind);
     bool PSPLoadRequested();
     kern_return_t LoadPSPFirmware(uint32_t slot, uint32_t size, uint32_t kind);

@@ -10,6 +10,7 @@
 
 #include "RDNA3Driver.h"
 #include "RDNA3UserClient.h"
+#include "RDNA3Framebuffer.h"
 #include "RDNA3Shared.h"
 
 /* Mock PCI device. Simulates Navi 31/32/33 for WSL2 kext tests. */
@@ -92,6 +93,42 @@ static void test_bringup_true_attempts_hw_path() {
     drv->free();
 }
 
+static int g_vbl_count = 0;
+static void test_vbl_cb(OSObject* target, void* ref) { (void)target; (void)ref; g_vbl_count++; }
+
+static void test_framebuffer_mode_scanout_vblank() {
+    RDNA3Driver* drv = new RDNA3Driver();
+    assert(drv->init(nullptr));
+    RDNA3Framebuffer* fb = new RDNA3Framebuffer();
+    assert(fb->initWithDriver(drv));
+    assert(fb->start(drv));
+
+    IOItemCount count = 0;
+    assert(fb->getDisplayModeCount(&count) == kIOReturnSuccess);
+    assert(count >= 1);
+    IODisplayModeID modes[4] = {};
+    assert(fb->getDisplayModes(modes) == kIOReturnSuccess);
+    IODisplayModeInformation info = {};
+    assert(fb->getInformationForDisplayMode(modes[0], &info) == kIOReturnSuccess);
+    assert(info.imageWidth > 0 && info.imageHeight > 0);
+    assert(fb->setCurrentDisplayMode(modes[0], 0) == kIOReturnSuccess);
+
+    IOReturn r = fb->bindScanoutSurface(0, 0x00100000ull, 1920, 1080, 1920*4, 0x42475241u /*BGRA*/);
+    assert(r == kIOReturnSuccess);
+
+    void* ref = nullptr;
+    assert(fb->registerForInterruptType(kIOFBVBLInterruptType, test_vbl_cb, fb, nullptr, &ref) == kIOReturnSuccess);
+    g_vbl_count = 0;
+    fb->deliverVBlank(0);
+    assert(g_vbl_count == 1);
+    fb->unregisterInterrupt(ref);
+
+    fb->stop(drv);
+    fb->free();
+    drv->free();
+    printf("test_framebuffer_mode_scanout_vblank: OK\n");
+}
+
 static void test_userclient_abi_dispatch_basic() {
     /* Basic ABI dispatch/structure sanity without requiring full HW start. */
     RDNA3UserClient* uc = new RDNA3UserClient();
@@ -121,6 +158,7 @@ int main() {
     test_bringup_gate_false();
     test_bringup_true_attempts_hw_path();
     test_userclient_abi_dispatch_basic();
+    test_framebuffer_mode_scanout_vblank();
     printf("kext_mock: OK\n");
     return 0;
 }

@@ -6,7 +6,7 @@ CORE := driver/core/rdna3_core.c driver/core/rdna3_ring.c
 DISC := driver/core/rdna3_discovery.c
 HDRS := $(wildcard common/*.h driver/*/*.h include/rdna3_regs/*.h generated/gfx11_regs.h)
 
-TESTS := core discovery smu rebar vm vm_matrix vram gmc psp psp_ring fw ring ih gfx sdma mes dcn n48n pm4 regs fuzz_negative fault_recovery imu mec_compute submit_e2e
+TESTS := core discovery smu rebar vm vm_matrix vram gmc psp psp_ring fw ring ih gfx sdma mes dcn n48n pm4 regs addrlib fuzz_negative fault_recovery imu mec_compute submit_e2e
 
 SRCS_core      := $(CORE)
 SRCS_discovery := $(CORE) $(DISC)
@@ -14,6 +14,7 @@ SRCS_smu       := $(CORE) $(DISC) driver/smu/rdna3_smu.c
 SRCS_rebar     := $(CORE) driver/core/rdna3_rebar.c
 SRCS_vm        := driver/gmc/rdna3_vm.c
 SRCS_vm_matrix := $(CORE) driver/gmc/rdna3_vm.c
+SRCS_addrlib := driver/gmc/rdna3_addrlib.c
 SRCS_vram      := driver/gmc/rdna3_vram.c
 SRCS_gmc       := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c
 SRCS_psp := $(CORE) $(DISC) driver/gmc/rdna3_vram.c driver/core/rdna3_psp.c driver/core/rdna3_fw.c
@@ -176,7 +177,7 @@ metal-plugin-bundle: $(BUILD)
 build-metal-plugin: metal-plugin-bundle
 
 # --- KEXT mock (WSL2/Linux C++ compile + lifecycle/ABI tests) ---
-KEXT_CXX_SRCS := driver/kext/RDNA3Driver.cpp driver/kext/RDNA3UserClient.cpp driver/kext/RDNA3NativeClient.cpp mocks/xnu/mock_impl.cpp
+KEXT_CXX_SRCS := driver/kext/RDNA3Driver.cpp driver/kext/RDNA3UserClient.cpp driver/kext/RDNA3NativeClient.cpp driver/kext/RDNA3Framebuffer.cpp mocks/xnu/mock_impl.cpp
 KEXT_C_SRCS := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_ih.c driver/core/rdna3_mes.c driver/core/rdna3_sdma.c driver/core/rdna3_rebar.c driver/gmc/rdna3_gmc.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c driver/smu/rdna3_smu.c driver/native/rdna3_n48n.c
 KEXT_C_OBJS := $(KEXT_C_SRCS:%.c=$(BUILD)/kext_%.o)
 

@@ -108,6 +108,9 @@ enum RDNA3Selector {
     kRDNA3GPUReset,      // no args: targeted CP/GFX reset (bring-up only)
     kRDNA3GPURecovery,   // no args: full recovery (bring-up only)
     kRDNA3RecoverSource, // in: scalar[0]=kind (1=CP/GFX,2=SDMA,3=MES), scalar[1]=instance
+    kRDNA3SubmitIB,      // in: scalar[0]=ring, [1]=dmaSlot, [2]=dwordCount, [3]=flags
+    kRDNA3WaitFence,     // in: scalar[0]=dmaSlot, [1]=offsetBytes, [2]=valueLo, [3]=valueHi, [4]=timeoutMs
+    kRDNA3SignalFence,   // in: scalar[0]=dmaSlot, [1]=offsetBytes, [2]=valueLo, [3]=valueHi
     kRDNA3SelectorCount
 };
 

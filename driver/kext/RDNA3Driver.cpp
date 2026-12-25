@@ -2538,3 +2538,33 @@ kern_return_t RDNA3Driver::GPURecovery()
 
 
 
+
+kern_return_t RDNA3Driver::WaitFenceSlot(uint32_t slot, uint32_t offsetBytes, uint32_t want, uint32_t timeoutMs)
+{
+    if (!ivars || !ivars->coreReady) return kIOReturnNotReady;
+    void* opaque = nullptr;
+    if (rdna3_dma_get(&ivars->core, slot, &opaque) != RDNA3_OK) return kIOReturnBadArgument;
+    if (!ivars->core.hal.dma_cpu) return kIOReturnUnsupported;
+    uint8_t* cpu = (uint8_t*)ivars->core.hal.dma_cpu(ivars->core.hal.ctx, opaque);
+    if (!cpu) return kIOReturnBadArgument;
+    volatile uint32_t* p = (volatile uint32_t*)(cpu + (offsetBytes & ~3u));
+    uint32_t loops = (timeoutMs == 0) ? 1 : timeoutMs;
+    for (uint32_t i = 0; i < loops; i++) {
+        if (*p == want) return kIOReturnSuccess;
+        IOSleep(1);
+    }
+    return (*p == want) ? kIOReturnSuccess : kIOReturnTimeout;
+}
+
+kern_return_t RDNA3Driver::SignalFenceSlot(uint32_t slot, uint32_t offsetBytes, uint32_t value)
+{
+    if (!ivars || !ivars->coreReady) return kIOReturnNotReady;
+    void* opaque = nullptr;
+    if (rdna3_dma_get(&ivars->core, slot, &opaque) != RDNA3_OK) return kIOReturnBadArgument;
+    if (!ivars->core.hal.dma_cpu) return kIOReturnUnsupported;
+    uint8_t* cpu = (uint8_t*)ivars->core.hal.dma_cpu(ivars->core.hal.ctx, opaque);
+    if (!cpu) return kIOReturnBadArgument;
+    volatile uint32_t* p = (volatile uint32_t*)(cpu + (offsetBytes & ~3u));
+    *p = value;
+    return kIOReturnSuccess;
+}

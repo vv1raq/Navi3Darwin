@@ -519,6 +519,36 @@ static IOReturn sRecoverSource(OSObject* target, void*, IOExternalMethodArgument
     return uc->driver()->RecoverSource((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1]);
 }
 
+static IOReturn sSubmitIB(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    /* IB submission shares the same path as Submit (ring, dma slot, dword count). */
+    return uc->driver()->Submit((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1], (uint32_t)a->scalarInput[2]);
+}
+
+static IOReturn sWaitFence(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    /* Minimal fence wait: poll DMA slot value through driver helper (best-effort). */
+    uint32_t slot = (uint32_t)a->scalarInput[0];
+    uint32_t off  = (uint32_t)a->scalarInput[1];
+    uint32_t want = (uint32_t)a->scalarInput[2];
+    uint32_t timeoutMs = (uint32_t)(a->scalarInputCount > 4 ? a->scalarInput[4] : 100);
+    return uc->driver()->WaitFenceSlot(slot, off, want, timeoutMs);
+}
+
+static IOReturn sSignalFence(OSObject* target, void*, IOExternalMethodArguments* a)
+{
+    auto* uc = OSDynamicCast(RDNA3UserClient, target);
+    if (!uc || !uc->driver()) return kIOReturnNotAttached;
+    uint32_t slot = (uint32_t)a->scalarInput[0];
+    uint32_t off  = (uint32_t)a->scalarInput[1];
+    uint32_t val  = (uint32_t)a->scalarInput[2];
+    return uc->driver()->SignalFenceSlot(slot, off, val);
+}
+
 // Kernel IOExternalMethodDispatch has 5 fields.
 #define RDNA3_METHOD(fn, scIn, stIn, scOut, stOut) \
     { (fn), (scIn), (stIn), (scOut), (stOut) }
@@ -570,6 +600,9 @@ static const IOExternalMethodDispatch kMethods[] = {
     /* kRDNA3GPUReset        */ RDNA3_METHOD(sGPUReset,         0, 0, 0, 0),
     /* kRDNA3GPURecovery     */ RDNA3_METHOD(sGPURecovery,      0, 0, 0, 0),
     /* kRDNA3RecoverSource   */ RDNA3_METHOD(sRecoverSource,    2, 0, 0, 0),
+    /* kRDNA3SubmitIB        */ RDNA3_METHOD(sSubmitIB,         4, 0, 0, 0),
+    /* kRDNA3WaitFence       */ RDNA3_METHOD(sWaitFence,        5, 0, 0, 0),
+    /* kRDNA3SignalFence     */ RDNA3_METHOD(sSignalFence,      4, 0, 0, 0),
 };
 
 static_assert(sizeof(kMethods) / sizeof(kMethods[0]) == kRDNA3SelectorCount,
