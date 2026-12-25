@@ -1,4 +1,6 @@
-﻿use rdna3::shader::gfx11_isa;
+#![cfg(feature = "accel")]
+
+use rdna3::shader::gfx11_isa;
 
 #[test]
 fn compute_msl_to_gfx11_has_endpgm_and_rsrc() {

@@ -1,3 +1,5 @@
+#![cfg(feature = "accel")]
+
 use rdna3::metal::addrlib::{self, SurfaceDesc, SurfaceFormat, SwizzleMode};
 use rdna3::metal::gfx11;
 

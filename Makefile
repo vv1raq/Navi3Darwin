@@ -1,6 +1,6 @@
 BUILD  := build
 INC    := -Icommon -Idriver/core -Idriver/smu -Idriver/gmc -Idriver/dcn -Idriver/native -Iinclude -I.
-CFLAGS := -std=c11 -Wall -Wextra -Werror -pthread $(INC)
+CFLAGS ?= -std=c11 -Wall -Wextra -Werror -pthread
 
 CORE := driver/core/rdna3_core.c driver/core/rdna3_ring.c
 DISC := driver/core/rdna3_discovery.c
@@ -60,7 +60,7 @@ test-c: $(TESTS:%=$(BUILD)/test_%)
 
 .SECONDEXPANSION:
 $(BUILD)/test_%: tests/test_%.c $$(SRCS_$$*) $(HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) $(SRCS_$*) $< -o $@
+	$(CC) $(CFLAGS) $(INC) $(SRCS_$*) $< -o $@
 
 $(BUILD):
 	mkdir -p $@

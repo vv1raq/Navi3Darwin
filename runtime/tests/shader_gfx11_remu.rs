@@ -1,4 +1,6 @@
-﻿use std::ffi::{c_char, c_void};
+#![cfg(feature = "accel")]
+
+use std::ffi::{c_char, c_void};
 use std::path::PathBuf;
 
 #[repr(C)]
