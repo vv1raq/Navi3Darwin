@@ -196,7 +196,14 @@ int rdna3_vm_pt_map(rdna3_core_t* c, rdna3_vm_t* vm, uint64_t va, uint64_t pa,
     if (flags & RDNA3_VM_EXEC)  bits |= RDNA3_PTE_EXECUTABLE;
     if (flags & RDNA3_VM_SYSTEM) bits |= RDNA3_PTE_SYSTEM | RDNA3_PTE_SNOOPED;
     if (flags & RDNA3_VM_PRT)    bits |= RDNA3_PTE_PRT;
-    bits |= RDNA3_PTE_MTYPE((flags & RDNA3_VM_UNCACHED) ? RDNA3_MTYPE_UC : RDNA3_MTYPE_NC);
+    {
+        uint32_t mtype = RDNA3_MTYPE_NC;
+        if (flags & RDNA3_VM_UNCACHED) mtype = RDNA3_MTYPE_UC;
+        else if (flags & RDNA3_VM_MTYPE_CC) mtype = RDNA3_MTYPE_CC;
+        else if (flags & RDNA3_VM_MTYPE_RW) mtype = RDNA3_MTYPE_RW;
+        else if (flags & RDNA3_VM_MTYPE_NC) mtype = RDNA3_MTYPE_NC;
+        bits |= RDNA3_PTE_MTYPE(mtype);
+    }
 
     /* ... then fill the PTEs, which cannot fail. */
     for (uint64_t off = 0; off < size; off += RDNA3_GPU_PAGE_SIZE) {

@@ -1,0 +1,57 @@
+#include <stdint.h>
+#pragma once
+#define IOPMAckImplied 0
+#define kIOPMAckImplied 0
+#define kIOPMCapabilityOff 0
+#define kIOPMPowerOn 0x00000002
+#define kIOPMLowPower 0x00010000
+#define kIOPMDeviceUsable 0x00008000
+#define kIOPMPowerStateVersion1 1
+struct IOPMPowerState { uint32_t version; uint32_t capabilityFlags; uint32_t outputPowerCharacter; uint32_t inputPowerRequirement; uint32_t staticPower; uint32_t stateOrder; uint32_t powerToAttain; uint32_t timeToAttain; uint32_t settleUpTime; uint32_t timeToLower; uint32_t settleDownTime; uint32_t powerDomainBudget; };
+#include "../mach/mach_types.h"
+#include "../libkern/c++/OSObject.h"
+#include "IOWorkLoop.h"
+#include "IOInterruptEventSource.h"
+#include "OSDictionary.h"
+#include "IOTypes.h"
+#include <map>
+#include <string>
+
+class IOService : public OSObject {
+protected:
+    OSDictionary* properties = nullptr;
+    IOService* provider = nullptr;
+public:
+    using OSObject::init;
+    IOService() { properties = OSDictionary::withCapacity(4); }
+    ~IOService() override { if(properties) properties->release(); }
+    virtual bool init(OSDictionary* dict = nullptr) {
+        if(dict) { dict->retain(); if(properties) properties->release(); properties = dict; }
+        return OSObject::init();
+    }
+    virtual void free() override { if(properties){ properties->release(); properties=nullptr; } OSObject::free(); }
+    virtual bool start(IOService* prov) { provider = prov; if(provider) provider->retain(); return true; }
+    virtual void stop(IOService* prov) { (void)prov; if(provider){ provider->release(); provider=nullptr; } }
+    virtual bool attach(IOService* prov) { provider = prov; if(provider) provider->retain(); return true; }
+    virtual void detach(IOService* prov) { (void)prov; if(provider){ provider->release(); provider=nullptr; } }
+    virtual void registerService() {}
+    virtual const char* getName() const { return "IOService"; }
+    virtual IOWorkLoop* getWorkLoop() const { return nullptr; }
+    virtual IOReturn setProperties(OSObject*) { return kIOReturnUnsupported; }
+    virtual IOReturn newUserClient(task_t, void*, UInt32, OSDictionary*, class IOUserClient**) { return kIOReturnUnsupported; }
+    virtual IOReturn setPowerState(unsigned long, IOService*) { return kIOReturnSuccess; }
+    virtual void registerPowerDriver(IOService*, IOPMPowerState* /*states*/, unsigned long /*n*/) {}
+    virtual void joinPMtree(IOService*) {}
+    virtual void PMinit() {}
+    virtual void PMstop() {}
+    virtual bool open(IOService* /*forClient*/, IOOptionBits = 0) { return true; }
+    virtual void close(IOService* /*forClient*/, IOOptionBits = 0) {}
+    virtual void retain() override { OSObject::retain(); }
+    virtual void release() override { OSObject::release(); }
+    OSObject* getProperty(const char* key) const { return properties ? properties->getObject(key) : nullptr; }
+    virtual bool setProperty(const char* key, OSObject* v) { if(!properties) properties = OSDictionary::withCapacity(4); return properties->setObject(key, v); }
+    bool setProperty(const char* key, bool v) { OSBoolean b(v); return setProperty(key, &b); }
+    virtual IOReturn messageClients(UInt32 type, void* argument = nullptr, uint32_t argumentSize = 0) { (void)type; (void)argument; (void)argumentSize; return kIOReturnSuccess; }
+};
+
+#define OSTypeAlloc(cls) new cls()
