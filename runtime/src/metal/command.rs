@@ -2031,3 +2031,36 @@ pub fn render_pass_from_c(desc: &Navi3RenderPassDesc) -> Result<RenderPassState,
 }
 
 pub fn _unused_import_marker(_: *mut c_void, _: &AtomicU64, _: Ordering) {}
+
+impl CommandBuffer {
+    /// Encode recorded commands into a native GFX11 PM4 indirect buffer (best-effort subset).
+    /// This is the native backend alongside the Vulkan translation path.
+    pub fn encode_gfx11_ib(&self, fence_addr: Option<u64>, fence_value: u64) -> Result<Vec<u32>, String> {
+        use crate::metal::gfx11;
+        let mut ib = gfx11::Gfx11Ib::new();
+        let mut saw = false;
+        for cmd in &self.commands {
+            match cmd {
+                Command::Dispatch { groups, .. } => {
+                    let c = gfx11::encode_compute_dispatch(0, 0, 0, [1,1,1], *groups, None, 0);
+                    ib.dwords.extend_from_slice(&c.dwords);
+                    saw = true;
+                }
+                Command::DrawIndexed { index_count, .. } => {
+                    let r = gfx11::encode_render_draw([0.0,0.0,0.0,0.0],[0,0,0,0], *index_count, None, 0);
+                    ib.dwords.extend_from_slice(&r.dwords);
+                    saw = true;
+                }
+                Command::Draw { vertex_count, .. } => {
+                    let r = gfx11::encode_render_draw([0.0,0.0,0.0,0.0],[0,0,0,0], *vertex_count, None, 0);
+                    ib.dwords.extend_from_slice(&r.dwords);
+                    saw = true;
+                }
+                _ => {}
+            }
+        }
+        if !saw { return Err("no encodable GFX11 commands".into()); }
+        if let Some(addr) = fence_addr { ib.release_mem_fence(addr, fence_value); }
+        Ok(ib.dwords)
+    }
+}

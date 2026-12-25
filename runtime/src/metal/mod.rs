@@ -11,6 +11,8 @@
 
 mod command;
 mod resource;
+pub mod gfx11;
+pub mod addrlib;
 
 use std::cell::RefCell;
 use std::ffi::{c_void, CStr, CString};
