@@ -70,7 +70,7 @@ The driver is an IOKit kernel extension (KEXT). The repository includes `RDNA3Dr
 xcodebuild -project RDNA3Driver.xcodeproj -scheme RDNA3Driver -configuration Release build
 ```
 
-The checked-in project builds unsigned (`CODE_SIGNING_ALLOWED = NO`), so no Apple account is needed just to compile. Loading a KEXT on macOS requires a kext-enabled build/signing setup and the appropriate system policy (for example, reduced security / kext consent depending on macOS version). Hardware initialization is enabled by the `RDNA3Bringup` property in `driver/kext/Info.plist` (default `false`). The KEXT bundles the Navi 31/32/33 firmware blobs from `driver/kext/Resources/` in `Contents/Resources`; verify a build with `./tools/check-kext-bundle.sh --device 0x747E` (`make check-kext`). See [docs/BRINGUP_RX7800XT.md](docs/BRINGUP_RX7800XT.md) for the RX 7800 XT bring-up runbook.
+The checked-in project builds unsigned (`CODE_SIGNING_ALLOWED = NO`), so no Apple account is needed just to compile. Loading a KEXT on macOS requires a kext-enabled build/signing setup and the appropriate system policy (for example, reduced security / kext consent depending on macOS version). Hardware initialization is enabled by the `RDNA3Bringup` property in `driver/kext/Info.plist` (default `false`). The KEXT bundles the Navi 31/32/33 firmware blobs from `driver/kext/Resources/` in `Contents/Resources`; verify a build with `./tools/check-kext-bundle.sh --device 0x747E` (`make check-kext`). See [docs/BRINGUP_RX7800XT.md](docs/BRINGUP_RX7800XT.md) for the RX 7800 XT bring-up runbook and [docs/RECOVERY_RUNBOOK.md](docs/RECOVERY_RUNBOOK.md) for failure diagnostics/recovery.
 
 ## Known Limitations
 
@@ -104,5 +104,6 @@ Current N48N core (`driver/native/rdna3_n48n.c`):
 - Synchronization: optional internal lock (`rdna3_n48n_set_lock`) serializes call/close/set_queue; when unset caller must serialize.
 
 The KEXT wires `rdna3_gfx_ring_emit()` into `OpenNative()` in bring-up mode, but `Submit` answers NotReady until the CP is enabled. RS64 `gc_11_0_0_pfp/me/mec.bin` images are loaded by the RS64 direct loader (untested on hardware). The KEXT compiles with the included Xcode project on macOS (MacKernelSDK / Xcode kernel headers as configured by the project). The RADV macOS backend has been built successfully on macOS (x86_64, patched Mesa `26.3.0-devel`, `libvulkan_radeon.dylib` + ICD manifest), but it has not been loaded by a Vulkan loader or run on a GPU. Status: `mesa-patches/README.txt` and [docs/DRIVER.md](docs/DRIVER.md#n48n-radv-backend).
+
 
 

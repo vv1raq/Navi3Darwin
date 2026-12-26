@@ -1,4 +1,4 @@
-# RX 7800 XT (Navi 32, `0x747E`) bring-up runbook
+﻿# RX 7800 XT (Navi 32, `0x747E`) bring-up runbook
 
 Target: AMD Radeon RX 7800 XT / Navi 32, PCI ID `1002:747e`, macOS x86_64
 Hackintosh (PCIe dGPUs are not supported on Apple Silicon).
@@ -14,6 +14,7 @@ Related docs:
 - [DRIVER.md](DRIVER.md) - architecture, register paths and firmware catalog.
 - [hw-validation-matrix.md](hw-validation-matrix.md) - test IDs and reporting template.
 - [support-matrix.md](support-matrix.md) - what is supported vs gated.
+- [RECOVERY_RUNBOOK.md](RECOVERY_RUNBOOK.md) - failure diagnostics, safe commands, flag rollback, recovery boot.
 
 ## 1. Bundled firmware for Navi 32
 
@@ -414,3 +415,4 @@ its `Info.plist` flags to `false`) and rebuild the kernel collection with
 `kmutil trigger-panic-medic --volume-root /Volumes/<Volume>` disables third-party
 KEXTs so the system can boot. Since all bring-up flags default to `false`,
 booting with a fresh read-only KEXT (or no KEXT) should restore the baseline.
+
