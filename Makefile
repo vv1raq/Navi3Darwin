@@ -184,7 +184,7 @@ metal-plugin-bundle: $(BUILD)
 build-metal-plugin: metal-plugin-bundle
 
 # --- KEXT mock (WSL2/Linux C++ compile + lifecycle/ABI tests) ---
-KEXT_CXX_SRCS := driver/kext/RDNA3Driver.cpp driver/kext/RDNA3UserClient.cpp driver/kext/RDNA3NativeClient.cpp driver/kext/RDNA3Framebuffer.cpp mocks/xnu/mock_impl.cpp
+KEXT_CXX_SRCS := driver/kext/RDNA3Driver.cpp driver/kext/RDNA3Accelerator.cpp driver/kext/RDNA3UserClient.cpp driver/kext/RDNA3NativeClient.cpp driver/kext/RDNA3Framebuffer.cpp mocks/xnu/mock_impl.cpp
 KEXT_C_SRCS := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_ih.c driver/core/rdna3_mes.c driver/core/rdna3_sdma.c driver/core/rdna3_rebar.c driver/gmc/rdna3_gmc.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c driver/smu/rdna3_smu.c driver/native/rdna3_n48n.c
 KEXT_C_OBJS := $(KEXT_C_SRCS:%.c=$(BUILD)/kext_%.o)
 

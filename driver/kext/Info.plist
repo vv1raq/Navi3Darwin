@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="UTF-8"?>
+<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -30,11 +30,45 @@
             <!-- Load DMUB from Contents/Resources/dcn_3_2_N_dmcub.bin (needs RDNA3Bringup). -->
             <key>RDNA3DMUBLoad</key><false/>
             <!-- Metal plugin: macOS reads these two keys from the IORegistry
-                 entry to find the Metal device bundle. -->
+                 entry to find the Metal device bundle. Kept here for debug/compat;
+                 the accelerator nub (RDNA3Accelerator) is the node Metal should match. -->
             <key>MetalPluginName</key>
             <string>Navi3MetalPlugin</string>
             <key>MetalPluginClassName</key>
             <string>Navi3MetalDevice</string>
+        </dict>
+
+        <!-- Variant A1: accelerator nub, personality-based matching only.
+             IOKit instantiates RDNA3Accelerator when RDNA3Driver publishes registerService().
+             No manual alloc/init/attach in code. -->
+        <key>RDNA3Accelerator</key>
+        <dict>
+            <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+            <key>IOClass</key><string>RDNA3Accelerator</string>
+            <!-- TODO: verify on target macOS. User requirement named IOAcceleratorES;
+                 real IOGraphics base class/category is often IOAccelerator. Use the value that
+                 matches the actual accelerator class plane on target (check ioreg/class-dump).
+                 If no match, try IOMatchCategory=IOAccelerator. -->
+            <key>IOMatchCategory</key><string>IOAcceleratorES</string>
+            <key>IOProviderClass</key><string>RDNA3Driver</string>
+
+            <!-- FIRST BRING-UP: IOUserClientClass intentionally omitted.
+                 IOAccelerationUserClient expects IOAccel shared/user-client methods.
+                 Re-enable only after implementing/stubbing required IOAccelerator /
+                 IOGraphicsAccelerator2 virtuals on target macOS (see RDNA3Accelerator.h).
+                 <key>IOUserClientClass</key><string>IOAccelerationUserClient</string>
+            -->
+
+            <key>IOAcceleratorFamily</key><true/>
+            <key>MetalPluginName</key>
+            <string>Navi3MetalPlugin</string>
+            <key>MetalPluginClassName</key>
+            <string>Navi3MetalDevice</string>
+
+            <!-- TODO: verify extra keys expected by your macOS/IOGraphics stack
+                 (IOAccelTypes, IOAccelIndex, IOGVABundleName, IOAccelRevision, etc.)
+                 by comparing a working accelerator node:
+                 ioreg -r -c IOAccelerator -l -w0 | grep -B30 -A120 MetalPluginName -->
         </dict>
     </dict>
     <key>OSBundleLibraries</key>
@@ -43,6 +77,15 @@
         <key>com.apple.kpi.iokit</key><string>18.0.0</string>
         <key>com.apple.kpi.libkern</key><string>18.0.0</string>
         <key>com.apple.kpi.mach</key><string>18.0.0</string>
+        <!-- TODO: verify version on target macOS before loading.
+             Do NOT guess. Read the real value:
+               /usr/libexec/PlistBuddy -c "Print :OSBundleCompatibleVersion" \
+                 /System/Library/Extensions/IOGraphicsFamily.kext/Contents/Info.plist
+               # or:
+               defaults read /System/Library/Extensions/IOGraphicsFamily.kext/Contents/Info OSBundleCompatibleVersion
+             Then set this key to that value (or a compatible lower bound confirmed by target OS).
+             Placeholder "2.0" is intentionally conservative but UNVERIFIED. -->
+        <key>com.apple.iokit.IOGraphicsFamily</key><string>2.0</string>
     </dict>
 </dict>
 </plist>

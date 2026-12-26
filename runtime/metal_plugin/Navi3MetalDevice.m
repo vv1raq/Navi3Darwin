@@ -14,19 +14,88 @@
 #import "Navi3MetalResidencySet.h"
 #import "Navi3MetalSync.h"
 #import "Navi3MetalRayTracing.h"
+#import <mach/mach.h>
+#import <IOKit/IOKitLib.h>
 
 static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; }
 
-@implementation Navi3MetalDevice
+@implementation Navi3MetalDevice {
+    NSMutableDictionary *_deviceUserDictionary;
+    uint64_t _registryID;
+}
 
 - (instancetype)initWithDextHandle:(void *)handle {
     if ((self=[super init])) {
         _dextHandle = handle;
         _vulkanHandle = navi3_vk_device_create(0);
+        _acceleratorPort = MACH_PORT_NULL;
+        _deviceUserDictionary = [NSMutableDictionary dictionary];
+        _registryID = 0;
     }
     return self;
 }
+
+// Metal plugin loader entry point (IOGraphics/Metal plugin discovery).
+// TODO: verify exact selector/signature on target macOS:
+//   - (instancetype)initWithAcceleratorPort:(io_service_t)port          (most common)
+//   - (instancetype)initWithAcceleratorPort:(mach_port_t)port
+//   - (instancetype)initWithAcceleratorService:(io_service_t)service
+// Check with:
+//   class-dump -C IOGPUMetalDevice /System/Library/PrivateFrameworks/IOGPU.framework/IOGPU
+//   class-dump /System/Library/Extensions/AMDRadeonX6000MTLDriver.bundle/AMDRadeonX6000MTLDriver
+//   grep -R "initWithAcceleratorPort" /Library/Developer/KDKs/<KDK>/System/Library/Frameworks
+- (instancetype)initWithAcceleratorPort:(io_service_t)port {
+#if defined(NAVI3_USE_PRIVATE_MTL_DEVICE) && NAVI3_METAL_BASE_AVAILABLE
+    // TODO: verify on target macOS: real private base may require calling super
+    // initWithAcceleratorPort: and may return a differently-initialized object.
+    // If super implements this selector, prefer:
+    //   self = [super initWithAcceleratorPort:port];
+    // and then do Navi3-specific setup.
+    if ([super respondsToSelector:@selector(initWithAcceleratorPort:)]) {
+        self = [(id)super performSelector:@selector(initWithAcceleratorPort:) withObject:(id)(uintptr_t)port];
+        // NOTE: passing io_service_t through performSelector is not ABI-correct;
+        // kept only as a compile scaffold. Replace with direct call once headers
+        // are available: self = [super initWithAcceleratorPort:port];
+    } else {
+        self = [super init];
+    }
+    if (self) {
+        _dextHandle = NULL;
+        _vulkanHandle = navi3_vk_device_create(0);
+        _acceleratorPort = port;
+        _deviceUserDictionary = [NSMutableDictionary dictionary];
+        _registryID = 0;
+        if (port != MACH_PORT_NULL) {
+            IOObjectRetain(port);
+            uint64_t regID = 0;
+            if (IORegistryEntryGetRegistryEntryID(port, &regID) == KERN_SUCCESS && regID != 0) {
+                _registryID = regID;
+            }
+        }
+    }
+    return self;
+#else
+    // Public-SDK / standalone mode.
+    if ((self = [self initWithDextHandle:NULL])) {
+        _acceleratorPort = port;
+        if (port != MACH_PORT_NULL) {
+            // Retain the port; we don't own the service lifetime beyond this retain.
+            IOObjectRetain(port);
+            uint64_t regID = 0;
+            if (IORegistryEntryGetRegistryEntryID(port, &regID) == KERN_SUCCESS && regID != 0) {
+                _registryID = regID;
+            }
+        }
+    }
+    return self;
+#endif
+}
+
 - (void)dealloc {
+    if (_acceleratorPort != MACH_PORT_NULL) {
+        IOObjectRelease(_acceleratorPort);
+        _acceleratorPort = MACH_PORT_NULL;
+    }
     if (_vulkanHandle) {
         navi3_device_cleanup(_vulkanHandle);
         navi3_vk_device_destroy(_vulkanHandle);
@@ -39,10 +108,16 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
     navi3_vk_device_name(_vulkanHandle, name, sizeof(name));
     return [NSString stringWithUTF8String:(const char *)name] ?: @"AMD Vulkan device";
 }
-- (uint64_t)registryID { return 0x1002; }
+- (uint64_t)registryID {
+    // Must be a real IORegistry entry ID for the accelerator service when loaded as plugin.
+    // Fallback is non-zero but not a real registry ID.
+    // TODO: verify on target macOS; fallback should be removed once initWithAcceleratorPort is used.
+    if (_registryID != 0) return _registryID;
+    return 0x0001000200030004ULL; /* non-zero placeholder, NOT a PCI vendor id */
+}
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isRemovable { return NO; }
-- (BOOL)isHeadless { return YES; }
+- (BOOL)isHeadless { return NO; /* display-capable RDNA3 card */ }
 - (BOOL)hasUnifiedMemory { return NO; }
 - (uint64_t)recommendedMaxWorkingSetSize { return 512ULL * 1024 * 1024; }
 - (MTLDeviceLocation)location { return MTLDeviceLocationExternal; }
@@ -56,8 +131,46 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
 - (BOOL)supportsShaderBarycentricCoordinates { return NO; }
 - (NSUInteger)currentAllocatedSize { return 0; }
 - (MTLSize)maxThreadsPerThreadgroup { MTLSize s = {1024,1024,1024}; return s; }
-- (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily { (void)gpuFamily; return NO; }
-- (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet { (void)featureSet; return NO; }
+// Capability reporting: be honest but non-zero for families needed by Metal loader.
+// TODO: verify exact families/feature sets expected on target macOS for AMD RDNA3.
+// Over-reporting can crash; under-reporting makes Metal reject the device.
+- (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
+    switch ((NSInteger)gpuFamily) {
+        case MTLGPUFamilyApple1: return NO; /* not Apple GPU */
+        case MTLGPUFamilyApple2: return NO;
+        case MTLGPUFamilyApple3: return NO;
+        case MTLGPUFamilyApple4: return NO;
+        case MTLGPUFamilyApple5: return NO;
+        case MTLGPUFamilyApple6: return NO;
+        case MTLGPUFamilyApple7: return NO;
+        case MTLGPUFamilyApple8: return NO;
+        case MTLGPUFamilyMac1: return YES;  // TODO: verify
+        case MTLGPUFamilyMac2: return YES;  // TODO: verify
+        case MTLGPUFamilyCommon1: return YES;
+        case MTLGPUFamilyCommon2: return YES;
+        case MTLGPUFamilyCommon3: return YES;
+        case MTLGPUFamilyMacCatalyst1: return YES;
+        case MTLGPUFamilyMacCatalyst2: return YES;
+        default:
+            // Conservative for unknown/newer families (incl. Metal3 enums).
+            // TODO: add explicit Metal3 family checks once target SDK is fixed.
+            return NO;
+    }
+}
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet {
+    // Legacy feature sets. RDNA3 is modern, but some callers still probe these.
+    // TODO: verify against target macOS SDK enum values.
+    switch ((NSInteger)featureSet) {
+        case MTLFeatureSet_macOS_GPUFamily1_v1:
+        case MTLFeatureSet_macOS_GPUFamily1_v2:
+        case MTLFeatureSet_macOS_GPUFamily1_v3:
+        case MTLFeatureSet_macOS_GPUFamily1_v4:
+        case MTLFeatureSet_macOS_GPUFamily2_v1:
+            return YES;
+        default:
+            return NO;
+    }
+}
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount { return sampleCount==1||sampleCount==2||sampleCount==4||sampleCount==8; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier1; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
@@ -67,6 +180,17 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
 - (BOOL)supportsQueryTextureLOD { return NO; }
 - (BOOL)supportsBCTextureCompression { return YES; }
 - (BOOL)supportsPullModelInterpolation { return NO; }
+
+- (NSMutableDictionary *)deviceUserDictionary {
+    // WindowServer / Metal internals expect a non-nil mutable dictionary.
+    if (!_deviceUserDictionary) _deviceUserDictionary = [NSMutableDictionary dictionary];
+    return _deviceUserDictionary;
+}
+
+// Legacy/alternate name some stacks probe.
+- (NSMutableDictionary *)userDictionary {
+    return [self deviceUserDictionary];
+}
 
 - (id<MTLCommandQueue>)newCommandQueue {
     if (!_vulkanHandle) return nil;
@@ -92,6 +216,30 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
     id<MTLBuffer> b = [self newBufferWithBytes:pointer length:length options:options];
     if (deallocator) deallocator(pointer, length);
     return b;
+}
+
+// IOSurface-backed buffer (private SPI on many macOS versions; required by WS).
+// TODO: verify exact selector/signature on target macOS (IOGPU/Metal headers).
+// Current implementation: copies IOSurface contents into a regular buffer (safe fallback).
+- (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)iosurface options:(MTLResourceOptions)options {
+    if (!iosurface) return nil;
+    size_t bytes = IOSurfaceGetAllocSize(iosurface);
+    if (bytes == 0) {
+        size_t h = IOSurfaceGetHeight(iosurface);
+        size_t s = IOSurfaceGetBytesPerRow(iosurface);
+        bytes = h * s;
+    }
+    if (bytes == 0) return nil;
+    id<MTLBuffer> buf = [self newBufferWithLength:bytes options:options];
+    if (!buf) return nil;
+    IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, NULL);
+    void *src = IOSurfaceGetBaseAddress(iosurface);
+    if (src) {
+        memcpy([buf contents], src, bytes);
+    }
+    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, NULL);
+    // TODO: replace with zero-copy Vulkan external-memory import of IOSurface.
+    return buf;
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
@@ -147,6 +295,25 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
     void *h = navi3_texture_create(_vulkanHandle, &d);
     if (!h) return nil;
     return [[Navi3MetalTexture alloc] initWithHandle:h device:self descriptor:descriptor iosurface:iosurface plane:plane];
+}
+
+// Linear/system-memory texture path used by WindowServer / display compositing.
+// TODO: verify exact selector/signature on target macOS (IOGPU/Metal headers).
+// Fallback: allocate a normal shared/storage-mode-compatible texture. This is not a
+// true linear alias but keeps the API surface present for plugin bring-up.
+- (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                          offset:(NSUInteger)offset
+                                     bytesPerRow:(NSUInteger)bytesPerRow
+                                   bytesPerImage:(NSUInteger)bytesPerImage {
+    (void)offset;
+    (void)bytesPerRow;
+    (void)bytesPerImage;
+    if (!descriptor) return nil;
+    MTLTextureDescriptor *d = [descriptor copy];
+    if (d.storageMode == MTLStorageModePrivate) {
+        d.storageMode = MTLStorageModeShared;
+    }
+    return [self newTextureWithDescriptor:d];
 }
 - (id<MTLTexture>)newTextureViewFrom:(Navi3MetalTexture *)parent descriptor:(MTLTextureDescriptor *)descriptor {
     if (!_vulkanHandle || !parent) return nil;

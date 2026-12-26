@@ -13,6 +13,7 @@ struct IOPMPowerState { uint32_t version; uint32_t capabilityFlags; uint32_t out
 #include "IOWorkLoop.h"
 #include "IOInterruptEventSource.h"
 #include "OSDictionary.h"
+#include "OSString.h"
 #include "IOTypes.h"
 #include <map>
 #include <string>
@@ -50,7 +51,20 @@ public:
     virtual void release() override { OSObject::release(); }
     OSObject* getProperty(const char* key) const { return properties ? properties->getObject(key) : nullptr; }
     virtual bool setProperty(const char* key, OSObject* v) { if(!properties) properties = OSDictionary::withCapacity(4); return properties->setObject(key, v); }
-    bool setProperty(const char* key, bool v) { OSBoolean b(v); return setProperty(key, &b); }
+    bool setProperty(const char* key, bool v) {
+        // Must not store a stack OSObject in the dictionary (retained/released).
+        return setProperty(key, v ? static_cast<OSObject*>(kOSBooleanTrue) : static_cast<OSObject*>(kOSBooleanFalse));
+    }
+    // Added for A1: real IOKit has setProperty(const char*, const char*).
+    // Needed by RDNA3Driver.cpp / RDNA3Accelerator.cpp mock build.
+    bool setProperty(const char* key, const char* v) {
+        if (!key || !v) return false;
+        OSString* s = OSString::withCString(v);
+        if (!s) return false;
+        bool ok = setProperty(key, static_cast<OSObject*>(s));
+        s->release();
+        return ok;
+    }
     virtual IOReturn messageClients(UInt32 type, void* argument = nullptr, uint32_t argumentSize = 0) { (void)type; (void)argument; (void)argumentSize; return kIOReturnSuccess; }
 };
 

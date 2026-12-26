@@ -533,7 +533,24 @@ bool RDNA3Driver::start(IOService* provider)
     registerPowerDriver(this, kPowerStates, 2);
 
     ivars->started = true;
-    registerService();
+
+    // ---------------------------------------------------------------------
+    // Metal visibility (variant A1, personality-based matching only)
+    //
+    // - RDNA3Accelerator is declared in driver/kext/Info.plist with
+    //   IOProviderClass=RDNA3Driver and IOMatchCategory=IOAccelerator.
+    // - IOKit will instantiate/start RDNA3Accelerator AFTER this provider is
+    //   published by registerService() below. No manual alloc/init/attach here:
+    //   that would create a second unmanaged instance conflicting with matching.
+    //
+    // Ordering rule: all setProperty() calls that must be visible to matchers
+    // MUST happen BEFORE registerService() publishes this node.
+    // ---------------------------------------------------------------------
+    setProperty("MetalPluginName", "Navi3MetalPlugin");
+    setProperty("MetalPluginClassName", "Navi3MetalDevice");
+    setProperty("IOAcceleratorFamily", true);
+
+    registerService();  // line 536 in original: publish RDNA3Driver -> triggers RDNA3Accelerator matching
     return true;
 }
 
