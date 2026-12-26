@@ -59,6 +59,12 @@ jobs:
       - name: Metal plugin syntax check
         run: make test-metal-plugin
 
+      - name: Build KEXT and verify bundle
+        run: |
+          xcodebuild -project RDNA3Driver.xcodeproj -scheme RDNA3Driver \
+            -configuration Release CODE_SIGNING_ALLOWED=NO build
+          make check-kext
+
       - name: Package dry-run (no signing)
         run: ./tools/package-macos.sh --dry-run
 
