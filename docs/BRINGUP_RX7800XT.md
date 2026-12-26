@@ -67,6 +67,10 @@ xcodebuild -project RDNA3Driver.xcodeproj -scheme RDNA3Driver \
 ./tools/check-kext-bundle.sh --device 0x747E
 ```
 
+`tools/install-macos.sh` runs the same bundle check automatically before copying
+a KEXT (use `--device 0x744C` or `0x7480` to validate another target, or
+`--skip-check` only for an intentional custom bundle).
+
 The bundle checker can also be run through `make check-kext` (pass
 `KEXT_DEVICE=0x747E` by default, or `KEXT=/path/to/RDNA3Driver.kext` to check a
 specific build). It verifies:
@@ -173,6 +177,17 @@ SDMA, MES and IH counters. Capture the individual `psp`, `gmc`, `smu`, `dcn`,
 listed below. Set `RDNA3_TRACE=/path/trace.jsonl` on a `rdna3ctl` invocation if
 firmware/submit metadata tracing is wanted.
 
+`tools/collect-bringup.sh` automates the whole collection (read-only status
+commands, `dump`, `log show`, `ioreg`, `sw_vers` and installed flags):
+
+```bash
+tools/collect-bringup.sh --stage stageA --last 10m
+# -> ~/rdna3-bringup/stageA/
+```
+
+Pass `--runtime /path/to/rdna3ctl` if it is not on `PATH` or in
+`runtime/target/release/`.
+
 ## 5. Stage A - read-only baseline (`RDNA3Bringup=false`)
 
 This is the default in the checked-in KEXT. Load it and record:
@@ -270,11 +285,15 @@ Record the exact offset, BAR0 size, PSP status/version, and the log lines
 `RDNA3: PSP: SOS booted from VRAM ...` / `PSP VRAM firmware load failed ...`.
 If PSP times out or the log reports a bad size/CRC/MC address, stop and report.
 
-Note: the manual SOS path only runs `InitGMC()` + `ProbeSMU()`. It does not
-call `LoadAllFirmware()` or `LoadDMUB()`. To test the full PSP flow in stage C,
-the SOS must be alive when `Start()` runs (either the VBIOS leaves it running
-or it survives from a previous load). If it does not survive, stage C cannot
-reach `LoadAllFirmware()` yet - report the observed `C2PMSG_81`/stage B logs.
+On a successful manual SOS upload, the driver now completes the bring-up that
+`Start()` deferred: it runs `InitGMC()`, then `LoadAllFirmware()` if
+`RDNA3PSPLoad` + `RDNA3PSPLoadAll` are enabled, `ProbeSMU()`, `LoadDMUB()` if
+`RDNA3DMUBLoad` is enabled, then `InitRings()` and `StartFirmware()` when the
+PSP firmware load succeeded. So stage B with all optional flags false only
+brings up GMC + SMU; stage C/D can also be reached by uploading the SOS after a
+deferred start without reloading the KEXT (with the corresponding flags set).
+Check the log lines from section 7/8 after the SOS boot; if `LoadAllFirmware()`
+fails, `StartFirmware()` is skipped and `FW: full load failed ...` is logged.
 
 ## 7. Stage C - full PSP firmware load (`RDNA3PSPLoadAll`)
 
@@ -298,6 +317,10 @@ Reload the KEXT. With the SOS alive at `Start()`, the KEXT:
 3. `ProbeSMU()`, then `InitRings()` and `StartFirmware()` (doorbell routing,
    MES boot and scheduler init, SDMA0 fence smoke, PFP/ME/MEC adopt + start,
    GFX ring fence smoke).
+
+If the SOS was not alive at `Start()` (stage B used a manual upload), the same
+steps 1-3 run immediately after that successful `rdna3ctl fw ...` upload; no
+KEXT reload is required provided `RDNA3PSPLoadAll` was already enabled.
 
 Expected success log lines (exact ordering may vary slightly):
 

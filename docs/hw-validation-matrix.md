@@ -16,7 +16,7 @@ This document defines the minimum hardware bring-up validation for Navi 31/32/33
 - Host pre-flight passed: `make test-c` (including `test_fw_resources` over every bundled `.bin`) and `make check-kext` for the target device.
 - KEXT built from recorded commit (`git rev-parse HEAD`) and installed.
 - `RDNA3Bringup=false` baseline captured first; verify the IP discovery table (`rdna3ctl ip`) matches the catalog firmware versions before enabling writes.
-- Logs captured: `log show --last 10m --predicate 'eventMessage CONTAINS "RDNA3"' > rdna3.log`.
+- Logs captured: `log show --last 10m --predicate 'eventMessage CONTAINS "RDNA3"' > rdna3.log` (or `tools/collect-bringup.sh --stage stageA`).
 - `rdna3ctl info/ip/gmc/smu` outputs attached.
 - No other GPU driver claims the device (check ioreg).
 - Step-by-step RX 7800 XT procedure and flags: [BRINGUP_RX7800XT.md](BRINGUP_RX7800XT.md).

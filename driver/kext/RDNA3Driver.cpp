@@ -69,6 +69,7 @@ struct RDNA3Driver::IVars {
     rdna3_psp_ring_t psp_ring;              // KM ring + TMR, created on first PSP load
     bool          pspOwnsFirmware;          // LoadAllFirmware() ran: no direct loads
     bool          pspFwLoaded;              // ...and succeeded: pspBoot is valid
+    bool          dmubAttempted;            // LoadDMUB() ran once for this load
     rdna3_psp_boot_info_t pspBoot;
     bool          ihReady;                  // the IH ring is enabled and the handler may run
     bool          ihMemoryLeaked;           // IH disable failed: DMA memory must not be freed
@@ -510,19 +511,15 @@ bool RDNA3Driver::start(IOService* provider)
             LoadAllFirmware();
             ProbeSMU();
             LoadDMUB();
+            // Rings (GFX, SDMA, IH) and the doorbell BAR (BAR2) mapping need the GMC.
+            InitRings();
+            StartFirmware();
         } else {
             LOG("PSP SOS is not running; upload card-specific PSP SOS blob with kRDNA3LoadFirmwareVram / "
-                "kRDNA3LoadFirmware; GMC/SMU bring-up deferred");
+                "kRDNA3LoadFirmware; GMC/SMU/ring/FW bring-up deferred");
         }
     } else {
         LOG("PSP, SMU and GMC skipped (read-only mode)");
-    }
-
-    // Rings (GFX, SDMA, IH) and the doorbell BAR (BAR2) mapping. Hardware writes,
-    // so this only happens in bring-up mode.
-    if (BringupRequested()) {
-        InitRings();
-        StartFirmware();
     }
 
     // Firmware and queue initialization are driven by user-space uploads (kRDNA3LoadFirmware /
@@ -1041,8 +1038,7 @@ kern_return_t RDNA3Driver::LoadFirmware(uint32_t slot, uint32_t size)
     LOG("PSP: SOS booted from 0x%llx (%u bytes), version 0x%08x",
         p.fwMcAddr, p.fwSize, p.sosVersion);
 
-    if (!ivars->gmc.ready) InitGMC();
-    if (!ivars->core.smu_valid) ProbeSMU();
+    CompleteDeferredBringup();
     return kIOReturnSuccess;
 }
 
@@ -1090,8 +1086,7 @@ kern_return_t RDNA3Driver::LoadFirmwareVram(uint32_t slot, uint32_t size, uint64
     LOG("PSP: SOS booted from VRAM 0x%llx (MC 0x%llx, %u bytes), version 0x%08x",
         vramOffset, p.fwMcAddr, p.fwSize, p.sosVersion);
 
-    if (!ivars->gmc.ready) InitGMC();
-    if (!ivars->core.smu_valid) ProbeSMU();
+    CompleteDeferredBringup();
     return kIOReturnSuccess;
 }
 
@@ -1335,6 +1330,21 @@ bool RequestKextResource(const char* name, uint8_t** data, uint32_t* len)
 }
 } // namespace
 
+// Finishes bring-up after a user-space SOS upload when Start() deferred it because the
+// VBIOS did not leave the secure OS running. Mirrors the SOS-alive sequence in Start():
+// GMC, full PSP load (if requested), SMU, DMUB, then rings and engine start.
+// Safe to call when Start() already completed these stages; each step is idempotent.
+void RDNA3Driver::CompleteDeferredBringup()
+{
+    if (!ivars || ivars->stopping) return;
+    if (!ivars->gmc.ready) InitGMC();
+    if (!ivars->pspOwnsFirmware) LoadAllFirmware();
+    if (!ivars->core.smu_valid) ProbeSMU();
+    LoadDMUB();
+    if (!ivars->ringsCreated) InitRings();
+    StartFirmware();
+}
+
 // Gated by RDNA3Bringup + RDNA3PSPLoad + RDNA3PSPLoadAll. Images come from Contents/Resources.
 // Not fatal. Loads firmware only: CP, MES, SDMA and VCN queues are not started.
 void RDNA3Driver::LoadAllFirmware()
@@ -1437,7 +1447,9 @@ void RDNA3Driver::StartFirmware()
 void RDNA3Driver::LoadDMUB()
 {
     if (getProperty("RDNA3DMUBLoad") != kOSBooleanTrue) return;
+    if (ivars->dmubAttempted) return;
     if (!ivars->gmc.ready) { LOG("DMUB: GMC not ready, not loading"); return; }
+    ivars->dmubAttempted = true;
 
     const RDNA3IPEntry* e = nullptr;
     if (rdna3_ip_find(&ivars->core, RDNA3_HWID_DMU, 0, &e) || e->major != 3 || e->minor != 2 || e->revision > 1) {

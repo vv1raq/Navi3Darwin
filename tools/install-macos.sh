@@ -7,11 +7,18 @@ set -euo pipefail
 # Usage:
 #   sudo ./tools/install-macos.sh --profile dev --kext ./build/.../RDNA3Driver.kext
 #   sudo ./tools/install-macos.sh --profile prod --kext /path/RDNA3Driver.kext --metal-plugin /path/Navi3MetalPlugin.metalplugin
+#
+# Before installing, the KEXT is verified by tools/check-kext-bundle.sh for the
+# target device (default 0x747E / RX 7800 XT); override with --device 0x744C,
+# 0x7480 etc. Pass --skip-check only for an intentional custom bundle.
 
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PROFILE="dev"
 KEXT=""
 METAL_PLUGIN=""
 RUNTIME_BIN=""
+KEXT_DEVICE="${KEXT_DEVICE:-0x747E}"
+SKIP_CHECK=0
 DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
@@ -20,6 +27,8 @@ while [[ $# -gt 0 ]]; do
     --kext) KEXT="$2"; shift 2 ;;
     --metal-plugin) METAL_PLUGIN="$2"; shift 2 ;;
     --runtime-bin) RUNTIME_BIN="$2"; shift 2 ;;
+    --device) KEXT_DEVICE="$2"; shift 2 ;;
+    --skip-check) SKIP_CHECK=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) sed -n '1,60p' "$0"; exit 0 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -45,6 +54,9 @@ echo "    runtime: $RUNTIME_BIN"
 
 if [[ -n "$KEXT" ]]; then
   [[ -d "$KEXT" ]] || { echo "KEXT not found: $KEXT" >&2; exit 2; }
+  if [[ "$SKIP_CHECK" -eq 0 ]]; then
+    "$ROOT/tools/check-kext-bundle.sh" --kext "$KEXT" --device "$KEXT_DEVICE"
+  fi
   run rm -rf /Library/Extensions/RDNA3Driver.kext
   run cp -R "$KEXT" /Library/Extensions/RDNA3Driver.kext
   run chown -R root:wheel /Library/Extensions/RDNA3Driver.kext

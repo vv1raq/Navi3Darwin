@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Collect a bring-up evidence bundle for Navi3Darwin (macOS).
+# Read-only: only runs status/diagnostic commands and captures logs.
+#
+# Usage:
+#   tools/collect-bringup.sh [--stage NAME] [--out DIR] [--runtime PATH]
+#                            [--last DURATION] [--no-log]
+#
+# Files written into DIR (default: ~/rdna3-bringup):
+#   <stage>/meta.txt, displays.txt, ioreg.txt, loaded.txt, flags.txt
+#   <stage>/<stage>-log.txt, <stage>-dump.txt, <stage>-<command>.txt
+#
+# The KEXT remains in whatever mode it was loaded in; this script never
+# changes bring-up flags or writes GPU registers.
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+STAGE="stage"
+OUT_ROOT="${HOME}/rdna3-bringup"
+RUNTIME=""
+LAST="10m"
+CAPTURE_LOG=1
+
+usage() {
+  sed -n '1,20p' "$0"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --stage|-s) STAGE="${2:-}"; shift 2 ;;
+    --out|-o) OUT_ROOT="${2:-}"; shift 2 ;;
+    --runtime|-r) RUNTIME="${2:-}"; shift 2 ;;
+    --last|-l) LAST="${2:-}"; shift 2 ;;
+    --no-log) CAPTURE_LOG=0; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+[[ -n "$STAGE" ]] || die "empty stage name"
+[[ "$STAGE" =~ ^[A-Za-z0-9._-]+$ ]] || die "stage name may only contain letters, digits, '.', '_' and '-'"
+[[ "$(uname -s)" == "Darwin" ]] || die "this collector is macOS-only"
+
+if [[ -z "$RUNTIME" ]]; then
+  if [[ -x "$ROOT/runtime/target/release/rdna3ctl" ]]; then
+    RUNTIME="$ROOT/runtime/target/release/rdna3ctl"
+  elif command -v rdna3ctl >/dev/null 2>&1; then
+    RUNTIME="$(command -v rdna3ctl)"
+  else
+    die "rdna3ctl not found; build it (cd runtime && cargo build --release) or pass --runtime PATH"
+  fi
+fi
+[[ -x "$RUNTIME" ]] || die "runtime is not executable: $RUNTIME"
+
+OUT="$OUT_ROOT/$STAGE"
+mkdir -p "$OUT"
+
+echo "==> collecting $STAGE into $OUT"
+echo "    runtime: $RUNTIME"
+
+# --- host / driver metadata ----------------------------------------------------
+{
+  echo "date: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  echo "stage: $STAGE"
+  echo "hostname: $(hostname)"
+  echo "uname: $(uname -a)"
+  echo "sw_vers:"
+  sw_vers 2>&1 || true
+  echo "commit: $(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+  echo "dirty:"
+  git -C "$ROOT" status --short 2>/dev/null || true
+} > "$OUT/meta.txt"
+
+system_profiler SPDisplaysDataType > "$OUT/displays.txt" 2>&1 || true
+ioreg -r -c RDNA3Driver -l > "$OUT/ioreg.txt" 2>&1 || true
+{ kmutil showloaded 2>&1 || true; } | grep -i RDNA3 > "$OUT/loaded.txt" || true
+
+KEXT="/Library/Extensions/RDNA3Driver.kext"
+if [[ -f "$KEXT/Contents/Info.plist" ]]; then
+  {
+    echo "# $KEXT/Contents/Info.plist"
+    plutil -p "$KEXT/Contents/Info.plist" 2>&1 || true
+  } > "$OUT/flags.txt"
+else
+  echo "not installed at $KEXT" > "$OUT/flags.txt"
+fi
+
+# --- read-only runtime status commands ----------------------------------------
+run_capture() {
+  local name="$1"; shift
+  local rc=0
+  {
+    echo "# rdna3ctl $*"
+    "$RUNTIME" "$@" 2>&1
+  } > "$OUT/$STAGE-$name.txt" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    echo "    $name: exit $rc (saved to $STAGE-$name.txt)"
+  else
+    echo "    $name: ok"
+  fi
+}
+
+run_capture info info
+run_capture ip ip
+run_capture gmc gmc
+run_capture smu smu
+run_capture psp psp
+run_capture dcn dcn
+run_capture ih ih
+run_capture rings rings
+run_capture gfx-status gfx-status
+run_capture mes-status mes-status
+run_capture sdma-status sdma-status
+run_capture dump dump
+
+# --- driver log ----------------------------------------------------------------
+if [[ "$CAPTURE_LOG" -eq 1 ]]; then
+  LOG_PRED='eventMessage CONTAINS "RDNA3"'
+  if log show --last "$LAST" --style compact --predicate "$LOG_PRED" \
+      > "$OUT/$STAGE-log.txt" 2>&1; then
+    echo "    log: ok (last $LAST)"
+  else
+    echo "    log: unavailable/failed (see $STAGE-log.txt)"
+  fi
+fi
+
+echo "==> done: $OUT"
+ls -1 "$OUT" | sed 's/^/    /'

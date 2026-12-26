@@ -34,6 +34,7 @@ public:
     int  EnsurePSPRing();
     void ProbeSMU();
     void InitGMC();
+    void CompleteDeferredBringup();
     void LoadAllFirmware();
     void StartFirmware();
     void LoadDMUB();
