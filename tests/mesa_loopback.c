@@ -31,10 +31,11 @@ int main(void)
     assert(k);
 
     struct acd_hello hello;
-    assert(acd_kext_hello(k, &hello) == 0 && hello.abi == 1 && hello.minor == 1 && hello.vmid == 1);
+    assert(acd_kext_hello(k, &hello) == 0 && hello.abi == 1 &&
+           hello.minor == RDNA3_N48N_ABI_MINOR && hello.vmid == 1);
     struct n48n_info info;
     assert(acd_kext_query_info(k, &info) == 0 && info.gb_addr_config == 0x545 &&
-           info.gtt_cap == (384ull << 20) && info.reserved[2] == 1);
+           info.gtt_cap == (384ull << 20) && info.reserved[2] == RDNA3_N48N_ABI_MINOR);
 
     struct acd_bo_created ib, fence;
     struct n48n_gem_create_in in = { 4096, 4096, N48N_GEM_DOMAIN_GTT, 0 };

@@ -70,7 +70,11 @@ Status
   SDK or GPU is needed for these host tests.
 Build Mesa/RADV on macOS (after applying patches)
 -------------------------------------------------
-  # deps: brew install meson ninja python3 pkg-config cmake libdrm-expat ... (Mesa usual macOS deps)
+  # deps: Python >= 3.10 with meson, ninja, mako, pyyaml and packaging, plus
+  # glslangValidator >= 12.2 on PATH (Mesa requires it for the RADV BVH shaders).
+  # pkg-config is not required for this configuration; expat and zlib come from
+  # the macOS SDK. The pinned Mesa base needs no LLVM for the RADV-only build
+  # (LLVM is optional/auto and may be absent).
   git clone https://github.com/notaz/mesa.git && cd mesa
   git checkout f5cb8ee032adabef599ae892ec4e42d796b84da9
   git am --keep-cr /path/to/Navi3Darwin/mesa-patches/0*.patch
@@ -84,6 +88,11 @@ Build Mesa/RADV on macOS (after applying patches)
   export RADV_DARWIN_CHIP=navi31   # or navi33 / gfx1201
   vulkaninfo --summary
 
+- Build verified on macOS 15.8 x86_64 (Xcode clang 17, Python 3.12.16, meson 1.13.1,
+  glslang 15.4.0): all 11 patches apply cleanly, libvulkan_radeon.dylib (Mach-O x86_64,
+  vk_icd* entry points exported) and radeon_icd.x86_64.json install, and
+  `make test-mesa MESA_DIR=<patched mesa>` passes. The ICD has not been loaded by a
+  Vulkan loader or run against a GPU in this environment.
 - NOT verified: nothing was run on a real GPU in this environment. The DriverKit client/dext glue
   still needs Xcode and the macOS SDK; register/firmware paths have only been exercised against mocks.
   Mesa build/run on macOS depends on local Mesa/macOS toolchain availability.

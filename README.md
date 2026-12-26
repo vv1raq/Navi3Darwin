@@ -103,6 +103,6 @@ Current N48N core (`driver/native/rdna3_n48n.c`):
 - VRAM path: BOs use the GMC VRAM allocator when available (physical VRAM domain) with GTT/system fallback where allowed.
 - Synchronization: optional internal lock (`rdna3_n48n_set_lock`) serializes call/close/set_queue; when unset caller must serialize.
 
-The KEXT wires `rdna3_gfx_ring_emit()` into `OpenNative()` in bring-up mode, but `Submit` answers NotReady until the CP is enabled. RS64 `gc_11_0_0_pfp/me/mec.bin` images are loaded by the RS64 direct loader (untested on hardware). The KEXT compiles with the included Xcode project on macOS (MacKernelSDK / Xcode kernel headers as configured by the project), but RADV/Mesa has not been built on macOS and nothing has been run on a GPU. Status: `mesa-patches/README.txt` and [docs/DRIVER.md](docs/DRIVER.md#n48n-radv-backend).
+The KEXT wires `rdna3_gfx_ring_emit()` into `OpenNative()` in bring-up mode, but `Submit` answers NotReady until the CP is enabled. RS64 `gc_11_0_0_pfp/me/mec.bin` images are loaded by the RS64 direct loader (untested on hardware). The KEXT compiles with the included Xcode project on macOS (MacKernelSDK / Xcode kernel headers as configured by the project). The RADV macOS backend has been built successfully on macOS (x86_64, patched Mesa `26.3.0-devel`, `libvulkan_radeon.dylib` + ICD manifest), but it has not been loaded by a Vulkan loader or run on a GPU. Status: `mesa-patches/README.txt` and [docs/DRIVER.md](docs/DRIVER.md#n48n-radv-backend).
 
 

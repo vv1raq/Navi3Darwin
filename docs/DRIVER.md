@@ -262,7 +262,7 @@ Compute/SDMA/VCN queue routing is supported at the N48N ABI level where emitters
 
 **Firmware.** Current linux-firmware `gc_11_0_0_pfp/me/mec.bin` are RS64 (v2.0) images and are loaded by the RS64 direct loader (see Queue bring-up status). Whether the CP actually runs after it has not been tested on hardware.
 
-**Not verified.** The server is host-tested against a mock GPU (`tests/test_n48n.c`, and `tests/mesa_loopback.c` through Mesa's own `ac_darwin_kext.c` with `make test-mesa MESA_DIR=/path/to/patched/mesa`). The KEXT compiles-target is provided by the included Xcode project on macOS, but neither RADV/Mesa nor the KEXT has been run on hardware, and the register/firmware sequences, canned device info and IOKit glue are unvalidated on a real card.
+**Not verified.** The server is host-tested against a mock GPU (`tests/test_n48n.c`, and `tests/mesa_loopback.c` through Mesa's own `ac_darwin_kext.c` with `make test-mesa MESA_DIR=/path/to/patched/mesa`). The RADV macOS backend and the KEXT compile on macOS (RADV as an x86_64 `libvulkan_radeon.dylib` plus ICD manifest), but neither has been loaded on a real GPU, and the register/firmware sequences, canned device info and IOKit glue are unvalidated on a real card.
 
 ## AIR to SPIR-V shader translator
 
