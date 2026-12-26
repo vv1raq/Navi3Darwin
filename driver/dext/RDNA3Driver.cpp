@@ -233,6 +233,22 @@ kern_return_t IMPL(RDNA3Driver, Start)
 
     // Firmware and queue initialization are driven by user-space uploads (kRDNA3LoadFirmware /
     // kRDNA3LoadFirmwareVram / kRDNA3LoadGCFirmware) once bring-up mode is enabled.
+
+    // Expose Metal plugin discovery properties dynamically as well (Info.plist also declares them).
+    {
+        OSDictionary* props = OSDictionary::withCapacity(4);
+        if (props) {
+            OSString* plugin = OSString::withCString("Navi3MetalPlugin");
+            OSString* cls = OSString::withCString("Navi3MetalDevice");
+            OSBoolean* accel = kOSBooleanTrue;
+            if (plugin) { props->setObject("MetalPluginName", plugin); props->setObject("MetalPlugin", plugin); plugin->release(); }
+            if (cls) { props->setObject("MetalPluginClassName", cls); cls->release(); }
+            if (accel) { props->setObject("IOAcceleratorFamily", accel); }
+            (void)SetProperties(props);
+            props->release();
+        }
+    }
+
     return RegisterService();
 }
 

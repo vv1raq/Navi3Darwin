@@ -49,6 +49,16 @@ NS_ASSUME_NONNULL_BEGIN
  *   /Library/Developer/KDKs/<version>/System/Library/PrivateFrameworks/IOGPU.framework/Headers/IOGPUMetalDevice.h
  */
 
+/*
+ * Default to private-base mode so the plugin is shaped for real Metal/IOGPU
+ * loading on target macOS. When private headers are unavailable (this host,
+ * public SDK), we fall back to NSObject<MTLDevice> but keep the private SPI
+ * selectors compiled.
+ */
+#ifndef NAVI3_USE_PRIVATE_MTL_DEVICE
+# define NAVI3_USE_PRIVATE_MTL_DEVICE 1
+#endif
+
 #if defined(NAVI3_USE_PRIVATE_MTL_DEVICE)
 
 /* Option A (preferred when present): IOGPU private device base. */
@@ -64,9 +74,13 @@ NS_ASSUME_NONNULL_BEGIN
 #  define NAVI3_METAL_BASE_AVAILABLE 1
 
 /* Option C: manual forward declaration when headers are not packaged.
- * TODO: verify on target macOS. This is only a compile scaffold. */
+ * We still compile as NSObject<MTLDevice> for public SDK builds, but the
+ * selectors below remain available for runtime dispatch/probing on target macOS.
+ */
 # else
-#  warning "NAVI3_USE_PRIVATE_MTL_DEVICE defined but no private Metal/IOGPU headers found; falling back to NSObject<MTLDevice>. Install matching KDK or provide headers."
+#  ifdef __APPLE__
+#   warning "NAVI3_USE_PRIVATE_MTL_DEVICE defined but no private Metal/IOGPU headers found; falling back to NSObject<MTLDevice>. Install matching KDK for hardware bring-up."
+#  endif
 #  define NAVI3_METAL_BASE_CLASS NSObject
 #  define NAVI3_METAL_BASE_AVAILABLE 0
 # endif
@@ -105,12 +119,22 @@ NS_ASSUME_NONNULL_BEGIN
                                           iosurface:(IOSurfaceRef)iosurface
                                               plane:(NSUInteger)plane;
 
+// Private SPI variant seen on macOS Metal stacks (WindowServer / CoreAnimation).
+- (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                          iosurface:(IOSurfaceRef)iosurface
+                                              plane:(NSUInteger)plane
+                                            options:(MTLResourceOptions)options;
+
 // Linear/system-memory texture path used by WindowServer / display compositing.
 // TODO: verify exact signature against target macOS Metal.framework headers / class-dump.
 - (nullable id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                                    offset:(NSUInteger)offset
                                               bytesPerRow:(NSUInteger)bytesPerRow
                                             bytesPerImage:(NSUInteger)bytesPerImage;
+
+- (nullable id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                                   offset:(NSUInteger)offset
+                                              bytesPerRow:(NSUInteger)bytesPerRow;
 
 // IOSurface-backed buffer (private SPI on many macOS versions; required by WS).
 // TODO: verify signature on target macOS:

@@ -548,7 +548,9 @@ bool RDNA3Driver::start(IOService* provider)
     // ---------------------------------------------------------------------
     setProperty("MetalPluginName", "Navi3MetalPlugin");
     setProperty("MetalPluginClassName", "Navi3MetalDevice");
+    setProperty("MetalPlugin", "Navi3MetalPlugin");
     setProperty("IOAcceleratorFamily", true);
+    setProperty("IOAcceleratorClassName", "RDNA3Accelerator");
 
     registerService();  // line 536 in original: publish RDNA3Driver -> triggers RDNA3Accelerator matching
     return true;

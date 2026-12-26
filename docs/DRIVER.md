@@ -45,6 +45,7 @@ Check a built bundle with `./tools/check-kext-bundle.sh --device 0x747E` (or `ma
 - Verified on Linux: the C core (mock HAL), IP discovery (see below), and the Rust PM4/cmdbuf/proto modules.
 - Verified build on macOS: the legacy DEXT shim compiled with the included Xcode project against DriverKit SDK 24.4; the KEXT port has been source-converted but has not been built or run on hardware in this environment.
 - Verified on macOS (host, no hardware): Rust runtime/tests compile and pass (`cargo test` and `cargo test --features accel`, including the software Vulkan smoke test when an ICD is available). Not run against real RDNA 3 hardware.
+- Code-complete (not hardware-validated): KEXT accelerator nub (`RDNA3Accelerator`, IOAccelerator subclass) is matched from RDNA3Driver and publishes `MetalPluginName`/`MetalPluginClassName`/`IOAcceleratorFamily` dynamically; Metal plugin exposes WindowServer-relevant SPI (`newTextureWithDescriptor:iosurface:plane:options:`, `newLinearTextureWithDescriptor:...`, `newBufferWithIOSurface:`, `userDictionary`/`deviceUserDictionary`) and real-registryID lookup. Real macOS/AMD RDNA3 hardware validation is still required.
 - PM4 opcodes and the ACQUIRE_MEM/WRITE_DATA layouts follow amdgpu/Mesa. Verify the bits against RADV before submitting to real hardware.
 
 ## Notes on the original design description

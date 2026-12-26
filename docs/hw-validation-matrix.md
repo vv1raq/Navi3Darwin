@@ -57,6 +57,8 @@ This document defines the minimum hardware bring-up validation for Navi 31/32/33
 
 Status values: `TODO`, `PASS`, `FAIL`, `SKIP`, `N/A`. Replace with `PASS(date,commit,os)` when validated.
 
+Code status: driver/plugin paths referenced by these tests are implemented in-tree (PSP/SMU/GMC/ring/IH/DCN/N48N code paths, gated bring-up, Metal plugin SPI/properties). HW columns remain TODO until executed on real Navi 31/32/33 hardware with logs attached.
+
 ## Test plans
 
 ### HW-PSP (Navi 31/32/33)

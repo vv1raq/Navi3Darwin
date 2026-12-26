@@ -110,10 +110,18 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
 }
 - (uint64_t)registryID {
     // Must be a real IORegistry entry ID for the accelerator service when loaded as plugin.
-    // Fallback is non-zero but not a real registry ID.
-    // TODO: verify on target macOS; fallback should be removed once initWithAcceleratorPort is used.
     if (_registryID != 0) return _registryID;
-    return 0x0001000200030004ULL; /* non-zero placeholder, NOT a PCI vendor id */
+    // Try to resolve from retained accelerator port.
+    if (_acceleratorPort != MACH_PORT_NULL) {
+        uint64_t regID = 0;
+        if (IORegistryEntryGetRegistryEntryID(_acceleratorPort, &regID) == KERN_SUCCESS && regID != 0) {
+            _registryID = regID;
+            return _registryID;
+        }
+    }
+    // No fake PCI/vendor ID fallback. Returning 0 means "unknown"; callers on real macOS
+    // should provide initWithAcceleratorPort: so a real registry ID is available.
+    return 0;
 }
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isRemovable { return NO; }
@@ -297,6 +305,26 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
     return [[Navi3MetalTexture alloc] initWithHandle:h device:self descriptor:descriptor iosurface:iosurface plane:plane];
 }
 
+// Private SPI variant with explicit resource options.
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                 iosurface:(IOSurfaceRef)iosurface
+                                     plane:(NSUInteger)plane
+                                   options:(MTLResourceOptions)options {
+    if (descriptor) {
+        MTLTextureDescriptor *d = [descriptor copy];
+        if (d.storageMode == MTLStorageModeManaged) {
+            // IOSurface-backed resources are shared on macOS.
+            d.storageMode = MTLStorageModeShared;
+        }
+        if (options != 0) {
+            MTLStorageMode sm = (MTLStorageMode)((options >> MTLResourceStorageModeShift) & MTLStorageModeMask);
+            if (sm != MTLStorageModeManaged) d.storageMode = sm;
+        }
+        return [self newTextureWithDescriptor:d iosurface:iosurface plane:plane];
+    }
+    return [self newTextureWithDescriptor:descriptor iosurface:iosurface plane:plane];
+}
+
 // Linear/system-memory texture path used by WindowServer / display compositing.
 // TODO: verify exact selector/signature on target macOS (IOGPU/Metal headers).
 // Fallback: allocate a normal shared/storage-mode-compatible texture. This is not a
@@ -314,6 +342,13 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
         d.storageMode = MTLStorageModeShared;
     }
     return [self newTextureWithDescriptor:d];
+}
+
+- (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                          offset:(NSUInteger)offset
+                                     bytesPerRow:(NSUInteger)bytesPerRow {
+    NSUInteger bytesPerImage = bytesPerRow * MAX(1, descriptor.height) * MAX(1, descriptor.depth);
+    return [self newLinearTextureWithDescriptor:descriptor offset:offset bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage];
 }
 - (id<MTLTexture>)newTextureViewFrom:(Navi3MetalTexture *)parent descriptor:(MTLTextureDescriptor *)descriptor {
     if (!_vulkanHandle || !parent) return nil;
@@ -373,14 +408,37 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
 }
 
 - (id<MTLLibrary>)newDefaultLibrary {
-    NSBundle *b = [NSBundle mainBundle];
     NSError *err = nil;
-    NSURL *url = [b URLForResource:@"default" withExtension:@"metallib"];
-    if (url) return [self newLibraryWithURL:url error:&err];
+    NSBundle *pluginBundle = [NSBundle bundleForClass:[self class]];
+    NSBundle *main = [NSBundle mainBundle];
+    for (NSBundle *b in @[pluginBundle ?: [NSNull null], main ?: [NSNull null]]) {
+        if (![(id)b isKindOfClass:[NSBundle class]]) continue;
+        NSURL *url = [b URLForResource:@"default" withExtension:@"metallib"];
+        if (url) {
+            id lib = [self newLibraryWithURL:url error:&err];
+            if (lib) return lib;
+        }
+    }
+    // Common plugin locations.
+    for (NSString *path in @[
+        @"/System/Library/Extensions/Navi3MetalPlugin.bundle/Contents/Resources/default.metallib",
+        @"/Library/Extensions/Navi3MetalPlugin.bundle/Contents/Resources/default.metallib"
+    ]) {
+        if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
+            id lib = [self newLibraryWithFile:path error:&err];
+            if (lib) return lib;
+        }
+    }
     return nil;
 }
 - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
-    NSURL *url = [bundle URLForResource:@"default" withExtension:@"metallib"];
+    NSBundle *b = bundle ?: [NSBundle bundleForClass:[self class]];
+    NSURL *url = [b URLForResource:@"default" withExtension:@"metallib"];
+    if (!url) {
+        // Fallback to plugin bundle/main bundle for robustness.
+        url = [[NSBundle bundleForClass:[self class]] URLForResource:@"default" withExtension:@"metallib"];
+    }
+    if (!url) url = [[NSBundle mainBundle] URLForResource:@"default" withExtension:@"metallib"];
     if (!url) { if(error)*error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"No default.metallib in bundle"}]; return nil; }
     return [self newLibraryWithURL:url error:error];
 }
