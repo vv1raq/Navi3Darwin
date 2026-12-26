@@ -91,8 +91,16 @@ Build Mesa/RADV on macOS (after applying patches)
 - Build verified on macOS 15.8 x86_64 (Xcode clang 17, Python 3.12.16, meson 1.13.1,
   glslang 15.4.0): all 11 patches apply cleanly, libvulkan_radeon.dylib (Mach-O x86_64,
   vk_icd* entry points exported) and radeon_icd.x86_64.json install, and
-  `make test-mesa MESA_DIR=<patched mesa>` passes. The ICD has not been loaded by a
-  Vulkan loader or run against a GPU in this environment.
+  `make test-mesa MESA_DIR=<patched mesa>` passes.
+- Loader verified without a GPU using Khronos Vulkan-Loader 1.4.372
+  (`libvulkan.1.4.372.dylib`, x86_64) and `VK_ICD_FILENAMES=<...>/radeon_icd.x86_64.json`:
+  the loader finds the manifest and loads `libvulkan_radeon.dylib` (confirmed by
+  `VK_LOADER_DEBUG=all` and `DYLD_PRINT_LIBRARIES=1`), `vkCreateInstance` returns
+  `VK_SUCCESS`, and `vkEnumeratePhysicalDevices` returns
+  `VK_ERROR_INITIALIZATION_FAILED` with
+  `radv-darwin: neither Navi48Bringup nor the RDNA3Driver extension is loaded
+  (native backend unavailable)` / `radv/amdgpu: failed to initialize device`, as expected
+  with no `RDNA3Driver` KEXT loaded. Nothing has been run on a GPU.
 - NOT verified: nothing was run on a real GPU in this environment. The DriverKit client/dext glue
   still needs Xcode and the macOS SDK; register/firmware paths have only been exercised against mocks.
   Mesa build/run on macOS depends on local Mesa/macOS toolchain availability.
