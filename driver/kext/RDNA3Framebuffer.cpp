@@ -22,10 +22,22 @@ void RDNA3Framebuffer::stop(IOService* provider) {
     IOFramebuffer::stop(provider);
 }
 
-IOReturn RDNA3Framebuffer::getDisplayModeCount(IOItemCount* count) {
-    if (!count) return kIOReturnBadArgument;
-    *count = 1;
-    return kIOReturnSuccess;
+IODeviceMemory* RDNA3Framebuffer::getApertureRange(IOPixelAperture aperture) {
+    (void)aperture;
+    return nullptr;
+}
+
+const char* RDNA3Framebuffer::getPixelFormats() {
+    return IO32BitDirectPixels;
+}
+
+IOItemCount RDNA3Framebuffer::getDisplayModeCount() {
+    return 1;
+}
+
+UInt64 RDNA3Framebuffer::getPixelFormatsForDisplayMode(IODisplayModeID mode, IOIndex depth) {
+    (void)mode; (void)depth;
+    return 0;
 }
 
 IOReturn RDNA3Framebuffer::getDisplayModes(IODisplayModeID* modes) {
@@ -45,7 +57,7 @@ IOReturn RDNA3Framebuffer::getInformationForDisplayMode(IODisplayModeID mode, IO
     return kIOReturnSuccess;
 }
 
-IOReturn RDNA3Framebuffer::setCurrentDisplayMode(IODisplayModeID mode, IOIndex depth) {
+IOReturn RDNA3Framebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth) {
     if (mode != 1) return kIOReturnBadArgument;
     fCurrentMode = mode;
     fCurrentDepth = depth;
@@ -58,14 +70,24 @@ IOReturn RDNA3Framebuffer::getCurrentDisplayMode(IODisplayModeID* mode, IOIndex*
     return kIOReturnSuccess;
 }
 
-IOReturn RDNA3Framebuffer::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOOptionBits aperture, IOPixelInformation* info) {
+IOReturn RDNA3Framebuffer::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation* info) {
     (void)depth; (void)aperture;
     if (!info || mode != 1) return kIOReturnBadArgument;
     memset(info, 0, sizeof(*info));
     info->activeWidth = fWidth;
     info->activeHeight = fHeight;
     info->bytesPerRow = fPitch;
-    info->pixelFormat = fPixelFormat;
+    info->bytesPerPlane = fPitch * fHeight;
+    info->bitsPerPixel = 32;
+    info->pixelType = kIORGBDirectPixels;
+    info->componentCount = 3;
+    info->bitsPerComponent = 8;
+    info->componentMasks[0] = 0x00ff0000;
+    info->componentMasks[1] = 0x0000ff00;
+    info->componentMasks[2] = 0x000000ff;
+    strncpy(info->pixelFormat, IO32BitDirectPixels, sizeof(info->pixelFormat));
+    info->pixelFormat[sizeof(info->pixelFormat) - 1] = '\0';
+    info->flags = 0;
     return kIOReturnSuccess;
 }
 
@@ -78,11 +100,12 @@ IOReturn RDNA3Framebuffer::registerForInterruptType(IOSelect interruptType, IOFB
     return kIOReturnSuccess;
 }
 
-void RDNA3Framebuffer::unregisterInterrupt(void* interruptRef) {
+IOReturn RDNA3Framebuffer::unregisterInterrupt(void* interruptRef) {
     (void)interruptRef;
     fVblProc = nullptr;
     fVblTarget = nullptr;
     fVblRef = nullptr;
+    return kIOReturnSuccess;
 }
 
 IOReturn RDNA3Framebuffer::bindScanoutSurface(uint32_t pipe, uint64_t mcAddr, uint32_t width, uint32_t height,

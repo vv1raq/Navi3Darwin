@@ -157,7 +157,8 @@ METAL_PLUGIN_NAME := Navi3MetalPlugin
 METAL_PLUGIN_DIR  := $(BUILD)/$(METAL_PLUGIN_NAME).metalplugin
 METAL_PLUGIN_SRC  := $(wildcard runtime/metal_plugin/*.m)
 METAL_PLUGIN_SDK  := $(shell xcrun --show-sdk-path 2>/dev/null || echo /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk)
-METAL_PLUGIN_RUSTLIB := runtime/target/release/librdn3_runtime.a
+CARGO_TARGET_DIR := $(shell cd runtime && cargo metadata --format-version 1 --no-deps 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+METAL_PLUGIN_RUSTLIB := $(CARGO_TARGET_DIR)/release/librdna3.a
 
 .PHONY: metal-plugin-bundle
 metal-plugin-bundle: $(BUILD)

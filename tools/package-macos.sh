@@ -74,11 +74,13 @@ run cp "$ROOT/README.md" "$ROOT/LICENSE" "$PKG_ROOT/"
 run cp "$ROOT/docs/support-matrix.md" "$ROOT/docs/hw-validation-matrix.md" "$ROOT/docs/DRIVER.md" "$PKG_ROOT/docs/"
 
 # Copy runtime binary if built
-if [[ -f "$ROOT/runtime/target/release/rdna3ctl" ]]; then
-  run cp "$ROOT/runtime/target/release/rdna3ctl" "$PKG_ROOT/runtime/"
+CARGO_TARGET_DIR="$(cd "$ROOT/runtime" && cargo metadata --format-version 1 --no-deps 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/runtime/target}"
+if [[ -f "$CARGO_TARGET_DIR/release/rdna3ctl" ]]; then
+  run cp "$CARGO_TARGET_DIR/release/rdna3ctl" "$PKG_ROOT/runtime/"
 fi
-if [[ -f "$ROOT/runtime/target/release/librdn3_runtime.a" ]]; then
-  run cp "$ROOT/runtime/target/release/librdn3_runtime.a" "$PKG_ROOT/runtime/"
+if [[ -f "$CARGO_TARGET_DIR/release/librdna3.a" ]]; then
+  run cp "$CARGO_TARGET_DIR/release/librdna3.a" "$PKG_ROOT/runtime/"
 fi
 
 # Copy metal plugin bundle if built

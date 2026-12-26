@@ -13,14 +13,17 @@ public:
     virtual bool start(IOService* provider) override;
     virtual void stop(IOService* provider) override;
 
-    virtual IOReturn getDisplayModeCount(IOItemCount* count) override;
+    virtual IODeviceMemory* getApertureRange(IOPixelAperture aperture) override;
+    virtual const char* getPixelFormats() override;
+    virtual IOItemCount getDisplayModeCount() override;
     virtual IOReturn getDisplayModes(IODisplayModeID* modes) override;
     virtual IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation* info) override;
-    virtual IOReturn setCurrentDisplayMode(IODisplayModeID mode, IOIndex depth) override;
+    virtual UInt64 getPixelFormatsForDisplayMode(IODisplayModeID mode, IOIndex depth) override;
+    virtual IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override;
     virtual IOReturn getCurrentDisplayMode(IODisplayModeID* mode, IOIndex* depth) override;
-    virtual IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOOptionBits aperture, IOPixelInformation* info) override;
+    virtual IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation* info) override;
     virtual IOReturn registerForInterruptType(IOSelect interruptType, IOFBInterruptProc proc, OSObject* target, void* ref, void** interruptRef) override;
-    virtual void unregisterInterrupt(void* interruptRef) override;
+    virtual IOReturn unregisterInterrupt(void* interruptRef) override;
 
     /* Scanout surface binding (VRAM/GPUVM address + stride + format). */
     IOReturn bindScanoutSurface(uint32_t pipe, uint64_t mcAddr, uint32_t width, uint32_t height,

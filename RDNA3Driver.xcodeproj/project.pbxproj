@@ -6,6 +6,30 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		B100000000C873C846109EFFDD05 /* driver/core/rdna3_core.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000C873C846109EFFDD05 /* driver/core/rdna3_core.c */; };
+		B100000000839C66904EF5446C9C /* driver/core/rdna3_discovery.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000839C66904EF5446C9C /* driver/core/rdna3_discovery.c */; };
+		B1000000001634FA486B069D2178 /* driver/core/rdna3_fw.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000001634FA486B069D2178 /* driver/core/rdna3_fw.c */; };
+		B100000000631F28D1C223BBB79B /* driver/core/rdna3_gfx.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000631F28D1C223BBB79B /* driver/core/rdna3_gfx.c */; };
+		B100000000C6AE828B8C1CCC6737 /* driver/core/rdna3_ih.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000C6AE828B8C1CCC6737 /* driver/core/rdna3_ih.c */; };
+		B1000000007B37067BC1DF3B8C95 /* driver/core/rdna3_mes.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000007B37067BC1DF3B8C95 /* driver/core/rdna3_mes.c */; };
+		B100000000770E6B12AB75D9D5DB /* driver/core/rdna3_psp.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000770E6B12AB75D9D5DB /* driver/core/rdna3_psp.c */; };
+		B100000000E961EED74187417AF6 /* driver/core/rdna3_rebar.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000E961EED74187417AF6 /* driver/core/rdna3_rebar.c */; };
+		B10000000096F5FE8F81EBACD645 /* driver/core/rdna3_ring.c in Sources */ = {isa = PBXBuildFile; fileRef = A10000000096F5FE8F81EBACD645 /* driver/core/rdna3_ring.c */; };
+		B100000000F30E997FDD6F046B77 /* driver/core/rdna3_sdma.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000F30E997FDD6F046B77 /* driver/core/rdna3_sdma.c */; };
+		B1000000004AB390DFF74D2C28AB /* driver/dcn/rdna3_dcn.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000004AB390DFF74D2C28AB /* driver/dcn/rdna3_dcn.c */; };
+		B100000000030541ADE97D80E084 /* driver/gmc/rdna3_addrlib.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000030541ADE97D80E084 /* driver/gmc/rdna3_addrlib.c */; };
+		B10000000036170694254CD7C8B4 /* driver/gmc/rdna3_gmc.c in Sources */ = {isa = PBXBuildFile; fileRef = A10000000036170694254CD7C8B4 /* driver/gmc/rdna3_gmc.c */; };
+		B100000000B75996A740B0C6096F /* driver/gmc/rdna3_vm.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000B75996A740B0C6096F /* driver/gmc/rdna3_vm.c */; };
+		B100000000AE5C8D441FB15942E6 /* driver/gmc/rdna3_vram.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000AE5C8D441FB15942E6 /* driver/gmc/rdna3_vram.c */; };
+		B100000000295B38CEA0702AEF40 /* driver/kext/RDNA3Driver.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A100000000295B38CEA0702AEF40 /* driver/kext/RDNA3Driver.cpp */; };
+		B100000000B740C58AA63FB5BBFD /* driver/kext/RDNA3Framebuffer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A100000000B740C58AA63FB5BBFD /* driver/kext/RDNA3Framebuffer.cpp */; };
+		B10000000009E489A59E6C972D29 /* driver/kext/RDNA3NativeClient.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A10000000009E489A59E6C972D29 /* driver/kext/RDNA3NativeClient.cpp */; };
+		B100000000CB952978EEDDB3C926 /* driver/kext/RDNA3UserClient.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A100000000CB952978EEDDB3C926 /* driver/kext/RDNA3UserClient.cpp */; };
+		B1000000005BA16D675B1AE3421B /* driver/native/rdna3_n48n.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000005BA16D675B1AE3421B /* driver/native/rdna3_n48n.c */; };
+		B10000000055ABE62F956735067C /* driver/smu/rdna3_smu.c in Sources */ = {isa = PBXBuildFile; fileRef = A10000000055ABE62F956735067C /* driver/smu/rdna3_smu.c */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXFileReference section */
 		434CB43230D46EA000B4B485 /* RDNA3Driver.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = RDNA3Driver.xcodeproj; sourceTree = "<group>"; };
 		434CB54930D46F4600B4B485 /* RDNA3Driver.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = RDNA3Driver.xcodeproj; sourceTree = "<group>"; };
@@ -19,145 +43,28 @@
 		43E61B4F30D65C64003AE7AC /* Navi3MetalPlugin.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = Navi3MetalPlugin.xcodeproj; sourceTree = "<group>"; };
 		43E61D0430D65C64003AE7AC /* RDNA3Driver.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = RDNA3Driver.xcodeproj; sourceTree = "<group>"; };
 		43FDC63830D3FBBB005AAAD6 /* RDNA3Driver.kext */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = RDNA3Driver.kext; sourceTree = BUILT_PRODUCTS_DIR; };
+		A100000000C873C846109EFFDD05 /* driver/core/rdna3_core.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/core/rdna3_core.c"; sourceTree = "<group>"; };
+		A100000000839C66904EF5446C9C /* driver/core/rdna3_discovery.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/core/rdna3_discovery.c"; sourceTree = "<group>"; };
+		A1000000001634FA486B069D2178 /* driver/core/rdna3_fw.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/core/rdna3_fw.c"; sourceTree = "<group>"; };
+		A100000000631F28D1C223BBB79B /* driver/core/rdna3_gfx.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/core/rdna3_gfx.c"; sourceTree = "<group>"; };
+		A100000000C6AE828B8C1CCC6737 /* driver/core/rdna3_ih.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/core/rdna3_ih.c"; sourceTree = "<group>"; };
+		A1000000007B37067BC1DF3B8C95 /* driver/core/rdna3_mes.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/core/rdna3_mes.c"; sourceTree = "<group>"; };
+		A100000000770E6B12AB75D9D5DB /* driver/core/rdna3_psp.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/core/rdna3_psp.c"; sourceTree = "<group>"; };
+		A100000000E961EED74187417AF6 /* driver/core/rdna3_rebar.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/core/rdna3_rebar.c"; sourceTree = "<group>"; };
+		A10000000096F5FE8F81EBACD645 /* driver/core/rdna3_ring.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/core/rdna3_ring.c"; sourceTree = "<group>"; };
+		A100000000F30E997FDD6F046B77 /* driver/core/rdna3_sdma.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/core/rdna3_sdma.c"; sourceTree = "<group>"; };
+		A1000000004AB390DFF74D2C28AB /* driver/dcn/rdna3_dcn.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/dcn/rdna3_dcn.c"; sourceTree = "<group>"; };
+		A100000000030541ADE97D80E084 /* driver/gmc/rdna3_addrlib.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/gmc/rdna3_addrlib.c"; sourceTree = "<group>"; };
+		A10000000036170694254CD7C8B4 /* driver/gmc/rdna3_gmc.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/gmc/rdna3_gmc.c"; sourceTree = "<group>"; };
+		A100000000B75996A740B0C6096F /* driver/gmc/rdna3_vm.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/gmc/rdna3_vm.c"; sourceTree = "<group>"; };
+		A100000000AE5C8D441FB15942E6 /* driver/gmc/rdna3_vram.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/gmc/rdna3_vram.c"; sourceTree = "<group>"; };
+		A100000000295B38CEA0702AEF40 /* driver/kext/RDNA3Driver.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "driver/kext/RDNA3Driver.cpp"; sourceTree = "<group>"; };
+		A100000000B740C58AA63FB5BBFD /* driver/kext/RDNA3Framebuffer.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "driver/kext/RDNA3Framebuffer.cpp"; sourceTree = "<group>"; };
+		A10000000009E489A59E6C972D29 /* driver/kext/RDNA3NativeClient.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "driver/kext/RDNA3NativeClient.cpp"; sourceTree = "<group>"; };
+		A100000000CB952978EEDDB3C926 /* driver/kext/RDNA3UserClient.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "driver/kext/RDNA3UserClient.cpp"; sourceTree = "<group>"; };
+		A1000000005BA16D675B1AE3421B /* driver/native/rdna3_n48n.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/native/rdna3_n48n.c"; sourceTree = "<group>"; };
+		A10000000055ABE62F956735067C /* driver/smu/rdna3_smu.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/smu/rdna3_smu.c"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
-
-/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
-		43FDC74F30D3FE98005AAAD6 /* Exceptions for "." folder in "RDNA3Driver" target */ = {
-			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
-			membershipExceptions = (
-				docs/contributing.md,
-				docs/DRIVER.md,
-				docs/MES_BOOT.md,
-				docs/security.md,
-				driver/dext/Info.plist,
-				driver/dext/RDNA3Driver.cpp,
-				driver/dext/RDNA3Driver.iig,
-				driver/dext/RDNA3NativeClient.cpp,
-				driver/dext/RDNA3NativeClient.iig,
-				driver/dext/RDNA3UserClient.cpp,
-				driver/dext/RDNA3UserClient.iig,
-				driver/kext/Info.plist,
-				LICENSE,
-				Makefile,
-				build,
-				"mesa-patches/0001-radv-Darwin-macOS-backend-with-canned-gfx1201-device.patch",
-				"mesa-patches/0002-radv-Darwin-native-backend-Mesa-half-of-the-Navi48-k.patch",
-				"mesa-patches/0003-radv-Darwin-scanout-API-on-the-N48N-connection-ABI-1.patch",
-				"mesa-patches/0004-darwin-host-pointer-import-userptr-via-N48N-BoImport.patch",
-				"mesa-patches/0005-radv-amdgpu-cs_grow-failure-paths-return-instead-of-.patch",
-				"mesa-patches/0006-radv-darwin-report-the-kext-s-per-session-VRAM-budge.patch",
-				"mesa-patches/0007-radv-darwin-take-GB_ADDR_CONFIG-from-QueryInfo-ReadR.patch",
-				"mesa-patches/0008-radv-darwin-radv_darwin_set_service_class-Navi48Brin.patch",
-				"mesa-patches/0009-radv-darwin-radv_darwin_n48n_call-selectors-22.26-on.patch",
-				"mesa-patches/0010-radv-darwin-select-the-canned-chip-at-run-time-navi3.patch",
-				"mesa-patches/0011-radv-darwin-also-connect-to-the-Navi3Darwin-DriverKi.patch",
-				"mesa-patches/README.txt",
-				README.md,
-				runtime/Cargo.toml,
-				runtime/metal_plugin/Info.plist,
-				runtime/metal_plugin/Navi3MetalArgumentEncoder.h,
-				runtime/metal_plugin/Navi3MetalArgumentEncoder.m,
-				runtime/metal_plugin/Navi3MetalBinaryArchive.h,
-				runtime/metal_plugin/Navi3MetalBinaryArchive.m,
-				runtime/metal_plugin/Navi3MetalBlitEncoder.h,
-				runtime/metal_plugin/Navi3MetalBlitEncoder.m,
-				runtime/metal_plugin/Navi3MetalBuffer.h,
-				runtime/metal_plugin/Navi3MetalBuffer.m,
-				runtime/metal_plugin/Navi3MetalCommandBuffer.h,
-				runtime/metal_plugin/Navi3MetalCommandBuffer.m,
-				runtime/metal_plugin/Navi3MetalCommandQueue.h,
-				runtime/metal_plugin/Navi3MetalCommandQueue.m,
-				runtime/metal_plugin/Navi3MetalComputeEncoder.h,
-				runtime/metal_plugin/Navi3MetalComputeEncoder.m,
-				runtime/metal_plugin/Navi3MetalDepthStencil.h,
-				runtime/metal_plugin/Navi3MetalDepthStencil.m,
-				runtime/metal_plugin/Navi3MetalDevice.h,
-				runtime/metal_plugin/Navi3MetalDevice.m,
-				runtime/metal_plugin/Navi3MetalDrawable.h,
-				runtime/metal_plugin/Navi3MetalDrawable.m,
-				runtime/metal_plugin/Navi3MetalFFI.h,
-				runtime/metal_plugin/Navi3MetalHeap.h,
-				runtime/metal_plugin/Navi3MetalHeap.m,
-				runtime/metal_plugin/Navi3MetalIndirectCommandBuffer.h,
-				runtime/metal_plugin/Navi3MetalIndirectCommandBuffer.m,
-				runtime/metal_plugin/Navi3MetalLayer.h,
-				runtime/metal_plugin/Navi3MetalLayer.m,
-				runtime/metal_plugin/Navi3MetalLibrary.h,
-				runtime/metal_plugin/Navi3MetalLibrary.m,
-				runtime/metal_plugin/Navi3MetalPipeline.h,
-				runtime/metal_plugin/Navi3MetalPipeline.m,
-				runtime/metal_plugin/Navi3MetalRayTracing.h,
-				runtime/metal_plugin/Navi3MetalRayTracing.m,
-				runtime/metal_plugin/Navi3MetalRenderEncoder.h,
-				runtime/metal_plugin/Navi3MetalRenderEncoder.m,
-				runtime/metal_plugin/Navi3MetalResidencySet.h,
-				runtime/metal_plugin/Navi3MetalResidencySet.m,
-				runtime/metal_plugin/Navi3MetalSampler.h,
-				runtime/metal_plugin/Navi3MetalSampler.m,
-				runtime/metal_plugin/Navi3MetalSync.h,
-				runtime/metal_plugin/Navi3MetalSync.m,
-				runtime/metal_plugin/Navi3MetalTexture.h,
-				runtime/metal_plugin/Navi3MetalTexture.m,
-				runtime/metal_plugin/Navi3StandalonePresenter.h,
-				runtime/metal_plugin/Navi3StandalonePresenter.m,
-				runtime/metal_plugin/README.md,
-				runtime/src/bin/rdna3ctl.rs,
-				runtime/src/cmdbuf.rs,
-				runtime/src/device.rs,
-				runtime/src/lib.rs,
-				runtime/src/metal/mod.rs,
-				runtime/src/pm4.rs,
-				runtime/src/proto.rs,
-				runtime/src/shader/air.rs,
-				runtime/src/shader/emit.rs,
-				runtime/src/shader/emit/cfg.rs,
-				runtime/src/shader/emit/inst.rs,
-				runtime/src/shader/emit/inst/ops.rs,
-				runtime/src/shader/ir.rs,
-				runtime/src/shader/llvm.rs,
-				runtime/src/shader/mod.rs,
-				runtime/src/shader/validate.rs,
-				runtime/src/sys.rs,
-				runtime/tests/shader.rs,
-				tests/mesa_loopback.c,
-				tests/n48n_mock.h,
-				tests/test_core.c,
-				tests/test_dcn.c,
-				tests/test_discovery.c,
-				tests/test_fault_recovery.c,
-				tests/test_fuzz_negative.c,
-				tests/test_fw.c,
-				tests/test_gfx.c,
-				tests/test_gmc.c,
-				tests/test_ih.c,
-				tests/test_imu.c,
-				tests/test_mes.c,
-				tests/test_n48n.c,
-				tests/test_psp.c,
-				tests/test_psp_ring.c,
-				tests/test_rebar.c,
-				tests/test_ring.c,
-				tests/test_sdma.c,
-				tests/test_smu.c,
-				tests/test_vm.c,
-				tests/test_vram.c,
-				tools/gen_dcn_regs.py,
-				tools/gen_gmc_regs.py,
-			);
-			target = 43FDC63730D3FBBB005AAAD6 /* RDNA3Driver */;
-		};
-/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
-
-/* Begin PBXFileSystemSynchronizedRootGroup section */
-		43FDC63A30D3FBBB005AAAD6 /* . */ = {
-			isa = PBXFileSystemSynchronizedRootGroup;
-			exceptions = (
-				43FDC74F30D3FE98005AAAD6 /* Exceptions for "." folder in "RDNA3Driver" target */,
-			);
-			path = .;
-			sourceTree = "<group>";
-		};
-/* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		43FDC63530D3FBBB005AAAD6 /* Frameworks */ = {
@@ -236,7 +143,7 @@
 		43FDC62E30D3FBBB005AAAD6 = {
 			isa = PBXGroup;
 			children = (
-				43FDC63A30D3FBBB005AAAD6 /* . */,
+				C10000000000000000000001 /* Sources */,
 				43FDC63930D3FBBB005AAAD6 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -247,6 +154,34 @@
 				43FDC63830D3FBBB005AAAD6 /* RDNA3Driver.kext */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		C10000000000000000000001 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				A100000000C873C846109EFFDD05 /* driver/core/rdna3_core.c */,
+				A100000000839C66904EF5446C9C /* driver/core/rdna3_discovery.c */,
+				A1000000001634FA486B069D2178 /* driver/core/rdna3_fw.c */,
+				A100000000631F28D1C223BBB79B /* driver/core/rdna3_gfx.c */,
+				A100000000C6AE828B8C1CCC6737 /* driver/core/rdna3_ih.c */,
+				A1000000007B37067BC1DF3B8C95 /* driver/core/rdna3_mes.c */,
+				A100000000770E6B12AB75D9D5DB /* driver/core/rdna3_psp.c */,
+				A100000000E961EED74187417AF6 /* driver/core/rdna3_rebar.c */,
+				A10000000096F5FE8F81EBACD645 /* driver/core/rdna3_ring.c */,
+				A100000000F30E997FDD6F046B77 /* driver/core/rdna3_sdma.c */,
+				A1000000004AB390DFF74D2C28AB /* driver/dcn/rdna3_dcn.c */,
+				A100000000030541ADE97D80E084 /* driver/gmc/rdna3_addrlib.c */,
+				A10000000036170694254CD7C8B4 /* driver/gmc/rdna3_gmc.c */,
+				A100000000B75996A740B0C6096F /* driver/gmc/rdna3_vm.c */,
+				A100000000AE5C8D441FB15942E6 /* driver/gmc/rdna3_vram.c */,
+				A100000000295B38CEA0702AEF40 /* driver/kext/RDNA3Driver.cpp */,
+				A100000000B740C58AA63FB5BBFD /* driver/kext/RDNA3Framebuffer.cpp */,
+				A10000000009E489A59E6C972D29 /* driver/kext/RDNA3NativeClient.cpp */,
+				A100000000CB952978EEDDB3C926 /* driver/kext/RDNA3UserClient.cpp */,
+				A1000000005BA16D675B1AE3421B /* driver/native/rdna3_n48n.c */,
+				A10000000055ABE62F956735067C /* driver/smu/rdna3_smu.c */,
+			);
+			name = Sources;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -274,9 +209,6 @@
 			buildRules = (
 			);
 			dependencies = (
-			);
-			fileSystemSynchronizedGroups = (
-				43FDC63A30D3FBBB005AAAD6 /* . */,
 			);
 			name = RDNA3Driver;
 			packageProductDependencies = (
@@ -379,6 +311,27 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				B100000000C873C846109EFFDD05 /* driver/core/rdna3_core.c in Sources */,
+				B100000000839C66904EF5446C9C /* driver/core/rdna3_discovery.c in Sources */,
+				B1000000001634FA486B069D2178 /* driver/core/rdna3_fw.c in Sources */,
+				B100000000631F28D1C223BBB79B /* driver/core/rdna3_gfx.c in Sources */,
+				B100000000C6AE828B8C1CCC6737 /* driver/core/rdna3_ih.c in Sources */,
+				B1000000007B37067BC1DF3B8C95 /* driver/core/rdna3_mes.c in Sources */,
+				B100000000770E6B12AB75D9D5DB /* driver/core/rdna3_psp.c in Sources */,
+				B100000000E961EED74187417AF6 /* driver/core/rdna3_rebar.c in Sources */,
+				B10000000096F5FE8F81EBACD645 /* driver/core/rdna3_ring.c in Sources */,
+				B100000000F30E997FDD6F046B77 /* driver/core/rdna3_sdma.c in Sources */,
+				B1000000004AB390DFF74D2C28AB /* driver/dcn/rdna3_dcn.c in Sources */,
+				B100000000030541ADE97D80E084 /* driver/gmc/rdna3_addrlib.c in Sources */,
+				B10000000036170694254CD7C8B4 /* driver/gmc/rdna3_gmc.c in Sources */,
+				B100000000B75996A740B0C6096F /* driver/gmc/rdna3_vm.c in Sources */,
+				B100000000AE5C8D441FB15942E6 /* driver/gmc/rdna3_vram.c in Sources */,
+				B100000000295B38CEA0702AEF40 /* driver/kext/RDNA3Driver.cpp in Sources */,
+				B100000000B740C58AA63FB5BBFD /* driver/kext/RDNA3Framebuffer.cpp in Sources */,
+				B10000000009E489A59E6C972D29 /* driver/kext/RDNA3NativeClient.cpp in Sources */,
+				B100000000CB952978EEDDB3C926 /* driver/kext/RDNA3UserClient.cpp in Sources */,
+				B1000000005BA16D675B1AE3421B /* driver/native/rdna3_n48n.c in Sources */,
+				B10000000055ABE62F956735067C /* driver/smu/rdna3_smu.c in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -396,12 +349,14 @@
 				DEVELOPMENT_TEAM = 8GRQFBM3F7;
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)",
 					"$(SRCROOT)/common",
 					"$(SRCROOT)/driver/core",
 					"$(SRCROOT)/driver/smu",
 					"$(SRCROOT)/driver/gmc",
 					"$(SRCROOT)/driver/dcn",
 					"$(SRCROOT)/driver/native",
+					"$(SRCROOT)/include",
 				);
 				INFOPLIST_FILE = driver/kext/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = RDNA3Driver;
@@ -446,12 +401,14 @@
 				DEVELOPMENT_TEAM = 8GRQFBM3F7;
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)",
 					"$(SRCROOT)/common",
 					"$(SRCROOT)/driver/core",
 					"$(SRCROOT)/driver/smu",
 					"$(SRCROOT)/driver/gmc",
 					"$(SRCROOT)/driver/dcn",
 					"$(SRCROOT)/driver/native",
+					"$(SRCROOT)/include",
 				);
 				INFOPLIST_FILE = driver/kext/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = RDNA3Driver;
