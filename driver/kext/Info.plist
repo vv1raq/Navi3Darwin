@@ -49,7 +49,7 @@
                  real IOGraphics base class/category is often IOAccelerator. Use the value that
                  matches the actual accelerator class plane on target (check ioreg/class-dump).
                  If no match, try IOMatchCategory=IOAccelerator. -->
-            <key>IOMatchCategory</key><string>IOAcceleratorES</string>
+            <key>IOMatchCategory</key><string>IOAccelerator</string>
             <key>IOProviderClass</key><string>RDNA3Driver</string>
 
             <!-- FIRST BRING-UP: IOUserClientClass intentionally omitted.
@@ -64,11 +64,21 @@
             <string>Navi3MetalPlugin</string>
             <key>MetalPluginClassName</key>
             <string>Navi3MetalDevice</string>
+            <key>IOGVABundleName</key>
+            <string>Navi3MetalPlugin</string>
+            <key>IOAccelRevision</key>
+            <integer>1</integer>
+            <key>IOAccelIndex</key>
+            <integer>0</integer>
+            <key>IOAccelTypes</key>
+            <array>
+                <integer>0</integer>
+            </array>
 
             <!-- TODO: verify extra keys expected by your macOS/IOGraphics stack
-                 (IOAccelTypes, IOAccelIndex, IOGVABundleName, IOAccelRevision, etc.)
+                 (AGDCInfo, IOGVACodec, MetalStatisticsName, perf/VRAM caps, etc.)
                  by comparing a working accelerator node:
-                 ioreg -r -c IOAccelerator -l -w0 | grep -B30 -A120 MetalPluginName -->
+                 ioreg -r -c IOAccelerator -l -w0 | grep -B30 -A220 MetalPluginName -->
         </dict>
     </dict>
     <key>OSBundleLibraries</key>

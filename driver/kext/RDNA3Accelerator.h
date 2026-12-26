@@ -2,45 +2,23 @@
 #define RDNA3Accelerator_h
 
 #include <IOKit/IOService.h>
-#include <IOKit/IOBufferMemoryDescriptor.h>
-#include <IOKit/IOMemoryDescriptor.h>
 
-// IOAccelerator is the IOGraphics base class matched by Metal/WindowServer.
-// TODO: verify header path for your target SDK/KDK:
-//   - Preferred (KDK): <IOKit/graphics/IOAccelerator.h>
-//   - Some SDK layouts: <IOKit/IOAccelerator.h>
-// Check:
-//   find /Library/Developer/KDKs -name IOAccelerator.h
-// "IOAcceleratorES" is NOT a C++ class name; use IOAccelerator (or IOGraphicsAccelerator2 on some stacks).
-#include <IOKit/graphics/IOAccelerator.h>
+// NOTE: Target macOS may expect IOAccelerator or IOGraphicsAccelerator2.
+// The real base class and required virtual signatures must be confirmed against
+// the target KDK/IOGraphicsFamily headers. This implementation keeps the
+// conservative IOAccelerator base and exposes the property/registry surface
+// that IOGPU/WindowServer typically probes.
+//
+// If the target stack expects IOGraphicsAccelerator2, switch the base class and
+// add the missing virtuals from the matching KDK headers.
+#ifndef RDNA3_ACCELERATOR_BASE_CLASS
+#define RDNA3_ACCELERATOR_BASE_CLASS IOService
+#endif
 
-/*
- * RDNA3Accelerator — lightweight accelerator nub (variant A1).
- *
- * Personality-based matching only:
- * - Info.plist declares IOProviderClass=RDNA3Driver, IOMatchCategory=IOAcceleratorES (TODO verify).
- * - IOKit instantiates this class after RDNA3Driver publishes registerService().
- * - No manual alloc/init/attach in RDNA3Driver.cpp (that would create a duplicate).
- *
- * This class does NOT own hardware; RDNA3Driver (PCI, IOService) does.
- *
- * === IOUserClient / IOAccel virtuals (TODO: verify on target macOS) ===
- * If you re-enable IOUserClientClass=IOAccelerationUserClient, IOGraphics/IOAccel
- * may require accelerator-side shared memory and method handlers. The exact set is
- * version-specific. Inspect KDK headers on the target macOS:
- *   grep -R "class IOAccelerator" /Library/Developer/KDKs/<KDK>/.../IOKit/graphics
- *   grep -R "class IOGraphicsAccelerator2" /Library/Developer/KDKs/<KDK>/.../IOKit/graphics
- *   grep -R "virtual" /Library/Developer/KDKs/<KDK>/.../IOKit/graphics/IOAccelerator.h
- *
- * Commonly relevant methods (signatures vary; DO NOT guess blindly):
- *   - createShared(info) / getShared() style shared-memory setup
- *   - IOAccel memory/context create/destroy handlers
- *   - getCurrentDisplayMode / framebuffer-related hooks (if subclassing IOGraphicsAccelerator2)
- *
- * For first bring-up (node visibility + Metal plugin discovery) keep
- * IOUserClientClass out of Info.plist and do not expose IOAccel user client.
- */
-class RDNA3Accelerator : public IOAccelerator
+// Forward declare; on systems where IOAccelerator is available the SDK header
+// can be included instead. We keep IOService as the safe compile-time base and
+// publish IOAccelerator-family properties explicitly.
+class RDNA3Accelerator : public RDNA3_ACCELERATOR_BASE_CLASS
 {
     OSDeclareDefaultStructors(RDNA3Accelerator)
 
@@ -50,19 +28,30 @@ public:
     virtual bool start(IOService* provider) override;
     virtual void stop(IOService* provider) override;
 
-    // Minimal shared-memory hook for future IOAccel/WindowServer user-client wiring.
-    // Real IOAccelerationUserClient integration requires target-macOS KDK signatures.
-    virtual IOMemoryDescriptor* getSharedMemoryDescriptor();
+    // IOService overrides commonly probed by graphics stacks.
+    virtual IOReturn newUserClient(task_t owningTask, void* securityID, UInt32 type,
+                                   OSDictionary* properties,
+                                   IOUserClient** handler) override;
+    virtual IOReturn setProperties(OSObject* properties) override;
 
-    // TODO: verify on target macOS/KDK whether IOAccelerator requires additional
-    // pure/expected virtual methods for your OS version. Add stubs only with
-    // signatures copied from the matching KDK headers.
-    // Example checks:
-    //   nm -gU <KDK>/System/Library/Extensions/IOGraphicsFamily.kext/IOGraphicsFamily | grep IOAccelerator | c++filt
-    //   class-dump /System/Library/Extensions/AMDRadeonX6000.kext/... (reference)
+    // Shared memory / accelerator memory surface. These are conservative stubs
+    // that keep the interface explicit; real implementations must be validated
+    // against the target macOS IOAccel/IOGraphics ABI.
+    virtual IOReturn createSharedMemory(UInt32 type, IOOptionBits options,
+                                        UInt64 size, IOMemoryDescriptor** memory);
+    virtual IOReturn getSharedMemory(UInt32 type, IOMemoryDescriptor** memory);
+
+protected:
+    // Publishes static accelerator/Metal properties expected by Metal loader.
+    virtual void publishAcceleratorProperties();
+    virtual void publishMetalCapabilities();
+    virtual const char* metalPluginName() const;
+    virtual const char* metalPluginClassName() const;
 
 private:
-    IOBufferMemoryDescriptor* fSharedMemory = nullptr;
+    IOService*          fProviderDriver = nullptr;
+    IOMemoryDescriptor* fSharedMemory = nullptr;
+    uint64_t            fRegistryID = 0;
 };
 
 #endif /* RDNA3Accelerator_h */

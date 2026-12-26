@@ -239,6 +239,10 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
 // IOSurface-backed buffer (private SPI on many macOS versions; required by WS).
 // TODO: verify exact selector/signature on target macOS (IOGPU/Metal headers).
 // Current implementation: copies IOSurface contents into a regular buffer (safe fallback).
+- (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)iosurface {
+    return [self newBufferWithIOSurface:iosurface options:MTLResourceStorageModeShared];
+}
+
 - (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)iosurface options:(MTLResourceOptions)options {
     if (!iosurface) return nil;
     size_t bytes = IOSurfaceGetAllocSize(iosurface);
@@ -248,16 +252,25 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
         bytes = h * s;
     }
     if (bytes == 0) return nil;
-    id<MTLBuffer> buf = [self newBufferWithLength:bytes options:options];
-    if (!buf) return nil;
-    IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, NULL);
-    void *src = IOSurfaceGetBaseAddress(iosurface);
-    if (src) {
-        memcpy([buf contents], src, bytes);
+
+    // Zero-copy CPU-visible IOSurface-backed buffer.
+    // The IOSurface base address is used directly as buffer contents (shared
+    // memory). GPU-side import via Vulkan external memory is not yet wired; when
+    // available this should also create/import a VkBuffer/VkDeviceMemory alias.
+    IOSurfaceLock(iosurface, 0, NULL);
+    void *base = IOSurfaceGetBaseAddress(iosurface);
+    IOSurfaceUnlock(iosurface, 0, NULL);
+    if (!base) {
+        // Fallback: allocate a regular buffer and copy bytes.
+        id<MTLBuffer> buf = [self newBufferWithLength:bytes options:options];
+        if (!buf) return nil;
+        IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, NULL);
+        void *src = IOSurfaceGetBaseAddress(iosurface);
+        if (src) memcpy([buf contents], src, bytes);
+        IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, NULL);
+        return buf;
     }
-    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, NULL);
-    // TODO: replace with zero-copy Vulkan external-memory import of IOSurface.
-    return buf;
+    return [[Navi3MetalBuffer alloc] initWithIOSurface:iosurface device:self options:options];
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
@@ -281,6 +294,11 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
     if (!h) return nil;
     return [[Navi3MetalTexture alloc] initWithHandle:h device:self descriptor:descriptor];
 }
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane options:(MTLResourceOptions)options {
+    (void)options;
+    return [self newTextureWithDescriptor:descriptor iosurface:iosurface plane:plane];
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane {
     if (!_vulkanHandle || !descriptor) return nil;
     Navi3TextureDesc d = {0};
