@@ -327,7 +327,7 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
             d.storageMode = MTLStorageModeShared;
         }
         if (options != 0) {
-            MTLStorageMode sm = (MTLStorageMode)((options >> MTLResourceStorageModeShift) & MTLStorageModeMask);
+            MTLStorageMode sm = (MTLStorageMode)((options >> MTLResourceStorageModeShift) & 0xFul);
             if (sm != MTLStorageModeManaged) d.storageMode = sm;
         }
         return [self newTextureWithDescriptor:d iosurface:iosurface plane:plane];
@@ -435,7 +435,7 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
         @"/Library/Extensions/Navi3MetalPlugin.bundle/Contents/Resources/default.metallib"
     ]) {
         if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
-            id lib = [self newLibraryWithFile:path error:&err];
+            id lib = [self newLibraryWithURL:[NSURL fileURLWithPath:path] error:&err];
             if (lib) return lib;
         }
     }
@@ -722,8 +722,19 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
     if (completionHandler) completionHandler(p,nil,err);
 }
 
-- (MTLSizeAndAlign)sparseTileSizeWithTextureType:(MTLTextureType)textureType pixelFormat:(MTLPixelFormat)pixelFormat sampleCount:(NSUInteger)sampleCount {
-    (void)textureType; (void)pixelFormat; (void)sampleCount; MTLSizeAndAlign r={0,1}; return r;
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType pixelFormat:(MTLPixelFormat)pixelFormat sampleCount:(NSUInteger)sampleCount {
+    (void)textureType; (void)pixelFormat; (void)sampleCount;
+    MTLSize s = {0, 0, 0};
+    return s;
+}
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType pixelFormat:(MTLPixelFormat)pixelFormat sampleCount:(NSUInteger)sampleCount sparsePageSize:(MTLSparsePageSize)sparsePageSize {
+    (void)textureType; (void)pixelFormat; (void)sampleCount; (void)sparsePageSize;
+    MTLSize s = {0, 0, 0};
+    return s;
+}
+- (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)sparsePageSize {
+    (void)sparsePageSize;
+    return 0;
 }
 - (BOOL)supportsSparseTextures { return NO; }
 
