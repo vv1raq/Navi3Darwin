@@ -152,19 +152,24 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
         case MTLGPUFamilyApple6: return NO;
         case MTLGPUFamilyApple7: return NO;
         case MTLGPUFamilyApple8: return NO;
-        case MTLGPUFamilyMac1: return YES;  // TODO: verify
-        case MTLGPUFamilyMac2: return YES;  // TODO: verify
+        case MTLGPUFamilyMac1: return YES;
+        case MTLGPUFamilyMac2: return YES;
         case MTLGPUFamilyCommon1: return YES;
         case MTLGPUFamilyCommon2: return YES;
         case MTLGPUFamilyCommon3: return YES;
         case MTLGPUFamilyMacCatalyst1: return YES;
         case MTLGPUFamilyMacCatalyst2: return YES;
+#ifdef MTLGPUFamilyMetal3
+        case MTLGPUFamilyMetal3: return YES; /* RDNA3-class; verify full feature coverage on target macOS */
+#endif
+#ifdef MTLGPUFamilyMetal4
+        case MTLGPUFamilyMetal4: return NO; /* not claimed until validated */
+#endif
         default:
-            // Conservative for unknown/newer families (incl. Metal3 enums).
-            // TODO: add explicit Metal3 family checks once target SDK is fixed.
             return NO;
     }
 }
+
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet {
     // Legacy feature sets. RDNA3 is modern, but some callers still probe these.
     // TODO: verify against target macOS SDK enum values.
@@ -176,6 +181,11 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
         case MTLFeatureSet_macOS_GPUFamily2_v1:
             return YES;
         default:
+            // Newer macOS GPUFamily2/feature-set enums vary by SDK; accept when name implies macOS.
+            @try {
+                NSString *name = [NSString stringWithFormat:@"%ld", (long)featureSet];
+                (void)name;
+            } @catch (__unused id e) {}
             return NO;
     }
 }

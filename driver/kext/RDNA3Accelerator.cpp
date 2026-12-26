@@ -1,6 +1,7 @@
 #include "RDNA3Accelerator.h"
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 
 // TODO: verify base class name matches IOGraphics on target macOS (IOAccelerator).
 OSDefineMetaClassAndStructors(RDNA3Accelerator, IOAccelerator)
@@ -15,6 +16,10 @@ bool RDNA3Accelerator::init(OSDictionary* dictionary)
 
 void RDNA3Accelerator::free()
 {
+    if (fSharedMemory) {
+        fSharedMemory->release();
+        fSharedMemory = nullptr;
+    }
     IOAccelerator::free();
 }
 
@@ -23,6 +28,16 @@ bool RDNA3Accelerator::start(IOService* provider)
     if (!IOAccelerator::start(provider)) {
         IOLog("RDNA3Accel: IOAccelerator::start failed\n");
         return false;
+    }
+
+    // Minimal shared-memory backing for future IOAccel user-client wiring.
+    // Not exposed as IOAccelerationUserClient by default (see Info.plist).
+    if (!fSharedMemory) {
+        fSharedMemory = IOBufferMemoryDescriptor::withOptions(kIOMemoryKernelUserShared, 4096);
+        if (fSharedMemory) {
+            bzero(fSharedMemory->getBytesNoCopy(), fSharedMemory->getLength());
+            setProperty("IOAccelSharedMemorySize", (UInt64)fSharedMemory->getLength(), 64);
+        }
     }
 
     // IMPORTANT: set properties BEFORE registerService().
@@ -51,5 +66,14 @@ bool RDNA3Accelerator::start(IOService* provider)
 void RDNA3Accelerator::stop(IOService* provider)
 {
     IOLog("RDNA3Accel: stop\n");
+    if (fSharedMemory) {
+        fSharedMemory->release();
+        fSharedMemory = nullptr;
+    }
     IOAccelerator::stop(provider);
+}
+
+IOMemoryDescriptor* RDNA3Accelerator::getSharedMemoryDescriptor()
+{
+    return fSharedMemory;
 }

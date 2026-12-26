@@ -2,6 +2,8 @@
 #define RDNA3Accelerator_h
 
 #include <IOKit/IOService.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMemoryDescriptor.h>
 
 // IOAccelerator is the IOGraphics base class matched by Metal/WindowServer.
 // TODO: verify header path for your target SDK/KDK:
@@ -48,12 +50,19 @@ public:
     virtual bool start(IOService* provider) override;
     virtual void stop(IOService* provider) override;
 
+    // Minimal shared-memory hook for future IOAccel/WindowServer user-client wiring.
+    // Real IOAccelerationUserClient integration requires target-macOS KDK signatures.
+    virtual IOMemoryDescriptor* getSharedMemoryDescriptor();
+
     // TODO: verify on target macOS/KDK whether IOAccelerator requires additional
     // pure/expected virtual methods for your OS version. Add stubs only with
     // signatures copied from the matching KDK headers.
     // Example checks:
     //   nm -gU <KDK>/System/Library/Extensions/IOGraphicsFamily.kext/IOGraphicsFamily | grep IOAccelerator | c++filt
     //   class-dump /System/Library/Extensions/AMDRadeonX6000.kext/... (reference)
+
+private:
+    IOBufferMemoryDescriptor* fSharedMemory = nullptr;
 };
 
 #endif /* RDNA3Accelerator_h */
