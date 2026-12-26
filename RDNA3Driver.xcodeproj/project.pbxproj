@@ -28,6 +28,41 @@
 		B100000000CB952978EEDDB3C926 /* driver/kext/RDNA3UserClient.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A100000000CB952978EEDDB3C926 /* driver/kext/RDNA3UserClient.cpp */; };
 		B1000000005BA16D675B1AE3421B /* driver/native/rdna3_n48n.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000005BA16D675B1AE3421B /* driver/native/rdna3_n48n.c */; };
 		B10000000055ABE62F956735067C /* driver/smu/rdna3_smu.c in Sources */ = {isa = PBXBuildFile; fileRef = A10000000055ABE62F956735067C /* driver/smu/rdna3_smu.c */; };
+		E10000000024A07E3BB62EAE02F1 /* LICENSE.amdgpu in Resources */ = {isa = PBXBuildFile; fileRef = D10000000024A07E3BB62EAE02F1 /* LICENSE.amdgpu */; };
+		E100000000A1A3482C3A8BCAE860 /* dcn_3_2_0_dmcub.bin in Resources */ = {isa = PBXBuildFile; fileRef = D100000000A1A3482C3A8BCAE860 /* dcn_3_2_0_dmcub.bin */; };
+		E10000000007B90E6A52628661A7 /* dcn_3_2_1_dmcub.bin in Resources */ = {isa = PBXBuildFile; fileRef = D10000000007B90E6A52628661A7 /* dcn_3_2_1_dmcub.bin */; };
+		E100000000EE596F67D6CA5ADAAA /* gc_11_0_0_imu.bin in Resources */ = {isa = PBXBuildFile; fileRef = D100000000EE596F67D6CA5ADAAA /* gc_11_0_0_imu.bin */; };
+		E10000000001A03EEAEF5632A591 /* gc_11_0_0_me.bin in Resources */ = {isa = PBXBuildFile; fileRef = D10000000001A03EEAEF5632A591 /* gc_11_0_0_me.bin */; };
+		E100000000B1AE7E63CDA2716C4E /* gc_11_0_0_mec.bin in Resources */ = {isa = PBXBuildFile; fileRef = D100000000B1AE7E63CDA2716C4E /* gc_11_0_0_mec.bin */; };
+		E1000000003E1BBBA5C6C269B591 /* gc_11_0_0_mes1.bin in Resources */ = {isa = PBXBuildFile; fileRef = D1000000003E1BBBA5C6C269B591 /* gc_11_0_0_mes1.bin */; };
+		E100000000D1A4FF577DCF26EADF /* gc_11_0_0_mes_2.bin in Resources */ = {isa = PBXBuildFile; fileRef = D100000000D1A4FF577DCF26EADF /* gc_11_0_0_mes_2.bin */; };
+		E1000000009221FB3F33E73C6593 /* gc_11_0_0_pfp.bin in Resources */ = {isa = PBXBuildFile; fileRef = D1000000009221FB3F33E73C6593 /* gc_11_0_0_pfp.bin */; };
+		E100000000825B95DF37DE8F7061 /* gc_11_0_0_rlc.bin in Resources */ = {isa = PBXBuildFile; fileRef = D100000000825B95DF37DE8F7061 /* gc_11_0_0_rlc.bin */; };
+		E1000000004D21A65C36A2531545 /* gc_11_0_2_imu.bin in Resources */ = {isa = PBXBuildFile; fileRef = D1000000004D21A65C36A2531545 /* gc_11_0_2_imu.bin */; };
+		E1000000002AD2CEA0D3C16209FB /* gc_11_0_2_me.bin in Resources */ = {isa = PBXBuildFile; fileRef = D1000000002AD2CEA0D3C16209FB /* gc_11_0_2_me.bin */; };
+		E100000000587BDE1C4DB3FC140E /* gc_11_0_2_mec.bin in Resources */ = {isa = PBXBuildFile; fileRef = D100000000587BDE1C4DB3FC140E /* gc_11_0_2_mec.bin */; };
+		E10000000011B484B24FB1100C2B /* gc_11_0_2_mes1.bin in Resources */ = {isa = PBXBuildFile; fileRef = D10000000011B484B24FB1100C2B /* gc_11_0_2_mes1.bin */; };
+		E1000000005AC276991D48B1E554 /* gc_11_0_2_mes_2.bin in Resources */ = {isa = PBXBuildFile; fileRef = D1000000005AC276991D48B1E554 /* gc_11_0_2_mes_2.bin */; };
+		E10000000047A379BBAD9F625858 /* gc_11_0_2_pfp.bin in Resources */ = {isa = PBXBuildFile; fileRef = D10000000047A379BBAD9F625858 /* gc_11_0_2_pfp.bin */; };
+		E1000000002B67F8CE0B0A27764D /* gc_11_0_2_rlc.bin in Resources */ = {isa = PBXBuildFile; fileRef = D1000000002B67F8CE0B0A27764D /* gc_11_0_2_rlc.bin */; };
+		E100000000263E3AF5D9B090FF4D /* gc_11_0_3_imu.bin in Resources */ = {isa = PBXBuildFile; fileRef = D100000000263E3AF5D9B090FF4D /* gc_11_0_3_imu.bin */; };
+		E10000000060983E354BA75D4E45 /* gc_11_0_3_me.bin in Resources */ = {isa = PBXBuildFile; fileRef = D10000000060983E354BA75D4E45 /* gc_11_0_3_me.bin */; };
+		E10000000027A805D2125A41CF1B /* gc_11_0_3_mec.bin in Resources */ = {isa = PBXBuildFile; fileRef = D10000000027A805D2125A41CF1B /* gc_11_0_3_mec.bin */; };
+		E100000000C8B8275B4972981E1B /* gc_11_0_3_mes1.bin in Resources */ = {isa = PBXBuildFile; fileRef = D100000000C8B8275B4972981E1B /* gc_11_0_3_mes1.bin */; };
+		E100000000584F76ED672CF799F6 /* gc_11_0_3_mes_2.bin in Resources */ = {isa = PBXBuildFile; fileRef = D100000000584F76ED672CF799F6 /* gc_11_0_3_mes_2.bin */; };
+		E1000000004706A19FA98CF1E793 /* gc_11_0_3_pfp.bin in Resources */ = {isa = PBXBuildFile; fileRef = D1000000004706A19FA98CF1E793 /* gc_11_0_3_pfp.bin */; };
+		E1000000000FAC0319E10A77FEB6 /* gc_11_0_3_rlc.bin in Resources */ = {isa = PBXBuildFile; fileRef = D1000000000FAC0319E10A77FEB6 /* gc_11_0_3_rlc.bin */; };
+		E10000000074165763EEF05848B5 /* psp_13_0_0_sos.bin in Resources */ = {isa = PBXBuildFile; fileRef = D10000000074165763EEF05848B5 /* psp_13_0_0_sos.bin */; };
+		E100000000F38D3759C6E0ACDF21 /* psp_13_0_10_sos.bin in Resources */ = {isa = PBXBuildFile; fileRef = D100000000F38D3759C6E0ACDF21 /* psp_13_0_10_sos.bin */; };
+		E100000000CCF6AC61EAACECF3A9 /* psp_13_0_7_sos.bin in Resources */ = {isa = PBXBuildFile; fileRef = D100000000CCF6AC61EAACECF3A9 /* psp_13_0_7_sos.bin */; };
+		E10000000041799BF359B784A2BC /* sdma_6_0_0.bin in Resources */ = {isa = PBXBuildFile; fileRef = D10000000041799BF359B784A2BC /* sdma_6_0_0.bin */; };
+		E1000000004FC922CD17E65CEE89 /* sdma_6_0_2.bin in Resources */ = {isa = PBXBuildFile; fileRef = D1000000004FC922CD17E65CEE89 /* sdma_6_0_2.bin */; };
+		E100000000F9B35371F87BD5245F /* sdma_6_0_3.bin in Resources */ = {isa = PBXBuildFile; fileRef = D100000000F9B35371F87BD5245F /* sdma_6_0_3.bin */; };
+		E1000000004910E01514F7EA5796 /* smu_13_0_0.bin in Resources */ = {isa = PBXBuildFile; fileRef = D1000000004910E01514F7EA5796 /* smu_13_0_0.bin */; };
+		E100000000E1EEADCE1253AA9687 /* smu_13_0_10.bin in Resources */ = {isa = PBXBuildFile; fileRef = D100000000E1EEADCE1253AA9687 /* smu_13_0_10.bin */; };
+		E1000000006EDDFB4E37F7F35627 /* smu_13_0_7.bin in Resources */ = {isa = PBXBuildFile; fileRef = D1000000006EDDFB4E37F7F35627 /* smu_13_0_7.bin */; };
+		E1000000009B5A95602D031BCA7C /* vcn_4_0_0.bin in Resources */ = {isa = PBXBuildFile; fileRef = D1000000009B5A95602D031BCA7C /* vcn_4_0_0.bin */; };
+		E100000000B52D9D24BEEADEDD98 /* vcn_4_0_4.bin in Resources */ = {isa = PBXBuildFile; fileRef = D100000000B52D9D24BEEADEDD98 /* vcn_4_0_4.bin */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -64,6 +99,41 @@
 		A100000000CB952978EEDDB3C926 /* driver/kext/RDNA3UserClient.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "driver/kext/RDNA3UserClient.cpp"; sourceTree = "<group>"; };
 		A1000000005BA16D675B1AE3421B /* driver/native/rdna3_n48n.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/native/rdna3_n48n.c"; sourceTree = "<group>"; };
 		A10000000055ABE62F956735067C /* driver/smu/rdna3_smu.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/smu/rdna3_smu.c"; sourceTree = "<group>"; };
+		D10000000024A07E3BB62EAE02F1 /* LICENSE.amdgpu */ = {isa = PBXFileReference; lastKnownFileType = text; path = "driver/kext/Resources/LICENSE.amdgpu"; sourceTree = "<group>"; };
+		D100000000A1A3482C3A8BCAE860 /* dcn_3_2_0_dmcub.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/dcn_3_2_0_dmcub.bin"; sourceTree = "<group>"; };
+		D10000000007B90E6A52628661A7 /* dcn_3_2_1_dmcub.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/dcn_3_2_1_dmcub.bin"; sourceTree = "<group>"; };
+		D100000000EE596F67D6CA5ADAAA /* gc_11_0_0_imu.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_0_imu.bin"; sourceTree = "<group>"; };
+		D10000000001A03EEAEF5632A591 /* gc_11_0_0_me.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_0_me.bin"; sourceTree = "<group>"; };
+		D100000000B1AE7E63CDA2716C4E /* gc_11_0_0_mec.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_0_mec.bin"; sourceTree = "<group>"; };
+		D1000000003E1BBBA5C6C269B591 /* gc_11_0_0_mes1.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_0_mes1.bin"; sourceTree = "<group>"; };
+		D100000000D1A4FF577DCF26EADF /* gc_11_0_0_mes_2.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_0_mes_2.bin"; sourceTree = "<group>"; };
+		D1000000009221FB3F33E73C6593 /* gc_11_0_0_pfp.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_0_pfp.bin"; sourceTree = "<group>"; };
+		D100000000825B95DF37DE8F7061 /* gc_11_0_0_rlc.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_0_rlc.bin"; sourceTree = "<group>"; };
+		D1000000004D21A65C36A2531545 /* gc_11_0_2_imu.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_2_imu.bin"; sourceTree = "<group>"; };
+		D1000000002AD2CEA0D3C16209FB /* gc_11_0_2_me.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_2_me.bin"; sourceTree = "<group>"; };
+		D100000000587BDE1C4DB3FC140E /* gc_11_0_2_mec.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_2_mec.bin"; sourceTree = "<group>"; };
+		D10000000011B484B24FB1100C2B /* gc_11_0_2_mes1.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_2_mes1.bin"; sourceTree = "<group>"; };
+		D1000000005AC276991D48B1E554 /* gc_11_0_2_mes_2.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_2_mes_2.bin"; sourceTree = "<group>"; };
+		D10000000047A379BBAD9F625858 /* gc_11_0_2_pfp.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_2_pfp.bin"; sourceTree = "<group>"; };
+		D1000000002B67F8CE0B0A27764D /* gc_11_0_2_rlc.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_2_rlc.bin"; sourceTree = "<group>"; };
+		D100000000263E3AF5D9B090FF4D /* gc_11_0_3_imu.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_3_imu.bin"; sourceTree = "<group>"; };
+		D10000000060983E354BA75D4E45 /* gc_11_0_3_me.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_3_me.bin"; sourceTree = "<group>"; };
+		D10000000027A805D2125A41CF1B /* gc_11_0_3_mec.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_3_mec.bin"; sourceTree = "<group>"; };
+		D100000000C8B8275B4972981E1B /* gc_11_0_3_mes1.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_3_mes1.bin"; sourceTree = "<group>"; };
+		D100000000584F76ED672CF799F6 /* gc_11_0_3_mes_2.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_3_mes_2.bin"; sourceTree = "<group>"; };
+		D1000000004706A19FA98CF1E793 /* gc_11_0_3_pfp.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_3_pfp.bin"; sourceTree = "<group>"; };
+		D1000000000FAC0319E10A77FEB6 /* gc_11_0_3_rlc.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/gc_11_0_3_rlc.bin"; sourceTree = "<group>"; };
+		D10000000074165763EEF05848B5 /* psp_13_0_0_sos.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/psp_13_0_0_sos.bin"; sourceTree = "<group>"; };
+		D100000000F38D3759C6E0ACDF21 /* psp_13_0_10_sos.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/psp_13_0_10_sos.bin"; sourceTree = "<group>"; };
+		D100000000CCF6AC61EAACECF3A9 /* psp_13_0_7_sos.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/psp_13_0_7_sos.bin"; sourceTree = "<group>"; };
+		D10000000041799BF359B784A2BC /* sdma_6_0_0.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/sdma_6_0_0.bin"; sourceTree = "<group>"; };
+		D1000000004FC922CD17E65CEE89 /* sdma_6_0_2.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/sdma_6_0_2.bin"; sourceTree = "<group>"; };
+		D100000000F9B35371F87BD5245F /* sdma_6_0_3.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/sdma_6_0_3.bin"; sourceTree = "<group>"; };
+		D1000000004910E01514F7EA5796 /* smu_13_0_0.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/smu_13_0_0.bin"; sourceTree = "<group>"; };
+		D100000000E1EEADCE1253AA9687 /* smu_13_0_10.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/smu_13_0_10.bin"; sourceTree = "<group>"; };
+		D1000000006EDDFB4E37F7F35627 /* smu_13_0_7.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/smu_13_0_7.bin"; sourceTree = "<group>"; };
+		D1000000009B5A95602D031BCA7C /* vcn_4_0_0.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/vcn_4_0_0.bin"; sourceTree = "<group>"; };
+		D100000000B52D9D24BEEADEDD98 /* vcn_4_0_4.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = "driver/kext/Resources/vcn_4_0_4.bin"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -301,6 +371,41 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E10000000024A07E3BB62EAE02F1 /* LICENSE.amdgpu in Resources */,
+				E100000000A1A3482C3A8BCAE860 /* dcn_3_2_0_dmcub.bin in Resources */,
+				E10000000007B90E6A52628661A7 /* dcn_3_2_1_dmcub.bin in Resources */,
+				E100000000EE596F67D6CA5ADAAA /* gc_11_0_0_imu.bin in Resources */,
+				E10000000001A03EEAEF5632A591 /* gc_11_0_0_me.bin in Resources */,
+				E100000000B1AE7E63CDA2716C4E /* gc_11_0_0_mec.bin in Resources */,
+				E1000000003E1BBBA5C6C269B591 /* gc_11_0_0_mes1.bin in Resources */,
+				E100000000D1A4FF577DCF26EADF /* gc_11_0_0_mes_2.bin in Resources */,
+				E1000000009221FB3F33E73C6593 /* gc_11_0_0_pfp.bin in Resources */,
+				E100000000825B95DF37DE8F7061 /* gc_11_0_0_rlc.bin in Resources */,
+				E1000000004D21A65C36A2531545 /* gc_11_0_2_imu.bin in Resources */,
+				E1000000002AD2CEA0D3C16209FB /* gc_11_0_2_me.bin in Resources */,
+				E100000000587BDE1C4DB3FC140E /* gc_11_0_2_mec.bin in Resources */,
+				E10000000011B484B24FB1100C2B /* gc_11_0_2_mes1.bin in Resources */,
+				E1000000005AC276991D48B1E554 /* gc_11_0_2_mes_2.bin in Resources */,
+				E10000000047A379BBAD9F625858 /* gc_11_0_2_pfp.bin in Resources */,
+				E1000000002B67F8CE0B0A27764D /* gc_11_0_2_rlc.bin in Resources */,
+				E100000000263E3AF5D9B090FF4D /* gc_11_0_3_imu.bin in Resources */,
+				E10000000060983E354BA75D4E45 /* gc_11_0_3_me.bin in Resources */,
+				E10000000027A805D2125A41CF1B /* gc_11_0_3_mec.bin in Resources */,
+				E100000000C8B8275B4972981E1B /* gc_11_0_3_mes1.bin in Resources */,
+				E100000000584F76ED672CF799F6 /* gc_11_0_3_mes_2.bin in Resources */,
+				E1000000004706A19FA98CF1E793 /* gc_11_0_3_pfp.bin in Resources */,
+				E1000000000FAC0319E10A77FEB6 /* gc_11_0_3_rlc.bin in Resources */,
+				E10000000074165763EEF05848B5 /* psp_13_0_0_sos.bin in Resources */,
+				E100000000F38D3759C6E0ACDF21 /* psp_13_0_10_sos.bin in Resources */,
+				E100000000CCF6AC61EAACECF3A9 /* psp_13_0_7_sos.bin in Resources */,
+				E10000000041799BF359B784A2BC /* sdma_6_0_0.bin in Resources */,
+				E1000000004FC922CD17E65CEE89 /* sdma_6_0_2.bin in Resources */,
+				E100000000F9B35371F87BD5245F /* sdma_6_0_3.bin in Resources */,
+				E1000000004910E01514F7EA5796 /* smu_13_0_0.bin in Resources */,
+				E100000000E1EEADCE1253AA9687 /* smu_13_0_10.bin in Resources */,
+				E1000000006EDDFB4E37F7F35627 /* smu_13_0_7.bin in Resources */,
+				E1000000009B5A95602D031BCA7C /* vcn_4_0_0.bin in Resources */,
+				E100000000B52D9D24BEEADEDD98 /* vcn_4_0_4.bin in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
