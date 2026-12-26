@@ -34,8 +34,10 @@ The project already contains the `.c`/`.h` sources from `driver/core/`, `driver/
 
 `CODE_SIGNING_ALLOWED = NO` is set so the project compiles without an Apple account; that produces an unsigned `.kext`, which cannot be loaded on a stock system. Loading a KEXT requires appropriate signing and system policy (SIP/kext consent / reduced security depending on macOS version). For development use a VM or a test machine with relaxed kext restrictions.
 
+Check a built bundle with `./tools/check-kext-bundle.sh --device 0x747E` (or `make check-kext`): it verifies `Info.plist`, the Mach-O driver binary, kernel-only bundle layout (no runtime/tests/Metal plugin), all required firmware resources for the target PCI ID, and re-runs the host firmware header validation. Firmware blobs are committed under `driver/kext/Resources/` and staged into `Contents/Resources`; `tests/test_fw_resources.c` validates every bundled blob and cross-checks the IP versions against the catalog. For the RX 7800 XT (`0x747E`) step-by-step bring-up scenario, see [BRINGUP_RX7800XT.md](BRINGUP_RX7800XT.md).
+
 ### Runtime
-`cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `dcn`, `ih`, `scanout <pipe> <mc>`, `fw <file.bin> [vram-offset]` (PSP SOS only), `fw-gc <type> <file.bin>` (GC/MES firmware: `rlc|pfp|me|mec|mes`, selector 16), `submit <ring>`, `reg <hex>`). The `runtime/metal_plugin` bundle builds via `make metal-plugin-bundle` / `runtime/metal_plugin/Navi3MetalPlugin.xcodeproj`; see `runtime/metal_plugin/README.md`.
+`cd runtime && cargo build --release` on macOS, then `target/release/rdna3ctl` (`info`, `ip`, `smu`, `gmc`, `psp`, `dcn`, `ih`, `scanout <pipe> <mc>`, `fw <file.bin> [vram-offset]` (PSP SOS only), `fw-gc <type> <file.bin>` (GC/MES firmware: `rlc|pfp|me|mec|mes|mes_kiq`, selector 16), `submit <ring>`, `reg <hex>`). The `runtime/metal_plugin` bundle builds via `make metal-plugin-bundle` / `runtime/metal_plugin/Navi3MetalPlugin.xcodeproj`; see `runtime/metal_plugin/README.md`.
 
 `fw-gc` reads the firmware file, uploads it to a DMA slot, and issues `kRDNA3LoadGCFirmware` (selector 16) with the selected `rdna3_fw_kind_t`. It does not write MMIO registers from userspace; the kernel driver validates and loads the image (and, for MES, boots pipe 0 / starts MEC as implemented by the driver). Use the PSP `fw` command for `psp_*_sos.bin`.
 
@@ -63,7 +65,7 @@ Lookups: `rdna3_ip_find`, `rdna3_ip_base(core, hw_id, instance, idx, &base)` (ba
 
 Failure is not fatal: the driver still loads, `GetIPSummary` returns `kIOReturnNotReady`, and the log shows the error code (-2 no device, -6 not found, -7 corrupt data).
 
-Verified: parser against synthetic binaries (including corrupt/truncated inputs), against a real `vega10_ip_discovery.bin` from linux-firmware (22 IPs, GC base 0x2000), and `load` against a mock GPU. **Not verified on real RDNA 3 hardware**: the register offsets and the VRAM read path are taken from the current amdgpu source and the live read has never run on a card.
+Verified: parser against synthetic binaries (including corrupt/truncated inputs), against a real `vega10_ip_discovery.bin` from linux-firmware (22 IPs, GC base 0x2000), and `load` against a mock GPU. **Not verified on real RDNA 3 hardware**: the register offsets and the VRAM read path are taken from the current amdgpu source and the live read has never run on a card. On first hardware boot compare `rdna3ctl ip` with the catalog table below (see the RX 7800 XT runbook).
 
 ## SMU v13
 The SMU (System Management Unit, MP1 in IP discovery) runs the power management firmware. Navi 31/32/33 use MP1 v13.0.x and talk to the driver through a three-register mailbox, implemented the way `smu_v13_0.c` / `smu_cmn.c` in amdgpu do it (`driver/smu/rdna3_smu.{c,h}`).
@@ -86,7 +88,7 @@ Verified: the mailbox protocol ordering, timeouts, rejections, degraded probes a
 
 ## PSP and firmware
 
-`driver/core/rdna3_psp.{c,h}`, `driver/core/rdna3_fw.{c,h}`. The secure OS (SOS) loader follows `psp_v13_0.c` (`psp_v13_0_bootloader_load_sos`). The MP0 base is **not** hard-coded: it is `base[0]` of MP0 instance 0 from IP discovery. Register numbers are dword offsets inside the MP0 block from `mp_13_0_0_offset.h`:
+`driver/core/rdna3_psp.{c,h}`, `driver/core/rdna3_fw.{c,h}`. The secure OS (SOS) loader follows `psp_v13_0.c` (`psp_v13_0_bootloader_load_sos`). Firmware parsers cover PSP SOS v1/v2, RLC v2.x, RS64 PFP/ME/MEC, MES v1.0 (`mes_firmware_header_v1_0`), IMU, SMU v2.1, SDMA v2.0 (two thread segments), VCN v1.x and DMCUB/DMUB v1.x; see `rdna3_fw_validate()` and `rdna3_fw_parse_dmub()`. Validation is structural (declared size, header/offset/segment bounds, required CRC for SOS, and IP/version checks where applicable); other blobs report CRC32 status but do not require it. The MP0 base is **not** hard-coded: it is `base[0]` of MP0 instance 0 from IP discovery. Register numbers are dword offsets inside the MP0 block from `mp_13_0_0_offset.h`:
 
 | Register | Offset | Role |
 |---|---|---|
@@ -147,7 +149,7 @@ In both cases the driver parses the image, requires `size_bytes == file length`,
 
 **Note:** the rows follow the firmware/IP versions used by amdgpu/linux-firmware. Navi33 PSP/SMU 13.0.7 is now cross-checked against the published firmware catalog; still verify actual per-card IP discovery output before loading blobs. Navi32 uses GC 11.0.3, which the GMC code accepts. They are still only a fallback: trust the IP discovery table printed by `rdna3ctl ip` when choosing firmware files, and please report mismatches.
 
-`gc_*_*_*` expands to `_rlc`, `_mec`, `_pfp`, `_me`, `_mes` (`rdna3_fw_file_name()`). The IP discovery table is the runtime authority; the table is the fallback and documents what to download.
+`gc_*_*_*` expands to `_rlc`, `_mec`, `_pfp`, `_me`, `_mes_2` (MES scheduler), `_mes1` (MES KIQ) and `_imu` (`rdna3_fw_file_name()`). DMUB is selected separately from the DMU revision as `dcn_3_2_<revision>_dmcub.bin` (3.2.0 and 3.2.1 are bundled). The IP discovery table is the runtime authority; the table is the fallback and documents the bundled linux-firmware files. All 34 blobs in `driver/kext/Resources/` are checked by `tests/test_fw_resources.c` (header format, offset bounds, CRC where required, filename vs header IP version, and catalog completeness for Navi 31/32/33).
 
 ### Start order and cleanup
 
@@ -399,7 +401,7 @@ must already be running; the log buffer and the scheduler MQD still pass DMA IOV
 `ADD_QUEUE` gets GART addresses for the MQD, wptr and per-process / per-queue
 context pages, and the VM root as a physical address with PTE flags.
 
-The driver exposes `kRDNA3LoadGCFirmware` for user-space uploads of RLC/PFP/ME/MEC/MES blobs. Full real-hardware bring-up remains incomplete and gated by `RDNA3Bringup`; no firmware blob is committed to the repository.
+The driver exposes `kRDNA3LoadGCFirmware` for user-space uploads of RLC/PFP/ME/MEC/MES blobs. Full real-hardware bring-up remains incomplete and gated by `RDNA3Bringup`; firmware blobs are bundled in `driver/kext/Resources/` (see Firmware catalog).
 
 `GPUReset()` performs an engine reset of the GFX/CP block through `rdna3_gfx_soft_reset()` (`GRBM_SOFT_RESET`); it is not a full PSP/GMC reset. The CP microcode is lost and must be reloaded.
 

@@ -13,11 +13,20 @@ This document defines the minimum hardware bring-up validation for Navi 31/32/33
 ## Preconditions (all tests)
 
 - macOS version recorded; SIP/kext policy documented.
+- Host pre-flight passed: `make test-c` (including `test_fw_resources` over every bundled `.bin`) and `make check-kext` for the target device.
 - KEXT built from recorded commit (`git rev-parse HEAD`) and installed.
-- `RDNA3Bringup=false` baseline captured first.
+- `RDNA3Bringup=false` baseline captured first; verify the IP discovery table (`rdna3ctl ip`) matches the catalog firmware versions before enabling writes.
 - Logs captured: `log show --last 10m --predicate 'eventMessage CONTAINS "RDNA3"' > rdna3.log`.
 - `rdna3ctl info/ip/gmc/smu` outputs attached.
 - No other GPU driver claims the device (check ioreg).
+- Step-by-step RX 7800 XT procedure and flags: [BRINGUP_RX7800XT.md](BRINGUP_RX7800XT.md).
+
+## Host-side pre-flight (automated)
+
+| ID | Area | Coverage | Automated |
+|---|---|---|---|
+| HOST-FW-001 | Firmware bundle validation | `tests/test_fw_resources.c`: all 34 `.bin` blobs in `driver/kext/Resources` parsed by header kind; filename vs header IP; Navi31/32/33 catalog completeness (SOS/SMU/SDMA/RLC/PFP/ME/MEC/MES/MES_KIQ/IMU/VCN); both DCN 3.2 DMUB files | yes (`make test-c`) |
+| HOST-PKG-001 | KEXT bundle completeness | `tools/check-kext-bundle.sh`: plist keys/flags, Mach-O executable, kernel-only layout, all required `0x747E` resources, no runtime/tests/Metal plugin, header re-validation | yes (`make check-kext` / packaging) |
 
 ## Matrix
 

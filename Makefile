@@ -6,7 +6,7 @@ CORE := driver/core/rdna3_core.c driver/core/rdna3_ring.c
 DISC := driver/core/rdna3_discovery.c
 HDRS := $(wildcard common/*.h driver/*/*.h include/rdna3_regs/*.h generated/gfx11_regs.h)
 
-TESTS := core discovery smu rebar vm vm_matrix vram gmc psp psp_ring fw ring ih gfx sdma mes dcn n48n pm4 regs addrlib fuzz_negative fault_recovery imu mec_compute submit_e2e
+TESTS := core discovery smu rebar vm vm_matrix vram gmc psp psp_ring fw fw_resources ring ih gfx sdma mes dcn n48n pm4 regs addrlib fuzz_negative fault_recovery imu mec_compute submit_e2e
 
 SRCS_core      := $(CORE)
 SRCS_discovery := $(CORE) $(DISC)
@@ -20,6 +20,7 @@ SRCS_gmc       := $(CORE) $(DISC) driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c 
 SRCS_psp := $(CORE) $(DISC) driver/gmc/rdna3_vram.c driver/core/rdna3_psp.c driver/core/rdna3_fw.c
 SRCS_psp_ring := $(SRCS_psp)
 SRCS_fw  := $(CORE) $(DISC) driver/gmc/rdna3_vram.c driver/core/rdna3_psp.c driver/core/rdna3_fw.c
+SRCS_fw_resources := $(CORE) driver/core/rdna3_fw.c
 SRCS_ring := $(CORE)
 SRCS_ih := $(CORE) $(DISC) driver/core/rdna3_ih.c
 SRCS_submit_e2e := $(CORE) $(DISC) driver/core/rdna3_ih.c driver/gmc/rdna3_vm.c
@@ -36,7 +37,7 @@ SRCS_fault_recovery := $(CORE)
 SRCS_pm4 :=
 SRCS_regs :=
 
-.PHONY: test test-c test-kext test-rust test-remu test-remu-build test-vulkan-soft test-negative package repro-build zip clean tools/metallib2gfx11
+.PHONY: test test-c test-kext test-rust test-remu test-remu-build test-vulkan-soft test-negative check-kext package repro-build zip clean tools/metallib2gfx11
 
 # Unified test workflow:
 #   test-c           C driver tests against the mock HAL/register layer (tests/)
@@ -117,6 +118,11 @@ test-negative: $(BUILD)/test_fuzz_negative $(BUILD)/test_fault_recovery
 # Reproducible build + tests (records metadata under build/).
 repro-build:
 	./tools/build-repro.sh
+
+# Verify a built RDNA3Driver.kext (auto-discovers DerivedData unless KEXT= is set).
+# Firmware target defaults to Navi 32 (0x747E); override with KEXT_DEVICE=0x744C etc.
+check-kext: $(BUILD)/test_fw_resources
+	./tools/check-kext-bundle.sh $(if $(KEXT),--kext "$(KEXT)") --device $(or $(KEXT_DEVICE),0x747E)
 
 # macOS packaging (dry-run safe on any host).
 package:

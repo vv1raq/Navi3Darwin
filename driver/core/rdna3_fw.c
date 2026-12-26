@@ -130,9 +130,14 @@ int rdna3_fw_parse(const uint8_t* data, uint32_t len, rdna3_fw_info_t* out)
     out->crc_ok = out->crc32 != 0 && out->crc32 == out->crc32_computed;
 
     if (out->header_major == 1) return parse_sos_v1(data, len, out);
-    /* Only v2.0/v2.1 are PSP containers. Other v2.x images (e.g. RLC v2.3)
-     * have their own header layout and simply carry no SOS descriptor. */
-    if (out->header_minor <= 1) return parse_sos_v2(data, len, out);
+    /* Only v2.0/v2.1 PSP containers (header_size 36/40) carry SOS descriptors.
+     * Other v2.x images (SMU 2.1 header 44, SDMA 2.0 header 64, RLC 2.3 header
+     * 204) share the common header but have unrelated fields after +32. */
+    if (out->header_major == 2 && out->header_minor <= 1) {
+        uint32_t psp_header = COMMON_HEADER_SIZE + (out->header_minor >= 1 ? 8u : 4u);
+        if (out->header_size == psp_header)
+            return parse_sos_v2(data, len, out);
+    }
     return RDNA3_OK;
 }
 
@@ -155,9 +160,11 @@ int rdna3_fw_parse_ucode(const uint8_t* data, uint32_t len,
         out->ucode_size > len - out->ucode_offset)
         return RDNA3_E_DATA;
 
-    /* gfx_firmware_header_v1_0 / rlc_firmware_header_v2_0 share the same JT
-     * fields at +32/+36/+40 (feature_version, jt_offset, jt_size in dwords). */
-    if (out->header_size >= 44u && len >= 44u) {
+    /* gfx_firmware_header_v1_0 uses JT fields at +32/+36/+40 (feature_version,
+     * jt_offset, jt_size in dwords). Other families reuse those offsets (SMU
+     * v2.1 fields, SDMA v2.0 thread descriptors), so only decode them for a
+     * v1 header that actually has the 44-byte GFX header. */
+    if (out->header_major == 1 && out->header_size >= 44u && len >= 44u) {
         out->ucode_feature_version = le32(data + 32);
         out->jt_offset = le32(data + 36);
         out->jt_size = le32(data + 40);
@@ -168,6 +175,74 @@ int rdna3_fw_parse_ucode(const uint8_t* data, uint32_t len,
                 return RDNA3_E_DATA;
         }
     }
+    return RDNA3_OK;
+}
+
+int rdna3_fw_parse_mes(const uint8_t* data, uint32_t len, rdna3_fw_mes_t* out)
+{
+    enum { MES_HEADER_SIZE = 72u, MES_DATA_DRAM_SIZE = 0x80000u };
+    if (!data || !out) return RDNA3_E_INVAL;
+    memset(out, 0, sizeof(*out));
+    if (len < MES_HEADER_SIZE) return RDNA3_E_DATA;
+    if (le32(data + 0) != len) return RDNA3_E_DATA;
+    uint16_t major = le16(data + 8), minor = le16(data + 10);
+    if (major != 1u || minor != 0u) return RDNA3_E_UNSUPP;
+    uint32_t header_size = le32(data + 4);
+    if (header_size < MES_HEADER_SIZE || header_size > len) return RDNA3_E_DATA;
+
+    out->ucode_version = le32(data + 32);
+    out->ucode_size = le32(data + 36);
+    out->ucode_offset = le32(data + 40);
+    out->data_version = le32(data + 44);
+    out->data_size = le32(data + 48);
+    out->data_offset = le32(data + 52);
+    out->uc_start = (uint64_t)le32(data + 56) |
+                    ((uint64_t)le32(data + 60) << 32);
+    out->data_start = (uint64_t)le32(data + 64) |
+                      ((uint64_t)le32(data + 68) << 32);
+
+    if (!out->ucode_size || !out->data_size ||
+        (out->ucode_size & 3u) || (out->data_size & 3u) ||
+        out->data_size > MES_DATA_DRAM_SIZE ||
+        out->ucode_offset < header_size || out->data_offset < header_size ||
+        out->ucode_offset > len || out->ucode_size > len - out->ucode_offset ||
+        out->data_offset > len || out->data_size > len - out->data_offset ||
+        (out->uc_start & 3u) || (out->data_start & 3u))
+        return RDNA3_E_DATA;
+    return RDNA3_OK;
+}
+
+int rdna3_fw_parse_dmub(const uint8_t* data, uint32_t len, rdna3_fw_dmub_t* out)
+{
+    enum { DMUB_HEADER_SIZE = 40u, DMUB_PSP_OVERHEAD = 0x200u };
+    if (!data || !out) return RDNA3_E_INVAL;
+    memset(out, 0, sizeof(*out));
+    if (len < DMUB_HEADER_SIZE) return RDNA3_E_DATA;
+    if (le32(data + 0) != len) return RDNA3_E_DATA;
+    uint32_t header_size = le32(data + 4);
+    uint16_t major = le16(data + 8), minor = le16(data + 10);
+    /* The loaders accept dmcub v1.x; the bundled blobs are all v1.0. */
+    if (major != 1u) return RDNA3_E_DATA;
+    if (header_size < DMUB_HEADER_SIZE || header_size > len) return RDNA3_E_DATA;
+
+    out->ip_major = le16(data + 12);
+    out->ip_minor = le16(data + 14);
+    out->ucode_version = le32(data + 16);
+    out->ucode_offset = le32(data + 24);
+    out->inst_const_bytes = le32(data + 32);
+    out->crc32 = le32(data + 28);
+    out->crc32_computed = rdna3_fw_crc32(0, data + COMMON_HEADER_SIZE,
+                                         len - COMMON_HEADER_SIZE);
+    out->crc_ok = out->crc32 != 0 && out->crc32 == out->crc32_computed;
+
+    if (!out->inst_const_bytes || out->inst_const_bytes <= DMUB_PSP_OVERHEAD ||
+        out->ucode_offset < header_size || out->ucode_offset > len ||
+        out->inst_const_bytes > len - out->ucode_offset)
+        return RDNA3_E_DATA;
+    /* The common-header ucode_size_bytes, when populated, must agree. */
+    uint32_t ucode_size = le32(data + 20);
+    if (ucode_size && ucode_size != out->inst_const_bytes) return RDNA3_E_DATA;
+    (void)minor;
     return RDNA3_OK;
 }
 
@@ -186,6 +261,53 @@ int rdna3_fw_parse_imu(const uint8_t* data, uint32_t len, rdna3_fw_imu_t* out)
     out->iram_size = iram;
     out->dram_offset = off + iram;
     out->dram_size = dram;
+    return RDNA3_OK;
+}
+
+/* SMU v2.x (Navi 3x ships v2.1, header_size 44). */
+static int validate_smu(const uint8_t* data, uint32_t len, rdna3_fw_info_t* out)
+{
+    int rc = rdna3_fw_parse(data, len, out);
+    if (rc) return rc;
+    if (out->header_major != 2 || out->header_minor > 1) return RDNA3_E_UNSUPP;
+    uint32_t min_header = out->header_minor >= 1 ? 44u : 36u;
+    if (out->header_size < min_header || out->header_size > len ||
+        out->ucode_offset < out->header_size || out->ucode_size == 0)
+        return RDNA3_E_DATA;
+    return RDNA3_OK;
+}
+
+/* SDMA v2.0 (Navi 3x ships two thread images in one file). */
+static int validate_sdma(const uint8_t* data, uint32_t len, rdna3_fw_info_t* out)
+{
+    int rc = rdna3_fw_parse(data, len, out);
+    if (rc) return rc;
+    if (out->header_major != 2 || out->header_minor != 0) return RDNA3_E_UNSUPP;
+    if (out->header_size < 64u || out->header_size > len ||
+        out->ucode_offset < out->header_size || out->ucode_size == 0)
+        return RDNA3_E_DATA;
+
+    /* sdma_firmware_header_v2_0: thread 0 starts at ucode_offset and is
+     * described at +36; thread 1 offset/size are at +48/+52. */
+    uint32_t th0_off = out->ucode_offset, th0_size = le32(data + 36);
+    uint32_t th1_off = le32(data + 48), th1_size = le32(data + 52);
+    if (!th0_size || !th1_size || (th0_size & 3u) || (th1_size & 3u))
+        return RDNA3_E_DATA;
+    if (th0_off > len || th0_size > len - th0_off ||
+        th1_off > len || th1_size > len - th1_off)
+        return RDNA3_E_DATA;
+    if ((uint64_t)th0_size + th1_size > out->ucode_size)
+        return RDNA3_E_DATA;
+    return RDNA3_OK;
+}
+
+static int validate_vcn(const uint8_t* data, uint32_t len, rdna3_fw_info_t* out)
+{
+    int rc = rdna3_fw_parse(data, len, out);
+    if (rc) return rc;
+    if (out->header_major != 1 || out->header_minor > 3) return RDNA3_E_UNSUPP;
+    if (out->ucode_size == 0 || out->ucode_offset < out->header_size)
+        return RDNA3_E_DATA;
     return RDNA3_OK;
 }
 
@@ -245,23 +367,50 @@ int rdna3_fw_validate(rdna3_fw_kind_t kind, const uint8_t* data, uint32_t len,
                 out->crc_ok = out->crc32 != 0 && out->crc32 == out->crc32_computed;
                 return RDNA3_OK;
             }
-            return rdna3_fw_parse_ucode(data, len, out);
+            /* Otherwise expect mes_firmware_header_v1_0 (72 bytes). */
+            rdna3_fw_mes_t mes;
+            rc = rdna3_fw_parse_mes(data, len, &mes);
+            if (rc) return rc;
+            out->file_size = len;
+            out->header_size = le32(data + 4);
+            out->header_major = le16(data + 8);
+            out->header_minor = le16(data + 10);
+            out->ip_major = le16(data + 12);
+            out->ip_minor = le16(data + 14);
+            out->ucode_version = mes.ucode_version;
+            out->ucode_offset = mes.ucode_offset;
+            out->ucode_size = mes.ucode_size;
+            out->crc32 = le32(data + 28);
+            out->crc32_computed = rdna3_fw_crc32(0, data + COMMON_HEADER_SIZE,
+                                                 len - COMMON_HEADER_SIZE);
+            out->crc_ok = out->crc32 != 0 && out->crc32 == out->crc32_computed;
+            return RDNA3_OK;
         }
         case RDNA3_FW_IMU: {
             rdna3_fw_imu_t imu;
             int rc = rdna3_fw_parse_imu(data, len, &imu);
             if (rc) return rc;
+            out->header_size = le32(data + 4);
             out->header_major = 1;
+            out->header_minor = 0;
+            out->ip_major = le16(data + 12);
+            out->ip_minor = le16(data + 14);
             out->file_size = len;
             out->ucode_version = imu.ucode_version;
             out->ucode_offset = imu.iram_offset;
             out->ucode_size = imu.iram_size + imu.dram_size;
+            out->crc32 = le32(data + 28);
+            out->crc32_computed = rdna3_fw_crc32(0, data + COMMON_HEADER_SIZE,
+                                                 len - COMMON_HEADER_SIZE);
+            out->crc_ok = out->crc32 != 0 && out->crc32 == out->crc32_computed;
             return RDNA3_OK;
         }
         case RDNA3_FW_SDMA:
+            return validate_sdma(data, len, out);
         case RDNA3_FW_SMU:
+            return validate_smu(data, len, out);
         case RDNA3_FW_VCN:
-            return rdna3_fw_parse_ucode(data, len, out);
+            return validate_vcn(data, len, out);
         default:
             return RDNA3_E_NOENT;
     }

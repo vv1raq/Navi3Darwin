@@ -1,4 +1,5 @@
 ﻿#include "rdna3_dcn.h"
+#include "rdna3_fw.h"
 #include "rdna3_vram.h"
 #include <string.h>
 
@@ -1461,11 +1462,6 @@ int rdna3_dcn_opp_setup(rdna3_core_t* c, uint32_t opp, uint32_t width, uint32_t 
 
 /* ---- DMUB firmware + VBIOS staging ---- */
 
-static uint32_t le32(const uint8_t* p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
 static int vram_byte(rdna3_core_t* c, uint32_t off, uint8_t* out)
 {
     uint32_t v;
@@ -1532,11 +1528,11 @@ static int dmub_load(rdna3_core_t* c, const uint8_t* fw, uint32_t fw_len, uint64
     if (!c->hal.mmio_read32 || !c->hal.mmio_write32 || c->vram_bar == 0xFF || !c->vram_aperture_valid)
         return RDNA3_E_NOTREADY;
 
-    uint32_t major = le32(fw + 8) & 0xFFFFu;
-    uint32_t ucode_off = le32(fw + 24), inst = le32(fw + 32);
-    if (major != 1 || le32(fw) != fw_len || ucode_off < 40u || ucode_off > fw_len ||
-        inst > fw_len - ucode_off || inst <= PSP_HDR + PSP_FOOTER)
-        return RDNA3_E_DATA;
+    rdna3_fw_dmub_t dfw;
+    rc = rdna3_fw_parse_dmub(fw, fw_len, &dfw);
+    if (rc) return rc;
+    uint32_t ucode_off = dfw.ucode_offset, inst = dfw.inst_const_bytes;
+    if (inst <= PSP_HDR + PSP_FOOTER) return RDNA3_E_DATA;
     uint32_t code = inst - PSP_HDR - PSP_FOOTER;
     const uint8_t* src = fw + ucode_off + PSP_HDR;
     if (code > STACK - INST) return RDNA3_E_UNSUPP;

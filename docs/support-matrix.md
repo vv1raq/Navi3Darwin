@@ -21,7 +21,7 @@ This document is the canonical snapshot of what Navi3Darwin supports. Update it 
 | Core | PCI attach / BAR0 MMIO map / DMA alloc | supported | - | no | Host-tested via mock HAL. |
 | Core | IP discovery (v1/v2, table v2-v4) | supported | - | no | Read-only VRAM scan via MM_INDEX/DATA. |
 | Core | Read-only default (no HW writes) | supported | `RDNA3Bringup=false` | no | Default personality setting. |
-| PSP | SOS parse/CRC/catalog | supported | - | no | v1/v2/v2.3 headers; CRC32. |
+| PSP | SOS parse/CRC/catalog | supported | - | no | v1/v2/v2.3 headers; CRC32. Bundled Navi31/32/33 blobs validated by `test_fw_resources` (all headers, offsets, filename/IP catalog). |
 | PSP | SOS stage to VRAM + boot | bringup-gated | `RDNA3Bringup` | no | Needs safe VRAM offset; BAR0 window limit. |
 | PSP | KM ring, SETUP_TMR, LOAD_IP_FW for RS64 PFP/ME/MEC (kext) | partial | `RDNA3Bringup`+`RDNA3PSPLoad` | no | Mock-tested; no IMU/RLC autoload, CP is not started this way. |
 | PSP | Full load (SMU/SDMA/CP/MES/IMU/RLC/VCN) + RLC autoload; DMUB authentication | bringup-gated | `RDNA3Bringup`+`RDNA3PSPLoad` (+`RDNA3PSPLoadAll`) | no | Mock-tested; after autoload CP and the MES scheduler are started; no MES user queues, no VCN. |
@@ -60,7 +60,7 @@ This document is the canonical snapshot of what Navi3Darwin supports. Update it 
 | Runtime | Vulkan/RADV bridge (`accel`) | partial | feature `accel` | no | No AMD HW exercised. |
 | Metal plugin | ObjC plugin / CAMetalLayer/IOSurface path | partial | macOS SDK | no | Syntax-checked; not HW-validated. |
 | Security | User client cannot write regs | supported | - | n/a | WriteReg removed. |
-| Security | FW parse CRC/size/bounds checks | supported | - | n/a | Negative tests present. |
+| Security | FW parse CRC/size/bounds checks | supported | - | n/a | Negative tests present; SMU v2.1, SDMA v2.0, MES v1.0 and DMCUB/DMUB v1.x validators added; all 34 bundled blobs pass `test_fw_resources`. |
 
 ## Known limitations (release blockers)
 

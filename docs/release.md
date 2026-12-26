@@ -38,6 +38,7 @@ PROFILE=prod SIGN_IDENTITY='Developer ID Application: TEAM' NOTARY_PROFILE=AC_PR
 
 Notes:
 - The script does not disable SIP or load the kext.
+- When a built `RDNA3Driver.kext` is found, packaging runs `tools/check-kext-bundle.sh` against the staged bundle (set `KEXT_DEVICE=0x744C` or `0x7480` to validate another target; default is `0x747E`).
 - Notarization submission is supported for the archive; for stapling ship a signed `.pkg`/`.dmg`.
 - Secrets (Apple ID / notary profile / certificates) must come from CI secrets or local keychain, never from the repo.
 
@@ -55,7 +56,7 @@ The installer copies artifacts into system locations and runs `kmutil install`. 
 GitHub Actions workflow: `.github/workflows/ci.yml`.
 
 - Linux: `make test-c` (gcc/clang), ASan/UBSan, `cargo test`.
-- macOS: C tests, Rust tests, Metal plugin syntax check, packaging dry-run.
+- macOS: C tests, Rust tests, Metal plugin syntax check, KEXT build + bundle check, packaging dry-run.
 - Windows: clang build+run of C tests.
 
 ## Release checklist

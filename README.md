@@ -24,7 +24,7 @@ The driver is split into two independent components:
 
 Core work:
 
-- **PSP firmware loading** — stage RDNA 3 firmware blobs from `linux-firmware` into DMA memory and trigger PSP authentication/loading.
+- **PSP firmware loading** — stage bundled RDNA 3 firmware blobs (from `linux-firmware`, validated on the host and bundled in the KEXT) into DMA memory and trigger PSP authentication/loading.
 - **IP discovery** — read the firmware's IP discovery table from VRAM and build the list of IP blocks (GC, SDMA, MMHUB, NBIO, MP0, ...) with their register bases. Printed to the log at start and by `rdna3ctl ip`.
 - **SMU v13 mailbox** — talk to the power management firmware (MP1 v13.x) and read back its firmware version, driver interface version and running features (`rdna3ctl smu`). Read-only queries only, and only in bring-up mode.
 - **Interrupts** — MSI through an IOKit interrupt event source (workloop), IH v6 ring setup and vector dispatch (CP end-of-pipe, CP faults, GPUVM page faults). Only in bring-up mode; see [docs/DRIVER.md](docs/DRIVER.md#interrupts).
@@ -70,7 +70,7 @@ The driver is an IOKit kernel extension (KEXT). The repository includes `RDNA3Dr
 xcodebuild -project RDNA3Driver.xcodeproj -scheme RDNA3Driver -configuration Release build
 ```
 
-The checked-in project builds unsigned (`CODE_SIGNING_ALLOWED = NO`), so no Apple account is needed just to compile. Loading a KEXT on macOS requires a kext-enabled build/signing setup and the appropriate system policy (for example, reduced security / kext consent depending on macOS version). Hardware initialization is enabled by the `RDNA3Bringup` property in `driver/kext/Info.plist` (default `false`).
+The checked-in project builds unsigned (`CODE_SIGNING_ALLOWED = NO`), so no Apple account is needed just to compile. Loading a KEXT on macOS requires a kext-enabled build/signing setup and the appropriate system policy (for example, reduced security / kext consent depending on macOS version). Hardware initialization is enabled by the `RDNA3Bringup` property in `driver/kext/Info.plist` (default `false`). The KEXT bundles the Navi 31/32/33 firmware blobs from `driver/kext/Resources/` in `Contents/Resources`; verify a build with `./tools/check-kext-bundle.sh --device 0x747E` (`make check-kext`). See [docs/BRINGUP_RX7800XT.md](docs/BRINGUP_RX7800XT.md) for the RX 7800 XT bring-up runbook.
 
 ## Known Limitations
 

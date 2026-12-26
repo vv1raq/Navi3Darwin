@@ -169,6 +169,37 @@ typedef struct {
 /* Returns RDNA3_OK, RDNA3_E_INVAL, RDNA3_E_UNSUPP (not a v1.0 header) or RDNA3_E_DATA. */
 int rdna3_fw_parse_imu(const uint8_t* data, uint32_t len, rdna3_fw_imu_t* out);
 
+/* MES firmware (mes_firmware_header_v1_0, 72-byte header). MES carries a
+ * separate instruction image and data/stack image; offsets are from the start
+ * of the file. */
+typedef struct {
+    uint32_t ucode_version;
+    uint32_t ucode_offset, ucode_size;
+    uint32_t data_version;
+    uint32_t data_offset, data_size;
+    uint64_t uc_start;
+    uint64_t data_start;
+} rdna3_fw_mes_t;
+
+/* Returns RDNA3_OK, RDNA3_E_INVAL, RDNA3_E_UNSUPP (not v1.0) or RDNA3_E_DATA. */
+int rdna3_fw_parse_mes(const uint8_t* data, uint32_t len, rdna3_fw_mes_t* out);
+
+/* DMCUB/DMUB firmware (dmcub_firmware_header_v1_0, 40-byte header). The
+ * ucode payload at ucode_offset starts with a 0x100-byte PSP header and ends
+ * with a 0x100-byte PSP footer; inst_const_bytes includes both. */
+typedef struct {
+    uint16_t ip_major, ip_minor;
+    uint32_t ucode_version;
+    uint32_t ucode_offset;
+    uint32_t inst_const_bytes;
+    uint32_t crc32;
+    uint32_t crc32_computed;
+    uint8_t  crc_ok;
+} rdna3_fw_dmub_t;
+
+/* Returns RDNA3_OK, RDNA3_E_INVAL, RDNA3_E_DATA (bad size/version/offsets). */
+int rdna3_fw_parse_dmub(const uint8_t* data, uint32_t len, rdna3_fw_dmub_t* out);
+
 /* RLC firmware (rlc_firmware_header_v2_x). Offsets are from the start of the file.
  * g: RLCG (all versions).
  * sr_*: save/restore list segments (v2.0+ / v2.1+).
@@ -211,8 +242,8 @@ int rdna3_fw_parse_ucode(const uint8_t* data, uint32_t len,
 /* Validate a firmware blob for `kind`.
  * - SOS: requires valid PSP SOS descriptor and CRC.
  * - RLC: parses rlc_firmware_header_v2_x.
- * - PFP/ME/MEC/MES: parses RS64/ucode header as appropriate.
- * - SMU/SDMA/VCN: parses common header + ucode payload.
+ * - PFP/ME/MEC/MES: parses RS64 or MES v1.0 header as appropriate.
+ * - SMU/SDMA/VCN: parses the version-specific/common header and ucode payload.
  * Returns RDNA3_OK or a specific error. `out` may be NULL. */
 int rdna3_fw_validate(rdna3_fw_kind_t kind, const uint8_t* data, uint32_t len,
                       rdna3_fw_info_t* out);

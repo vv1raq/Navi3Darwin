@@ -71,7 +71,9 @@ run mkdir -p "$PKG_ROOT"/{kext,runtime,metal-plugin,docs,tools}
 
 # Copy docs/manifests (always safe)
 run cp "$ROOT/README.md" "$ROOT/LICENSE" "$PKG_ROOT/"
-run cp "$ROOT/docs/support-matrix.md" "$ROOT/docs/hw-validation-matrix.md" "$ROOT/docs/DRIVER.md" "$PKG_ROOT/docs/"
+run cp "$ROOT/docs/support-matrix.md" "$ROOT/docs/hw-validation-matrix.md" \
+  "$ROOT/docs/DRIVER.md" "$ROOT/docs/BRINGUP_RX7800XT.md" "$PKG_ROOT/docs/"
+run cp "$ROOT/tools/check-kext-bundle.sh" "$PKG_ROOT/tools/"
 
 # Copy runtime binary if built
 CARGO_TARGET_DIR="$(cd "$ROOT/runtime" && cargo metadata --format-version 1 --no-deps 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
@@ -92,6 +94,14 @@ fi
 KEXT_PATH="$(/usr/bin/find "$HOME/Library/Developer/Xcode/DerivedData" -name 'RDNA3Driver.kext' -type d 2>/dev/null | head -n 1 || true)"
 if [[ -n "$KEXT_PATH" ]]; then
   run cp -R "$KEXT_PATH" "$PKG_ROOT/kext/"
+  # Verify the built bundle (plist, binary, all firmware blobs, no runtime/tests).
+  # Dry-run only prints the check; it needs the real bundle present.
+  if [[ -d "$PKG_ROOT/kext/RDNA3Driver.kext" ]]; then
+    run "$ROOT/tools/check-kext-bundle.sh" --kext "$PKG_ROOT/kext/RDNA3Driver.kext" \
+      --device "${KEXT_DEVICE:-0x747E}"
+  fi
+else
+  echo "WARNING: RDNA3Driver.kext not found in DerivedData; package will not contain a KEXT"
 fi
 
 # 5) Sign (explicit identity required for prod)

@@ -25,6 +25,8 @@
                  Leave false for the default read-only behaviour. -->
             <key>RDNA3Bringup</key><false/>
             <key>RDNA3PSPLoad</key><false/>
+            <!-- Load the full firmware set through the PSP (requires RDNA3Bringup + RDNA3PSPLoad). -->
+            <key>RDNA3PSPLoadAll</key><false/>
             <!-- Load DMUB from Contents/Resources/dcn_3_2_N_dmcub.bin (needs RDNA3Bringup). -->
             <key>RDNA3DMUBLoad</key><false/>
             <!-- Metal plugin: macOS reads these two keys from the IORegistry

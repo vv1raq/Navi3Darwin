@@ -381,7 +381,9 @@ static void test_dmub_load(void)
     g_regs[BYTE(RDNA3_DCN_DCN_VM_FB_LOCATION_BASE) / 4] = (uint32_t)(FB_START >> 24);
     g_dmub_alive = 1;
     memset(fw, 0, sizeof(fw)); memset(g_vram, 0, sizeof(g_vram));
-    memcpy(fw, &len, 4); fw[8] = 1; memcpy(fw + 24, &hdr, 4); memcpy(fw + 32, &inst, 4);
+    uint32_t hsz = 40;
+    memcpy(fw, &len, 4); memcpy(fw + 4, &hsz, 4); fw[8] = 1;
+    memcpy(fw + 24, &hdr, 4); memcpy(fw + 32, &inst, 4);
     fw[0x200] = 0x5A;                                 /* first byte after the PSP header */
     /* No VBIOS yet. */
     assert(rdna3_dcn_dmub_load(&g_core, fw, len, off, &d, RDNA3_DCN_BRINGUP_DMUB) == RDNA3_E_NOENT);
