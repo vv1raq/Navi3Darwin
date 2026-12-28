@@ -577,6 +577,22 @@ static void psp_buf_free(rdna3_core_t* c, const rdna3_gfx_mapper_t* m,
     (void)rdna3_dma_free(c, slot);
 }
 
+static void psp_remove_vram_region(rdna3_vram_layout_t* l, uint64_t offset, uint64_t size,
+                                   rdna3_vram_region_kind_t kind)
+{
+    if (!l || !size) return;
+    for (uint32_t i = 0; i < l->count; ) {
+        if (l->region[i].kind == (uint8_t)kind &&
+            l->region[i].offset == offset && l->region[i].size == size) {
+            if (i + 1 < l->count)
+                memmove(&l->region[i], &l->region[i + 1], (l->count - i - 1) * sizeof(l->region[0]));
+            l->count--;
+            continue;
+        }
+        i++;
+    }
+}
+
 int rdna3_psp_ring_init(rdna3_core_t* c, rdna3_psp_ring_t* r)
 {
     uint32_t base = 0;
@@ -633,12 +649,19 @@ int rdna3_psp_ring_destroy(rdna3_core_t* c, rdna3_psp_ring_t* r)
         psp_delay(c, 20);
         (void)psp_ring_wait_flag(c, base, RDNA3_MP0_SMN_C2PMSG_64, RDNA3_PSP_GFX_RESP_MASK, RDNA3_PSP_GFX_FLAG_RESP, RDNA3_PSP_POLL_MS);
     }
-    if (r->alloc_mask & PSP_HAS_TMR)   psp_buf_free(c, &r->mapper, r->tmr_size, r->tmr_slot, r->tmr_mc);
+    if (r->alloc_mask & PSP_HAS_TMR) {
+        psp_buf_free(c, &r->mapper, r->tmr_size, r->tmr_slot, r->tmr_mc);
+    } else if (r->tmr_mc && c->vram_layout && r->tmr_voff) {
+        /* VRAM TMR path: no DMA slot, but layout region was reserved. */
+        psp_remove_vram_region(c->vram_layout, r->tmr_voff, r->tmr_size, RDNA3_VRAM_REGION_PSP_STAGING);
+    }
     if (r->alloc_mask & PSP_HAS_RING)  psp_buf_free(c, &r->mapper, RDNA3_PSP_RING_SIZE, r->ring_slot, r->ring_mc);
     if (r->alloc_mask & PSP_HAS_CMD)   psp_buf_free(c, &r->mapper, RDNA3_PSP_CMD_BUF_SIZE, r->cmd_slot, r->cmd_mc);
     if (r->alloc_mask & PSP_HAS_FENCE) psp_buf_free(c, &r->mapper, RDNA3_PSP_FENCE_BUF_SIZE, r->fence_slot, r->fence_mc);
     r->alloc_mask = 0;
     r->tmr_mc = 0;
+    r->tmr_voff = 0;
+    r->use_vram = 0;
     r->initialized = 0;
     return RDNA3_OK;
 }
@@ -726,10 +749,15 @@ int rdna3_psp_tmr_init(rdna3_core_t* c, rdna3_psp_ring_t* r)
         /* Zero TMR region in VRAM. */
         for (uint32_t off = 0; off < r->tmr_size; off += 4) {
             rc = c->hal.mmio_write32(c->hal.ctx, c->info.barIndex[0], (uint32_t)(voff + off), 0);
-            if (rc) return RDNA3_E_IO;
+            if (rc) {
+                if (c->vram_layout)
+                    psp_remove_vram_region(c->vram_layout, voff, r->tmr_size, RDNA3_VRAM_REGION_PSP_STAGING);
+                return RDNA3_E_IO;
+            }
         }
         r->tmr_mc = mc;
         r->tmr_voff = voff;
+        r->use_vram = 1;
         tmr_pa = voff;
     } else {
         uint32_t slot = 0; uint64_t gpu = 0;
@@ -764,9 +792,12 @@ int rdna3_psp_tmr_init(rdna3_core_t* c, rdna3_psp_ring_t* r)
     if (rc) {
         if (r->alloc_mask & PSP_HAS_TMR)
             psp_buf_free(c, &r->mapper, r->tmr_size, r->tmr_slot, r->tmr_mc);
+        else if (c->vram_layout && r->tmr_voff)
+            psp_remove_vram_region(c->vram_layout, r->tmr_voff, r->tmr_size, RDNA3_VRAM_REGION_PSP_STAGING);
         r->alloc_mask &= (uint8_t)~PSP_HAS_TMR;
         r->tmr_mc = 0;
         r->tmr_voff = 0;
+        r->use_vram = 0;
         return rc;
     }
     return RDNA3_OK;

@@ -54,6 +54,7 @@ struct RDNA3Driver::IVars {
     bool          stopping;                 // stop() in progress; reject new work
     bool          recovering;               // recovery/reset in progress
     bool          suspended;                // power-managed sleep state
+    bool          pmInitialized;             // PMinit() succeeded; PMstop() must mirror it
     bool          coreReady;                // rdna3_core_init/probe succeeded
     bool          ringsCreated;             // rdna3_ring_create_all succeeded
     rdna3_core_t  core;
@@ -463,6 +464,50 @@ static void SetGfxMapper(RDNA3Driver::IVars* ivars)
     ivars->gfx.mapper.ctx = ivars;
     ivars->gfx.mapper.map = MapGfxFw;
     ivars->gfx.mapper.unmap = UnmapGfxFw;
+}
+
+static inline void ResetSdmaState(rdna3_sdma_t* sdma)
+{
+    if (!sdma) return;
+    memset(sdma, 0, sizeof(*sdma));
+    for (uint32_t i = 0; i < RDNA3_SDMA_MAX_INSTANCES; i++) {
+        sdma->ring[i].ring_slot = 0xFFFFFFFFu;
+        for (uint32_t q = 0; q < RDNA3_SDMA_MAX_QUEUES; q++) {
+            sdma->queues[i][q].ring_slot = 0xFFFFFFFFu;
+            sdma->queues[i][q].instance = i;
+            sdma->queues[i][q].queue = q;
+        }
+    }
+}
+
+static inline void ResetGfxState(rdna3_gfx_t* gfx)
+{
+    if (!gfx) return;
+    memset(gfx, 0, sizeof(*gfx));
+    gfx->stage = RDNA3_GFX_STAGE_NONE;
+    gfx->ring_slot = 0xFFFFFFFFu;
+    gfx->ring_index = 0xFFFFFFFFu;
+    gfx->csib_slot = 0xFFFFFFFFu;
+}
+
+static inline void ResetMesState(rdna3_mes_t* mes)
+{
+    if (!mes) return;
+    memset(mes, 0, sizeof(*mes));
+    mes->fw[0].slot = mes->fw[0].data_slot = 0xFFFFFFFFu;
+    mes->fw[1].slot = mes->fw[1].data_slot = 0xFFFFFFFFu;
+    mes->mes_ring_slot = 0xFFFFFFFFu;
+    mes->schq_mqd_slot = 0xFFFFFFFFu;
+    mes->log_slot = 0xFFFFFFFFu;
+}
+
+static inline void ResetIhState(rdna3_ih_ring_t* ih)
+{
+    if (!ih) return;
+    memset(ih, 0, sizeof(*ih));
+    ih->ring_slot = 0xFFFFFFFFu;
+    ih->dummy_slot = 0xFFFFFFFFu;
+    ih->ring1_slot = 0xFFFFFFFFu;
 }
 
 #endif

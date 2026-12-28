@@ -108,6 +108,9 @@ public:
 public:
     struct IVars;
 private:
+    void ResetRuntimeState();
+    void TeardownHardware();
+    void RollbackBringup(bool closeProviderResources);
     IVars* ivars = nullptr;
 };
 
