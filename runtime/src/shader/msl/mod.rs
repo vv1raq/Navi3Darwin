@@ -1,4 +1,4 @@
-//! Direct Metal Shading Language -> SPIR-V 1.3 compiler for
+﻿//! Direct Metal Shading Language -> SPIR-V 1.3 compiler for
 //! `newLibraryWithSource:`.
 //!
 //! This is a self-contained front end for a practical subset of MSL. It does
@@ -19,8 +19,8 @@ use std::collections::{HashMap, HashSet};
 
 include!("types.rs");
 include!("lexer.rs");
-include!("parser.rs");
+include!("parser/mod.rs");
 include!("spirv.rs");
-include!("lower.rs");
+include!("lower/mod.rs");
 #[cfg(test)]
 include!("tests.rs");
