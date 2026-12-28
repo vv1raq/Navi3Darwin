@@ -294,11 +294,6 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
     if (!h) return nil;
     return [[Navi3MetalTexture alloc] initWithHandle:h device:self descriptor:descriptor];
 }
-- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane options:(MTLResourceOptions)options {
-    (void)options;
-    return [self newTextureWithDescriptor:descriptor iosurface:iosurface plane:plane];
-}
-
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane {
     if (!_vulkanHandle || !descriptor) return nil;
     Navi3TextureDesc d = {0};
