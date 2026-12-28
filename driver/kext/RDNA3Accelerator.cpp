@@ -6,8 +6,7 @@
 
 OSDefineMetaClassAndStructors(RDNA3Accelerator, RDNA3_ACCELERATOR_BASE_CLASS)
 
-static constexpr uint32_t kRDNA3AccelSharedMemoryType = 0;
-static constexpr uint64_t kRDNA3AccelSharedMemorySize = 0x4000; // 16 KiB placeholder
+static constexpr UInt64 kRDNA3AccelPageSize = 4096;
 
 bool RDNA3Accelerator::init(OSDictionary* dictionary)
 {
@@ -15,15 +14,31 @@ bool RDNA3Accelerator::init(OSDictionary* dictionary)
         return false;
     }
     fProviderDriver = nullptr;
-    fSharedMemory = nullptr;
     fRegistryID = 0;
+    fSharedMemoryLock = IOLockAlloc();
+    if (!fSharedMemoryLock) {
+        return false;
+    }
+    for (UInt32 i = 0; i < kSharedMemoryTypeCount; i++) {
+        fSharedMemory[i].memory = nullptr;
+        fSharedMemory[i].size = 0;
+    }
     return true;
 }
 
 void RDNA3Accelerator::free()
 {
-    OSSafeReleaseNULL(fSharedMemory);
-    fProviderDriver = nullptr;
+    if (fSharedMemoryLock) {
+        IOLockLock(fSharedMemoryLock);
+        releaseSharedMemoryLocked();
+        IOLockUnlock(fSharedMemoryLock);
+        IOLockFree(fSharedMemoryLock);
+        fSharedMemoryLock = nullptr;
+    }
+    if (fProviderDriver) {
+        fProviderDriver->release();
+        fProviderDriver = nullptr;
+    }
     RDNA3_ACCELERATOR_BASE_CLASS::free();
 }
 
@@ -46,11 +61,6 @@ bool RDNA3Accelerator::start(IOService* provider)
     publishAcceleratorProperties();
     publishMetalCapabilities();
 
-    // Pre-create a small shared memory descriptor so clients probing shared
-    // memory types see a valid object. This is a conservative placeholder until
-    // the target IOAccel shared-memory contract is fully implemented.
-    (void)createSharedMemory(kRDNA3AccelSharedMemoryType, 0, kRDNA3AccelSharedMemorySize, nullptr);
-
     registerService();
     IOLog("RDNA3Accelerator::start registerService done (registryID=0x%llx)\n",
           (unsigned long long)fRegistryID);
@@ -60,7 +70,11 @@ bool RDNA3Accelerator::start(IOService* provider)
 void RDNA3Accelerator::stop(IOService* provider)
 {
     IOLog("RDNA3Accelerator::stop\n");
-    OSSafeReleaseNULL(fSharedMemory);
+    if (fSharedMemoryLock) {
+        IOLockLock(fSharedMemoryLock);
+        releaseSharedMemoryLocked();
+        IOLockUnlock(fSharedMemoryLock);
+    }
     if (fProviderDriver) {
         fProviderDriver->release();
         fProviderDriver = nullptr;
@@ -85,43 +99,122 @@ IOReturn RDNA3Accelerator::setProperties(OSObject* /*properties*/)
     return kIOReturnUnsupported;
 }
 
-IOReturn RDNA3Accelerator::createSharedMemory(UInt32 type, IOOptionBits /*options*/,
-                                              UInt64 size, IOMemoryDescriptor** memory)
+void RDNA3Accelerator::releaseSharedMemoryLocked()
 {
-    if (type != kRDNA3AccelSharedMemoryType) {
+    for (UInt32 i = 0; i < kSharedMemoryTypeCount; i++) {
+        if (fSharedMemory[i].memory) {
+            fSharedMemory[i].memory->release();
+            fSharedMemory[i].memory = nullptr;
+        }
+        fSharedMemory[i].size = 0;
+    }
+}
+
+IOReturn RDNA3Accelerator::allocateSharedMemoryLocked(UInt32 type, IOOptionBits options,
+                                                      UInt64 size, IOMemoryDescriptor** memory)
+{
+    if (memory) {
+        *memory = nullptr;
+    }
+    if (type >= kSharedMemoryTypeCount) {
         return kIOReturnUnsupported;
     }
     if (size == 0) {
-        size = kRDNA3AccelSharedMemorySize;
+        size = kDefaultSharedMemorySize;
     }
-    if (!fSharedMemory) {
-        IOBufferMemoryDescriptor* buf = IOBufferMemoryDescriptor::withOptions(
-            kIOMemoryKernelUserShared | kIODirectionInOut, (vm_size_t)size);
-        if (!buf) {
-            return kIOReturnNoMemory;
-        }
-        // Zero memory for deterministic defaults.
-        void* p = buf->getBytesNoCopy();
-        if (p) {
-            bzero(p, (size_t)buf->getLength());
-        }
-        fSharedMemory = buf;
+    if (size > kMaxSharedMemorySize) {
+        return kIOReturnBadArgument;
     }
+    UInt64 alignedSize = (size + (kRDNA3AccelPageSize - 1)) & ~(kRDNA3AccelPageSize - 1);
+    if (alignedSize == 0 || alignedSize > kMaxSharedMemorySize) {
+        return kIOReturnBadArgument;
+    }
+
+    SharedMemorySlot& slot = fSharedMemory[type];
+    if (slot.memory && slot.size >= alignedSize) {
+        if (memory) {
+            slot.memory->retain();
+            *memory = slot.memory;
+        }
+        return kIOReturnSuccess;
+    }
+
+    IOOptionBits allocOptions = kIOMemoryKernelUserShared | kIODirectionInOut | options;
+    IOBufferMemoryDescriptor* buf = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, allocOptions, (vm_size_t)alignedSize, (vm_offset_t)kRDNA3AccelPageSize);
+    if (!buf) {
+        return kIOReturnNoMemory;
+    }
+    buf->setLength((vm_size_t)alignedSize);
+    void* bytes = buf->getBytesNoCopy();
+    if (!bytes) {
+        buf->release();
+        return kIOReturnNoMemory;
+    }
+    bzero(bytes, (size_t)alignedSize);
+
+    IOMemoryDescriptor* previous = slot.memory;
+    slot.memory = buf;
+    slot.size = alignedSize;
     if (memory) {
-        fSharedMemory->retain();
-        *memory = fSharedMemory;
+        buf->retain();
+        *memory = buf;
+    }
+    if (previous) {
+        previous->release();
     }
     return kIOReturnSuccess;
 }
 
-IOReturn RDNA3Accelerator::getSharedMemory(UInt32 type, IOMemoryDescriptor** memory)
+IOReturn RDNA3Accelerator::createSharedMemory(UInt32 type, IOOptionBits options,
+                                              UInt64 size, IOMemoryDescriptor** memory)
 {
-    if (type != kRDNA3AccelSharedMemoryType || !fSharedMemory || !memory) {
+    if (!fSharedMemoryLock) {
+        if (memory) {
+            *memory = nullptr;
+        }
+        return kIOReturnNotReady;
+    }
+    if (type >= kSharedMemoryTypeCount) {
+        if (memory) {
+            *memory = nullptr;
+        }
         return kIOReturnUnsupported;
     }
-    fSharedMemory->retain();
-    *memory = fSharedMemory;
-    return kIOReturnSuccess;
+
+    IOLockLock(fSharedMemoryLock);
+    IOReturn rc = allocateSharedMemoryLocked(type, options, size, memory);
+    UInt64 type0Size = (rc == kIOReturnSuccess && fSharedMemory[0].memory) ? fSharedMemory[0].size : 0;
+    IOLockUnlock(fSharedMemoryLock);
+
+    if (type == 0 && type0Size != 0) {
+        setProperty("IOAccelSharedMemorySize", type0Size, 64);
+    }
+    return rc;
+}
+
+IOReturn RDNA3Accelerator::getSharedMemory(UInt32 type, IOMemoryDescriptor** memory)
+{
+    if (!memory) {
+        return kIOReturnBadArgument;
+    }
+    *memory = nullptr;
+    if (!fSharedMemoryLock) {
+        return kIOReturnNotReady;
+    }
+    if (type >= kSharedMemoryTypeCount) {
+        return kIOReturnUnsupported;
+    }
+
+    IOLockLock(fSharedMemoryLock);
+    IOReturn rc = allocateSharedMemoryLocked(type, 0, kDefaultSharedMemorySize, memory);
+    UInt64 type0Size = (rc == kIOReturnSuccess && fSharedMemory[0].memory) ? fSharedMemory[0].size : 0;
+    IOLockUnlock(fSharedMemoryLock);
+
+    if (type == 0 && type0Size != 0) {
+        setProperty("IOAccelSharedMemorySize", type0Size, 64);
+    }
+    return rc;
 }
 
 const char* RDNA3Accelerator::metalPluginName() const
