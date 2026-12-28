@@ -352,8 +352,6 @@ static inline bool DriverBringupReady(RDNA3Driver::IVars* iv)
     return DriverReady(iv) && !iv->recovering;
 }
 
-OSDefineMetaClassAndStructors(RDNA3Driver, IOService)
-
 // ---------- IOService ----------
 static void RDNA3Lock(void* ctx) { if (ctx) IOLockLock((IOLock*)ctx); }
 static void RDNA3Unlock(void* ctx) { if (ctx) IOLockUnlock((IOLock*)ctx); }
@@ -361,5 +359,110 @@ static void RDNA3Unlock(void* ctx) { if (ctx) IOLockUnlock((IOLock*)ctx); }
 static inline void DriverLock(RDNA3Driver::IVars* iv) { if (iv && iv->lock) IOLockLock(iv->lock); }
 static inline void DriverUnlock(RDNA3Driver::IVars* iv) { if (iv && iv->lock) IOLockUnlock(iv->lock); }
 
+static void UnmapGfxRing(RDNA3Driver::IVars* ivars)
+{
+    if (!ivars || !ivars->gfx_ring_gart || !ivars->gmc.ready) return;
+    if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ivars->gfx_ring_gart, ivars->gfx_ring_gart_pages))
+        LOG("GFX ring GART unmap failed");
+    ivars->gfx_ring_gart = 0;
+    ivars->gfx_ring_gart_pages = 0;
+    ivars->gfx.ring_gpu = 0;
+    ivars->gfx.wb_gpu = 0;
+}
+
+static void UnmapSdmaRing(RDNA3Driver::IVars* ivars)
+{
+    if (!ivars || !ivars->sdma_ring_gart || !ivars->gmc.ready) return;
+    if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ivars->sdma_ring_gart, ivars->sdma_ring_gart_pages))
+        LOG("SDMA ring GART unmap failed");
+    ivars->sdma_ring_gart = 0;
+    ivars->sdma_ring_gart_pages = 0;
+    if (ivars->sdma.num_instances > 0) {
+        ivars->sdma.ring[0].ring_gpu = 0;
+        ivars->sdma.ring[0].wb_gpu = 0;
+    }
+}
+
+static void MapSdmaRing(RDNA3Driver::IVars* ivars)
+{
+    if (!ivars || !ivars->gmc.ready || ivars->sdma.num_instances == 0) return;
+    rdna3_sdma_ring_t* r = &ivars->sdma.ring[0];
+    if (r->ring_slot == 0xFFFFFFFFu || r->ring_iova == 0) return;
+    if (ivars->sdma_ring_gart) return;
+
+    uint32_t npages = (r->ring_size + RDNA3_SDMA_WB_SIZE) >> 12;
+    uint64_t* pages = (uint64_t*)IOMalloc(sizeof(uint64_t) * npages);
+    if (!pages) return;
+    for (uint32_t i = 0; i < npages; i++)
+        pages[i] = r->ring_iova + (uint64_t)i * RDNA3_GPU_PAGE_SIZE;
+    uint64_t gpu = 0;
+    int rc = rdna3_gart_map(&ivars->core, &ivars->gmc, pages, npages, &gpu);
+    IOFree(pages, sizeof(uint64_t) * npages);
+    if (rc) {
+        LOG("SDMA ring GART map failed: %d", rc);
+        return;
+    }
+    ivars->sdma_ring_gart = gpu;
+    ivars->sdma_ring_gart_pages = npages;
+    r->ring_gpu = gpu;
+    r->wb_gpu = gpu + r->ring_size;
+}
+
+static void MapGfxRing(RDNA3Driver::IVars* ivars)
+{
+    if (!ivars || !ivars->gmc.ready) return;
+    rdna3_gfx_t* gfx = &ivars->gfx;
+    if (gfx->ring_slot >= RDNA3_MAX_DMA || gfx->ring_iova == 0 || gfx->ring_size == 0) return;
+    if (ivars->gfx_ring_gart) return;
+
+    uint64_t total = (uint64_t)gfx->ring_size + RDNA3_GFX_WB_SIZE;
+    uint32_t npages = (uint32_t)((total + RDNA3_GPU_PAGE_SIZE - 1) / RDNA3_GPU_PAGE_SIZE);
+    uint64_t pages[(RDNA3_GFX_RING_SIZE + RDNA3_GFX_WB_SIZE) / RDNA3_GPU_PAGE_SIZE];
+    if (npages > (uint32_t)(sizeof(pages) / sizeof(pages[0]))) {
+        LOG("GFX ring too large to map");
+        return;
+    }
+    for (uint32_t i = 0; i < npages; i++)
+        pages[i] = gfx->ring_iova + (uint64_t)i * RDNA3_GPU_PAGE_SIZE;
+    uint64_t gpu = 0;
+    int rc = rdna3_gart_map(&ivars->core, &ivars->gmc, pages, npages, &gpu);
+    if (rc) {
+        LOG("GFX ring GART map failed: %d", rc);
+        return;
+    }
+    ivars->gfx_ring_gart = gpu;
+    ivars->gfx_ring_gart_pages = npages;
+    gfx->ring_gpu = gpu;
+    gfx->wb_gpu = gpu + gfx->ring_size;
+}
+
+// GART window for the RS64 CP firmware buffers (rdna3_gfx_mapper_t).
+static int MapGfxFw(void* ctx, uint64_t iova, uint32_t npages, uint64_t* gpu)
+{
+    RDNA3Driver::IVars* iv = (RDNA3Driver::IVars*)ctx;
+    if (!iv->gmc.ready) return RDNA3_E_NOTREADY;
+    uint64_t* pages = (uint64_t*)IOMallocZero(sizeof(uint64_t) * (npages));
+    if (!pages) return RDNA3_E_NOMEM;
+    for (uint32_t i = 0; i < npages; i++)
+        pages[i] = iova + (uint64_t)i * RDNA3_GPU_PAGE_SIZE;
+    int rc = rdna3_gart_map(&iv->core, &iv->gmc, pages, npages, gpu);
+    IOFree(pages, sizeof(uint64_t) * (npages));
+    return rc;
+}
+
+static void UnmapGfxFw(void* ctx, uint64_t gpu, uint32_t npages)
+{
+    RDNA3Driver::IVars* iv = (RDNA3Driver::IVars*)ctx;
+    if (iv->gmc.ready && rdna3_gart_unmap(&iv->core, &iv->gmc, gpu, npages))
+        LOG("GFX firmware GART unmap failed");
+}
+
+// rdna3_gfx_probe() clears the structure, so this follows every probe.
+static void SetGfxMapper(RDNA3Driver::IVars* ivars)
+{
+    ivars->gfx.mapper.ctx = ivars;
+    ivars->gfx.mapper.map = MapGfxFw;
+    ivars->gfx.mapper.unmap = UnmapGfxFw;
+}
 
 #endif
