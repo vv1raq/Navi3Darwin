@@ -7,6 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		B1000000005BA16D675B1AE3421C /* driver/native/rdna3_n48n_bo.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000005BA16D675B1AE3421C /* driver/native/rdna3_n48n_bo.c */; };
+		B1000000005BA16D675B1AE3421D /* driver/native/rdna3_n48n_submit.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000005BA16D675B1AE3421D /* driver/native/rdna3_n48n_submit.c */; };
+		B1000000005BA16D675B1AE3421E /* driver/native/rdna3_n48n_scanout.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000005BA16D675B1AE3421E /* driver/native/rdna3_n48n_scanout.c */; };
 		B100000000C873C846109EFFDD05 /* driver/core/rdna3_core.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000C873C846109EFFDD05 /* driver/core/rdna3_core.c */; };
 		B100000000839C66904EF5446C9C /* driver/core/rdna3_discovery.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000839C66904EF5446C9C /* driver/core/rdna3_discovery.c */; };
 		B1000000001634FA486B069D2178 /* driver/core/rdna3_fw.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000001634FA486B069D2178 /* driver/core/rdna3_fw.c */; };
@@ -66,6 +69,9 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A1000000005BA16D675B1AE3421C /* driver/native/rdna3_n48n_bo.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/native/rdna3_n48n_bo.c"; sourceTree = "<group>"; };
+		A1000000005BA16D675B1AE3421D /* driver/native/rdna3_n48n_submit.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/native/rdna3_n48n_submit.c"; sourceTree = "<group>"; };
+		A1000000005BA16D675B1AE3421E /* driver/native/rdna3_n48n_scanout.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/native/rdna3_n48n_scanout.c"; sourceTree = "<group>"; };
 		434CB43230D46EA000B4B485 /* RDNA3Driver.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = RDNA3Driver.xcodeproj; sourceTree = "<group>"; };
 		434CB54930D46F4600B4B485 /* RDNA3Driver.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = RDNA3Driver.xcodeproj; sourceTree = "<group>"; };
 		434CBDC830D472D800B4B485 /* RDNA3Driver.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = RDNA3Driver.xcodeproj; sourceTree = "<group>"; };
@@ -249,6 +255,9 @@
 				A10000000009E489A59E6C972D29 /* driver/kext/RDNA3NativeClient.cpp */,
 				A100000000CB952978EEDDB3C926 /* driver/kext/RDNA3UserClient.cpp */,
 				A1000000005BA16D675B1AE3421B /* driver/native/rdna3_n48n.c */,
+				A1000000005BA16D675B1AE3421C /* driver/native/rdna3_n48n_bo.c */,
+				A1000000005BA16D675B1AE3421D /* driver/native/rdna3_n48n_submit.c */,
+				A1000000005BA16D675B1AE3421E /* driver/native/rdna3_n48n_scanout.c */,
 				A10000000055ABE62F956735067C /* driver/smu/rdna3_smu.c */,
 			);
 			name = Sources;
@@ -436,6 +445,9 @@
 				B10000000009E489A59E6C972D29 /* driver/kext/RDNA3NativeClient.cpp in Sources */,
 				B100000000CB952978EEDDB3C926 /* driver/kext/RDNA3UserClient.cpp in Sources */,
 				B1000000005BA16D675B1AE3421B /* driver/native/rdna3_n48n.c in Sources */,
+				B1000000005BA16D675B1AE3421C /* driver/native/rdna3_n48n_bo.c in Sources */,
+				B1000000005BA16D675B1AE3421D /* driver/native/rdna3_n48n_submit.c in Sources */,
+				B1000000005BA16D675B1AE3421E /* driver/native/rdna3_n48n_scanout.c in Sources */,
 				B10000000055ABE62F956735067C /* driver/smu/rdna3_smu.c in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
