@@ -7,6 +7,13 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		B100000000295B38CEA0702AEF41 /* driver/kext/RDNA3Driver_IO.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A100000000295B38CEA0702AEF41 /* driver/kext/RDNA3Driver_IO.cpp */; };
+		B1000000004AB390DFF74D2C28AC /* driver/dcn/rdna3_dcn_dmub.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000004AB390DFF74D2C28AC /* driver/dcn/rdna3_dcn_dmub.c */; };
+		B1000000004AB390DFF74D2C28AD /* driver/dcn/rdna3_dcn_sm.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000004AB390DFF74D2C28AD /* driver/dcn/rdna3_dcn_sm.c */; };
+		B100000000631F28D1C223BBB79D /* driver/core/rdna3_gfx_ring.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000631F28D1C223BBB79D /* driver/core/rdna3_gfx_ring.c */; };
+		B100000000631F28D1C223BBB79C /* driver/core/rdna3_gfx_rlc.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000631F28D1C223BBB79C /* driver/core/rdna3_gfx_rlc.c */; };
+		B1000000007B37067BC1DF3B8C97 /* driver/core/rdna3_mes_computeq.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000007B37067BC1DF3B8C97 /* driver/core/rdna3_mes_computeq.c */; };
+		B1000000007B37067BC1DF3B8C96 /* driver/core/rdna3_mes_log.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000007B37067BC1DF3B8C96 /* driver/core/rdna3_mes_log.c */; };
 		B1000000005BA16D675B1AE3421C /* driver/native/rdna3_n48n_bo.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000005BA16D675B1AE3421C /* driver/native/rdna3_n48n_bo.c */; };
 		B1000000005BA16D675B1AE3421D /* driver/native/rdna3_n48n_submit.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000005BA16D675B1AE3421D /* driver/native/rdna3_n48n_submit.c */; };
 		B1000000005BA16D675B1AE3421E /* driver/native/rdna3_n48n_scanout.c in Sources */ = {isa = PBXBuildFile; fileRef = A1000000005BA16D675B1AE3421E /* driver/native/rdna3_n48n_scanout.c */; };
@@ -25,7 +32,7 @@
 		B10000000036170694254CD7C8B4 /* driver/gmc/rdna3_gmc.c in Sources */ = {isa = PBXBuildFile; fileRef = A10000000036170694254CD7C8B4 /* driver/gmc/rdna3_gmc.c */; };
 		B100000000B75996A740B0C6096F /* driver/gmc/rdna3_vm.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000B75996A740B0C6096F /* driver/gmc/rdna3_vm.c */; };
 		B100000000AE5C8D441FB15942E6 /* driver/gmc/rdna3_vram.c in Sources */ = {isa = PBXBuildFile; fileRef = A100000000AE5C8D441FB15942E6 /* driver/gmc/rdna3_vram.c */; };
-		B100000000295B38CEA0702AEF40 /* driver/kext/RDNA3Driver.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A100000000295B38CEA0702AEF40 /* driver/kext/RDNA3Driver.cpp */; };
+		B100000000295B38CEA0702AEF40 /* driver/kext/RDNA3Driver_Internal.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A100000000295B38CEA0702AEF40 /* driver/kext/RDNA3Driver_Internal.cpp */; };
 		B100000000B740C58AA63FB5BBFD /* driver/kext/RDNA3Framebuffer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A100000000B740C58AA63FB5BBFD /* driver/kext/RDNA3Framebuffer.cpp */; };
 		B10000000009E489A59E6C972D29 /* driver/kext/RDNA3NativeClient.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A10000000009E489A59E6C972D29 /* driver/kext/RDNA3NativeClient.cpp */; };
 		B100000000CB952978EEDDB3C926 /* driver/kext/RDNA3UserClient.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A100000000CB952978EEDDB3C926 /* driver/kext/RDNA3UserClient.cpp */; };
@@ -69,6 +76,13 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A100000000295B38CEA0702AEF41 /* driver/kext/RDNA3Driver_IO.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "driver/kext/RDNA3Driver_IO.cpp"; sourceTree = "<group>"; };
+		A1000000004AB390DFF74D2C28AC /* driver/dcn/rdna3_dcn_dmub.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/dcn/rdna3_dcn_dmub.c"; sourceTree = "<group>"; };
+		A1000000004AB390DFF74D2C28AD /* driver/dcn/rdna3_dcn_sm.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/dcn/rdna3_dcn_sm.c"; sourceTree = "<group>"; };
+		A100000000631F28D1C223BBB79D /* driver/core/rdna3_gfx_ring.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/core/rdna3_gfx_ring.c"; sourceTree = "<group>"; };
+		A100000000631F28D1C223BBB79C /* driver/core/rdna3_gfx_rlc.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/core/rdna3_gfx_rlc.c"; sourceTree = "<group>"; };
+		A1000000007B37067BC1DF3B8C97 /* driver/core/rdna3_mes_computeq.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/core/rdna3_mes_computeq.c"; sourceTree = "<group>"; };
+		A1000000007B37067BC1DF3B8C96 /* driver/core/rdna3_mes_log.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/core/rdna3_mes_log.c"; sourceTree = "<group>"; };
 		A1000000005BA16D675B1AE3421C /* driver/native/rdna3_n48n_bo.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/native/rdna3_n48n_bo.c"; sourceTree = "<group>"; };
 		A1000000005BA16D675B1AE3421D /* driver/native/rdna3_n48n_submit.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/native/rdna3_n48n_submit.c"; sourceTree = "<group>"; };
 		A1000000005BA16D675B1AE3421E /* driver/native/rdna3_n48n_scanout.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/native/rdna3_n48n_scanout.c"; sourceTree = "<group>"; };
@@ -99,7 +113,7 @@
 		A10000000036170694254CD7C8B4 /* driver/gmc/rdna3_gmc.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/gmc/rdna3_gmc.c"; sourceTree = "<group>"; };
 		A100000000B75996A740B0C6096F /* driver/gmc/rdna3_vm.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/gmc/rdna3_vm.c"; sourceTree = "<group>"; };
 		A100000000AE5C8D441FB15942E6 /* driver/gmc/rdna3_vram.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "driver/gmc/rdna3_vram.c"; sourceTree = "<group>"; };
-		A100000000295B38CEA0702AEF40 /* driver/kext/RDNA3Driver.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "driver/kext/RDNA3Driver.cpp"; sourceTree = "<group>"; };
+		A100000000295B38CEA0702AEF40 /* driver/kext/RDNA3Driver_Internal.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "driver/kext/RDNA3Driver_Internal.cpp"; sourceTree = "<group>"; };
 		A100000000B740C58AA63FB5BBFD /* driver/kext/RDNA3Framebuffer.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "driver/kext/RDNA3Framebuffer.cpp"; sourceTree = "<group>"; };
 		A10000000009E489A59E6C972D29 /* driver/kext/RDNA3NativeClient.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "driver/kext/RDNA3NativeClient.cpp"; sourceTree = "<group>"; };
 		A100000000CB952978EEDDB3C926 /* driver/kext/RDNA3UserClient.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "driver/kext/RDNA3UserClient.cpp"; sourceTree = "<group>"; };
@@ -239,18 +253,25 @@
 				A100000000839C66904EF5446C9C /* driver/core/rdna3_discovery.c */,
 				A1000000001634FA486B069D2178 /* driver/core/rdna3_fw.c */,
 				A100000000631F28D1C223BBB79B /* driver/core/rdna3_gfx.c */,
+				A100000000631F28D1C223BBB79C /* driver/core/rdna3_gfx_rlc.c */,
+				A100000000631F28D1C223BBB79D /* driver/core/rdna3_gfx_ring.c */,
 				A100000000C6AE828B8C1CCC6737 /* driver/core/rdna3_ih.c */,
 				A1000000007B37067BC1DF3B8C95 /* driver/core/rdna3_mes.c */,
+				A1000000007B37067BC1DF3B8C96 /* driver/core/rdna3_mes_log.c */,
+				A1000000007B37067BC1DF3B8C97 /* driver/core/rdna3_mes_computeq.c */,
 				A100000000770E6B12AB75D9D5DB /* driver/core/rdna3_psp.c */,
 				A100000000E961EED74187417AF6 /* driver/core/rdna3_rebar.c */,
 				A10000000096F5FE8F81EBACD645 /* driver/core/rdna3_ring.c */,
 				A100000000F30E997FDD6F046B77 /* driver/core/rdna3_sdma.c */,
 				A1000000004AB390DFF74D2C28AB /* driver/dcn/rdna3_dcn.c */,
+				A1000000004AB390DFF74D2C28AC /* driver/dcn/rdna3_dcn_dmub.c */,
+				A1000000004AB390DFF74D2C28AD /* driver/dcn/rdna3_dcn_sm.c */,
 				A100000000030541ADE97D80E084 /* driver/gmc/rdna3_addrlib.c */,
 				A10000000036170694254CD7C8B4 /* driver/gmc/rdna3_gmc.c */,
 				A100000000B75996A740B0C6096F /* driver/gmc/rdna3_vm.c */,
 				A100000000AE5C8D441FB15942E6 /* driver/gmc/rdna3_vram.c */,
-				A100000000295B38CEA0702AEF40 /* driver/kext/RDNA3Driver.cpp */,
+				A100000000295B38CEA0702AEF40 /* driver/kext/RDNA3Driver_Internal.cpp */,
+				A100000000295B38CEA0702AEF41 /* driver/kext/RDNA3Driver_IO.cpp */,
 				A100000000B740C58AA63FB5BBFD /* driver/kext/RDNA3Framebuffer.cpp */,
 				A10000000009E489A59E6C972D29 /* driver/kext/RDNA3NativeClient.cpp */,
 				A100000000CB952978EEDDB3C926 /* driver/kext/RDNA3UserClient.cpp */,
@@ -429,18 +450,25 @@
 				B100000000839C66904EF5446C9C /* driver/core/rdna3_discovery.c in Sources */,
 				B1000000001634FA486B069D2178 /* driver/core/rdna3_fw.c in Sources */,
 				B100000000631F28D1C223BBB79B /* driver/core/rdna3_gfx.c in Sources */,
+				B100000000631F28D1C223BBB79C /* driver/core/rdna3_gfx_rlc.c in Sources */,
+				B100000000631F28D1C223BBB79D /* driver/core/rdna3_gfx_ring.c in Sources */,
 				B100000000C6AE828B8C1CCC6737 /* driver/core/rdna3_ih.c in Sources */,
 				B1000000007B37067BC1DF3B8C95 /* driver/core/rdna3_mes.c in Sources */,
+				B1000000007B37067BC1DF3B8C96 /* driver/core/rdna3_mes_log.c in Sources */,
+				B1000000007B37067BC1DF3B8C97 /* driver/core/rdna3_mes_computeq.c in Sources */,
 				B100000000770E6B12AB75D9D5DB /* driver/core/rdna3_psp.c in Sources */,
 				B100000000E961EED74187417AF6 /* driver/core/rdna3_rebar.c in Sources */,
 				B10000000096F5FE8F81EBACD645 /* driver/core/rdna3_ring.c in Sources */,
 				B100000000F30E997FDD6F046B77 /* driver/core/rdna3_sdma.c in Sources */,
 				B1000000004AB390DFF74D2C28AB /* driver/dcn/rdna3_dcn.c in Sources */,
+				B1000000004AB390DFF74D2C28AC /* driver/dcn/rdna3_dcn_dmub.c in Sources */,
+				B1000000004AB390DFF74D2C28AD /* driver/dcn/rdna3_dcn_sm.c in Sources */,
 				B100000000030541ADE97D80E084 /* driver/gmc/rdna3_addrlib.c in Sources */,
 				B10000000036170694254CD7C8B4 /* driver/gmc/rdna3_gmc.c in Sources */,
 				B100000000B75996A740B0C6096F /* driver/gmc/rdna3_vm.c in Sources */,
 				B100000000AE5C8D441FB15942E6 /* driver/gmc/rdna3_vram.c in Sources */,
-				B100000000295B38CEA0702AEF40 /* driver/kext/RDNA3Driver.cpp in Sources */,
+				B100000000295B38CEA0702AEF40 /* driver/kext/RDNA3Driver_Internal.cpp in Sources */,
+				B100000000295B38CEA0702AEF41 /* driver/kext/RDNA3Driver_IO.cpp in Sources */,
 				B100000000B740C58AA63FB5BBFD /* driver/kext/RDNA3Framebuffer.cpp in Sources */,
 				B10000000009E489A59E6C972D29 /* driver/kext/RDNA3NativeClient.cpp in Sources */,
 				B100000000CB952978EEDDB3C926 /* driver/kext/RDNA3UserClient.cpp in Sources */,

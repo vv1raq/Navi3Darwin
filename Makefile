@@ -24,13 +24,13 @@ SRCS_fw_resources := $(CORE) driver/core/rdna3_fw.c
 SRCS_ring := $(CORE)
 SRCS_ih := $(CORE) $(DISC) driver/core/rdna3_ih.c
 SRCS_submit_e2e := $(CORE) $(DISC) driver/core/rdna3_ih.c driver/gmc/rdna3_vm.c
-SRCS_gfx := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c
+SRCS_gfx := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_gfx_rlc.c driver/core/rdna3_gfx_ring.c
 SRCS_imu := $(SRCS_gfx)
-SRCS_mec_compute := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/core/rdna3_mes.c driver/native/rdna3_n48n.c driver/native/rdna3_n48n_bo.c driver/native/rdna3_n48n_submit.c driver/native/rdna3_n48n_scanout.c driver/dcn/rdna3_dcn.c
+SRCS_mec_compute := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_gfx_rlc.c driver/core/rdna3_gfx_ring.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/core/rdna3_mes.c driver/core/rdna3_mes_log.c driver/core/rdna3_mes_computeq.c driver/native/rdna3_n48n.c driver/native/rdna3_n48n_bo.c driver/native/rdna3_n48n_submit.c driver/native/rdna3_n48n_scanout.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c
 SRCS_sdma := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_sdma.c
-SRCS_mes := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/core/rdna3_mes.c
-SRCS_dcn := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c
-SRCS_n48n := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_mes.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/dcn/rdna3_dcn.c driver/native/rdna3_n48n.c driver/native/rdna3_n48n_bo.c driver/native/rdna3_n48n_submit.c driver/native/rdna3_n48n_scanout.c
+SRCS_mes := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/core/rdna3_mes.c driver/core/rdna3_mes_log.c driver/core/rdna3_mes_computeq.c
+SRCS_dcn := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c
+SRCS_n48n := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_mes.c driver/core/rdna3_mes_log.c driver/core/rdna3_mes_computeq.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/native/rdna3_n48n.c driver/native/rdna3_n48n_bo.c driver/native/rdna3_n48n_submit.c driver/native/rdna3_n48n_scanout.c
 
 SRCS_fuzz_negative := $(CORE) $(DISC) driver/core/rdna3_fw.c
 SRCS_fault_recovery := $(CORE)
@@ -184,8 +184,8 @@ metal-plugin-bundle: $(BUILD)
 build-metal-plugin: metal-plugin-bundle
 
 # --- KEXT mock (WSL2/Linux C++ compile + lifecycle/ABI tests) ---
-KEXT_CXX_SRCS := driver/kext/RDNA3Driver.cpp driver/kext/RDNA3Accelerator.cpp driver/kext/RDNA3UserClient.cpp driver/kext/RDNA3NativeClient.cpp driver/kext/RDNA3Framebuffer.cpp mocks/xnu/mock_impl.cpp
-KEXT_C_SRCS := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_ih.c driver/core/rdna3_mes.c driver/core/rdna3_sdma.c driver/core/rdna3_rebar.c driver/gmc/rdna3_gmc.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c driver/smu/rdna3_smu.c driver/native/rdna3_n48n.c driver/native/rdna3_n48n_bo.c driver/native/rdna3_n48n_submit.c driver/native/rdna3_n48n_scanout.c
+KEXT_CXX_SRCS := driver/kext/RDNA3Driver_Internal.cpp driver/kext/RDNA3Driver_IO.cpp driver/kext/RDNA3Accelerator.cpp driver/kext/RDNA3UserClient.cpp driver/kext/RDNA3NativeClient.cpp driver/kext/RDNA3Framebuffer.cpp mocks/xnu/mock_impl.cpp
+KEXT_C_SRCS := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_gfx_rlc.c driver/core/rdna3_gfx_ring.c driver/core/rdna3_ih.c driver/core/rdna3_mes.c driver/core/rdna3_mes_log.c driver/core/rdna3_mes_computeq.c driver/core/rdna3_sdma.c driver/core/rdna3_rebar.c driver/gmc/rdna3_gmc.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/smu/rdna3_smu.c driver/native/rdna3_n48n.c driver/native/rdna3_n48n_bo.c driver/native/rdna3_n48n_submit.c driver/native/rdna3_n48n_scanout.c
 KEXT_C_OBJS := $(KEXT_C_SRCS:%.c=$(BUILD)/kext_%.o)
 
 $(BUILD)/kext_%.o: %.c $(HDRS) | $(BUILD)
