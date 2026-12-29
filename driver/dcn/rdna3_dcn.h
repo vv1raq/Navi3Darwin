@@ -436,6 +436,8 @@ int rdna3_dcn_dpp_setup(rdna3_core_t* c, uint32_t dpp, uint32_t width, uint32_t 
 /* RGB 8 bpc output, no ODM combine. */
 int rdna3_dcn_opp_setup(rdna3_core_t* c, uint32_t opp, uint32_t width, uint32_t bringup_flags);
 
+#include "rdna3_dcn_replay.h"
+
 
 /* ---- Software state machine / mock-testable bring-up path ---- */
 
