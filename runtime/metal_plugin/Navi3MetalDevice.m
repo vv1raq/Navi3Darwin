@@ -697,38 +697,84 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
     return [[Navi3MetalBinaryArchive alloc] initWithDevice:self];
 }
 
-- (BOOL)supportsRaytracing { return NO; }
+- (BOOL)supportsRaytracing { return navi3_feature_supported(0) != 0; }
 - (BOOL)supportsFunctionPointers { return NO; }
 - (BOOL)supportsFunctionPointersFromRender { return NO; }
 - (BOOL)supportsRaytracingFromRender { return NO; }
 - (BOOL)supportsPrimitiveMotionBlur { return NO; }
 - (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
-    (void)descriptor; MTLAccelerationStructureSizes s = {0,0,0}; return s;
+    /* Exact size query requires VK acceleration-structure size query plumbing; return conservative defaults. */
+    (void)descriptor;
+    MTLAccelerationStructureSizes s = {4096, 4096, 4096};
+    return s;
 }
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
     if (size == 0) return nil;
-    return [[Navi3MetalAccelerationStructure alloc] initWithDevice:self size:size];
+    Navi3AccelerationStructureBuildInfo info; memset(&info, 0, sizeof(info));
+    info.kind = 0; info.vertex_count = 3; info.vertex_format = 0; info.vertex_stride = 12;
+    /* No buffers: create will fail without real geometry; keep a handle-less placeholder when unsupported. */
+    char errbuf[1024]={0};
+    void* h = NULL;
+    if (_vulkanHandle) h = navi3_acceleration_structure_create(_vulkanHandle, &info, errbuf, sizeof(errbuf));
+    return [[Navi3MetalAccelerationStructure alloc] initWithDevice:self size:size handle:h];
 }
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
-    (void)descriptor;
-    // Without VK_KHR_acceleration_structure we cannot build; return a sized placeholder for API compatibility.
-    return [[Navi3MetalAccelerationStructure alloc] initWithDevice:self size:4096];
+    Navi3AccelerationStructureBuildInfo info; memset(&info, 0, sizeof(info));
+    /* Best-effort: allocate a BLAS/TLAS backing object; actual geometry is supplied at build time. */
+    if ([descriptor isKindOfClass:[MTLInstanceAccelerationStructureDescriptor class]]) {
+        MTLInstanceAccelerationStructureDescriptor *d = (MTLInstanceAccelerationStructureDescriptor*)descriptor;
+        info.kind = 1;
+        info.instance_count = (uint32_t)d.instanceCount;
+    } else {
+        info.kind = 0;
+        info.vertex_count = 3;
+        info.vertex_stride = 12;
+        info.vertex_format = 0;
+    }
+    char errbuf[1024]={0};
+    void* h = NULL;
+    if (_vulkanHandle) h = navi3_acceleration_structure_create(_vulkanHandle, &info, errbuf, sizeof(errbuf));
+    return [[Navi3MetalAccelerationStructure alloc] initWithDevice:self size:4096 handle:h];
 }
 
-// Mesh/tile shader pipeline creation (API surface). Not supported by current Vulkan backend.
+// Mesh shader pipeline creation (VK_EXT_mesh_shader backed; runtime-gated).
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error {
-    (void)descriptor; (void)options; if(reflection)*reflection=nil;
-    if (error) *error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Mesh shaders are not supported by this backend"}];
-    return nil;
+    (void)options; if(reflection)*reflection=nil;
+    if (!_vulkanHandle || !descriptor || !descriptor.meshFunction) {
+        if (error) *error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Mesh pipeline requires device and meshFunction"}];
+        return nil;
+    }
+    Navi3MeshPipelineDesc pd = {0};
+    if ([descriptor.objectFunction isKindOfClass:[Navi3MetalFunction class]]) pd.object_shader = ((Navi3MetalFunction*)descriptor.objectFunction).handle;
+    if ([descriptor.meshFunction isKindOfClass:[Navi3MetalFunction class]]) pd.mesh_shader = ((Navi3MetalFunction*)descriptor.meshFunction).handle;
+    if ([descriptor.fragmentFunction isKindOfClass:[Navi3MetalFunction class]]) pd.fragment_shader = ((Navi3MetalFunction*)descriptor.fragmentFunction).handle;
+    pd.max_total_threads = (uint32_t)descriptor.maxTotalThreadsPerThreadgroup;
+    pd.max_mesh_output_vertices = 0;
+    pd.max_mesh_output_primitives = 0;
+    char errbuf[1024]={0};
+    void* h = navi3_mesh_pipeline_create(_vulkanHandle, &pd, errbuf, sizeof(errbuf));
+    if (!h) { if (error) *error=[NSError errorWithDomain:@"Navi3Metal" code:-2 userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithUTF8String:errbuf]}]; return nil; }
+    return [[Navi3MetalMeshPipeline alloc] initWithHandle:h device:self];
 }
 - (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options completionHandler:(void (^)(id<MTLRenderPipelineState> _Nullable, MTLRenderPipelineReflection * _Nullable, NSError * _Nullable))completionHandler {
     NSError *err=nil; id p=[self newRenderPipelineStateWithMeshDescriptor:descriptor options:options reflection:nil error:&err];
     if (completionHandler) completionHandler(p,nil,err);
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error {
-    (void)descriptor; (void)options; if(reflection)*reflection=nil;
-    if (error) *error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Tile shaders are not supported by this backend"}];
-    return nil;
+    (void)options; if(reflection)*reflection=nil;
+    if (!_vulkanHandle || !descriptor) {
+        if (error) *error=[NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Tile pipeline requires device and descriptor"}];
+        return nil;
+    }
+    /* Tile shaders: compute-emulation only (no native Vulkan tile memory/imageblocks). */
+    Navi3TilePipelineDesc pd = {0};
+    pd.tile_width = (uint32_t)descriptor.tileWidth;
+    pd.tile_height = 0;
+    pd.threadgroup_memory_length = 0;
+    char errbuf[1024]={0};
+    void* h = navi3_tile_pipeline_create(_vulkanHandle, &pd, errbuf, sizeof(errbuf));
+    if (!h) { if (error) *error=[NSError errorWithDomain:@"Navi3Metal" code:-2 userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithUTF8String:errbuf]}]; return nil; }
+    return [[Navi3MetalTilePipeline alloc] initWithHandle:h device:self];
 }
 - (void)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options completionHandler:(void (^)(id<MTLRenderPipelineState> _Nullable, MTLRenderPipelineReflection * _Nullable, NSError * _Nullable))completionHandler {
     NSError *err=nil; id p=[self newRenderPipelineStateWithTileDescriptor:descriptor options:options reflection:nil error:&err];

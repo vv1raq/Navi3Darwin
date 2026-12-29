@@ -7,7 +7,26 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign, readonly) void *handle;
 - (instancetype)initWithHandle:(void *)handle device:(Navi3MetalDevice *)device descriptor:(MTLRenderPipelineDescriptor *)descriptor;
 @end
+
 @interface Navi3MetalComputePipeline : NSObject <MTLComputePipelineState>
+@property (nonatomic, weak, readonly) Navi3MetalDevice *navi3Device;
+@property (nonatomic, assign, readonly) void *handle;
+- (instancetype)initWithHandle:(void *)handle device:(Navi3MetalDevice *)device;
+@end
+
+@interface Navi3MetalMeshPipeline : NSObject <MTLRenderPipelineState>
+@property (nonatomic, weak, readonly) Navi3MetalDevice *navi3Device;
+@property (nonatomic, assign, readonly) void *handle;
+- (instancetype)initWithHandle:(void *)handle device:(Navi3MetalDevice *)device;
+@end
+
+@interface Navi3MetalTilePipeline : NSObject <MTLRenderPipelineState>
+@property (nonatomic, weak, readonly) Navi3MetalDevice *navi3Device;
+@property (nonatomic, assign, readonly) void *handle;
+- (instancetype)initWithHandle:(void *)handle device:(Navi3MetalDevice *)device;
+@end
+
+@interface Navi3MetalRayTracingPipeline : NSObject
 @property (nonatomic, weak, readonly) Navi3MetalDevice *navi3Device;
 @property (nonatomic, assign, readonly) void *handle;
 - (instancetype)initWithHandle:(void *)handle device:(Navi3MetalDevice *)device;

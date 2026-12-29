@@ -5,10 +5,11 @@
 #import "Navi3MetalFFI.h"
 
 @implementation Navi3MetalAccelerationStructure
-- (instancetype)initWithDevice:(Navi3MetalDevice *)device size:(NSUInteger)size {
-    if ((self=[super init])) { _navi3Device=device; _size=size; }
+- (instancetype)initWithDevice:(Navi3MetalDevice *)device size:(NSUInteger)size handle:(void *)handle {
+    if ((self=[super init])) { _navi3Device=device; _size=size; _handle=handle; }
     return self;
 }
+- (void)dealloc { if (_handle) { navi3_acceleration_structure_destroy(_handle); _handle=NULL; } }
 - (id<MTLDevice>)device { return (id)_navi3Device; }
 - (NSString *)label { return nil; }
 - (void)setLabel:(NSString *)label { (void)label; }
@@ -24,40 +25,113 @@
 - (void)makeAliasable { }
 @end
 
-@implementation Navi3MetalAccelerationStructureCommandEncoder { Navi3MetalCommandBuffer *_cb; BOOL _ended; }
-- (instancetype)initWithCommandBuffer:(Navi3MetalCommandBuffer *)cb { if((self=[super init])) _cb=cb; return self; }
+@implementation Navi3MetalAccelerationStructureCommandEncoder {
+    Navi3MetalCommandBuffer *_cb;
+    BOOL _ended;
+}
+- (instancetype)initWithCommandBuffer:(Navi3MetalCommandBuffer *)cb {
+    if((self=[super init])) {
+        _cb = cb;
+        if (_cb && _cb.handle) navi3_cmd_begin_ray_tracing(_cb.handle);
+    }
+    return self;
+}
 - (id<MTLDevice>)device { return (id)_cb.device; }
 - (NSString *)label { return nil; }
 - (void)setLabel:(NSString *)label { (void)label; }
-- (void)endEncoding { _ended = YES; (void)_ended; }
+- (void)endEncoding {
+    if (_ended) return;
+    _ended = YES;
+    if (_cb && _cb.handle) navi3_cmd_end_encoding(_cb.handle);
+}
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup { }
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
+
+static void navi3_fill_blas_build_info(Navi3AccelerationStructureBuildInfo *info,
+                                       MTLAccelerationStructureDescriptor *descriptor,
+                                       id<MTLAccelerationStructure> dst,
+                                       id<MTLBuffer> scratchBuffer,
+                                       NSUInteger scratchBufferOffset)
+{
+    memset(info, 0, sizeof(*info));
+    info->kind = 0;
+    info->dst_as = ([dst isKindOfClass:[Navi3MetalAccelerationStructure class]]) ? ((Navi3MetalAccelerationStructure*)dst).handle : NULL;
+    if ([scratchBuffer isKindOfClass:[Navi3MetalBuffer class]]) {
+        info->scratch_buffer = ((Navi3MetalBuffer*)scratchBuffer).handle;
+        info->scratch_offset = (uint64_t)scratchBufferOffset;
+    }
+    if ([descriptor isKindOfClass:[MTLPrimitiveAccelerationStructureDescriptor class]]) {
+        MTLPrimitiveAccelerationStructureDescriptor *d = (MTLPrimitiveAccelerationStructureDescriptor*)descriptor;
+        MTLAccelerationStructureGeometryDescriptor *g0 = d.geometryDescriptors.firstObject;
+        if ([g0 isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]]) {
+            MTLAccelerationStructureTriangleGeometryDescriptor *tg = (MTLAccelerationStructureTriangleGeometryDescriptor*)g0;
+            if ([tg.vertexBuffer isKindOfClass:[Navi3MetalBuffer class]]) {
+                info->vertex_buffer = ((Navi3MetalBuffer*)tg.vertexBuffer).handle;
+                info->vertex_offset = (uint64_t)tg.vertexBufferOffset;
+                info->vertex_stride = tg.vertexStride ? (uint64_t)tg.vertexStride : 12;
+                info->vertex_count = (uint32_t)tg.vertexCount;
+                info->vertex_format = 0;
+            }
+            if ([tg.indexBuffer isKindOfClass:[Navi3MetalBuffer class]]) {
+                info->index_buffer = ((Navi3MetalBuffer*)tg.indexBuffer).handle;
+                info->index_offset = (uint64_t)tg.indexBufferOffset;
+                info->index_count = (uint32_t)tg.indexCount;
+                info->index_type = (tg.indexType == MTLIndexTypeUInt16) ? 1 : 2;
+            }
+            if ([tg.transformationMatrixBuffer isKindOfClass:[Navi3MetalBuffer class]]) {
+                info->transform_buffer = ((Navi3MetalBuffer*)tg.transformationMatrixBuffer).handle;
+                info->transform_offset = (uint64_t)tg.transformationMatrixBufferOffset;
+            }
+        }
+    } else if ([descriptor isKindOfClass:[MTLInstanceAccelerationStructureDescriptor class]]) {
+        MTLInstanceAccelerationStructureDescriptor *d = (MTLInstanceAccelerationStructureDescriptor*)descriptor;
+        info->kind = 1;
+        if ([d.instanceDescriptorBuffer isKindOfClass:[Navi3MetalBuffer class]]) {
+            info->instances_buffer = ((Navi3MetalBuffer*)d.instanceDescriptorBuffer).handle;
+            info->instances_offset = (uint64_t)d.instanceDescriptorBufferOffset;
+            info->instance_count = (uint32_t)d.instanceCount;
+        }
+    }
+}
+
 - (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure descriptor:(MTLAccelerationStructureDescriptor *)descriptor scratchBuffer:(id<MTLBuffer>)scratchBuffer scratchBufferOffset:(NSUInteger)scratchBufferOffset {
-    (void)accelerationStructure; (void)descriptor; (void)scratchBuffer; (void)scratchBufferOffset;
-    /* Real path not available: requires VK_KHR_acceleration_structure enabled on Vulkan device. */
-    navi3_set_last_error("ray tracing acceleration-structure build is unsupported: VK_KHR_acceleration_structure is not enabled in this Vulkan backend");
+    if (!_cb || !_cb.handle) return;
+    Navi3AccelerationStructureBuildInfo info;
+    navi3_fill_blas_build_info(&info, descriptor, accelerationStructure, scratchBuffer, scratchBufferOffset);
+    if (!info.dst_as) {
+        navi3_set_last_error("acceleration structure build requires Navi3MetalAccelerationStructure destination");
+        return;
+    }
+    navi3_cmd_build_acceleration_structure(_cb.handle, &info);
 }
+
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure descriptor:(MTLAccelerationStructureDescriptor *)descriptor destinationAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure scratchBuffer:(id<MTLBuffer>)scratchBuffer scratchBufferOffset:(NSUInteger)scratchBufferOffset {
-    (void)sourceAccelerationStructure; (void)descriptor; (void)destinationAccelerationStructure; (void)scratchBuffer; (void)scratchBufferOffset;
-    navi3_set_last_error("ray tracing acceleration-structure refit is unsupported: VK_KHR_acceleration_structure is not enabled in this Vulkan backend");
+    /* Refit not yet implemented as a distinct Vulkan refit path; fallback to rebuild into destination. */
+    id<MTLAccelerationStructure> dst = destinationAccelerationStructure ? destinationAccelerationStructure : sourceAccelerationStructure;
+    [self buildAccelerationStructure:dst descriptor:descriptor scratchBuffer:scratchBuffer scratchBufferOffset:scratchBufferOffset];
 }
+
 - (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
     (void)sourceAccelerationStructure; (void)destinationAccelerationStructure;
-    navi3_set_last_error("ray tracing acceleration-structure copy is unsupported: VK_KHR_acceleration_structure is not enabled in this Vulkan backend");
+    navi3_set_last_error("acceleration structure copy not yet wired through Navi3 command FFI");
 }
+
 - (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure toBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
     (void)accelerationStructure; (void)buffer; (void)offset;
-    navi3_set_last_error("ray tracing compaction-size query is unsupported: VK_KHR_acceleration_structure is not enabled in this Vulkan backend");
+    navi3_set_last_error("acceleration structure compaction size query not yet wired through Navi3 command FFI");
 }
+
 - (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure toBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset sizeDataType:(MTLDataType)sizeDataType {
-    (void)accelerationStructure; (void)buffer; (void)offset; (void)sizeDataType;
-    navi3_set_last_error("ray tracing compaction-size query is unsupported: VK_KHR_acceleration_structure is not enabled in this Vulkan backend");
+    (void)sizeDataType;
+    [self writeCompactedAccelerationStructureSize:accelerationStructure toBuffer:buffer offset:offset];
 }
+
 - (void)copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
     (void)sourceAccelerationStructure; (void)destinationAccelerationStructure;
-    navi3_set_last_error("ray tracing copy+compact is unsupported: VK_KHR_acceleration_structure is not enabled in this Vulkan backend");
+    navi3_set_last_error("acceleration structure compaction not yet wired through Navi3 command FFI");
 }
+
 - (void)updateFence:(id<MTLFence>)fence { (void)fence; }
 - (void)waitForFence:(id<MTLFence>)fence { (void)fence; }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage { (void)resource; (void)usage; }

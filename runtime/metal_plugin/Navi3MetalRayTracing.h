@@ -5,8 +5,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface Navi3MetalAccelerationStructure : NSObject <MTLAccelerationStructure>
 @property (nonatomic, weak, readonly) Navi3MetalDevice *navi3Device;
+@property (nonatomic, assign, readonly) void *handle;
 @property (nonatomic, assign, readonly) NSUInteger size;
-- (instancetype)initWithDevice:(Navi3MetalDevice *)device size:(NSUInteger)size;
+- (instancetype)initWithDevice:(Navi3MetalDevice *)device size:(NSUInteger)size handle:(void * _Nullable)handle;
 @end
 
 @interface Navi3MetalAccelerationStructureCommandEncoder : NSObject <MTLAccelerationStructureCommandEncoder>

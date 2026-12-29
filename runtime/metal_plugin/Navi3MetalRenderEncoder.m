@@ -18,6 +18,8 @@ static inline void *dsHandle(id<MTLDepthStencilState> s) { return [s isKindOfCla
 @implementation Navi3MetalRenderEncoder {
     Navi3MetalCommandBuffer *_cb;
     BOOL _ended;
+    BOOL _meshMode;
+    Navi3MetalMeshPipeline *_meshPipeline;
     NSMutableArray<Navi3MetalBuffer *> *_transientBuffers;
 }
 - (instancetype)initWithCommandBuffer:(Navi3MetalCommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)desc {
@@ -69,8 +71,21 @@ static inline void *dsHandle(id<MTLDepthStencilState> s) { return [s isKindOfCla
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup { }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
-    if ([pipelineState isKindOfClass:[Navi3MetalRenderPipeline class]])
+    if ([pipelineState isKindOfClass:[Navi3MetalRenderPipeline class]]) {
         navi3_cmd_set_render_pipeline(_cb.handle, ((Navi3MetalRenderPipeline*)pipelineState).handle);
+        return;
+    }
+    if ([pipelineState isKindOfClass:[Navi3MetalMeshPipeline class]]) {
+        _meshPipeline = (Navi3MetalMeshPipeline*)pipelineState;
+        if (!_meshMode) {
+            /* Mesh draws use a separate mesh encoder in the backend; switch modes. */
+            navi3_cmd_end_encoding(_cb.handle); /* end render pass */
+            navi3_cmd_begin_mesh(_cb.handle);
+            _meshMode = YES;
+        }
+        navi3_cmd_set_mesh_pipeline(_cb.handle, _meshPipeline.handle);
+        return;
+    }
 }
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState {
     navi3_cmd_set_depth_stencil(_cb.handle, depthStencilState && [depthStencilState isKindOfClass:[Navi3MetalDepthStencil class]] ? ((Navi3MetalDepthStencil*)depthStencilState).handle : NULL);
@@ -159,6 +174,42 @@ static inline void *dsHandle(id<MTLDepthStencilState> s) { return [s isKindOfCla
     navi3_cmd_draw_indexed(_cb.handle, (uint32_t)primitiveType, (uint32_t)indexCount, (uint32_t)indexType, bufHandle(indexBuffer), (uint64_t)indexBufferOffset, (int32_t)baseVertex, (uint32_t)instanceCount, (uint32_t)baseInstance);
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset { (void)primitiveType;(void)indexType;(void)indexBuffer;(void)indexBufferOffset;(void)indirectBuffer;(void)indirectBufferOffset; }
+
+- (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
+    if (!_cb || !_cb.handle) return;
+    if (!_meshMode) {
+        navi3_cmd_end_encoding(_cb.handle);
+        navi3_cmd_begin_mesh(_cb.handle);
+        _meshMode = YES;
+        if (_meshPipeline) navi3_cmd_set_mesh_pipeline(_cb.handle, _meshPipeline.handle);
+    }
+    navi3_cmd_draw_mesh_threadgroups(_cb.handle, (uint32_t)threadgroupsPerGrid.width, (uint32_t)threadgroupsPerGrid.height, (uint32_t)threadgroupsPerGrid.depth);
+}
+
+- (void)drawMeshThreads:(MTLSize)threadsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    MTLSize tg = threadsPerMeshThreadgroup;
+    if (tg.width == 0) tg.width = 1;
+    if (tg.height == 0) tg.height = 1;
+    if (tg.depth == 0) tg.depth = 1;
+    MTLSize groups = MTLSizeMake((threadsPerGrid.width + tg.width - 1) / tg.width,
+                                 (threadsPerGrid.height + tg.height - 1) / tg.height,
+                                 (threadsPerGrid.depth + tg.depth - 1) / tg.depth);
+    [self drawMeshThreadgroups:groups threadsPerObjectThreadgroup:threadsPerObjectThreadgroup threadsPerMeshThreadgroup:threadsPerMeshThreadgroup];
+}
+
+- (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup withIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    (void)threadgroupsPerGrid; (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
+    if (!_cb || !_cb.handle) return;
+    if (!_meshMode) {
+        navi3_cmd_end_encoding(_cb.handle);
+        navi3_cmd_begin_mesh(_cb.handle);
+        _meshMode = YES;
+        if (_meshPipeline) navi3_cmd_set_mesh_pipeline(_cb.handle, _meshPipeline.handle);
+    }
+    void *buf = ([indirectBuffer isKindOfClass:[Navi3MetalBuffer class]]) ? ((Navi3MetalBuffer*)indirectBuffer).handle : NULL;
+    navi3_cmd_draw_mesh_threadgroups_indirect(_cb.handle, buf, (uint64_t)indirectBufferOffset, 1, 12);
+}
 - (void)textureBarrier { }
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages { (void)fence; (void)stages; }
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages { (void)fence; (void)stages; }
