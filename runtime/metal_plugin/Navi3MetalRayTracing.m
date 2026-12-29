@@ -2,6 +2,8 @@
 #import "Navi3MetalDevice.h"
 #import "Navi3MetalCommandBuffer.h"
 #import "Navi3MetalBuffer.h"
+#import "Navi3MetalPipeline.h"
+#import "Navi3MetalLibrary.h"
 #import "Navi3MetalFFI.h"
 
 @implementation Navi3MetalAccelerationStructure
@@ -146,6 +148,34 @@ static void navi3_fill_blas_build_info(Navi3AccelerationStructureBuildInfo *info
 - (void)useHeap:(id<MTLHeap>)heap { (void)heap; }
 - (void)useHeaps:(const id<MTLHeap> __nonnull *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier { (void)sampleBuffer; (void)sampleIndex; (void)barrier; }
+
+#pragma mark - Navi3 RT dispatch extension
+
+- (void)setRayTracingPipelineState:(Navi3MetalRayTracingPipeline *)pipeline {
+    if (!_cb || !_cb.handle) return;
+    void *h = ([pipeline isKindOfClass:[Navi3MetalRayTracingPipeline class]]) ? ((Navi3MetalRayTracingPipeline*)pipeline).handle : NULL;
+    if (!h) { navi3_set_last_error("setRayTracingPipelineState requires Navi3MetalRayTracingPipeline"); return; }
+    navi3_cmd_set_rt_pipeline(_cb.handle, h);
+}
+
+- (void)dispatchRaysWithRaygenBuffer:(nullable id<MTLBuffer>)raygenBuffer raygenOffset:(NSUInteger)raygenOffset raygenStride:(NSUInteger)raygenStride
+                          missBuffer:(nullable id<MTLBuffer>)missBuffer missOffset:(NSUInteger)missOffset missStride:(NSUInteger)missStride missCount:(uint32_t)missCount
+                           hitBuffer:(nullable id<MTLBuffer>)hitBuffer hitOffset:(NSUInteger)hitOffset hitStride:(NSUInteger)hitStride hitCount:(uint32_t)hitCount
+                      callableBuffer:(nullable id<MTLBuffer>)callableBuffer callableOffset:(NSUInteger)callableOffset callableStride:(NSUInteger)callableStride callableCount:(uint32_t)callableCount
+                               width:(uint32_t)width height:(uint32_t)height depth:(uint32_t)depth {
+    if (!_cb || !_cb.handle) return;
+    void *rg = ([raygenBuffer isKindOfClass:[Navi3MetalBuffer class]]) ? ((Navi3MetalBuffer*)raygenBuffer).handle : NULL;
+    void *ms = ([missBuffer isKindOfClass:[Navi3MetalBuffer class]]) ? ((Navi3MetalBuffer*)missBuffer).handle : NULL;
+    void *hg = ([hitBuffer isKindOfClass:[Navi3MetalBuffer class]]) ? ((Navi3MetalBuffer*)hitBuffer).handle : NULL;
+    void *cg = ([callableBuffer isKindOfClass:[Navi3MetalBuffer class]]) ? ((Navi3MetalBuffer*)callableBuffer).handle : NULL;
+    if (!rg) { navi3_set_last_error("dispatchRays requires a raygen SBT buffer"); return; }
+    navi3_cmd_trace_rays(_cb.handle,
+        rg, (uint64_t)raygenOffset, (uint64_t)raygenStride,
+        ms, (uint64_t)missOffset, (uint64_t)missStride, missCount,
+        hg, (uint64_t)hitOffset, (uint64_t)hitStride, hitCount,
+        cg, (uint64_t)callableOffset, (uint64_t)callableStride, callableCount,
+        width, height, depth);
+}
 @end
 
 @implementation Navi3MetalVisibleFunctionTable
@@ -179,4 +209,35 @@ static void navi3_fill_blas_build_info(Navi3AccelerationStructureBuildInfo *info
 - (void)setOpaqueCurveIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)signature atIndex:(NSUInteger)index { (void)signature; (void)index; }
 - (void)setOpaqueCurveIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)signature withRange:(NSRange)range { (void)signature; (void)range; }
 - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex { (void)functionTable; (void)bufferIndex; }
+@end
+
+@implementation Navi3MetalDevice (Navi3RayTracing)
+- (nullable Navi3MetalRayTracingPipeline *)newRayTracingPipelineWithRaygenFunction:(Navi3MetalFunction *)raygen
+                                                                       missFunction:(nullable Navi3MetalFunction *)miss
+                                                                closestHitFunction:(nullable Navi3MetalFunction *)closestHit
+                                                                   anyHitFunction:(nullable Navi3MetalFunction *)anyHit
+                                                             intersectionFunction:(nullable Navi3MetalFunction *)intersection
+                                                                  callableFunction:(nullable Navi3MetalFunction *)callable
+                                                                 maxRecursionDepth:(uint32_t)maxRecursionDepth
+                                                                             error:(NSError * _Nullable * _Nullable)error {
+    if (!self.vulkanHandle || !raygen) {
+        if (error) *error = [NSError errorWithDomain:@"Navi3Metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Ray tracing pipeline requires device and raygen function"}];
+        return nil;
+    }
+    Navi3RayTracingPipelineDesc pd = {0};
+    pd.raygen_shader = ([raygen isKindOfClass:[Navi3MetalFunction class]]) ? raygen.handle : NULL;
+    pd.miss_shader = ([miss isKindOfClass:[Navi3MetalFunction class]]) ? miss.handle : NULL;
+    pd.closest_hit_shader = ([closestHit isKindOfClass:[Navi3MetalFunction class]]) ? closestHit.handle : NULL;
+    pd.any_hit_shader = ([anyHit isKindOfClass:[Navi3MetalFunction class]]) ? anyHit.handle : NULL;
+    pd.intersection_shader = ([intersection isKindOfClass:[Navi3MetalFunction class]]) ? intersection.handle : NULL;
+    pd.callable_shader = ([callable isKindOfClass:[Navi3MetalFunction class]]) ? callable.handle : NULL;
+    pd.max_recursion_depth = maxRecursionDepth ? maxRecursionDepth : 1;
+    char errbuf[1024] = {0};
+    void *h = navi3_rt_pipeline_create(self.vulkanHandle, &pd, errbuf, sizeof(errbuf));
+    if (!h) {
+        if (error) *error = [NSError errorWithDomain:@"Navi3Metal" code:-2 userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithUTF8String:errbuf]}];
+        return nil;
+    }
+    return [[Navi3MetalRayTracingPipeline alloc] initWithHandle:h device:self];
+}
 @end
