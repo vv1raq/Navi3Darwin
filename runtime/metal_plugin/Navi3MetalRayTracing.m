@@ -111,9 +111,16 @@ static void navi3_fill_blas_build_info(Navi3AccelerationStructureBuildInfo *info
 }
 
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure descriptor:(MTLAccelerationStructureDescriptor *)descriptor destination:(id<MTLAccelerationStructure>)destinationAccelerationStructure scratchBuffer:(id<MTLBuffer>)scratchBuffer scratchBufferOffset:(NSUInteger)scratchBufferOffset {
-    /* Refit not yet implemented as a distinct Vulkan refit path; fallback to rebuild into destination. */
+    if (!_cb || !_cb.handle) return;
     id<MTLAccelerationStructure> dst = destinationAccelerationStructure ? destinationAccelerationStructure : sourceAccelerationStructure;
-    [self buildAccelerationStructure:dst descriptor:descriptor scratchBuffer:scratchBuffer scratchBufferOffset:scratchBufferOffset];
+    Navi3AccelerationStructureBuildInfo info;
+    navi3_fill_blas_build_info(&info, descriptor, dst, scratchBuffer, scratchBufferOffset);
+    if (!info.dst_as) {
+        navi3_set_last_error("acceleration structure refit requires Navi3MetalAccelerationStructure destination");
+        return;
+    }
+    /* Distinct refit command (VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR). */
+    navi3_cmd_refit_acceleration_structure(_cb.handle, &info);
 }
 
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure descriptor:(MTLAccelerationStructureDescriptor *)descriptor destination:(id<MTLAccelerationStructure>)destinationAccelerationStructure scratchBuffer:(id<MTLBuffer>)scratchBuffer scratchBufferOffset:(NSUInteger)scratchBufferOffset options:(MTLAccelerationStructureRefitOptions)options {
@@ -122,23 +129,32 @@ static void navi3_fill_blas_build_info(Navi3AccelerationStructureBuildInfo *info
 }
 
 - (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
-    (void)sourceAccelerationStructure; (void)destinationAccelerationStructure;
-    navi3_set_last_error("acceleration structure copy not yet wired through Navi3 command FFI");
+    if (!_cb || !_cb.handle) return;
+    void *src = ([sourceAccelerationStructure isKindOfClass:[Navi3MetalAccelerationStructure class]]) ? ((Navi3MetalAccelerationStructure*)sourceAccelerationStructure).handle : NULL;
+    void *dst = ([destinationAccelerationStructure isKindOfClass:[Navi3MetalAccelerationStructure class]]) ? ((Navi3MetalAccelerationStructure*)destinationAccelerationStructure).handle : NULL;
+    if (!src || !dst) { navi3_set_last_error("copyAccelerationStructure requires Navi3MetalAccelerationStructure src/dst"); return; }
+    navi3_cmd_copy_acceleration_structure(_cb.handle, src, dst, 0);
 }
 
 - (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure toBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
-    (void)accelerationStructure; (void)buffer; (void)offset;
-    navi3_set_last_error("acceleration structure compaction size query not yet wired through Navi3 command FFI");
+    [self writeCompactedAccelerationStructureSize:accelerationStructure toBuffer:buffer offset:offset sizeDataType:MTLDataTypeUInt32];
 }
 
 - (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure toBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset sizeDataType:(MTLDataType)sizeDataType {
-    (void)sizeDataType;
-    [self writeCompactedAccelerationStructureSize:accelerationStructure toBuffer:buffer offset:offset];
+    if (!_cb || !_cb.handle) return;
+    void *src = ([accelerationStructure isKindOfClass:[Navi3MetalAccelerationStructure class]]) ? ((Navi3MetalAccelerationStructure*)accelerationStructure).handle : NULL;
+    void *dstBuf = ([buffer isKindOfClass:[Navi3MetalBuffer class]]) ? ((Navi3MetalBuffer*)buffer).handle : NULL;
+    if (!src || !dstBuf) { navi3_set_last_error("writeCompactedAccelerationStructureSize requires Navi3 AS and buffer"); return; }
+    uint32_t t = (sizeDataType == MTLDataTypeUInt64) ? 0 : 1;
+    navi3_cmd_write_acceleration_structure_size(_cb.handle, src, dstBuf, (uint64_t)offset, t);
 }
 
 - (void)copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
-    (void)sourceAccelerationStructure; (void)destinationAccelerationStructure;
-    navi3_set_last_error("acceleration structure compaction not yet wired through Navi3 command FFI");
+    if (!_cb || !_cb.handle) return;
+    void *src = ([sourceAccelerationStructure isKindOfClass:[Navi3MetalAccelerationStructure class]]) ? ((Navi3MetalAccelerationStructure*)sourceAccelerationStructure).handle : NULL;
+    void *dst = ([destinationAccelerationStructure isKindOfClass:[Navi3MetalAccelerationStructure class]]) ? ((Navi3MetalAccelerationStructure*)destinationAccelerationStructure).handle : NULL;
+    if (!src || !dst) { navi3_set_last_error("copyAndCompactAccelerationStructure requires Navi3MetalAccelerationStructure src/dst"); return; }
+    navi3_cmd_copy_acceleration_structure(_cb.handle, src, dst, 1);
 }
 
 - (void)updateFence:(id<MTLFence>)fence { (void)fence; }

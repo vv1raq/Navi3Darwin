@@ -31,4 +31,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign, readonly) void *handle;
 - (instancetype)initWithHandle:(void *)handle device:(Navi3MetalDevice *)device;
 @end
+
+@class Navi3MetalCommandBuffer;
+@interface Navi3MetalTileCommandEncoder : NSObject
+- (instancetype)initWithCommandBuffer:(Navi3MetalCommandBuffer *)cb;
+- (void)setTilePipelineState:(Navi3MetalTilePipeline *)pipeline;
+- (void)dispatchTileGroups:(MTLSize)groups;
+- (void)endEncoding;
+@end
 NS_ASSUME_NONNULL_END

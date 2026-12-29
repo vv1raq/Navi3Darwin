@@ -1,5 +1,6 @@
 #import "Navi3MetalPipeline.h"
 #import "Navi3MetalDevice.h"
+#import "Navi3MetalCommandBuffer.h"
 #import "Navi3MetalFFI.h"
 
 @implementation Navi3MetalRenderPipeline { MTLRenderPipelineDescriptor *_desc; }
@@ -107,4 +108,32 @@
     return self;
 }
 - (void)dealloc { if (_handle) { navi3_rt_pipeline_destroy(_handle); _handle=NULL; } }
+@end
+
+@implementation Navi3MetalTileCommandEncoder {
+    Navi3MetalCommandBuffer *_cb;
+    BOOL _ended;
+}
+- (instancetype)initWithCommandBuffer:(Navi3MetalCommandBuffer *)cb {
+    if ((self=[super init])) {
+        _cb = cb;
+        if (_cb && _cb.handle) navi3_cmd_begin_tile(_cb.handle);
+    }
+    return self;
+}
+- (void)setTilePipelineState:(Navi3MetalTilePipeline *)pipeline {
+    if (!_cb || !_cb.handle || _ended) return;
+    void *h = ([pipeline isKindOfClass:[Navi3MetalTilePipeline class]]) ? pipeline.handle : NULL;
+    if (!h) { navi3_set_last_error("setTilePipelineState requires Navi3MetalTilePipeline"); return; }
+    navi3_cmd_set_tile_pipeline(_cb.handle, h);
+}
+- (void)dispatchTileGroups:(MTLSize)groups {
+    if (!_cb || !_cb.handle || _ended) return;
+    navi3_cmd_dispatch_tile(_cb.handle, (uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth);
+}
+- (void)endEncoding {
+    if (_ended) return;
+    _ended = YES;
+    if (_cb && _cb.handle) navi3_cmd_end_encoding(_cb.handle);
+}
 @end

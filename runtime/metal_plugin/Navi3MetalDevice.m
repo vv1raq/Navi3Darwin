@@ -768,7 +768,11 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
     }
     /* Tile shaders: compute-emulation only (no native Vulkan tile memory/imageblocks). */
     Navi3TilePipelineDesc pd = {0};
-    /* MTLTileRenderPipelineDescriptor has no tileWidth in public API; compute-emulation uses dispatch groups. */
+    /* tileFunction is available on MTLTileRenderPipelineDescriptor (SDK-dependent selector). */
+    if ([descriptor respondsToSelector:@selector(tileFunction)]) {
+        id fn = [(id)descriptor performSelector:@selector(tileFunction)];
+        if ([fn isKindOfClass:[Navi3MetalFunction class]]) pd.tile_shader = ((Navi3MetalFunction*)fn).handle;
+    }
     pd.tile_width = 0;
     pd.tile_height = 0;
     pd.threadgroup_memory_length = (uint32_t)descriptor.maxTotalThreadsPerThreadgroup;

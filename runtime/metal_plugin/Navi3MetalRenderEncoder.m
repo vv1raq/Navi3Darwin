@@ -77,13 +77,10 @@ static inline void *dsHandle(id<MTLDepthStencilState> s) { return [s isKindOfCla
     }
     if ([pipelineState isKindOfClass:[Navi3MetalMeshPipeline class]]) {
         _meshPipeline = (Navi3MetalMeshPipeline*)pipelineState;
-        if (!_meshMode) {
-            /* Mesh draws use a separate mesh encoder in the backend; switch modes. */
-            navi3_cmd_end_encoding(_cb.handle); /* end render pass */
-            navi3_cmd_begin_mesh(_cb.handle);
-            _meshMode = YES;
-        }
+        /* Keep the active render pass when present: mesh draw is a graphics pipeline draw.
+         * Rust exec accepts mesh pipeline/draw commands in render-encoder state. */
         navi3_cmd_set_mesh_pipeline(_cb.handle, _meshPipeline.handle);
+        _meshMode = NO;
         return;
     }
 }
@@ -178,12 +175,7 @@ static inline void *dsHandle(id<MTLDepthStencilState> s) { return [s isKindOfCla
 - (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
     if (!_cb || !_cb.handle) return;
-    if (!_meshMode) {
-        navi3_cmd_end_encoding(_cb.handle);
-        navi3_cmd_begin_mesh(_cb.handle);
-        _meshMode = YES;
-        if (_meshPipeline) navi3_cmd_set_mesh_pipeline(_cb.handle, _meshPipeline.handle);
-    }
+    if (_meshPipeline) navi3_cmd_set_mesh_pipeline(_cb.handle, _meshPipeline.handle);
     navi3_cmd_draw_mesh_threadgroups(_cb.handle, (uint32_t)threadgroupsPerGrid.width, (uint32_t)threadgroupsPerGrid.height, (uint32_t)threadgroupsPerGrid.depth);
 }
 
@@ -201,12 +193,7 @@ static inline void *dsHandle(id<MTLDepthStencilState> s) { return [s isKindOfCla
 - (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup withIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     (void)threadgroupsPerGrid; (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
     if (!_cb || !_cb.handle) return;
-    if (!_meshMode) {
-        navi3_cmd_end_encoding(_cb.handle);
-        navi3_cmd_begin_mesh(_cb.handle);
-        _meshMode = YES;
-        if (_meshPipeline) navi3_cmd_set_mesh_pipeline(_cb.handle, _meshPipeline.handle);
-    }
+    if (_meshPipeline) navi3_cmd_set_mesh_pipeline(_cb.handle, _meshPipeline.handle);
     void *buf = ([indirectBuffer isKindOfClass:[Navi3MetalBuffer class]]) ? ((Navi3MetalBuffer*)indirectBuffer).handle : NULL;
     navi3_cmd_draw_mesh_threadgroups_indirect(_cb.handle, buf, (uint64_t)indirectBufferOffset, 1, 12);
 }
