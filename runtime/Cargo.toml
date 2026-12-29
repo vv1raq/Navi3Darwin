@@ -25,6 +25,12 @@ path = "examples/vk_smoke.rs"
 # Uses the Metal/Vulkan bindings, which only exist with the `accel` feature.
 required-features = ["accel"]
 
+[[example]]
+name = "metal_smoke"
+path = "examples/metal_smoke.rs"
+# End-to-end Metal launch logic: device -> queue -> MSL -> pipeline -> draw -> readback.
+required-features = ["accel"]
+
 [features]
 default = []
 # Graphics acceleration path: AIR -> SPIR-V translation + Metal bridge.

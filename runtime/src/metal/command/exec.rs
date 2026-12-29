@@ -16,6 +16,9 @@ fn create_descriptor_pool(
     };
     let mut current_render: Option<*const RenderPipeline> = None;
     let mut current_compute: Option<*const ComputePipeline> = None;
+    let mut current_rt: Option<*const RayTracingPipeline> = None;
+    let mut current_mesh: Option<*const MeshPipeline> = None;
+    let mut current_tile: Option<*const TilePipeline> = None;
     for cmd in commands {
         match cmd {
             Command::BeginRender(_) => current_render = None,
@@ -23,12 +26,10 @@ fn create_descriptor_pool(
             Command::SetRenderPipeline(p) => {
                 current_render = if p.is_null() { None } else { Some(*p as *const _) };
             }
-            Command::Draw { .. } | Command::DrawIndexed { .. } => {
+            Command::Draw { .. } | Command::DrawIndexed { .. } | Command::DrawIndirect { .. } | Command::DrawIndexedIndirect { .. } => {
                 if let Some(p) = current_render {
                     let pipeline = unsafe { &*p };
-                    for set in &pipeline.set_bindings {
-                        record_set(&mut counts, &mut total_sets, set);
-                    }
+                    for set in &pipeline.set_bindings { record_set(&mut counts, &mut total_sets, set); }
                 }
             }
             Command::BeginCompute => current_compute = None,
@@ -36,8 +37,35 @@ fn create_descriptor_pool(
             Command::SetComputePipeline(p) => {
                 current_compute = if p.is_null() { None } else { Some(*p as *const _) };
             }
-            Command::Dispatch { .. } => {
+            Command::Dispatch { .. } | Command::DispatchIndirect { .. } => {
                 if let Some(p) = current_compute {
+                    let pipeline = unsafe { &*p };
+                    record_set(&mut counts, &mut total_sets, &pipeline.bindings);
+                }
+            }
+            Command::BeginRayTracing => current_rt = None,
+            Command::EndRayTracing => current_rt = None,
+            Command::SetRayTracingPipeline(p) => { current_rt = if p.is_null() { None } else { Some(*p as *const _) }; }
+            Command::TraceRays { .. } => {
+                if let Some(p) = current_rt {
+                    let pipeline = unsafe { &*p };
+                    for set in &pipeline.set_bindings { record_set(&mut counts, &mut total_sets, set); }
+                }
+            }
+            Command::BeginMesh => current_mesh = None,
+            Command::EndMesh => current_mesh = None,
+            Command::SetMeshPipeline(p) => { current_mesh = if p.is_null() { None } else { Some(*p as *const _) }; }
+            Command::DrawMeshTasks { .. } | Command::DrawMeshTasksIndirect { .. } => {
+                if let Some(p) = current_mesh {
+                    let pipeline = unsafe { &*p };
+                    for set in &pipeline.set_bindings { record_set(&mut counts, &mut total_sets, set); }
+                }
+            }
+            Command::BeginTile => current_tile = None,
+            Command::EndTile => current_tile = None,
+            Command::SetTilePipeline(p) => { current_tile = if p.is_null() { None } else { Some(*p as *const _) }; }
+            Command::DispatchTileGroups { .. } => {
+                if let Some(p) = current_tile {
                     let pipeline = unsafe { &*p };
                     record_set(&mut counts, &mut total_sets, &pipeline.bindings);
                 }
@@ -135,6 +163,12 @@ struct Exec<'a> {
     compute_pipeline: Option<*mut ComputePipeline>,
     in_compute: bool,
     in_blit: bool,
+    rt_pipeline: Option<*mut RayTracingPipeline>,
+    in_ray_tracing: bool,
+    mesh_pipeline: Option<*mut MeshPipeline>,
+    in_mesh: bool,
+    tile_pipeline: Option<*mut TilePipeline>,
+    in_tile: bool,
 }
 
 impl<'a> Exec<'a> {
@@ -159,12 +193,36 @@ impl<'a> Exec<'a> {
             compute_pipeline: None,
             in_compute: false,
             in_blit: false,
+            rt_pipeline: None,
+            in_ray_tracing: false,
+            mesh_pipeline: None,
+            in_mesh: false,
+            tile_pipeline: None,
+            in_tile: false,
         }
     }
 
     fn cleanup(&mut self) {
         if self.render.is_some() {
             let _ = self.end_render();
+        }
+        if self.in_compute {
+            self.in_compute = false;
+        }
+        if self.in_blit {
+            self.in_blit = false;
+        }
+        if self.in_ray_tracing {
+            self.in_ray_tracing = false;
+            self.rt_pipeline = None;
+        }
+        if self.in_mesh {
+            self.in_mesh = false;
+            self.mesh_pipeline = None;
+        }
+        if self.in_tile {
+            self.in_tile = false;
+            self.tile_pipeline = None;
         }
     }
 
@@ -405,6 +463,202 @@ impl<'a> Exec<'a> {
                     )?;
                 }
                 Command::GenerateMipmaps(tex) => self.generate_mipmaps(*tex)?,
+                // ---- Ray tracing ----
+                Command::BeginRayTracing => {
+                    if self.render.is_some() || self.in_compute || self.in_mesh || self.in_tile || self.in_ray_tracing {
+                        return Err("cannot begin ray tracing inside another encoder".into());
+                    }
+                    self.in_ray_tracing = true;
+                    self.rt_pipeline = None;
+                }
+                Command::EndRayTracing => {
+                    if !self.in_ray_tracing { return Err("endRayTracing without active ray tracing encoder".into()); }
+                    self.in_ray_tracing = false;
+                    self.rt_pipeline = None;
+                }
+                Command::SetRayTracingPipeline(p) => {
+                    if !self.in_ray_tracing { return Err("setRayTracingPipeline requires an active ray tracing encoder".into()); }
+                    if (*p).is_null() { return Err("null ray tracing pipeline".into()); }
+                    self.rt_pipeline = Some(*p);
+                }
+                Command::BuildAccelerationStructure(info) => {
+                    if !self.in_ray_tracing { return Err("buildAccelerationStructure requires an active ray tracing encoder".into()); }
+                    if info.dst_as.is_null() { return Err("buildAccelerationStructure requires dst_as".into()); }
+                    let dst = unsafe { &*(info.dst_as as *mut AccelerationStructure) };
+                    let scratch = if info.scratch_buffer.is_null() { None } else { Some(unsafe { &*(info.scratch_buffer as *mut Buffer) }) };
+                    let d = self.device.device();
+                    let as_dev = ash::khr::acceleration_structure::Device::new(self.device.instance(), d);
+                    let bda = ash::khr::buffer_device_address::Device::new(self.device.instance(), d);
+
+                    let mut geometries: Vec<vk::AccelerationStructureGeometryKHR> = Vec::new();
+                    let mut ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR> = Vec::new();
+                    if info.kind == 1 {
+                        let inst_buf = if info.instances_buffer.is_null() { return Err("TLAS build requires instances_buffer".into()); } else { unsafe { &*(info.instances_buffer as *mut Buffer) } };
+                        let inst_addr = unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(inst_buf.handle)) } + info.instances_offset;
+                        let instances = vk::AccelerationStructureGeometryInstancesDataKHR::default()
+                            .array_of_pointers(false)
+                            .data(vk::DeviceOrHostAddressConstKHR { device_address: inst_addr });
+                        let geom = vk::AccelerationStructureGeometryKHR::default()
+                            .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+                            .geometry(vk::AccelerationStructureGeometryDataKHR { instances });
+                        geometries.push(geom);
+                        ranges.push(vk::AccelerationStructureBuildRangeInfoKHR { primitive_count: info.instance_count, primitive_offset: 0, first_vertex: 0, transform_offset: 0 });
+                    } else {
+                        let vb = if info.vertex_buffer.is_null() { return Err("BLAS build requires vertex_buffer".into()); } else { unsafe { &*(info.vertex_buffer as *mut Buffer) } };
+                        let v_addr = unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(vb.handle)) } + info.vertex_offset;
+                        let (i_addr, i_type, prim_count) = if !info.index_buffer.is_null() && info.index_count > 0 {
+                            let ib = unsafe { &*(info.index_buffer as *mut Buffer) };
+                            let a = unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(ib.handle)) } + info.index_offset;
+                            let t = if info.index_type == 1 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 };
+                            (a, t, info.index_count / 3)
+                        } else {
+                            (0u64, vk::IndexType::NONE_KHR, info.vertex_count / 3)
+                        };
+                        let t_addr = if !info.transform_buffer.is_null() {
+                            let tb = unsafe { &*(info.transform_buffer as *mut Buffer) };
+                            (unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(tb.handle)) }) + info.transform_offset
+                        } else { 0u64 };
+                        let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+                            .vertex_format(vk::Format::R32G32B32_SFLOAT)
+                            .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: v_addr })
+                            .vertex_stride(info.vertex_stride.max(12))
+                            .max_vertex(info.vertex_count.saturating_sub(1))
+                            .index_type(i_type)
+                            .index_data(vk::DeviceOrHostAddressConstKHR { device_address: i_addr })
+                            .transform_data(vk::DeviceOrHostAddressConstKHR { device_address: t_addr });
+                        let geom = vk::AccelerationStructureGeometryKHR::default()
+                            .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+                            .geometry(vk::AccelerationStructureGeometryDataKHR { triangles });
+                        geometries.push(geom);
+                        ranges.push(vk::AccelerationStructureBuildRangeInfoKHR { primitive_count: prim_count.max(1), primitive_offset: 0, first_vertex: 0, transform_offset: 0 });
+                    }
+                    let scratch_addr = if let Some(sb) = scratch {
+                        (unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(sb.handle)) }) + info.scratch_offset
+                    } else { 0u64 };
+                    let ty = if info.kind == 1 { vk::AccelerationStructureTypeKHR::TOP_LEVEL } else { vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL };
+                    let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                        .ty(ty)
+                        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+                        .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+                        .dst_acceleration_structure(dst.handle)
+                        .geometries(&geometries)
+                        .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
+                    let range_infos = [ranges.as_slice()];
+                    unsafe { as_dev.cmd_build_acceleration_structures(self.cmd, &[build], &range_infos) };
+                }
+                Command::TraceRays {
+                    raygen_sbt_buffer, raygen_offset, raygen_stride,
+                    miss_sbt_buffer, miss_offset, miss_stride, miss_count: _,
+                    hit_sbt_buffer, hit_offset, hit_stride, hit_count: _,
+                    callable_sbt_buffer, callable_offset, callable_stride, callable_count: _,
+                    width, height, depth,
+                } => {
+                    if !self.in_ray_tracing { return Err("traceRays requires an active ray tracing encoder".into()); }
+                    let pipeline_ptr = self.rt_pipeline.ok_or_else(|| "traceRays requires a ray tracing pipeline to be set".to_string())?;
+                    let pipeline = unsafe { &*pipeline_ptr };
+                    let d = self.device.device();
+                    let bda = ash::khr::buffer_device_address::Device::new(self.device.instance(), d);
+                    let rt_dev = ash::khr::ray_tracing_pipeline::Device::new(self.device.instance(), d);
+                    unsafe { d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::RAY_TRACING_KHR, pipeline.pipeline); }
+                    if !pipeline.set_bindings.is_empty() && !pipeline.set_bindings[0].is_empty() {
+                        let set = self.build_descriptor_set(pipeline.set_layouts[0], &pipeline.set_bindings[0], &self.bindings[2])?;
+                        if !set.is_null() {
+                            unsafe { d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::RAY_TRACING_KHR, pipeline.layout, 0, &[set], &[]); }
+                        }
+                    }
+                    let addr = |buf: *mut Buffer, off: u64| -> Result<u64, String> {
+                        if buf.is_null() { return Ok(0); }
+                        let b = unsafe { &*buf };
+                        Ok(unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b.handle)) } + off)
+                    };
+                    let rg = vk::StridedDeviceAddressRegionKHR { device_address: addr(*raygen_sbt_buffer, *raygen_offset)?, stride: *raygen_stride, size: *raygen_stride };
+                    let ms = vk::StridedDeviceAddressRegionKHR { device_address: addr(*miss_sbt_buffer, *miss_offset)?, stride: *miss_stride, size: (*miss_stride).saturating_mul(1) };
+                    let hg = vk::StridedDeviceAddressRegionKHR { device_address: addr(*hit_sbt_buffer, *hit_offset)?, stride: *hit_stride, size: (*hit_stride).saturating_mul(1) };
+                    let cg = vk::StridedDeviceAddressRegionKHR { device_address: addr(*callable_sbt_buffer, *callable_offset)?, stride: *callable_stride, size: (*callable_stride).saturating_mul(1) };
+                    unsafe { rt_dev.cmd_trace_rays(self.cmd, &rg, &ms, &hg, &cg, *width, *height, *depth); }
+                }
+                // ---- Mesh shaders ----
+                Command::BeginMesh => {
+                    if self.render.is_some() || self.in_compute || self.in_ray_tracing || self.in_tile || self.in_mesh {
+                        return Err("cannot begin mesh inside another encoder".into());
+                    }
+                    self.in_mesh = true;
+                    self.mesh_pipeline = None;
+                }
+                Command::EndMesh => {
+                    if !self.in_mesh { return Err("endMesh without active mesh encoder".into()); }
+                    self.in_mesh = false;
+                    self.mesh_pipeline = None;
+                }
+                Command::SetMeshPipeline(p) => {
+                    if !self.in_mesh { return Err("setMeshPipeline requires an active mesh encoder".into()); }
+                    if (*p).is_null() { return Err("null mesh pipeline".into()); }
+                    self.mesh_pipeline = Some(*p);
+                }
+                Command::DrawMeshTasks { group_count_x, group_count_y, group_count_z } => {
+                    if !self.in_mesh { return Err("drawMeshTasks requires an active mesh encoder".into()); }
+                    let pipeline_ptr = self.mesh_pipeline.ok_or_else(|| "drawMeshTasks requires a mesh pipeline to be set".to_string())?;
+                    let pipeline = unsafe { &*pipeline_ptr };
+                    let d = self.device.device();
+                    unsafe { d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline.pipeline); }
+                    if !pipeline.set_bindings.is_empty() && !pipeline.set_bindings[0].is_empty() {
+                        let set = self.build_descriptor_set(pipeline.set_layouts[0], &pipeline.set_bindings[0], &self.bindings[2])?;
+                        if !set.is_null() {
+                            unsafe { d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline.layout, 0, &[set], &[]); }
+                        }
+                    }
+                    let mesh_dev = ash::ext::mesh_shader::Device::new(self.device.instance(), d);
+                    unsafe { mesh_dev.cmd_draw_mesh_tasks(self.cmd, *group_count_x, *group_count_y, *group_count_z); }
+                }
+                Command::DrawMeshTasksIndirect { buffer, offset, draw_count, stride } => {
+                    if !self.in_mesh { return Err("drawMeshTasksIndirect requires an active mesh encoder".into()); }
+                    let pipeline_ptr = self.mesh_pipeline.ok_or_else(|| "drawMeshTasksIndirect requires a mesh pipeline to be set".to_string())?;
+                    let pipeline = unsafe { &*pipeline_ptr };
+                    if (*buffer).is_null() { return Err("drawMeshTasksIndirect requires a buffer".into()); }
+                    let d = self.device.device();
+                    unsafe { d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline.pipeline); }
+                    if !pipeline.set_bindings.is_empty() && !pipeline.set_bindings[0].is_empty() {
+                        let set = self.build_descriptor_set(pipeline.set_layouts[0], &pipeline.set_bindings[0], &self.bindings[2])?;
+                        if !set.is_null() {
+                            unsafe { d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline.layout, 0, &[set], &[]); }
+                        }
+                    }
+                    let mesh_dev = ash::ext::mesh_shader::Device::new(self.device.instance(), d);
+                    let b = unsafe { &*(*buffer) };
+                    unsafe { mesh_dev.cmd_draw_mesh_tasks_indirect(self.cmd, b.handle, *offset, *draw_count, *stride); }
+                }
+                // ---- Tile shaders (compute-emulation path) ----
+                Command::BeginTile => {
+                    if self.render.is_some() || self.in_compute || self.in_ray_tracing || self.in_mesh || self.in_tile {
+                        return Err("cannot begin tile shading inside another encoder".into());
+                    }
+                    self.in_tile = true;
+                    self.tile_pipeline = None;
+                }
+                Command::EndTile => {
+                    if !self.in_tile { return Err("endTile without active tile encoder".into()); }
+                    self.in_tile = false;
+                    self.tile_pipeline = None;
+                }
+                Command::SetTilePipeline(p) => {
+                    if !self.in_tile { return Err("setTilePipeline requires an active tile encoder".into()); }
+                    if (*p).is_null() { return Err("null tile pipeline".into()); }
+                    self.tile_pipeline = Some(*p);
+                }
+                Command::DispatchTileGroups { groups } => {
+                    if !self.in_tile { return Err("dispatchTileGroups requires an active tile encoder".into()); }
+                    let pipeline_ptr = self.tile_pipeline.ok_or_else(|| "dispatchTileGroups requires a tile pipeline to be set (compute-emulation)".to_string())?;
+                    let pipeline = unsafe { &*pipeline_ptr };
+                    let d = self.device.device();
+                    unsafe { d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline.pipeline); }
+                    if !pipeline.bindings.is_empty() {
+                        let set = self.build_descriptor_set(pipeline.set_layout, &pipeline.bindings, &self.bindings[2])?;
+                        if !set.is_null() {
+                            unsafe { d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline.layout, 0, &[set], &[]); }
+                        }
+                    }
+                    unsafe { d.cmd_dispatch(self.cmd, groups[0].max(1), groups[1].max(1), groups[2].max(1)); }
+                }
                 Command::Present(tex) => {
                     if (*tex).is_null() {
                         return Err("present has no texture".into());

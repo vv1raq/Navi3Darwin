@@ -4,7 +4,7 @@
 use ash::vk;
 use ash::vk::Handle;
 use std::collections::HashMap;
-use std::ffi::{c_void, CString};
+use std::ffi::{c_void, CStr, CString};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -485,4 +485,6 @@ include!("depth_stencil.rs");
 include!("shader.rs");
 include!("render_pass.rs");
 include!("pipeline.rs");
+include!("rt_pipeline.rs");
+include!("mesh_pipeline.rs");
 include!("queue.rs");

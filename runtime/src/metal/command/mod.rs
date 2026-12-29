@@ -153,6 +153,53 @@ pub enum Command {
         buffer: *mut Buffer,
         offset: u64,
     },
+    // ---- Ray tracing (VK_KHR_acceleration_structure / VK_KHR_ray_tracing_pipeline) ----
+    BeginRayTracing,
+    EndRayTracing,
+    SetRayTracingPipeline(*mut RayTracingPipeline),
+    BuildAccelerationStructure(crate::metal::Navi3AccelerationStructureBuildInfo),
+    TraceRays {
+        raygen_sbt_buffer: *mut Buffer,
+        raygen_offset: u64,
+        raygen_stride: u64,
+        miss_sbt_buffer: *mut Buffer,
+        miss_offset: u64,
+        miss_stride: u64,
+        miss_count: u32,
+        hit_sbt_buffer: *mut Buffer,
+        hit_offset: u64,
+        hit_stride: u64,
+        hit_count: u32,
+        callable_sbt_buffer: *mut Buffer,
+        callable_offset: u64,
+        callable_stride: u64,
+        callable_count: u32,
+        width: u32,
+        height: u32,
+        depth: u32,
+    },
+    // ---- Mesh shaders (VK_EXT_mesh_shader) ----
+    BeginMesh,
+    EndMesh,
+    SetMeshPipeline(*mut MeshPipeline),
+    DrawMeshTasks {
+        group_count_x: u32,
+        group_count_y: u32,
+        group_count_z: u32,
+    },
+    DrawMeshTasksIndirect {
+        buffer: *mut Buffer,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    },
+    // ---- Tile shaders (compute-emulation path) ----
+    BeginTile,
+    EndTile,
+    SetTilePipeline(*mut TilePipeline),
+    DispatchTileGroups {
+        groups: [u32; 3],
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,6 +208,9 @@ pub enum EncodingState {
     Render,
     Compute,
     Blit,
+    RayTracing,
+    Mesh,
+    Tile,
 }
 
 pub struct CommandBuffer {
@@ -203,15 +253,12 @@ impl CommandBuffer {
 
     pub fn finish_encoding(&mut self) {
         match self.state {
-            EncodingState::Render => {
-                self.commands.push(Command::EndRender);
-            }
-            EncodingState::Compute => {
-                self.commands.push(Command::EndCompute);
-            }
-            EncodingState::Blit => {
-                self.commands.push(Command::EndBlit);
-            }
+            EncodingState::Render => { self.commands.push(Command::EndRender); }
+            EncodingState::Compute => { self.commands.push(Command::EndCompute); }
+            EncodingState::Blit => { self.commands.push(Command::EndBlit); }
+            EncodingState::RayTracing => { self.commands.push(Command::EndRayTracing); }
+            EncodingState::Mesh => { self.commands.push(Command::EndMesh); }
+            EncodingState::Tile => { self.commands.push(Command::EndTile); }
             EncodingState::None => {}
         }
         self.state = EncodingState::None;

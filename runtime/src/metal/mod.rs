@@ -23,8 +23,9 @@ use ash::vk::Handle;
 
 use command::{render_pass_from_c, Command, CommandBuffer, EncodingState};
 use resource::{
-    shutdown_device_cache, Buffer, ComputePipeline, DepthStencilState, MetalQueue,
-    RenderPipeline, Sampler, ShaderFunction, ShaderLibrary, Texture,
+    shutdown_device_cache, AccelerationStructure, Buffer, ComputePipeline, DepthStencilState,
+    MetalQueue, MeshPipeline, RayTracingPipeline, RenderPipeline, Sampler, ShaderFunction,
+    ShaderLibrary, Texture, TilePipeline,
 };
 use crate::vulkan::VulkanDevice;
 
@@ -239,4 +240,82 @@ pub unsafe extern "C" fn navi3_set_last_error(msg: *const i8) {
 include!("ffi_device.rs");
 include!("ffi_texture.rs");
 include!("ffi_heap_library.rs");
+
+// ---------------------------------------------------------------------------
+// Ray tracing / mesh shader / tile shader C ABI descriptors
+// (must match runtime/include/navi3_metal.h)
+// ---------------------------------------------------------------------------
+
+/// Ray tracing pipeline descriptor (VK_KHR_acceleration_structure +
+/// VK_KHR_ray_tracing_pipeline).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Navi3RayTracingPipelineDesc {
+    pub raygen_shader: *mut c_void,    // *mut ShaderFunction (Stage::RayGeneration)
+    pub miss_shader: *mut c_void,      // *mut ShaderFunction (Stage::Miss) or null
+    pub closest_hit_shader: *mut c_void, // *mut ShaderFunction (Stage::ClosestHit) or null
+    pub any_hit_shader: *mut c_void,   // *mut ShaderFunction (Stage::AnyHit) or null
+    pub intersection_shader: *mut c_void, // *mut ShaderFunction (Stage::Intersection) or null
+    pub callable_shader: *mut c_void,  // *mut ShaderFunction (Stage::Callable) or null
+    pub max_recursion_depth: u32,
+    pub max_payload_size: u32,
+    pub max_attribute_size: u32,
+}
+
+/// Mesh pipeline descriptor (VK_EXT_mesh_shader).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Navi3MeshPipelineDesc {
+    pub object_shader: *mut c_void, // *mut ShaderFunction (Stage::Object/task) or null
+    pub mesh_shader: *mut c_void,   // *mut ShaderFunction (Stage::Mesh)
+    pub fragment_shader: *mut c_void, // *mut ShaderFunction (Stage::Fragment) or null
+    pub max_total_threads: u32,
+    pub max_mesh_output_vertices: u32,
+    pub max_mesh_output_primitives: u32,
+    pub local_size_x: u32,
+    pub local_size_y: u32,
+    pub local_size_z: u32,
+}
+
+/// Tile pipeline descriptor. Native Metal tile shaders have no Vulkan equivalent;
+/// this is a compute-emulation path (kernel-stage shader executed as compute dispatch).
+/// Limitations: no tile memory/imageblocks, no per-tile framebuffer attachments,
+/// no programmable blending, no raster-order groups.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Navi3TilePipelineDesc {
+    pub tile_shader: *mut c_void, // *mut ShaderFunction (Stage::Tile or Kernel)
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub threadgroup_memory_length: u32,
+}
+
+/// Acceleration structure build info (VK_KHR_acceleration_structure).
+/// Plain C ABI: no Vulkan lifetime-bearing structs.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Navi3AccelerationStructureBuildInfo {
+    pub kind: u32, // 0 = BLAS triangles, 1 = TLAS instances
+    pub flags: u32,
+    pub vertex_count: u32,
+    pub vertex_format: u32, // 0 = R32G32B32_SFLOAT
+    pub vertex_offset: u64,
+    pub vertex_stride: u64,
+    pub vertex_buffer: *mut c_void,
+    pub index_buffer: *mut c_void,
+    pub index_offset: u64,
+    pub index_count: u32,
+    pub index_type: u32, // 0=none,1=uint16,2=uint32
+    pub transform_buffer: *mut c_void,
+    pub transform_offset: u64,
+    pub instances_buffer: *mut c_void,
+    pub instances_offset: u64,
+    pub instance_count: u32,
+    pub _pad0: u32,
+    pub dst_as: *mut c_void,      // Navi3AccelerationStructure handle
+    pub scratch_buffer: *mut c_void,
+    pub scratch_offset: u64,
+    pub scratch_size: u64,
+}
+
 include!("ffi_pipeline.rs");

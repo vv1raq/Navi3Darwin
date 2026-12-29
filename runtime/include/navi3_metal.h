@@ -324,6 +324,89 @@ uint32_t navi3_feature_supported(uint32_t feature);
 /* Copies a stable status string (including unsupported reason). Returns required bytes incl. NUL. */
 size_t navi3_feature_status(uint32_t feature, char *out, size_t cap);
 
+/* ---- Ray tracing / mesh / tile (Vulkan-backed; feature-gated at runtime) ---- */
+
+typedef struct Navi3RayTracingPipelineDesc {
+    void* raygen_shader;
+    void* miss_shader;
+    void* closest_hit_shader;
+    void* any_hit_shader;
+    void* intersection_shader;
+    void* callable_shader;
+    uint32_t max_recursion_depth;
+    uint32_t max_payload_size;
+    uint32_t max_attribute_size;
+} Navi3RayTracingPipelineDesc;
+
+typedef struct Navi3MeshPipelineDesc {
+    void* object_shader;
+    void* mesh_shader;
+    void* fragment_shader;
+    uint32_t max_total_threads;
+    uint32_t max_mesh_output_vertices;
+    uint32_t max_mesh_output_primitives;
+    uint32_t local_size_x;
+    uint32_t local_size_y;
+    uint32_t local_size_z;
+} Navi3MeshPipelineDesc;
+
+typedef struct Navi3TilePipelineDesc {
+    void* tile_shader;
+    uint32_t tile_width;
+    uint32_t tile_height;
+    uint32_t threadgroup_memory_length;
+} Navi3TilePipelineDesc;
+
+typedef struct Navi3AccelerationStructureBuildInfo {
+    uint32_t kind; /* 0=BLAS triangles, 1=TLAS instances */
+    uint32_t flags;
+    uint32_t vertex_count;
+    uint32_t vertex_format; /* 0 = R32G32B32_SFLOAT */
+    uint64_t vertex_offset;
+    uint64_t vertex_stride;
+    void*    vertex_buffer;
+    void*    index_buffer;
+    uint64_t index_offset;
+    uint32_t index_count;
+    uint32_t index_type; /* 0=none,1=uint16,2=uint32 */
+    void*    transform_buffer;
+    uint64_t transform_offset;
+    void*    instances_buffer;
+    uint64_t instances_offset;
+    uint32_t instance_count;
+    uint32_t _pad0;
+    void*    dst_as;
+    void*    scratch_buffer;
+    uint64_t scratch_offset;
+    uint64_t scratch_size;
+} Navi3AccelerationStructureBuildInfo;
+
+void* navi3_rt_pipeline_create(void* vk_device, const Navi3RayTracingPipelineDesc* desc, char* errbuf, size_t errcap);
+void  navi3_rt_pipeline_destroy(void* pipeline);
+void* navi3_mesh_pipeline_create(void* vk_device, const Navi3MeshPipelineDesc* desc, char* errbuf, size_t errcap);
+void  navi3_mesh_pipeline_destroy(void* pipeline);
+void* navi3_tile_pipeline_create(void* vk_device, const Navi3TilePipelineDesc* desc, char* errbuf, size_t errcap);
+void  navi3_tile_pipeline_destroy(void* pipeline);
+void* navi3_acceleration_structure_create(void* vk_device, const Navi3AccelerationStructureBuildInfo* info, char* errbuf, size_t errcap);
+void  navi3_acceleration_structure_destroy(void* as_handle);
+
+void navi3_cmd_begin_ray_tracing(void* cmdbuf);
+void navi3_cmd_set_rt_pipeline(void* cmdbuf, void* pipeline);
+void navi3_cmd_build_acceleration_structure(void* cmdbuf, const Navi3AccelerationStructureBuildInfo* info);
+void navi3_cmd_trace_rays(void* cmdbuf,
+    void* raygen_sbt_buffer, uint64_t raygen_offset, uint64_t raygen_stride,
+    void* miss_sbt_buffer, uint64_t miss_offset, uint64_t miss_stride, uint32_t miss_count,
+    void* hit_sbt_buffer, uint64_t hit_offset, uint64_t hit_stride, uint32_t hit_count,
+    void* callable_sbt_buffer, uint64_t callable_offset, uint64_t callable_stride, uint32_t callable_count,
+    uint32_t width, uint32_t height, uint32_t depth);
+void navi3_cmd_begin_mesh(void* cmdbuf);
+void navi3_cmd_set_mesh_pipeline(void* cmdbuf, void* pipeline);
+void navi3_cmd_draw_mesh_threadgroups(void* cmdbuf, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z);
+void navi3_cmd_draw_mesh_threadgroups_indirect(void* cmdbuf, void* buffer, uint64_t offset, uint32_t draw_count, uint32_t stride);
+void navi3_cmd_begin_tile(void* cmdbuf);
+void navi3_cmd_set_tile_pipeline(void* cmdbuf, void* pipeline);
+void navi3_cmd_dispatch_tile(void* cmdbuf, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z);
+
 #ifdef __cplusplus
 }
 #endif

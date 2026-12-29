@@ -872,16 +872,258 @@ pub unsafe extern "C" fn navi3_destroy_queue(queue_handle: *mut c_void) {
     }
 }
 
-/// Unified feature support contract for optional/unsupported backend features.
-/// 0=ray_tracing, 1=mesh_shaders, 2=tile_shaders, 3=iosurface_import,
-/// 4=argument_buffers_tier2, 5=indirect_command_buffers.
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Ray tracing / mesh / tile / acceleration-structure FFI
+// ---------------------------------------------------------------------------
+
+/// # Safety
+/// `vk_device` must be a live handle and `desc` readable.
+#[no_mangle]
+pub unsafe extern "C" fn navi3_rt_pipeline_create(
+    vk_device: *mut c_void,
+    desc: *const Navi3RayTracingPipelineDesc,
+    errbuf: *mut std::ffi::c_char,
+    errcap: usize,
+) -> *mut c_void {
+    write_errbuf(errbuf, errcap, "");
+    if vk_device.is_null() || desc.is_null() {
+        let msg = "null Vulkan device or ray tracing pipeline descriptor";
+        set_error(msg);
+        write_errbuf(errbuf, errcap, msg);
+        return ptr::null_mut();
+    }
+    match RayTracingPipeline::create(vk_device as *mut VulkanDevice, &*desc) {
+        Ok(p) => { clear_error(); Box::into_raw(p) as *mut c_void }
+        Err(e) => { set_error(&e); write_errbuf(errbuf, errcap, &e); ptr::null_mut() }
+    }
+}
+
+/// # Safety
+/// `pipeline` must be null or a live handle from `navi3_rt_pipeline_create`.
+#[no_mangle]
+pub unsafe extern "C" fn navi3_rt_pipeline_destroy(pipeline: *mut c_void) {
+    if !pipeline.is_null() { drop(Box::from_raw(pipeline as *mut RayTracingPipeline)); }
+}
+
+/// # Safety
+/// `vk_device` must be a live handle and `desc` readable.
+#[no_mangle]
+pub unsafe extern "C" fn navi3_mesh_pipeline_create(
+    vk_device: *mut c_void,
+    desc: *const Navi3MeshPipelineDesc,
+    errbuf: *mut std::ffi::c_char,
+    errcap: usize,
+) -> *mut c_void {
+    write_errbuf(errbuf, errcap, "");
+    if vk_device.is_null() || desc.is_null() {
+        let msg = "null Vulkan device or mesh pipeline descriptor";
+        set_error(msg);
+        write_errbuf(errbuf, errcap, msg);
+        return ptr::null_mut();
+    }
+    match MeshPipeline::create(vk_device as *mut VulkanDevice, &*desc) {
+        Ok(p) => { clear_error(); Box::into_raw(p) as *mut c_void }
+        Err(e) => { set_error(&e); write_errbuf(errbuf, errcap, &e); ptr::null_mut() }
+    }
+}
+
+/// # Safety
+/// `pipeline` must be null or a live handle from `navi3_mesh_pipeline_create`.
+#[no_mangle]
+pub unsafe extern "C" fn navi3_mesh_pipeline_destroy(pipeline: *mut c_void) {
+    if !pipeline.is_null() { drop(Box::from_raw(pipeline as *mut MeshPipeline)); }
+}
+
+/// # Safety
+/// `vk_device` must be a live handle and `desc` readable.
+#[no_mangle]
+pub unsafe extern "C" fn navi3_tile_pipeline_create(
+    vk_device: *mut c_void,
+    desc: *const Navi3TilePipelineDesc,
+    errbuf: *mut std::ffi::c_char,
+    errcap: usize,
+) -> *mut c_void {
+    write_errbuf(errbuf, errcap, "");
+    if vk_device.is_null() || desc.is_null() {
+        let msg = "null Vulkan device or tile pipeline descriptor";
+        set_error(msg);
+        write_errbuf(errbuf, errcap, msg);
+        return ptr::null_mut();
+    }
+    match TilePipeline::create(vk_device as *mut VulkanDevice, &*desc) {
+        Ok(p) => { clear_error(); Box::into_raw(p) as *mut c_void }
+        Err(e) => { set_error(&e); write_errbuf(errbuf, errcap, &e); ptr::null_mut() }
+    }
+}
+
+/// # Safety
+/// `pipeline` must be null or a live handle from `navi3_tile_pipeline_create`.
+#[no_mangle]
+pub unsafe extern "C" fn navi3_tile_pipeline_destroy(pipeline: *mut c_void) {
+    if !pipeline.is_null() { drop(Box::from_raw(pipeline as *mut TilePipeline)); }
+}
+
+/// # Safety
+/// `vk_device` must be a live handle and `info` readable.
+#[no_mangle]
+pub unsafe extern "C" fn navi3_acceleration_structure_create(
+    vk_device: *mut c_void,
+    info: *const Navi3AccelerationStructureBuildInfo,
+    errbuf: *mut std::ffi::c_char,
+    errcap: usize,
+) -> *mut c_void {
+    write_errbuf(errbuf, errcap, "");
+    if vk_device.is_null() || info.is_null() {
+        let msg = "null Vulkan device or acceleration structure build info";
+        set_error(msg);
+        write_errbuf(errbuf, errcap, msg);
+        return ptr::null_mut();
+    }
+    match AccelerationStructure::create(vk_device as *mut VulkanDevice, &*info) {
+        Ok(p) => { clear_error(); Box::into_raw(p) as *mut c_void }
+        Err(e) => { set_error(&e); write_errbuf(errbuf, errcap, &e); ptr::null_mut() }
+    }
+}
+
+/// # Safety
+/// `as_handle` must be null or a live handle from `navi3_acceleration_structure_create`.
+#[no_mangle]
+pub unsafe extern "C" fn navi3_acceleration_structure_destroy(as_handle: *mut c_void) {
+    if !as_handle.is_null() { drop(Box::from_raw(as_handle as *mut AccelerationStructure)); }
+}
+
+// ---------------------------------------------------------------------------
+// RT/mesh/tile command encoding FFI
+// ---------------------------------------------------------------------------
+
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_begin_ray_tracing(cmdbuf: *mut c_void) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    begin_encoder(cb, EncodingState::RayTracing, Command::BeginRayTracing);
+}
+
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_set_rt_pipeline(cmdbuf: *mut c_void, pipeline: *mut c_void) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    if !require_state(cb, EncodingState::RayTracing, "setRayTracingPipeline") { return; }
+    if pipeline.is_null() { let msg="null ray tracing pipeline"; cb.set_error(msg); set_error(msg); return; }
+    cb.push(Command::SetRayTracingPipeline(pipeline as *mut RayTracingPipeline));
+}
+
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_build_acceleration_structure(
+    cmdbuf: *mut c_void,
+    info: *const Navi3AccelerationStructureBuildInfo,
+) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    if !require_state(cb, EncodingState::RayTracing, "buildAccelerationStructure") { return; }
+    if info.is_null() { let msg="null acceleration structure build info"; cb.set_error(msg); set_error(msg); return; }
+    cb.push(Command::BuildAccelerationStructure(*info));
+}
+
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_trace_rays(
+    cmdbuf: *mut c_void,
+    raygen_sbt_buffer: *mut c_void, raygen_offset: u64, raygen_stride: u64,
+    miss_sbt_buffer: *mut c_void, miss_offset: u64, miss_stride: u64, miss_count: u32,
+    hit_sbt_buffer: *mut c_void, hit_offset: u64, hit_stride: u64, hit_count: u32,
+    callable_sbt_buffer: *mut c_void, callable_offset: u64, callable_stride: u64, callable_count: u32,
+    width: u32, height: u32, depth: u32,
+) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    if !require_state(cb, EncodingState::RayTracing, "traceRays") { return; }
+    cb.push(Command::TraceRays {
+        raygen_sbt_buffer: raygen_sbt_buffer as *mut Buffer, raygen_offset, raygen_stride,
+        miss_sbt_buffer: miss_sbt_buffer as *mut Buffer, miss_offset, miss_stride, miss_count,
+        hit_sbt_buffer: hit_sbt_buffer as *mut Buffer, hit_offset, hit_stride, hit_count,
+        callable_sbt_buffer: callable_sbt_buffer as *mut Buffer, callable_offset, callable_stride, callable_count,
+        width, height, depth,
+    });
+}
+
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_begin_mesh(cmdbuf: *mut c_void) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    begin_encoder(cb, EncodingState::Mesh, Command::BeginMesh);
+}
+
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_set_mesh_pipeline(cmdbuf: *mut c_void, pipeline: *mut c_void) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    if !require_state(cb, EncodingState::Mesh, "setMeshPipeline") { return; }
+    if pipeline.is_null() { let msg="null mesh pipeline"; cb.set_error(msg); set_error(msg); return; }
+    cb.push(Command::SetMeshPipeline(pipeline as *mut MeshPipeline));
+}
+
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_draw_mesh_threadgroups(
+    cmdbuf: *mut c_void, groups_x: u32, groups_y: u32, groups_z: u32,
+) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    if !require_state(cb, EncodingState::Mesh, "drawMeshThreadgroups") { return; }
+    cb.push(Command::DrawMeshTasks { group_count_x: groups_x, group_count_y: groups_y, group_count_z: groups_z });
+}
+
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_draw_mesh_threadgroups_indirect(
+    cmdbuf: *mut c_void, buffer: *mut c_void, offset: u64, draw_count: u32, stride: u32,
+) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    if !require_state(cb, EncodingState::Mesh, "drawMeshThreadgroupsIndirect") { return; }
+    cb.push(Command::DrawMeshTasksIndirect { buffer: buffer as *mut Buffer, offset, draw_count, stride });
+}
+
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_begin_tile(cmdbuf: *mut c_void) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    begin_encoder(cb, EncodingState::Tile, Command::BeginTile);
+}
+
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_set_tile_pipeline(cmdbuf: *mut c_void, pipeline: *mut c_void) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    if !require_state(cb, EncodingState::Tile, "setTilePipeline") { return; }
+    if pipeline.is_null() { let msg="null tile pipeline"; cb.set_error(msg); set_error(msg); return; }
+    cb.push(Command::SetTilePipeline(pipeline as *mut TilePipeline));
+}
+
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_dispatch_tile(
+    cmdbuf: *mut c_void, groups_x: u32, groups_y: u32, groups_z: u32,
+) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    if !require_state(cb, EncodingState::Tile, "dispatchTile") { return; }
+    cb.push(Command::DispatchTileGroups { groups: [groups_x, groups_y, groups_z] });
+}
+
+// ---------------------------------------------------------------------------
+// Unified feature support contract
+// 0=ray_tracing, 1=mesh_shaders, 2=tile_shaders, 3=iosurface_import,
+// 4=argument_buffers_tier2, 5=indirect_command_buffers.
+// ---------------------------------------------------------------------------
+
 #[no_mangle]
 pub extern "C" fn navi3_feature_supported(feature: u32) -> u32 {
     match feature {
-        3 => cfg!(target_os = "macos") as u32, // implementation exists; runtime also requires VK_EXT_metal_objects
-        4 => 1, // Tier 2 argument-buffer materialization
-        5 => 1, // Vulkan indirect draw/dispatch encoding/execution path
-        _ => 0, // RT / mesh / native tile shaders are not fully implemented
+        0 => 1, // RT path implemented (VK_KHR_acceleration_structure + VK_KHR_ray_tracing_pipeline) when device supports it
+        1 => 1, // Mesh path implemented (VK_EXT_mesh_shader) when device supports it
+        2 => 1, // Tile shaders supported via compute-emulation (limited; no tile memory/imageblocks)
+        3 => cfg!(target_os = "macos") as u32,
+        4 => 1,
+        5 => 1,
+        _ => 0,
     }
 }
 
@@ -892,9 +1134,9 @@ pub extern "C" fn navi3_feature_supported(feature: u32) -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn navi3_feature_status(feature: u32, out: *mut i8, cap: usize) -> usize {
     let msg = match feature {
-        0 => "ray tracing: unsupported (no VK_KHR_acceleration_structure/ray-query/RT pipeline integration in Navi3 backend; feature-gated off)",
-        1 => "mesh shaders: unsupported (no VK_EXT_mesh_shader pipeline creation/dispatch path in Navi3 backend; feature-gated off)",
-        2 => "tile shaders: unsupported as native Metal tile shaders (limited compute-emulation only for kernel-stage compatible entry points; no tile attachments/imageblocks/memory)",
+        0 => "ray tracing: implemented via VK_KHR_acceleration_structure + VK_KHR_ray_tracing_pipeline (requires device support; feature-gated at runtime)",
+        1 => "mesh shaders: implemented via VK_EXT_mesh_shader (requires device support; feature-gated at runtime)",
+        2 => "tile shaders: compute-emulation only (no native Vulkan tile shaders/imageblocks/tile memory/framebuffer fetch); kernel/tile-stage entry point is dispatched as compute",
         3 => if cfg!(target_os = "macos") {
             "IOSurface import/present: backend path implemented on macOS; zero-copy requires VK_EXT_metal_objects at runtime, otherwise CPU readback fallback is used"
         } else {

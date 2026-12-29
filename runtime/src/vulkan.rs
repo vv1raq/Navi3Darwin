@@ -57,6 +57,10 @@ pub struct VulkanFeatures {
     pub timeline_semaphore: bool,
     pub synchronization2: bool,
     pub dynamic_rendering: bool,
+    pub buffer_device_address: bool,
+    pub acceleration_structure: bool,
+    pub ray_tracing_pipeline: bool,
+    pub mesh_shader: bool,
 }
 
 /// Owns the Vulkan loader, instance and logical device. Drop order is device -> instance.
@@ -176,6 +180,51 @@ impl VulkanDevice {
                 }
             }
         }
+
+        // RT/mesh feature negotiation (optional).
+        let has_bda = has_ext(b"VK_KHR_buffer_device_address\0");
+        let has_accel = has_ext(b"VK_KHR_acceleration_structure\0");
+        let has_rt = has_ext(b"VK_KHR_ray_tracing_pipeline\0");
+        let has_dho = has_ext(b"VK_KHR_deferred_host_operations\0");
+        let has_mesh = has_ext(b"VK_EXT_mesh_shader\0");
+        // Query feature support before enabling.
+        let mut feat2 = vk::PhysicalDeviceFeatures2::default();
+        let mut bda_feat = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+        let mut accel_feat = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+        let mut rt_feat = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
+        let mut mesh_feat = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+        feat2 = feat2.push_next(&mut bda_feat).push_next(&mut accel_feat).push_next(&mut rt_feat).push_next(&mut mesh_feat);
+        unsafe { instance.get_physical_device_features2(physical, &mut feat2); }
+
+        let can_rt = has_bda && has_accel && has_rt && has_dho
+            && bda_feat.buffer_device_address == vk::TRUE
+            && accel_feat.acceleration_structure == vk::TRUE
+            && rt_feat.ray_tracing_pipeline == vk::TRUE;
+        let can_mesh = has_mesh && mesh_feat.mesh_shader == vk::TRUE;
+
+        let mut enabled_bda = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+        let mut enabled_accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+        let mut enabled_rt = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
+        let mut enabled_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+        if can_rt {
+            for name in [b"VK_KHR_buffer_device_address\0".as_slice(), b"VK_KHR_acceleration_structure\0".as_slice(), b"VK_KHR_ray_tracing_pipeline\0".as_slice(), b"VK_KHR_deferred_host_operations\0".as_slice()] {
+                if !enabled_ext_names.iter().any(|n| *n == name) { enabled_ext_names.push(name); }
+            }
+            enabled_bda.buffer_device_address = vk::TRUE;
+            enabled_accel.acceleration_structure = vk::TRUE;
+            enabled_rt.ray_tracing_pipeline = vk::TRUE;
+            features.buffer_device_address = true;
+            features.acceleration_structure = true;
+            features.ray_tracing_pipeline = true;
+        }
+        if can_mesh {
+            let name = b"VK_EXT_mesh_shader\0".as_slice();
+            if !enabled_ext_names.iter().any(|n| *n == name) { enabled_ext_names.push(name); }
+            enabled_mesh.mesh_shader = vk::TRUE;
+            if mesh_feat.task_shader == vk::TRUE { enabled_mesh.task_shader = vk::TRUE; }
+            features.mesh_shader = true;
+        }
+
         let enabled_ext_ptrs: Vec<*const i8> = enabled_ext_names.iter().map(|n| n.as_ptr() as *const i8).collect();
         let mut device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_info)
@@ -194,7 +243,17 @@ impl VulkanDevice {
         if supported.draw_indirect_first_instance == vk::TRUE { enabled.draw_indirect_first_instance = vk::TRUE; }
         if supported.geometry_shader == vk::TRUE { enabled.geometry_shader = vk::TRUE; }
         if supported.tessellation_shader == vk::TRUE { enabled.tessellation_shader = vk::TRUE; }
+        // shaderInt64 may be needed for some RT flows; enable opportunistically.
+        if supported.shader_int64 == vk::TRUE { enabled.shader_int64 = vk::TRUE; }
         device_info = device_info.enabled_features(&enabled);
+        if features.ray_tracing_pipeline {
+            device_info = device_info.push_next(&mut enabled_bda).push_next(&mut enabled_accel).push_next(&mut enabled_rt);
+        } else if features.buffer_device_address {
+            device_info = device_info.push_next(&mut enabled_bda);
+        }
+        if features.mesh_shader {
+            device_info = device_info.push_next(&mut enabled_mesh);
+        }
 
         let device = match unsafe { instance.create_device(physical, &device_info, None) } {
             Ok(v) => v,
