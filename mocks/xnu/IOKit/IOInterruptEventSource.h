@@ -2,7 +2,10 @@
 #include "../libkern/c++/OSObject.h"
 #include "IOWorkLoop.h"
 class IOService;
-class IOEventSource : public OSObject { public: virtual ~IOEventSource()=default; };
+class IOEventSource : public OSObject { public:
+    typedef void (*Action)(OSObject* owner, IOEventSource* sender, int count);
+    virtual ~IOEventSource()=default;
+};
 class IOInterruptEventSource : public IOEventSource {
 public:
     typedef void (*Action)(OSObject* owner, IOInterruptEventSource* sender, int count);

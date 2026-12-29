@@ -7,7 +7,6 @@
 static inline void IOLog(const char* fmt, ...) {
     va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
 }
-static inline void IOSleep(unsigned ms) { (void)ms; }
 #define kprintf IOLog
 #ifndef NULL
 #define NULL nullptr

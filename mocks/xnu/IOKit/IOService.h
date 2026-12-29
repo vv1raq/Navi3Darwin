@@ -14,6 +14,7 @@ struct IOPMPowerState { uint32_t version; uint32_t capabilityFlags; uint32_t out
 #include "IOInterruptEventSource.h"
 #include "OSDictionary.h"
 #include "OSString.h"
+#include "OSArray.h"
 #include "IOTypes.h"
 #include <map>
 #include <string>
@@ -65,7 +66,23 @@ public:
         s->release();
         return ok;
     }
+    // Added for A1: real IOKit has setProperty(const char*, uint64_t, int).
+    bool setProperty(const char* key, uint64_t v, int /*bits*/) {
+        if (!key) return false;
+        OSNumber* n = OSNumber::withNumber(v, 64);
+        if (!n) return false;
+        bool ok = setProperty(key, static_cast<OSObject*>(n));
+        n->release();
+        return ok;
+    }
+    // Added for A1: real IOKit has getRegistryEntryID().
+    uint64_t getRegistryEntryID(void) { return registryID; }
+    void setRegistryEntryID(uint64_t id) { registryID = id; }
+    // Added for A1: real IOKit has copyProperty().
+    OSObject* copyProperty(const char* key) { return getProperty(key); }
     virtual IOReturn messageClients(UInt32 type, void* argument = nullptr, uint32_t argumentSize = 0) { (void)type; (void)argument; (void)argumentSize; return kIOReturnSuccess; }
+private:
+    uint64_t registryID = 0;
 };
 
 #define OSTypeAlloc(cls) new cls()
