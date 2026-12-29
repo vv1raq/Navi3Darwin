@@ -66,17 +66,19 @@ static void navi3_fill_blas_build_info(Navi3AccelerationStructureBuildInfo *info
         MTLAccelerationStructureGeometryDescriptor *g0 = d.geometryDescriptors.firstObject;
         if ([g0 isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]]) {
             MTLAccelerationStructureTriangleGeometryDescriptor *tg = (MTLAccelerationStructureTriangleGeometryDescriptor*)g0;
+            NSUInteger triCount = tg.triangleCount;
             if ([tg.vertexBuffer isKindOfClass:[Navi3MetalBuffer class]]) {
                 info->vertex_buffer = ((Navi3MetalBuffer*)tg.vertexBuffer).handle;
                 info->vertex_offset = (uint64_t)tg.vertexBufferOffset;
                 info->vertex_stride = tg.vertexStride ? (uint64_t)tg.vertexStride : 12;
-                info->vertex_count = (uint32_t)tg.vertexCount;
+                /* MTLAccelerationStructureTriangleGeometryDescriptor does not expose vertexCount; use conservative bound. */
+                info->vertex_count = (uint32_t)(triCount * 3);
                 info->vertex_format = 0;
             }
             if ([tg.indexBuffer isKindOfClass:[Navi3MetalBuffer class]]) {
                 info->index_buffer = ((Navi3MetalBuffer*)tg.indexBuffer).handle;
                 info->index_offset = (uint64_t)tg.indexBufferOffset;
-                info->index_count = (uint32_t)tg.indexCount;
+                info->index_count = (uint32_t)(triCount * 3);
                 info->index_type = (tg.indexType == MTLIndexTypeUInt16) ? 1 : 2;
             }
             if ([tg.transformationMatrixBuffer isKindOfClass:[Navi3MetalBuffer class]]) {
@@ -106,10 +108,15 @@ static void navi3_fill_blas_build_info(Navi3AccelerationStructureBuildInfo *info
     navi3_cmd_build_acceleration_structure(_cb.handle, &info);
 }
 
-- (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure descriptor:(MTLAccelerationStructureDescriptor *)descriptor destinationAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure scratchBuffer:(id<MTLBuffer>)scratchBuffer scratchBufferOffset:(NSUInteger)scratchBufferOffset {
+- (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure descriptor:(MTLAccelerationStructureDescriptor *)descriptor destination:(id<MTLAccelerationStructure>)destinationAccelerationStructure scratchBuffer:(id<MTLBuffer>)scratchBuffer scratchBufferOffset:(NSUInteger)scratchBufferOffset {
     /* Refit not yet implemented as a distinct Vulkan refit path; fallback to rebuild into destination. */
     id<MTLAccelerationStructure> dst = destinationAccelerationStructure ? destinationAccelerationStructure : sourceAccelerationStructure;
     [self buildAccelerationStructure:dst descriptor:descriptor scratchBuffer:scratchBuffer scratchBufferOffset:scratchBufferOffset];
+}
+
+- (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure descriptor:(MTLAccelerationStructureDescriptor *)descriptor destination:(id<MTLAccelerationStructure>)destinationAccelerationStructure scratchBuffer:(id<MTLBuffer>)scratchBuffer scratchBufferOffset:(NSUInteger)scratchBufferOffset options:(MTLAccelerationStructureRefitOptions)options {
+    (void)options;
+    [self refitAccelerationStructure:sourceAccelerationStructure descriptor:descriptor destination:destinationAccelerationStructure scratchBuffer:scratchBuffer scratchBufferOffset:scratchBufferOffset];
 }
 
 - (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
