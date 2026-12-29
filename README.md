@@ -4,7 +4,7 @@ Experimental macOS driver for AMD RDNA 3 (Navi 3x) GPUs.
 
 **Main device: AMD RX 7800 XT**
 
-**Current version: 0.0.1c (pre-alpha, experimental).**
+**Current version: 0.0.1d (pre-alpha, experimental).**
 
 ## Overview
 
@@ -12,7 +12,23 @@ Navi3Darwin is an independent, from-scratch driver project targeting AMD Radeon 
 
 Apple's native AMD driver stack ends at RDNA 2 (Navi 2x); RDNA 3 devices are not recognized or initialized by `AMDRadeonX6000`. This project implements its own kernel-mode and user-mode components to bring up RDNA 3 hardware on macOS.
 
-**Status: early bring-up.** The driver loads in read-only mode and performs no GPU initialization by default. Register configuration and firmware loading (PSP SOS, GC microcode) run only when the `RDNA3Bringup` property is set, and none of it has been validated on real hardware. No graphics acceleration, no Metal, no display output.
+## Project status
+
+**Pre-alpha: the core driver logic is implemented and host-tested; hardware validation is the next milestone.**
+
+| Area | State |
+|---|---|
+| PCI attach, IP discovery, read-only default | Implemented, mock-tested |
+| PSP, SMU, GMC/GPUVM, interrupts | Implemented to varying degrees, bring-up gated |
+| GFX, MES, SDMA, rings | Implemented to varying degrees, bring-up gated |
+| DCN 3.2 display | Partial, bring-up gated |
+| Vulkan/Metal runtime, MSL compiler | Partial (subset) |
+
+Tests (2026-12-29, Linux): `make test-c` passes; `cargo test --features accel` passes (132 tests, Rust 1.91). Tests that need remu or a software Vulkan driver may skip.
+
+**Not yet available:** nothing has been run on real RDNA 3 hardware, so there is no confirmed acceleration, Metal or display output. See the [support matrix](docs/support-matrix.md) for per-feature detail.
+
+**Next milestone (RX 7800 XT):** KEXT loads, IP discovery succeeds, PSP reports SOS alive.
 
 ## Architecture
 
@@ -85,6 +101,7 @@ The checked-in project builds unsigned (`CODE_SIGNING_ALLOWED = NO`), so no Appl
 - Display: modeset/page-flip/HPD/EDID/link paths are implemented in core + ABI but are bringup-gated and not hardware-validated; full DCN cold bring-up (DIO/PHY/MPC/DMUB messaging, HDMI/DP PHY programming) is incomplete
 - Nothing has been run on real RDNA 3 hardware; all driver code is tested against mocks only
 - No signed binary or installer is shipped; build and sign the `.kext` yourself
+- User clients do not check privileges yet: any local process can open the driver
 - No stability guarantee; may cause hangs or panics
 
 ## License

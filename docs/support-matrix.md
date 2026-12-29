@@ -65,6 +65,7 @@ This document is the canonical snapshot of what Navi3Darwin supports. Update it 
 ## Known limitations (release blockers)
 
 - No validation on real RDNA 3 hardware (all core paths mock-tested only).
+- User clients have no privilege check (`clientHasPrivilege`); add before wider testing.
 - No signed/notarized distributable; KEXT loading requires local signing/policy.
 - No graphics/display output guarantee; DCN cold bring-up/modeset/page-flip paths are mock-tested software state machines only (no real DISPCLK/SMU programming, no HDMI PHY programming, no HW-validated DML/DMUB/PHY).
 - N48N scanout/scanx can drive DCN software state machine in mock tests; no real Metal present / HW scanout validation.
