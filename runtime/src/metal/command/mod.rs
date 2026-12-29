@@ -158,6 +158,18 @@ pub enum Command {
     EndRayTracing,
     SetRayTracingPipeline(*mut RayTracingPipeline),
     BuildAccelerationStructure(crate::metal::Navi3AccelerationStructureBuildInfo),
+    RefitAccelerationStructure(crate::metal::Navi3AccelerationStructureBuildInfo),
+    CopyAccelerationStructure {
+        src: *mut AccelerationStructure,
+        dst: *mut AccelerationStructure,
+        mode: u32, // 0=clone,1=compact
+    },
+    WriteAccelerationStructureSizes {
+        src: *mut AccelerationStructure,
+        dst_buffer: *mut Buffer,
+        offset: u64,
+        size_data_type: u32, // 0=u64,1=u32
+    },
     TraceRays {
         raygen_sbt_buffer: *mut Buffer,
         raygen_offset: u64,

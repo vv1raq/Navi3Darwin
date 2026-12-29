@@ -1027,6 +1027,45 @@ pub unsafe extern "C" fn navi3_cmd_build_acceleration_structure(
 
 /// # Safety
 #[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_refit_acceleration_structure(
+    cmdbuf: *mut c_void,
+    info: *const Navi3AccelerationStructureBuildInfo,
+) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    if !require_state(cb, EncodingState::RayTracing, "refitAccelerationStructure") { return; }
+    if info.is_null() { let msg="null acceleration structure build info"; cb.set_error(msg); set_error(msg); return; }
+    cb.push(Command::RefitAccelerationStructure(*info));
+}
+
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_copy_acceleration_structure(
+    cmdbuf: *mut c_void,
+    src: *mut c_void,
+    dst: *mut c_void,
+    compact: u32,
+) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    if !require_state(cb, EncodingState::RayTracing, "copyAccelerationStructure") { return; }
+    cb.push(Command::CopyAccelerationStructure { src: src as *mut AccelerationStructure, dst: dst as *mut AccelerationStructure, mode: compact });
+}
+
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_write_acceleration_structure_size(
+    cmdbuf: *mut c_void,
+    src: *mut c_void,
+    dst_buffer: *mut c_void,
+    offset: u64,
+    size_data_type: u32,
+) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    if !require_state(cb, EncodingState::RayTracing, "writeAccelerationStructureSize") { return; }
+    cb.push(Command::WriteAccelerationStructureSizes { src: src as *mut AccelerationStructure, dst_buffer: dst_buffer as *mut Buffer, offset, size_data_type });
+}
+
+/// # Safety
+#[no_mangle]
 pub unsafe extern "C" fn navi3_cmd_trace_rays(
     cmdbuf: *mut c_void,
     raygen_sbt_buffer: *mut c_void, raygen_offset: u64, raygen_stride: u64,

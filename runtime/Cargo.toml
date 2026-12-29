@@ -31,6 +31,12 @@ path = "examples/metal_smoke.rs"
 # End-to-end Metal launch logic: device -> queue -> MSL -> pipeline -> draw -> readback.
 required-features = ["accel"]
 
+[[example]]
+name = "rt_mesh_tile_smoke"
+path = "examples/rt_mesh_tile_smoke.rs"
+# Minimal RT/mesh/tile smoke (Vulkan/RADV, feature-gated).
+required-features = ["accel"]
+
 [features]
 default = []
 # Graphics acceleration path: AIR -> SPIR-V translation + Metal bridge.

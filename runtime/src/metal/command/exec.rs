@@ -482,69 +482,42 @@ impl<'a> Exec<'a> {
                     self.rt_pipeline = Some(*p);
                 }
                 Command::BuildAccelerationStructure(info) => {
-                    if !self.in_ray_tracing { return Err("buildAccelerationStructure requires an active ray tracing encoder".into()); }
-                    if info.dst_as.is_null() { return Err("buildAccelerationStructure requires dst_as".into()); }
-                    let dst = unsafe { &*(info.dst_as as *mut AccelerationStructure) };
-                    let scratch = if info.scratch_buffer.is_null() { None } else { Some(unsafe { &*(info.scratch_buffer as *mut Buffer) }) };
+                    self.encode_as_build(*info, false)?;
+                }
+                Command::RefitAccelerationStructure(info) => {
+                    self.encode_as_build(*info, true)?;
+                }
+                Command::CopyAccelerationStructure { src, dst, mode } => {
+                    if !self.in_ray_tracing { return Err("copyAccelerationStructure requires an active ray tracing encoder".into()); }
+                    if (*src).is_null() || (*dst).is_null() { return Err("copyAccelerationStructure requires src and dst".into()); }
+                    let s = unsafe { &*(*src) };
+                    let d_as = unsafe { &*(*dst) };
+                    let as_dev = ash::khr::acceleration_structure::Device::new(self.device.instance(), self.device.device());
+                    let copy_mode = if *mode == 1 { vk::CopyAccelerationStructureModeKHR::COMPACT } else { vk::CopyAccelerationStructureModeKHR::CLONE };
+                    let info = vk::CopyAccelerationStructureInfoKHR::default()
+                        .src(s.handle)
+                        .dst(d_as.handle)
+                        .mode(copy_mode);
+                    unsafe { as_dev.cmd_copy_acceleration_structure(self.cmd, &info) };
+                }
+                Command::WriteAccelerationStructureSizes { src, dst_buffer, offset, size_data_type } => {
+                    if !self.in_ray_tracing { return Err("writeAccelerationStructureSizes requires an active ray tracing encoder".into()); }
+                    if (*src).is_null() || (*dst_buffer).is_null() { return Err("writeAccelerationStructureSizes requires src and dst_buffer".into()); }
+                    let s = unsafe { &*(*src) };
+                    let b = unsafe { &*(*dst_buffer) };
+                    let as_dev = ash::khr::acceleration_structure::Device::new(self.device.instance(), self.device.device());
+                    let query_pool_info = vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR)
+                        .query_count(1);
                     let d = self.device.device();
-                    let as_dev = ash::khr::acceleration_structure::Device::new(self.device.instance(), d);
-                    let bda = ash::khr::buffer_device_address::Device::new(self.device.instance(), d);
-
-                    let mut geometries: Vec<vk::AccelerationStructureGeometryKHR> = Vec::new();
-                    let mut ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR> = Vec::new();
-                    if info.kind == 1 {
-                        let inst_buf = if info.instances_buffer.is_null() { return Err("TLAS build requires instances_buffer".into()); } else { unsafe { &*(info.instances_buffer as *mut Buffer) } };
-                        let inst_addr = unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(inst_buf.handle)) } + info.instances_offset;
-                        let instances = vk::AccelerationStructureGeometryInstancesDataKHR::default()
-                            .array_of_pointers(false)
-                            .data(vk::DeviceOrHostAddressConstKHR { device_address: inst_addr });
-                        let geom = vk::AccelerationStructureGeometryKHR::default()
-                            .geometry_type(vk::GeometryTypeKHR::INSTANCES)
-                            .geometry(vk::AccelerationStructureGeometryDataKHR { instances });
-                        geometries.push(geom);
-                        ranges.push(vk::AccelerationStructureBuildRangeInfoKHR { primitive_count: info.instance_count, primitive_offset: 0, first_vertex: 0, transform_offset: 0 });
-                    } else {
-                        let vb = if info.vertex_buffer.is_null() { return Err("BLAS build requires vertex_buffer".into()); } else { unsafe { &*(info.vertex_buffer as *mut Buffer) } };
-                        let v_addr = unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(vb.handle)) } + info.vertex_offset;
-                        let (i_addr, i_type, prim_count) = if !info.index_buffer.is_null() && info.index_count > 0 {
-                            let ib = unsafe { &*(info.index_buffer as *mut Buffer) };
-                            let a = unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(ib.handle)) } + info.index_offset;
-                            let t = if info.index_type == 1 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 };
-                            (a, t, info.index_count / 3)
-                        } else {
-                            (0u64, vk::IndexType::NONE_KHR, info.vertex_count / 3)
-                        };
-                        let t_addr = if !info.transform_buffer.is_null() {
-                            let tb = unsafe { &*(info.transform_buffer as *mut Buffer) };
-                            (unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(tb.handle)) }) + info.transform_offset
-                        } else { 0u64 };
-                        let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
-                            .vertex_format(vk::Format::R32G32B32_SFLOAT)
-                            .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: v_addr })
-                            .vertex_stride(info.vertex_stride.max(12))
-                            .max_vertex(info.vertex_count.saturating_sub(1))
-                            .index_type(i_type)
-                            .index_data(vk::DeviceOrHostAddressConstKHR { device_address: i_addr })
-                            .transform_data(vk::DeviceOrHostAddressConstKHR { device_address: t_addr });
-                        let geom = vk::AccelerationStructureGeometryKHR::default()
-                            .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
-                            .geometry(vk::AccelerationStructureGeometryDataKHR { triangles });
-                        geometries.push(geom);
-                        ranges.push(vk::AccelerationStructureBuildRangeInfoKHR { primitive_count: prim_count.max(1), primitive_offset: 0, first_vertex: 0, transform_offset: 0 });
-                    }
-                    let scratch_addr = if let Some(sb) = scratch {
-                        (unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(sb.handle)) }) + info.scratch_offset
-                    } else { 0u64 };
-                    let ty = if info.kind == 1 { vk::AccelerationStructureTypeKHR::TOP_LEVEL } else { vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL };
-                    let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-                        .ty(ty)
-                        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
-                        .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-                        .dst_acceleration_structure(dst.handle)
-                        .geometries(&geometries)
-                        .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
-                    let range_infos = [ranges.as_slice()];
-                    unsafe { as_dev.cmd_build_acceleration_structures(self.cmd, &[build], &range_infos) };
+                    let qp = unsafe { d.create_query_pool(&query_pool_info, None) }.map_err(|e| format!("vkCreateQueryPool(AS size): {e:?}"))?;
+                    unsafe { d.cmd_reset_query_pool(self.cmd, qp, 0, 1) };
+                    unsafe { as_dev.cmd_write_acceleration_structures_properties(self.cmd, &[s.handle], vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, qp, 0) };
+                    // Copy query result into buffer (u64 or u32).
+                    let flags = if *size_data_type == 1 { vk::QueryResultFlags::empty() } else { vk::QueryResultFlags::TYPE_64 };
+                    let stride = if *size_data_type == 1 { 4u64 } else { 8u64 };
+                    unsafe { d.cmd_copy_query_pool_results(self.cmd, qp, 0, 1, b.handle, *offset, stride, flags | vk::QueryResultFlags::WAIT) };
+                    unsafe { d.destroy_query_pool(qp, None) };
                 }
                 Command::TraceRays {
                     raygen_sbt_buffer, raygen_offset, raygen_stride,
@@ -591,12 +564,12 @@ impl<'a> Exec<'a> {
                     self.mesh_pipeline = None;
                 }
                 Command::SetMeshPipeline(p) => {
-                    if !self.in_mesh { return Err("setMeshPipeline requires an active mesh encoder".into()); }
+                    if !self.in_mesh && self.render.is_none() { return Err("setMeshPipeline requires an active mesh or render encoder".into()); }
                     if (*p).is_null() { return Err("null mesh pipeline".into()); }
                     self.mesh_pipeline = Some(*p);
                 }
                 Command::DrawMeshTasks { group_count_x, group_count_y, group_count_z } => {
-                    if !self.in_mesh { return Err("drawMeshTasks requires an active mesh encoder".into()); }
+                    if !self.in_mesh && self.render.is_none() { return Err("drawMeshTasks requires an active mesh or render encoder".into()); }
                     let pipeline_ptr = self.mesh_pipeline.ok_or_else(|| "drawMeshTasks requires a mesh pipeline to be set".to_string())?;
                     let pipeline = unsafe { &*pipeline_ptr };
                     let d = self.device.device();
@@ -611,7 +584,7 @@ impl<'a> Exec<'a> {
                     unsafe { mesh_dev.cmd_draw_mesh_tasks(self.cmd, *group_count_x, *group_count_y, *group_count_z); }
                 }
                 Command::DrawMeshTasksIndirect { buffer, offset, draw_count, stride } => {
-                    if !self.in_mesh { return Err("drawMeshTasksIndirect requires an active mesh encoder".into()); }
+                    if !self.in_mesh && self.render.is_none() { return Err("drawMeshTasksIndirect requires an active mesh or render encoder".into()); }
                     let pipeline_ptr = self.mesh_pipeline.ok_or_else(|| "drawMeshTasksIndirect requires a mesh pipeline to be set".to_string())?;
                     let pipeline = unsafe { &*pipeline_ptr };
                     if (*buffer).is_null() { return Err("drawMeshTasksIndirect requires a buffer".into()); }
@@ -1894,6 +1867,79 @@ impl<'a> Exec<'a> {
             }
         }
         transition_texture(self.device, self.cmd, tex, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+        Ok(())
+    }
+}
+
+impl<'a> Exec<'a> {
+    fn encode_as_build(&mut self, info: crate::metal::Navi3AccelerationStructureBuildInfo, refit: bool) -> Result<(), String> {
+        if !self.in_ray_tracing { return Err(if refit { "refitAccelerationStructure requires an active ray tracing encoder".into() } else { "buildAccelerationStructure requires an active ray tracing encoder".into() }); }
+        if info.dst_as.is_null() { return Err("acceleration structure build/refit requires dst_as".into()); }
+        let dst = unsafe { &*(info.dst_as as *mut AccelerationStructure) };
+        let scratch = if info.scratch_buffer.is_null() { None } else { Some(unsafe { &*(info.scratch_buffer as *mut Buffer) }) };
+        let d = self.device.device();
+        let as_dev = ash::khr::acceleration_structure::Device::new(self.device.instance(), d);
+        let bda = ash::khr::buffer_device_address::Device::new(self.device.instance(), d);
+
+        let mut geometries: Vec<vk::AccelerationStructureGeometryKHR> = Vec::new();
+        let mut ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR> = Vec::new();
+        if info.kind == 1 {
+            let inst_buf = if info.instances_buffer.is_null() { return Err("TLAS build requires instances_buffer".into()); } else { unsafe { &*(info.instances_buffer as *mut Buffer) } };
+            let inst_addr = unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(inst_buf.handle)) } + info.instances_offset;
+            let instances = vk::AccelerationStructureGeometryInstancesDataKHR::default()
+                .array_of_pointers(false)
+                .data(vk::DeviceOrHostAddressConstKHR { device_address: inst_addr });
+            let geom = vk::AccelerationStructureGeometryKHR::default()
+                .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+                .geometry(vk::AccelerationStructureGeometryDataKHR { instances });
+            geometries.push(geom);
+            ranges.push(vk::AccelerationStructureBuildRangeInfoKHR { primitive_count: info.instance_count, primitive_offset: 0, first_vertex: 0, transform_offset: 0 });
+        } else {
+            let vb = if info.vertex_buffer.is_null() { return Err("BLAS build requires vertex_buffer".into()); } else { unsafe { &*(info.vertex_buffer as *mut Buffer) } };
+            let v_addr = unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(vb.handle)) } + info.vertex_offset;
+            let (i_addr, i_type, prim_count) = if !info.index_buffer.is_null() && info.index_count > 0 {
+                let ib = unsafe { &*(info.index_buffer as *mut Buffer) };
+                let a = unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(ib.handle)) } + info.index_offset;
+                let t = if info.index_type == 1 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 };
+                (a, t, info.index_count / 3)
+            } else {
+                (0u64, vk::IndexType::NONE_KHR, info.vertex_count / 3)
+            };
+            let t_addr = if !info.transform_buffer.is_null() {
+                let tb = unsafe { &*(info.transform_buffer as *mut Buffer) };
+                (unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(tb.handle)) }) + info.transform_offset
+            } else { 0u64 };
+            let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+                .vertex_format(vk::Format::R32G32B32_SFLOAT)
+                .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: v_addr })
+                .vertex_stride(info.vertex_stride.max(12))
+                .max_vertex(info.vertex_count.saturating_sub(1))
+                .index_type(i_type)
+                .index_data(vk::DeviceOrHostAddressConstKHR { device_address: i_addr })
+                .transform_data(vk::DeviceOrHostAddressConstKHR { device_address: t_addr });
+            let geom = vk::AccelerationStructureGeometryKHR::default()
+                .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+                .geometry(vk::AccelerationStructureGeometryDataKHR { triangles });
+            geometries.push(geom);
+            ranges.push(vk::AccelerationStructureBuildRangeInfoKHR { primitive_count: prim_count.max(1), primitive_offset: 0, first_vertex: 0, transform_offset: 0 });
+        }
+        let scratch_addr = if let Some(sb) = scratch {
+            (unsafe { bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(sb.handle)) }) + info.scratch_offset
+        } else { 0u64 };
+        let ty = if info.kind == 1 { vk::AccelerationStructureTypeKHR::TOP_LEVEL } else { vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL };
+        let mode = if refit { vk::BuildAccelerationStructureModeKHR::UPDATE } else { vk::BuildAccelerationStructureModeKHR::BUILD };
+        let mut build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(ty)
+            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+            .mode(mode)
+            .dst_acceleration_structure(dst.handle)
+            .geometries(&geometries)
+            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
+        if refit {
+            build = build.src_acceleration_structure(dst.handle);
+        }
+        let range_infos = [ranges.as_slice()];
+        unsafe { as_dev.cmd_build_acceleration_structures(self.cmd, &[build], &range_infos) };
         Ok(())
     }
 }

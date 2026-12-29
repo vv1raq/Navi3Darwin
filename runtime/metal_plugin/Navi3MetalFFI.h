@@ -330,6 +330,9 @@ void  navi3_acceleration_structure_destroy(void* as_handle);
 void navi3_cmd_begin_ray_tracing(void* cmdbuf);
 void navi3_cmd_set_rt_pipeline(void* cmdbuf, void* pipeline);
 void navi3_cmd_build_acceleration_structure(void* cmdbuf, const Navi3AccelerationStructureBuildInfo* info);
+void navi3_cmd_refit_acceleration_structure(void* cmdbuf, const Navi3AccelerationStructureBuildInfo* info);
+void navi3_cmd_copy_acceleration_structure(void* cmdbuf, void* src, void* dst, uint32_t compact);
+void navi3_cmd_write_acceleration_structure_size(void* cmdbuf, void* src, void* dst_buffer, uint64_t offset, uint32_t size_data_type);
 void navi3_cmd_trace_rays(void* cmdbuf,
     void* raygen_sbt_buffer, uint64_t raygen_offset, uint64_t raygen_stride,
     void* miss_sbt_buffer, uint64_t miss_offset, uint64_t miss_stride, uint32_t miss_count,
