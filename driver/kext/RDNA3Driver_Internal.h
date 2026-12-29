@@ -31,6 +31,7 @@
 #include "rdna3_fw.h"
 #include <libkern/OSKextLib.h>
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 #include "rdna3_dcn.h"
 #include "rdna3_sdma.h"
 
