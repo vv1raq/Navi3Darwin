@@ -35,6 +35,7 @@ typedef enum {
     RDNA3_GFX_STAGE_ME,
     RDNA3_GFX_STAGE_MEC,
     RDNA3_GFX_STAGE_MES,
+    RDNA3_GFX_STAGE_CONSTANTS,
     RDNA3_GFX_STAGE_RING,
     RDNA3_GFX_STAGE_READY
 } rdna3_gfx_stage_t;
@@ -73,6 +74,7 @@ typedef struct {
     uint32_t me_loaded;
     uint32_t mec_loaded;
     uint32_t mes_loaded;
+    uint32_t constants_initialized;   /* rdna3_gfx_init_constants() ran */
     uint32_t gfx_enabled;
     uint32_t rlc_running;       /* RLC_CNTL.RLC_ENABLE_F32 set by us */
     uint32_t rlc_csib_loaded;
@@ -154,6 +156,11 @@ uint64_t rdna3_gfx_ring_addr(const rdna3_gfx_t* gfx);
 uint64_t rdna3_gfx_wb_addr(const rdna3_gfx_t* gfx);
 int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx);
 int rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx);
+
+/* gfx_v11_0_constants_init(): GRBM read timeout, golden registers, per-VMID
+ * SH_MEM_CONFIG/SH_MEM_BASES and compute-VMID (8..15) GDS/debug setup.
+ * Call once between the memory hub init and rdna3_gfx_start(). Idempotent. */
+int rdna3_gfx_init_constants(rdna3_core_t* c, rdna3_gfx_t* gfx);
 
 /* GRBM soft reset of GFX/CP (see gfx_v11_0_soft_reset). Disables the ring, pulses the reset
  * bits, clears the *_loaded flags (the microcode must be loaded again). The ring memory is

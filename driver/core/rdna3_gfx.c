@@ -147,6 +147,134 @@ static int gfx_enable_cp(rdna3_core_t* c, rdna3_gfx_t* gfx, int enable)
     return RDNA3_OK;
 }
 
+/* gfx_v11_0_constants_init(): GRBM read timeout, golden registers, per-VMID
+ * SH_MEM_CONFIG/SH_MEM_BASES, compute-VMID (KFD) setup and GDS sizing.
+ * Runs once, between the memory hub init and the CP resume. */
+int rdna3_gfx_init_constants(rdna3_core_t* c, rdna3_gfx_t* gfx)
+{
+    uint32_t v;
+    int rc;
+
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
+    if (gfx->constants_initialized) return RDNA3_OK;
+
+    /* GRBM read timeout: a read of a silent block returns instead of hanging. */
+    rc = gfx_read_reg(c, gc_reg0(gfx, GC_GRBM_CNTL), &v);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+    v = GFX11_SET_FIELD(v, GC_GRBM_CNTL__READ_TIMEOUT_MASK,
+                        GC_GRBM_CNTL__READ_TIMEOUT_SHIFT, 0xFFu);
+    rc = gfx_write_reg(c, gc_reg0(gfx, GC_GRBM_CNTL), v);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+
+    /* Golden registers (gfx_v11_0_init_golden_registers, GC 11.0 subset):
+     * TCP_CNTL bit 29 (stall prevention) and DB_RING_CONTROL COUNTER_CONTROL=0
+     * (two gfx pipes). */
+    rc = gfx_read_reg(c, gc_reg1(gfx, GC_TCP_CNTL), &v);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+    v |= GC_TCP_CNTL__TCP_STALL_EN;
+    rc = gfx_write_reg(c, gc_reg1(gfx, GC_TCP_CNTL), v);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+
+    rc = gfx_read_reg(c, gc_reg0(gfx, GC_DB_RING_CONTROL), &v);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+    v &= ~GC_DB_RING_CONTROL__COUNTER_CONTROL_MASK;
+    rc = gfx_write_reg(c, gc_reg0(gfx, GC_DB_RING_CONTROL), v);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+
+    /* for_each_vmid: SH_MEM_CONFIG defaults; SH_MEM_BASES private/shared
+     * apertures for the non-zero VMIDs. */
+    for (uint32_t vmid = 0; vmid < GFX11_VMID_COUNT; vmid++) {
+        rc = grbm_select_vmid(c, gfx, vmid);
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+
+        rc = gfx_write_reg(c, gc_reg1(gfx, GC_SH_MEM_CONFIG),
+                           GFX11_SH_MEM_CONFIG_DEFAULT);
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+
+        if (vmid != 0) {
+            /* private_aperture_start >> 48, shared_aperture_start >> 48 */
+            rc = gfx_write_reg(c, gc_reg1(gfx, GC_SH_MEM_BASES),
+                               (0x1000u << 0) | (0x2000u << 16));
+            if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+        }
+    }
+
+    /* gfx_v11_0_init_compute_vmid(): the KFD VMIDs (8..15) get LDS at 0x1,
+     * scratch at 0x2 and the debug trap enabled. */
+    for (uint32_t vmid = GFX11_COMPUTE_VMID_FIRST; vmid <= GFX11_COMPUTE_VMID_LAST; vmid++) {
+        rc = grbm_select_vmid(c, gfx, vmid);
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+
+        rc = gfx_write_reg(c, gc_reg1(gfx, GC_SH_MEM_CONFIG),
+                           GFX11_SH_MEM_CONFIG_DEFAULT);
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+        rc = gfx_write_reg(c, gc_reg1(gfx, GC_SH_MEM_BASES),
+                           GFX11_SH_MEM_BASES_LDS_SCRATCH);
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+
+        rc = gfx_read_reg(c, gc_reg0(gfx, GC_SPI_GDBG_PER_VMID_CNTL), &v);
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+        v |= GC_SPI_GDBG_PER_VMID_CNTL__TRAP_EN;
+        rc = gfx_write_reg(c, gc_reg0(gfx, GC_SPI_GDBG_PER_VMID_CNTL), v);
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+    }
+
+    /* Back to VMID 0 / ME 0 / PIPE 0 before the GDS writes. */
+    rc = grbm_select_vmid(c, gfx, 0);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+
+    /* gfx_v11_0_init_gds_vmid(): no GDS/GWS/OA for the compute VMIDs. */
+    for (uint32_t vmid = GFX11_COMPUTE_VMID_FIRST; vmid <= GFX11_COMPUTE_VMID_LAST; vmid++) {
+        rc = gfx_write_reg(c, gc_reg0(gfx, GC_GDS_VMID0_BASE + 2 * vmid), 0);
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+        rc = gfx_write_reg(c, gc_reg0(gfx, GC_GDS_VMID0_SIZE + 2 * vmid), 0);
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+        rc = gfx_write_reg(c, gc_reg0(gfx, GC_GDS_GWS_VMID0 + vmid), 0);
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+        rc = gfx_write_reg(c, gc_reg0(gfx, GC_GDS_OA_VMID0 + vmid), 0);
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+    }
+
+    /* gfx_v11_0_cp_set_doorbell_range(): the graphics doorbells from ring0
+     * (0x8B) to the gfx user-queue end (0xFF); the compute doorbells from
+     * KIQ (0) to the compute user-queue end (0x8A). amdgpu writes the
+     * byte offset of the last dword index: (index * 2) << 2. */
+    rc = gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB_DOORBELL_RANGE_LOWER),
+                       (GFX11_DB_GFX_RING0 * 2u) << 2);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+    rc = gfx_write_reg(c, gc_reg0(gfx, GC_CP_RB_DOORBELL_RANGE_UPPER),
+                       (GFX11_DB_GFX_USERQUEUE_END * 2u) << 2);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+    rc = gfx_write_reg(c, gc_reg0(gfx, GC_CP_MEC_DOORBELL_RANGE_LOWER), 0);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+    rc = gfx_write_reg(c, gc_reg0(gfx, GC_CP_MEC_DOORBELL_RANGE_UPPER),
+                       (GFX11_DB_COMPUTE_USERQUEUE_END * 2u) << 2);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+
+    /* gfx_v11_0_rlc_enable_srm(): the RLC save/restore machine with
+     * auto-increment, as the PSP-load path leaves it. */
+    rc = gfx_read_reg(c, gc_reg1(gfx, GC_RLC_SRM_CNTL), &v);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+    v |= RLC_SRM_CNTL__AUTO_INCR_ADDR_MASK | RLC_SRM_CNTL__SRM_ENABLE_MASK;
+    rc = gfx_write_reg(c, gc_reg1(gfx, GC_RLC_SRM_CNTL), v);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+
+    /* gfx_v11_0_enable_gui_idle_interrupt(false) on both graphics rings:
+     * the GUI-idle interrupts stay masked until the queues are mapped. */
+    for (uint32_t ring = 0; ring < 2; ring++) {
+        uint32_t off = ring == 0 ? GC_CP_INT_CNTL_RING0 : GC_CP_INT_CNTL_RING1;
+        rc = gfx_read_reg(c, gc_reg0(gfx, off), &v);
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+        v &= ~CP_INT_CNTL_RING__GUI_IDLE_ALL_MASK;
+        rc = gfx_write_reg(c, gc_reg0(gfx, off), v);
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_CONSTANTS, rc);
+    }
+
+    gfx->constants_initialized = 1;
+    return RDNA3_OK;
+}
+
 /* Sequence of gfx_v11_0_cp_gfx_resume() + gfx_v11_0_cp_gfx_start() (direct load,
  * single graphics ring, no KIQ/KCQ). */
 int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx)

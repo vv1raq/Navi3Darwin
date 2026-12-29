@@ -1127,6 +1127,9 @@ void RDNA3Driver::StartFirmware()
 
     if (!ivars->ringsCreated) { LOG("FW: no rings, CP not started"); return; }
     rc = rdna3_gfx_adopt_psp(&ivars->core, &ivars->gfx, &b.pfp, &b.me, &b.mec);
+    // gfx_v11_0_hw_init: constants (SH_MEM, golden regs) go in before the CP resume.
+    if (!rc) rc = rdna3_gfx_init_constants(&ivars->core, &ivars->gfx);
+    if (rc) LOG("FW: GFX constants init failed: %d (stage %u)", rc, (unsigned)ivars->gfx.fail_stage);
     if (!rc) rc = rdna3_gfx_start(&ivars->core, &ivars->gfx);
     if (!rc) rc = rdna3_gfx_mec_start(&ivars->core, &ivars->gfx);
     if (rc) {

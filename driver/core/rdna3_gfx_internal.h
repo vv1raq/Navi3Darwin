@@ -171,6 +171,58 @@ void gfx_csib_release(rdna3_core_t* c, rdna3_gfx_t* gfx);
 #define GFX11_MAX_HW_CONTEXTS      8u
 #define RLCG_UCODE_LOADING_START_ADDRESS 0x2000u
 
+/* ---- gfx_v11_0_constants_init / golden registers (BASE_IDX per GC 11.0.x) ---- */
+#define GC_GRBM_CNTL               0x0da0u   /* base 0: READ_TIMEOUT */
+#define GC_GRBM_CNTL__READ_TIMEOUT_SHIFT 0
+#define GC_GRBM_CNTL__READ_TIMEOUT_MASK  0x0000FFFFu
+#define GC_TCP_CNTL                0x19a2u   /* base 1: golden bit 29 */
+#define GC_TCP_CNTL__TCP_STALL_EN  0x20000000u
+#define GC_DB_RING_CONTROL         0x13bbu   /* base 0: COUNTER_CONTROL */
+#define GC_DB_RING_CONTROL__COUNTER_CONTROL_SHIFT 28
+#define GC_DB_RING_CONTROL__COUNTER_CONTROL_MASK  0x30000000u
+#define GC_SH_MEM_CONFIG           0x09e4u   /* base 1 */
+#define GC_SH_MEM_BASES            0x09e3u   /* base 1 */
+#define GC_SPI_GDBG_PER_VMID_CNTL  0x1f72u   /* base 0 */
+#define GC_SPI_GDBG_PER_VMID_CNTL__TRAP_EN 0x00000001u
+#define GC_GDS_VMID0_BASE          0x20a0u   /* base 0, stride 2 per vmid */
+#define GC_GDS_VMID0_SIZE          0x20a1u   /* base 0, stride 2 per vmid */
+#define GC_GDS_GWS_VMID0           0x20c0u   /* base 0, stride 1 per vmid */
+#define GC_GDS_OA_VMID0            0x20d0u   /* base 0, stride 1 per vmid */
+
+/* DEFAULT_SH_MEM_CONFIG: ADDRESS_MODE_64 | ALIGNMENT_MODE_UNALIGNED | prefetch. */
+#define GFX11_SH_MEM_CONFIG_DEFAULT ((0u << 0) | (3u << 2) | (3u << 14))
+#define GFX11_SH_MEM_BASES_LDS_SCRATCH ((1u << 16) | 2u)   /* compute VMIDs */
+#define GFX11_COMPUTE_VMID_FIRST  8u
+#define GFX11_COMPUTE_VMID_LAST   15u
+#define GFX11_VMID_COUNT          16u
+
+/* gfx_v11_0_cp_set_doorbell_range (Navi 10-style map, dword indices). */
+#define GC_CP_MEC_DOORBELL_RANGE_LOWER 0x1dfcu   /* base 0 */
+#define GC_CP_MEC_DOORBELL_RANGE_UPPER 0x1dfdu   /* base 0 */
+#define GC_CP_INT_CNTL_RING0      0x1e0au        /* base 0 */
+#define GC_CP_INT_CNTL_RING1      0x1e0bu        /* base 0 */
+#define GC_RLC_SRM_CNTL           0x4c80u        /* base 1 */
+
+/* Doorbell map: gfx ring0 at 0x8B, gfx user queues end at 0xFF; the compute
+ * doorbells run from KIQ (0) to USERQUEUE_END (0x8A). Byte offset = index*4,
+ * register field takes (index*2)<<2 as amdgpu writes it. */
+#define GFX11_DB_GFX_RING0        0x8Bu
+#define GFX11_DB_GFX_USERQUEUE_END 0xFFu
+#define GFX11_DB_COMPUTE_USERQUEUE_END 0x8Au
+
+#define RLC_SRM_CNTL__AUTO_INCR_ADDR_MASK 0x00000002u
+#define RLC_SRM_CNTL__SRM_ENABLE_MASK     0x00000001u
+
+/* CP_INT_CNTL_RING0/1: the four GUI-idle interrupt enables, all disabled
+ * during bring-up (gfx_v11_0_enable_gui_idle_interrupt(false)). */
+#define CP_INT_CNTL_RING__CNTX_BUSY_INT_ENABLE_MASK  0x00080000u
+#define CP_INT_CNTL_RING__CNTX_EMPTY_INT_ENABLE_MASK 0x00100000u
+#define CP_INT_CNTL_RING__CMP_BUSY_INT_ENABLE_MASK   0x00040000u
+#define CP_INT_CNTL_RING__GFX_IDLE_INT_ENABLE_MASK   0x00200000u
+#define CP_INT_CNTL_RING__GUI_IDLE_ALL_MASK \
+    (CP_INT_CNTL_RING__CNTX_BUSY_INT_ENABLE_MASK | CP_INT_CNTL_RING__CNTX_EMPTY_INT_ENABLE_MASK | \
+     CP_INT_CNTL_RING__CMP_BUSY_INT_ENABLE_MASK | CP_INT_CNTL_RING__GFX_IDLE_INT_ENABLE_MASK)
+
 static inline uint32_t gc_reg0(const rdna3_gfx_t* gfx, uint32_t off)
 {
     return (gfx->gc_base + off) * 4u;
@@ -244,6 +296,24 @@ static inline int gfx_fail(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_stage_t 
     gfx_note_fail(gfx, stage, err);
     gfx_snapshot(c, gfx);
     return err;
+}
+
+/* Bitfield helper for the constants-init registers (mask/shift style). */
+#define GFX11_SET_FIELD(val, mask, shift, field_val) \
+    (((uint32_t)(val) & ~(uint32_t)(mask)) | (((uint32_t)(field_val) << (uint32_t)(shift)) & (uint32_t)(mask)))
+
+/* GRBM_GFX_CNTL: select the ME/PIPE/VMID the following per-VMID registers
+ * (SH_MEM_CONFIG etc.) apply to. gfx_v11_0's grbm_select(). */
+static inline int grbm_select_vmid(rdna3_core_t* c, rdna3_gfx_t* gfx, uint32_t vmid)
+{
+    uint32_t v = 0;
+    if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
+    int rc = gfx_read_reg(c, gc_reg1(gfx, GC_GRBM_GFX_CNTL), &v);
+    if (rc) return rc;
+    /* MEID=0, PIPEID=0, QUEUEID=0, VMID in bits [7:4] (GRBM_GFX_CNTL layout). */
+    v &= ~0x000000F0u;
+    v |= (vmid & 0xFu) << 4;
+    return gfx_write_reg(c, gc_reg1(gfx, GC_GRBM_GFX_CNTL), v);
 }
 
 static inline int gfx_ring_cpu(rdna3_core_t* c, const rdna3_gfx_t* gfx,
