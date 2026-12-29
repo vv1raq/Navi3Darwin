@@ -748,7 +748,7 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
     if ([descriptor.objectFunction isKindOfClass:[Navi3MetalFunction class]]) pd.object_shader = ((Navi3MetalFunction*)descriptor.objectFunction).handle;
     if ([descriptor.meshFunction isKindOfClass:[Navi3MetalFunction class]]) pd.mesh_shader = ((Navi3MetalFunction*)descriptor.meshFunction).handle;
     if ([descriptor.fragmentFunction isKindOfClass:[Navi3MetalFunction class]]) pd.fragment_shader = ((Navi3MetalFunction*)descriptor.fragmentFunction).handle;
-    pd.max_total_threads = (uint32_t)descriptor.maxTotalThreadsPerThreadgroup;
+    pd.max_total_threads = (uint32_t)descriptor.maxTotalThreadsPerMeshThreadgroup;
     pd.max_mesh_output_vertices = 0;
     pd.max_mesh_output_primitives = 0;
     char errbuf[1024]={0};
@@ -768,9 +768,11 @@ static inline uint32_t navi3_swizzle(MTLTextureSwizzle s) { return (uint32_t)s; 
     }
     /* Tile shaders: compute-emulation only (no native Vulkan tile memory/imageblocks). */
     Navi3TilePipelineDesc pd = {0};
-    pd.tile_width = (uint32_t)descriptor.tileWidth;
+    /* MTLTileRenderPipelineDescriptor has no tileWidth in public API; compute-emulation uses dispatch groups. */
+    pd.tile_width = 0;
     pd.tile_height = 0;
-    pd.threadgroup_memory_length = 0;
+    pd.threadgroup_memory_length = (uint32_t)descriptor.maxTotalThreadsPerThreadgroup;
+
     char errbuf[1024]={0};
     void* h = navi3_tile_pipeline_create(_vulkanHandle, &pd, errbuf, sizeof(errbuf));
     if (!h) { if (error) *error=[NSError errorWithDomain:@"Navi3Metal" code:-2 userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithUTF8String:errbuf]}]; return nil; }
