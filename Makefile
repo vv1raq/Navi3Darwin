@@ -29,7 +29,7 @@ SRCS_imu := $(SRCS_gfx)
 SRCS_mec_compute := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_gfx_rlc.c driver/core/rdna3_gfx_ring.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/core/rdna3_mes.c driver/core/rdna3_mes_log.c driver/core/rdna3_mes_computeq.c driver/native/rdna3_n48n.c driver/native/rdna3_n48n_bo.c driver/native/rdna3_n48n_submit.c driver/native/rdna3_n48n_scanout.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c
 SRCS_sdma := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_sdma.c
 SRCS_mes := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/core/rdna3_mes.c driver/core/rdna3_mes_log.c driver/core/rdna3_mes_computeq.c
-SRCS_dcn := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c
+SRCS_dcn := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/dcn/rdna3_dcn_replay.c driver/dcn/mode_timing.c
 SRCS_n48n := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_mes.c driver/core/rdna3_mes_log.c driver/core/rdna3_mes_computeq.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/native/rdna3_n48n.c driver/native/rdna3_n48n_bo.c driver/native/rdna3_n48n_submit.c driver/native/rdna3_n48n_scanout.c
 
 SRCS_fuzz_negative := $(CORE) $(DISC) driver/core/rdna3_fw.c
@@ -184,16 +184,17 @@ metal-plugin-bundle: $(BUILD)
 build-metal-plugin: metal-plugin-bundle
 
 # --- KEXT mock (WSL2/Linux C++ compile + lifecycle/ABI tests) ---
-KEXT_CXX_SRCS := driver/kext/RDNA3Driver_Internal.cpp driver/kext/RDNA3Driver_IO.cpp driver/kext/RDNA3Accelerator.cpp driver/kext/RDNA3UserClient.cpp driver/kext/RDNA3NativeClient.cpp driver/kext/RDNA3Framebuffer.cpp mocks/xnu/mock_impl.cpp
-KEXT_C_SRCS := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_gfx_rlc.c driver/core/rdna3_gfx_ring.c driver/core/rdna3_ih.c driver/core/rdna3_mes.c driver/core/rdna3_mes_log.c driver/core/rdna3_mes_computeq.c driver/core/rdna3_sdma.c driver/core/rdna3_rebar.c driver/gmc/rdna3_gmc.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/smu/rdna3_smu.c driver/native/rdna3_n48n.c driver/native/rdna3_n48n_bo.c driver/native/rdna3_n48n_submit.c driver/native/rdna3_n48n_scanout.c
+KEXT_CXX_SRCS := driver/kext/RDNA3Driver_Internal.cpp driver/kext/RDNA3Driver_IO.cpp driver/kext/RDNA3Accelerator.cpp driver/kext/RDNA3UserClient.cpp driver/kext/RDNA3NativeClient.cpp driver/kext/RDNA3Framebuffer.cpp \
+  mocks/xnu/mock_impl.cpp
+KEXT_C_SRCS := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_gfx_rlc.c driver/core/rdna3_gfx_ring.c driver/core/rdna3_ih.c driver/core/rdna3_mes.c driver/core/rdna3_mes_log.c driver/core/rdna3_mes_computeq.c driver/core/rdna3_sdma.c driver/core/rdna3_rebar.c driver/gmc/rdna3_gmc.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/dcn/rdna3_dcn_replay.c driver/dcn/mode_timing.c driver/smu/rdna3_smu.c driver/native/rdna3_n48n.c driver/native/rdna3_n48n_bo.c driver/native/rdna3_n48n_submit.c driver/native/rdna3_n48n_scanout.c
 KEXT_C_OBJS := $(KEXT_C_SRCS:%.c=$(BUILD)/kext_%.o)
 
 $(BUILD)/kext_%.o: %.c $(HDRS) | $(BUILD)
 	@mkdir -p $(dir $@)
-	gcc -std=c11 -Wall -Wextra -Werror -pthread -Icommon -Idriver/core -Idriver/smu -Idriver/gmc -Idriver/dcn -Idriver/native -Iinclude -I. -c $< -o $@
+	gcc -std=c11 -Wall -Wextra -Werror -pthread -Icommon -Idriver/core -Idriver/smu -Idriver/gmc -Idriver/dcn -Idriver/display -Idriver/compat -Idriver/native -Iinclude -I. -c $< -o $@
 
 $(BUILD)/test_kext_mock: tests/test_kext_mock.cpp $(KEXT_CXX_SRCS) $(KEXT_C_OBJS) $(HDRS) | $(BUILD)
-	g++ -std=c++17 -Wall -Wextra -Werror -Wno-overloaded-virtual -Wno-unused-function -Wno-unused-variable -pthread -Imocks/xnu -Icommon -Idriver/core -Idriver/smu -Idriver/gmc -Idriver/dcn -Idriver/native -Idriver/kext -Iinclude -I. $(KEXT_CXX_SRCS) $(KEXT_C_OBJS) tests/test_kext_mock.cpp -o $@
+	g++ -std=c++17 -Wall -Wextra -Werror -Wno-overloaded-virtual -Wno-unused-function -Wno-unused-variable -pthread -Imocks/xnu -Icommon -Idriver/core -Idriver/smu -Idriver/gmc -Idriver/dcn -Idriver/display -Idriver/compat -Idriver/native -Idriver/kext -Iinclude -I. $(KEXT_CXX_SRCS) $(KEXT_C_OBJS) tests/test_kext_mock.cpp -o $@
 
 test-kext: $(BUILD)/test_kext_mock
 	$(BUILD)/test_kext_mock
