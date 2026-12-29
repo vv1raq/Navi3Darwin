@@ -147,4 +147,18 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
+@class Navi3MetalRayTracingPipeline;
+@class Navi3MetalFunction;
+@interface Navi3MetalDevice (Navi3RayTracing)
+/* Navi3 extension: create RT pipeline from compiled shader functions. */
+- (nullable Navi3MetalRayTracingPipeline *)newRayTracingPipelineWithRaygenFunction:(Navi3MetalFunction *)raygen
+                                                                       missFunction:(nullable Navi3MetalFunction *)miss
+                                                                closestHitFunction:(nullable Navi3MetalFunction *)closestHit
+                                                                   anyHitFunction:(nullable Navi3MetalFunction *)anyHit
+                                                             intersectionFunction:(nullable Navi3MetalFunction *)intersection
+                                                                  callableFunction:(nullable Navi3MetalFunction *)callable
+                                                                 maxRecursionDepth:(uint32_t)maxRecursionDepth
+                                                                             error:(NSError * _Nullable * _Nullable)error;
+@end
+
 NS_ASSUME_NONNULL_END
