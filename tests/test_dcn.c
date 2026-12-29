@@ -6,12 +6,16 @@
 #include <stdio.h>
 #include <string.h>
 #include "rdna3_dcn.h"
+#include "rdna3_dcn_replay.h"
 #include "rdna3_ih.h"
 #include "rdna3_vram.h"
+#include "mode_timing.h"
 
 #define DCN_BASE 0x0034C0u            /* base[2] of the DMU block, dwords */
 #define BYTE(reg) ((DCN_BASE + (reg)) * 4u)
 #define DCCG(reg) (0x34u + (reg))            /* base[1] of the DMU block */
+
+static void test_replay(void);
 
 static uint16_t g_cmd;
 static uint32_t g_regs[0x80000 / 4];
@@ -745,8 +749,53 @@ int main(void)
     test_page_flip_vblank_hpd_outputs();
     test_new_dcn_features();
     test_sm_modeset_flip_hotplug();
+    test_replay();
     puts("dcn: OK");
     return 0;
+}
+
+static void test_replay(void)
+{
+    struct navi3_mode mode;
+    uint32_t expected = ((2200u - 1u) << 16) | (1920u - 1u); /* OTG_H_TOTAL recomputed */
+
+    /* Bad arguments. */
+    assert(rdna3_dcn_replay_pipe(NULL, 0, 0, NULL, RDNA3_DCN_BRINGUP_MODESET) == RDNA3_E_INVAL);
+    assert(rdna3_dcn_replay_pipe(&g_core, RDNA3_DCN_MAX_PIPES, 0, NULL,
+                                 RDNA3_DCN_BRINGUP_MODESET) == RDNA3_E_INVAL);
+    assert(rdna3_dcn_replay_pipe(&g_core, 0, 0, NULL, 0) == RDNA3_E_INVAL);
+
+    /* No DMU block in the discovery table -> E_NOENT. */
+    setup(0, 3, 2, 3);
+    assert(rdna3_dcn_replay_pipe(&g_core, 0, 0, NULL, RDNA3_DCN_BRINGUP_MODESET) == RDNA3_E_NOENT);
+
+    /* Full replay on a firmware-lit pipe 0. */
+    setup(1, 3, 2, 3);
+    g_writes = g_seq_n = 0;
+    assert(rdna3_dcn_replay_pipe(&g_core, 0, 0, NULL, RDNA3_DCN_BRINGUP_MODESET) == RDNA3_OK);
+    assert(g_writes == (int)rdna3_dcn_replay_count);
+    /* First capture entry: DP_DTO_PHASE at dword 0x81, pipe-relative base. */
+    assert(g_seq[0] == BYTE(0x81u) && g_seq_val[0] == 0x046cf710u);
+
+    /* Mode-dependent recomputation: OTG_H_TOTAL rescales to the new mode. */
+    memset(&mode, 0, sizeof(mode));
+    mode.h_active = 1920; mode.h_total = 2200;
+    g_writes = g_seq_n = 0;
+    assert(rdna3_dcn_replay_pipe(&g_core, 0, 0, &mode, RDNA3_DCN_BRINGUP_MODESET) == RDNA3_OK);
+    assert(g_writes == (int)rdna3_dcn_replay_count);
+    /* Find the OTG_H_TOTAL entry and verify it was recomputed. (g_seq only
+     * records the first 16 writes; the recomputed one is early in the table.) */
+    {
+        int found = 0;
+        for (int i = 0; i < g_seq_n && i < 16; i++) {
+            if (g_seq[i] == BYTE(0x1b2au)) {
+                assert(g_seq_val[i] == expected);
+                found = 1;
+                break;
+            }
+        }
+        assert(found);
+    }
 }
 
 

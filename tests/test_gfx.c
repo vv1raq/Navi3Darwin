@@ -762,6 +762,92 @@ static void test_full_sequence_smoke_submit(void)
     rdna3_core_shutdown(&c);
 }
 
+static void test_init_constants(void)
+{
+    rdna3_hal_t h = {
+        .cfg_read16 = cfg_r, .cfg_write16 = cfg_w,
+        .bar_info = bar, .mmio_read32 = mr, .mmio_write32 = mw,
+        .dma_alloc = da, .dma_free = df, .dma_cpu = dc,
+        .delay_ms = mock_delay_ms
+    };
+    rdna3_core_t c;
+    assert(rdna3_core_init(&c, &h) == RDNA3_OK);
+    assert(rdna3_core_probe(&c) == RDNA3_OK);
+
+    c.ip_valid = 1;
+    c.ip_info.numIPs = 1;
+    c.ip[0].hwID = RDNA3_HWID_GC;
+    c.ip[0].major = 11;
+    c.ip[0].numBase = 2;
+    c.ip[0].base[0] = B0;
+    c.ip[0].base[1] = B1;
+
+    rdna3_gfx_t gfx;
+    assert(rdna3_gfx_probe(&c, &gfx) == RDNA3_OK);
+
+    memset(g_mmio, 0, sizeof(g_mmio));
+
+    /* Bad bringup flag / null args are rejected. */
+    assert(rdna3_gfx_init_constants(NULL, &gfx) == RDNA3_E_INVAL);
+    assert(rdna3_gfx_init_constants(&c, NULL) == RDNA3_E_INVAL);
+    /* Probe with only one base: SH_MEM registers are on base 1. */
+    {
+        rdna3_gfx_t g1;
+        c.ip[0].numBase = 1;
+        assert(rdna3_gfx_probe(&c, &g1) == RDNA3_OK);
+        assert(rdna3_gfx_init_constants(&c, &g1) == RDNA3_E_UNSUPP);
+        c.ip[0].numBase = 2;
+    }
+
+    /* Pre-set read values the code RMWs: GRBM_CNTL, TCP_CNTL, DB_RING_CONTROL. */
+    g_mmio[B0 + 0x0da0] = 0x00000012u;   /* GRBM_CNTL: a non-max READ_TIMEOUT */
+    g_mmio[B1 + 0x19a2] = 0x00000000u;   /* TCP_CNTL: golden bit 29 clear */
+    g_mmio[B0 + 0x13bb] = 0x30000000u;   /* DB_RING_CONTROL: COUNTER_CONTROL=3 */
+
+    assert(rdna3_gfx_init_constants(&c, &gfx) == RDNA3_OK);
+    assert(gfx.constants_initialized == 1);
+
+    /* GRBM read timeout set to 0xFF in the low mask. */
+    assert((g_mmio[B0 + 0x0da0] & 0xFFFFu) == 0xFFu);
+    /* Golden: TCP_CNTL bit 29 set; DB_RING_CONTROL COUNTER_CONTROL cleared. */
+    assert(g_mmio[B1 + 0x19a2] & 0x20000000u);
+    assert((g_mmio[B0 + 0x13bb] & 0x30000000u) == 0);
+
+    /* Per-VMID programming: the SH_MEM registers are reached through the
+     * GRBM_GFX_CNTL selector, which the mock records as VMID writes.
+     * After the loop the selector is back at VMID 0. */
+    assert((g_mmio[B1 + 0x0900] & 0xF0u) == 0u);
+    /* Every VMID got the default SH_MEM_CONFIG (base 1, 0x09e4). */
+    assert(g_mmio[B1 + 0x09e4] == ((0u << 0) | (3u << 2) | (3u << 14)));
+    /* Compute VMIDs (8..15) carry the LDS/scratch SH_MEM_BASES and the debug trap. */
+    assert(g_mmio[B1 + 0x09e3] == ((1u << 16) | 2u));
+    assert(g_mmio[B0 + 0x1f72] & 0x1u);   /* SPI_GDBG_PER_VMID_CNTL.TRAP_EN */
+
+    /* Doorbell ranges: gfx 0x8B..0xFF, compute ..0x8A (byte offsets = idx*8). */
+    assert(g_mmio[B0 + 0x1dfa] == (0x8Bu * 2u) << 2);
+    assert(g_mmio[B0 + 0x1dfb] == (0xFFu * 2u) << 2);
+    assert(g_mmio[B0 + 0x1dfc] == 0);
+    assert(g_mmio[B0 + 0x1dfd] == (0x8Au * 2u) << 2);
+
+    /* RLC SRM enabled with auto-increment. */
+    assert((g_mmio[B1 + 0x4c80] & 3u) == 3u);
+
+    /* GUI-idle interrupt enables masked on both rings (set a pattern first). */
+    g_mmio[B0 + 0x1e0a] = 0x003C0000u;   /* all four GUI-idle bits on ring0 */
+    {
+        rdna3_gfx_t gfx2;
+        assert(rdna3_gfx_probe(&c, &gfx2) == RDNA3_OK);
+        assert(rdna3_gfx_init_constants(&c, &gfx2) == RDNA3_OK);
+        assert((g_mmio[B0 + 0x1e0a] & 0x003C0000u) == 0);
+        assert((g_mmio[B0 + 0x1e0b] & 0x003C0000u) == 0);
+    }
+
+    /* Idempotent: a second call writes nothing new and stays OK. */
+    wr_reset();
+    assert(rdna3_gfx_init_constants(&c, &gfx) == RDNA3_OK);
+    assert(g_wr_n == 0);
+}
+
 static void test_start_order_and_errors(void)
 {
     rdna3_hal_t h = {
@@ -887,6 +973,8 @@ static void test_start_order_and_errors(void)
 
 int main(void)
 {
+    test_init_constants();
+
     rdna3_hal_t h = {
         .cfg_read16 = cfg_r, .cfg_write16 = cfg_w,
         .bar_info = bar, .mmio_read32 = mr, .mmio_write32 = mw,
