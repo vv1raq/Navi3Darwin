@@ -1,6 +1,14 @@
 #include "rdna3_smu.h"
 #include <string.h>
 
+/* Dword base of the THM block, resolved through IP discovery. */
+uint32_t rdna3_thm_base(const rdna3_core_t* c)
+{
+    uint32_t base = 0;
+    (void)rdna3_ip_base(c, RDNA3_HWID_THM, 0, 0, &base);
+    return base;
+}
+
 /* Byte offsets of the three mailbox registers, resolved through IP discovery. */
 typedef struct { uint32_t base, msg, arg, resp; } smu_regs_t;
 
@@ -64,6 +72,246 @@ int rdna3_smu_send(rdna3_core_t* c, uint32_t msg, uint32_t arg, uint32_t* out, u
 out:
     c->smu_busy = 0;
     return rc;
+}
+
+/* ---- DAL (display) mailbox ---- */
+
+/* Same protocol as the PPSMC mailbox, but through the display's own register
+ * set: argument, response, message. The display clocks (dispclk/dppclk/dcfclk)
+ * only answer here; the PPSMC mailbox returns FAILED for those messages. */
+int rdna3_smu_dal_send(rdna3_core_t* c, uint32_t msg, uint32_t arg, uint32_t* out, uint32_t* resp_out)
+{
+    smu_regs_t r;
+    uint32_t resp = 0;
+    int rc;
+
+    if (!c) return RDNA3_E_INVAL;
+    if (resp_out) *resp_out = 0;
+    if (c->smu_busy) return RDNA3_E_BUSY;
+    if ((rc = smu_resolve(c, &r))) return rc;
+
+    /* The DAL registers share the MP1 block, so the same base applies. */
+    r.msg  = (r.base + RDNA3_MP1_SMN_C2PMSG_74) * 4;
+    r.arg  = (r.base + RDNA3_MP1_SMN_C2PMSG_51) * 4;
+    r.resp = (r.base + RDNA3_MP1_SMN_C2PMSG_52) * 4;
+
+    c->smu_busy = 1;
+
+    if ((rc = smu_wait(c, &r, &resp))) goto out;
+
+    if ((rc = rdna3_reg_write(c, r.resp, 0))) goto out;
+    if ((rc = rdna3_reg_write(c, r.arg, arg))) goto out;
+    if ((rc = rdna3_reg_write(c, r.msg, msg))) goto out;
+
+    if ((rc = smu_wait(c, &r, &resp))) goto out;
+    if (resp_out) *resp_out = resp;
+    if (resp != RDNA3_SMU_RESP_OK) { rc = RDNA3_E_REJECT; goto out; }
+
+    if (out) rc = rdna3_reg_read(c, r.arg, out);
+    else rc = RDNA3_OK;
+
+out:
+    c->smu_busy = 0;
+    return rc;
+}
+
+/* ---- Driver table (metrics / OverDrive) ---- */
+
+/* One 32-bit word of VRAM through the BAR0 aperture. */
+static int vram_rd32(rdna3_core_t* c, uint64_t mc, uint32_t* v)
+{
+    if (!c->hal.mmio_read32 || c->vram_bar == 0xFF || !c->vram_aperture_valid) return RDNA3_E_NOTREADY;
+    if (mc < c->vram_fb_start) return RDNA3_E_INVAL;
+    uint64_t off = mc - c->vram_fb_start;
+    if (off + 4u > c->vram_visible || off > 0xFFFFFFFFull) return RDNA3_E_INVAL;
+    return c->hal.mmio_read32(c->hal.ctx, c->vram_bar, (uint32_t)off, v) ? RDNA3_E_IO : RDNA3_OK;
+}
+
+static int vram_wr32(rdna3_core_t* c, uint64_t mc, uint32_t v)
+{
+    if (!c->hal.mmio_write32 || c->vram_bar == 0xFF || !c->vram_aperture_valid) return RDNA3_E_NOTREADY;
+    if (mc < c->vram_fb_start) return RDNA3_E_INVAL;
+    uint64_t off = mc - c->vram_fb_start;
+    if (off + 4u > c->vram_visible || off > 0xFFFFFFFFull) return RDNA3_E_INVAL;
+    return c->hal.mmio_write32(c->hal.ctx, c->vram_bar, (uint32_t)off, v) ? RDNA3_E_IO : RDNA3_OK;
+}
+
+static int table_mc(rdna3_core_t* c, uint64_t* mc, uint32_t size)
+{
+    const RDNA3IPEntry* mp1;
+    int rc;
+
+    if (!c) return RDNA3_E_INVAL;
+    if ((rc = rdna3_ip_find(c, RDNA3_HWID_MP1, 0, &mp1))) return rc;
+    if (mp1->major != RDNA3_SMU_MAJOR) return RDNA3_E_UNSUPP;
+    (void)rdna3_smu_set_driver_table_addr(c, 0);   /* make sure a previous address is not reused */
+
+    /* Driver table window: a fixed reserved VRAM slot below GART, kept in the
+     * BAR0-visible aperture. Reserved via the GMC layout so scanout and
+     * firmware allocations cannot overlap it. */
+    *mc = RDNA3_SMU_DRIVER_TABLE_MC;
+    if (!c->vram_aperture_valid || *mc < c->vram_fb_start) return RDNA3_E_NOTREADY;
+    if (*mc - c->vram_fb_start + size > c->vram_visible) return RDNA3_E_INVAL;
+    return RDNA3_OK;
+}
+
+int rdna3_smu_set_driver_table_addr(rdna3_core_t* c, uint64_t mc_addr)
+{
+    if (!c) return RDNA3_E_INVAL;
+    if (mc_addr & 0xFFFull) return RDNA3_E_INVAL;   /* SMU requires 4 KB alignment */
+
+    int rc = rdna3_smu_send(c, RDNA3_SMU_MSG_SET_DRIVER_DRAM_ADDR_HIGH, (uint32_t)(mc_addr >> 32), NULL, NULL);
+    if (rc) return rc;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_SET_DRIVER_DRAM_ADDR_LOW, (uint32_t)mc_addr, NULL, NULL);
+}
+
+int rdna3_smu_read_metrics(rdna3_core_t* c, rdna3_smu_metrics_t* out)
+{
+    uint64_t mc;
+    uint32_t msg_rc;
+    int rc;
+
+    if (!out) return RDNA3_E_INVAL;
+    if ((rc = table_mc(c, &mc, sizeof(*out)))) return rc;
+
+    rc = rdna3_smu_send(c, RDNA3_SMU_MSG_TRANSFER_TABLE_SMU2DRAM,
+                        RDNA3_SMU_TABLE_SMU_METRICS, NULL, &msg_rc);
+    if (rc) return rc;
+
+    /* Copy raw words instead of aliasing adjacent 16-bit fields through u32*. */
+    for (uint32_t off = 0; off < sizeof(*out); off += 4)
+        if ((rc = vram_rd32(c, mc + off, (uint32_t*)((uint8_t*)out + off)))) return rc;
+    return RDNA3_OK;
+}
+
+int rdna3_smu_read_od_table(rdna3_core_t* c, rdna3_smu_od_table_t* out)
+{
+    uint64_t mc;
+    int rc;
+
+    if (!out) return RDNA3_E_INVAL;
+    if ((rc = table_mc(c, &mc, sizeof(*out)))) return rc;
+
+    rc = rdna3_smu_send(c, RDNA3_SMU_MSG_TRANSFER_TABLE_SMU2DRAM,
+                        RDNA3_SMU_TABLE_OVERDRIVE, NULL, NULL);
+    if (rc) return rc;
+
+    for (uint32_t off = 0; off < sizeof(*out); off += 4)
+        if ((rc = vram_rd32(c, mc + off, (uint32_t*)((uint8_t*)out + off)))) return rc;
+    return RDNA3_OK;
+}
+
+int rdna3_smu_write_od_table(rdna3_core_t* c, const rdna3_smu_od_table_t* in)
+{
+    uint64_t mc;
+    int rc;
+
+    if (!in) return RDNA3_E_INVAL;
+    if ((rc = table_mc(c, &mc, sizeof(*in)))) return rc;
+
+    for (uint32_t off = 0; off < sizeof(*in); off += 4) {
+        uint32_t w;
+        memcpy(&w, (const uint8_t*)in + off, sizeof(w));
+        if ((rc = vram_wr32(c, mc + off, w))) return rc;
+    }
+    /* Flush posted VRAM writes before the SMU DMA-reads the table. */
+    {
+        uint32_t dummy;
+        (void)vram_rd32(c, mc, &dummy);
+    }
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_TRANSFER_TABLE_DRAM2SMU,
+                          RDNA3_SMU_TABLE_OVERDRIVE, NULL, NULL);
+}
+
+/* ---- DCN clock interface (display bring-up path) ---- */
+
+/* PPCLK_e values used by the display path (smu_v13_0_0 driver IF). DISPCLK
+ * requests go through the DAL mailbox; the PPSMC mailbox rejects them. */
+#define RDNA3_SMU_PPCLK_DISPCLK 1
+#define RDNA3_SMU_PPCLK_DPPCLK  2
+#define RDNA3_SMU_PPCLK_DCFCLK  8
+
+static int smu_dcn_set_dispclk(void* ctx, uint32_t khz)
+{
+    rdna3_core_t* c = (rdna3_core_t*)ctx;
+    uint32_t mhz = khz / 1000u;
+    if (!mhz) return RDNA3_E_INVAL;
+    return rdna3_smu_dal_send(c, RDNA3_DALSMC_SET_HARD_MIN_BY_FREQ,
+                              (RDNA3_SMU_PPCLK_DISPCLK << 16) | mhz, NULL, NULL);
+}
+
+static int smu_dcn_set_dppclk(void* ctx, uint32_t pipe, uint32_t khz)
+{
+    rdna3_core_t* c = (rdna3_core_t*)ctx;
+    uint32_t mhz = khz / 1000u;
+    if (!mhz || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
+    return rdna3_smu_dal_send(c, RDNA3_DALSMC_SET_HARD_MIN_BY_FREQ,
+                              (RDNA3_SMU_PPCLK_DPPCLK << 16) | mhz, NULL, NULL);
+}
+
+static int smu_dcn_get_dispclk(void* ctx, uint32_t* out_khz)
+{
+    uint32_t levels = 0;
+    int rc = rdna3_smu_dal_send((rdna3_core_t*)ctx, RDNA3_DALSMC_GET_DPM_FREQ_BY_INDEX,
+                                0xFFu, &levels, NULL);   /* 0xFF: level count */
+    if (rc) return rc;
+    uint32_t top = 0;
+    rc = rdna3_smu_dal_send((rdna3_core_t*)ctx, RDNA3_DALSMC_GET_DPM_FREQ_BY_INDEX,
+                            levels ? levels - 1u : 0u, &top, NULL);
+    if (rc) return rc;
+    *out_khz = top * 1000u;
+    return RDNA3_OK;
+}
+
+int rdna3_smu_dcn_clock_if(rdna3_core_t* core, rdna3_dcn_clock_if_t* out)
+{
+    if (!core || !out) return RDNA3_E_INVAL;
+    memset(out, 0, sizeof(*out));
+    out->ctx = core;
+    out->set_dispclk_khz = smu_dcn_set_dispclk;
+    out->set_dppclk_khz = smu_dcn_set_dppclk;
+    out->get_dispclk_khz = smu_dcn_get_dispclk;
+    return RDNA3_OK;
+}
+
+/* ---- THM fan control ---- */
+
+static int thm_reg(rdna3_core_t* c, uint32_t off, uint32_t* v)
+{
+    return rdna3_reg_read(c, (rdna3_thm_base(c) + off) * 4, v);
+}
+
+static int thm_rmw(rdna3_core_t* c, uint32_t off, uint32_t mask, uint32_t val)
+{
+    uint32_t v;
+    int rc = thm_reg(c, off, &v);
+    if (rc) return rc;
+    return rdna3_reg_write(c, (rdna3_thm_base(c) + off) * 4, (v & ~mask) | val);
+}
+
+int rdna3_smu_fan_set_static_duty(rdna3_core_t* c, uint8_t duty_percent)
+{
+    if (!c) return RDNA3_E_INVAL;
+    if (duty_percent > 100) return RDNA3_E_INVAL;
+    return thm_rmw(c, RDNA3_THM_CG_FDO_CTRL0, RDNA3_THM_FDO_STATIC_DUTY_MASK,
+                   (uint32_t)duty_percent << RDNA3_THM_FDO_STATIC_DUTY_SHIFT);
+}
+
+int rdna3_smu_fan_set_pwm_mode(rdna3_core_t* c, uint8_t mode)
+{
+    if (!c) return RDNA3_E_INVAL;
+    return thm_rmw(c, RDNA3_THM_CG_FDO_CTRL2, RDNA3_THM_FDO_PWM_MODE_MASK,
+                   (uint32_t)mode << RDNA3_THM_FDO_PWM_MODE_SHIFT);
+}
+
+int rdna3_smu_fan_get_duty(const rdna3_core_t* c, uint8_t* duty_percent)
+{
+    uint32_t v;
+    if (!c || !duty_percent) return RDNA3_E_INVAL;
+    int rc = thm_reg((rdna3_core_t*)c, RDNA3_THM_CG_FDO_CTRL0, &v);
+    if (rc) return rc;
+    *duty_percent = (uint8_t)((v & RDNA3_THM_FDO_STATIC_DUTY_MASK) >> RDNA3_THM_FDO_STATIC_DUTY_SHIFT);
+    return RDNA3_OK;
 }
 
 int rdna3_smu_probe(rdna3_core_t* c)
