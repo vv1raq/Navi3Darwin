@@ -137,7 +137,12 @@ static void navi3_fill_blas_build_info(Navi3AccelerationStructureBuildInfo *info
 }
 
 - (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure toBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
-    [self writeCompactedAccelerationStructureSize:accelerationStructure toBuffer:buffer offset:offset sizeDataType:MTLDataTypeUInt32];
+    if (!_cb || !_cb.handle) return;
+    void *src = ([accelerationStructure isKindOfClass:[Navi3MetalAccelerationStructure class]]) ? ((Navi3MetalAccelerationStructure*)accelerationStructure).handle : NULL;
+    void *dstBuf = ([buffer isKindOfClass:[Navi3MetalBuffer class]]) ? ((Navi3MetalBuffer*)buffer).handle : NULL;
+    if (!src || !dstBuf) { navi3_set_last_error("writeCompactedAccelerationStructureSize requires Navi3 AS and buffer"); return; }
+    /* Default to uint32 size. */
+    navi3_cmd_write_acceleration_structure_size(_cb.handle, src, dstBuf, (uint64_t)offset, 1);
 }
 
 - (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure toBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset sizeDataType:(MTLDataType)sizeDataType {
@@ -145,7 +150,9 @@ static void navi3_fill_blas_build_info(Navi3AccelerationStructureBuildInfo *info
     void *src = ([accelerationStructure isKindOfClass:[Navi3MetalAccelerationStructure class]]) ? ((Navi3MetalAccelerationStructure*)accelerationStructure).handle : NULL;
     void *dstBuf = ([buffer isKindOfClass:[Navi3MetalBuffer class]]) ? ((Navi3MetalBuffer*)buffer).handle : NULL;
     if (!src || !dstBuf) { navi3_set_last_error("writeCompactedAccelerationStructureSize requires Navi3 AS and buffer"); return; }
-    uint32_t t = (sizeDataType == MTLDataTypeUInt64) ? 0 : 1;
+    /* Avoid SDK-specific MTLDataType enum names; 64-bit types map to 0, else 32-bit. */
+    NSUInteger dt = (NSUInteger)sizeDataType;
+    uint32_t t = (dt == 57 /*UInt64*/ || dt == 59 /*ULong*/ || dt == 53 /*Long*/) ? 0 : 1;
     navi3_cmd_write_acceleration_structure_size(_cb.handle, src, dstBuf, (uint64_t)offset, t);
 }
 
