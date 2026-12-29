@@ -255,6 +255,16 @@ static int flush_hub_range(rdna3_core_t* c, const rdna3_gmc_t* g, unsigned hub, 
         rc = saved_rc;
     }
     if (sem) {
+        /* Private L2 invalidation (RESERVED_CID2 bit 25) and the semaphore
+         * release, as mmhub_v3_0_flush_gpu_tlb does: the engine acknowledge
+         * alone does not guarantee a changed PTE is seen immediately. */
+        if (!rc) {
+            uint32_t v = rd(&io, HR_VM_L2_BANK_SELECT_RESERVED_CID2, 0);
+            wr(&io, HR_VM_L2_BANK_SELECT_RESERVED_CID2, 0,
+               v | RDNA3_M_VM_L2_BANK_SELECT_RESERVED_CID2__L2_INVALIDATE);
+            (void)rd(&io, HR_VM_L2_BANK_SELECT_RESERVED_CID2, 0);   /* posted-write flush */
+            rc = io.rc;
+        }
         io.rc = 0;                      /* release even after an error */
         wr(&io, HR_VM_INVALIDATE_ENG0_SEM, e, 0);
         if (!rc) rc = io.rc;

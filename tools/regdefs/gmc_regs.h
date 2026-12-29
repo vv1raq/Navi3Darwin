@@ -49,6 +49,7 @@ enum rdna3_hubreg {
     HR_VM_INVALIDATE_ENG0_ADDR_RANGE_LO32,
     HR_VM_INVALIDATE_ENG0_ADDR_RANGE_HI32,
     HR_VM_INVALIDATE_ENG1_ADDR_RANGE_LO32,
+    HR_VM_L2_BANK_SELECT_RESERVED_CID2,
     HR_COUNT
 };
 
@@ -99,6 +100,7 @@ static const rdna3_regdef_t rdna3_regs_gc_11_0_0[HR_COUNT] = {
     [HR_VM_INVALIDATE_ENG0_ADDR_RANGE_LO32] = { 0x16cf, 0 },
     [HR_VM_INVALIDATE_ENG0_ADDR_RANGE_HI32] = { 0x16d0, 0 },
     [HR_VM_INVALIDATE_ENG1_ADDR_RANGE_LO32] = { 0x16d1, 0 },
+    [HR_VM_L2_BANK_SELECT_RESERVED_CID2] = { 0x15d9, 0 },
 };
 
 static const rdna3_regdef_t rdna3_regs_gc_11_0_3[HR_COUNT] = {
@@ -146,6 +148,7 @@ static const rdna3_regdef_t rdna3_regs_gc_11_0_3[HR_COUNT] = {
     [HR_VM_INVALIDATE_ENG0_ADDR_RANGE_LO32] = { 0x16df, 0 },
     [HR_VM_INVALIDATE_ENG0_ADDR_RANGE_HI32] = { 0x16e0, 0 },
     [HR_VM_INVALIDATE_ENG1_ADDR_RANGE_LO32] = { 0x16e1, 0 },
+    [HR_VM_L2_BANK_SELECT_RESERVED_CID2] = { 0x15dd, 0 },
 };
 
 static const rdna3_regdef_t rdna3_regs_mmhub_3_0_0[HR_COUNT] = {
@@ -193,6 +196,7 @@ static const rdna3_regdef_t rdna3_regs_mmhub_3_0_0[HR_COUNT] = {
     [HR_VM_INVALIDATE_ENG0_ADDR_RANGE_LO32] = { 0x0787, 0 },
     [HR_VM_INVALIDATE_ENG0_ADDR_RANGE_HI32] = { 0x0788, 0 },
     [HR_VM_INVALIDATE_ENG1_ADDR_RANGE_LO32] = { 0x0789, 0 },
+    [HR_VM_L2_BANK_SELECT_RESERVED_CID2] = { 0x071b, 0 },
 };
 
 static const rdna3_regdef_t rdna3_regs_mmhub_3_0_2[HR_COUNT] = {
@@ -240,6 +244,7 @@ static const rdna3_regdef_t rdna3_regs_mmhub_3_0_2[HR_COUNT] = {
     [HR_VM_INVALIDATE_ENG0_ADDR_RANGE_LO32] = { 0x0707, 0 },
     [HR_VM_INVALIDATE_ENG0_ADDR_RANGE_HI32] = { 0x0708, 0 },
     [HR_VM_INVALIDATE_ENG1_ADDR_RANGE_LO32] = { 0x0709, 0 },
+    [HR_VM_L2_BANK_SELECT_RESERVED_CID2] = { 0x069b, 0 },
 };
 
 /* Field masks and shifts, identical in all four register sets (checked at generation). */
@@ -351,5 +356,10 @@ static const rdna3_regdef_t rdna3_regs_mmhub_3_0_2[HR_COUNT] = {
 #define RDNA3_S_VM_INVALIDATE_ENG0_REQ__INVALIDATE_L2_PDE2 22u
 #define RDNA3_M_VM_INVALIDATE_ENG0_REQ__INVALIDATE_L1_PTES 0x00800000u
 #define RDNA3_S_VM_INVALIDATE_ENG0_REQ__INVALIDATE_L1_PTES 23u
+/* RESERVED_CID2: bit 25 triggers the private L2 invalidation after an
+ * engine-17 flush (mmhub_v3_0_flush_gpu_tlb tail, as the working Navi 33
+ * driver does). */
+#define RDNA3_M_VM_L2_BANK_SELECT_RESERVED_CID2__L2_INVALIDATE 0x02000000u
+#define RDNA3_S_VM_L2_BANK_SELECT_RESERVED_CID2__L2_INVALIDATE 25u
 
 #endif
