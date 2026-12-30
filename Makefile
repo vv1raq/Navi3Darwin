@@ -1,12 +1,12 @@
 BUILD  := build
-INC    := -Icommon -Idriver/core -Idriver/smu -Idriver/gmc -Idriver/dcn -Idriver/native -Iinclude -I.
+INC    := -Icommon -Idriver/core -Idriver/smu -Idriver/gmc -Idriver/dcn -Idriver/native -Iinclude -Igenerated -I.
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -pthread
 
 CORE := driver/core/rdna3_core.c driver/core/rdna3_ring.c
 DISC := driver/core/rdna3_discovery.c
 HDRS := $(wildcard common/*.h driver/*/*.h include/rdna3_regs/*.h generated/gfx11_regs.h)
 
-TESTS := core discovery smu rebar vm vm_matrix vram gmc psp psp_ring fw fw_resources ring ih gfx sdma mes dcn n48n pm4 regs addrlib fuzz_negative fault_recovery imu mec_compute submit_e2e
+TESTS := core discovery smu rebar vm vm_matrix vram gmc psp psp_ring fw fw_resources ring ih gfx sdma mes dcn n48n pm4 regs addrlib fuzz_negative fault_recovery imu mec_compute submit_e2e pm vcn rt audio
 
 SRCS_core      := $(CORE)
 SRCS_discovery := $(CORE) $(DISC)
@@ -24,16 +24,23 @@ SRCS_fw_resources := $(CORE) driver/core/rdna3_fw.c
 SRCS_ring := $(CORE)
 SRCS_ih := $(CORE) $(DISC) driver/core/rdna3_ih.c
 SRCS_submit_e2e := $(CORE) $(DISC) driver/core/rdna3_ih.c driver/gmc/rdna3_vm.c
-SRCS_gfx := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_gfx_rlc.c driver/core/rdna3_gfx_ring.c
+SRCS_gfx := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_gfx_rlc.c driver/core/rdna3_gfx_ring.c driver/smu/rdna3_smu.c
 SRCS_imu := $(SRCS_gfx)
-SRCS_mec_compute := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_gfx_rlc.c driver/core/rdna3_gfx_ring.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/core/rdna3_mes.c driver/core/rdna3_mes_log.c driver/core/rdna3_mes_computeq.c driver/native/rdna3_n48n.c driver/native/rdna3_n48n_bo.c driver/native/rdna3_n48n_submit.c driver/native/rdna3_n48n_scanout.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c
+SRCS_mec_compute := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_gfx_rlc.c driver/core/rdna3_gfx_ring.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/core/rdna3_mes.c driver/core/rdna3_mes_log.c driver/core/rdna3_mes_computeq.c driver/native/rdna3_n48n.c driver/native/rdna3_n48n_bo.c driver/native/rdna3_n48n_submit.c driver/native/rdna3_n48n_scanout.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/smu/rdna3_smu.c
 SRCS_sdma := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_sdma.c
 SRCS_mes := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/core/rdna3_mes.c driver/core/rdna3_mes_log.c driver/core/rdna3_mes_computeq.c
-SRCS_dcn := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/dcn/rdna3_dcn_replay.c driver/dcn/mode_timing.c
-SRCS_n48n := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_mes.c driver/core/rdna3_mes_log.c driver/core/rdna3_mes_computeq.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/native/rdna3_n48n.c driver/native/rdna3_n48n_bo.c driver/native/rdna3_n48n_submit.c driver/native/rdna3_n48n_scanout.c
+SRCS_dcn := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/dcn/rdna3_dcn_replay.c driver/dcn/mode_timing.c driver/smu/rdna3_smu.c
+SRCS_n48n := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_mes.c driver/core/rdna3_mes_log.c driver/core/rdna3_mes_computeq.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/smu/rdna3_smu.c driver/native/rdna3_n48n.c driver/native/rdna3_n48n_bo.c driver/native/rdna3_n48n_submit.c driver/native/rdna3_n48n_scanout.c
 
 SRCS_fuzz_negative := $(CORE) $(DISC) driver/core/rdna3_fw.c
 SRCS_fault_recovery := $(CORE)
+SRCS_pm := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_gfx_rlc.c driver/core/rdna3_gfx_ring.c driver/smu/rdna3_smu.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/dcn/rdna3_dcn_replay.c driver/dcn/mode_timing.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/gmc/rdna3_gmc.c
+SRCS_vcn := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_gmc.c driver/core/rdna3_vcn.c driver/core/rdna3_psp.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
+SRCS_rt := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_gmc.c driver/core/rdna3_rt.c driver/core/rdna3_psp.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
+SRCS_audio := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_gmc.c driver/core/rdna3_audio.c driver/core/rdna3_psp.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
+SRCS_hdmi := $(CORE) $(DISC) driver/gmc/rdna3_gmc.c driver/dcn/rdna3_hdmi.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/dcn/rdna3_dcn_replay.c driver/dcn/mode_timing.c driver/core/rdna3_psp.c driver/core/rdna3_ring.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
+SRCS_rebar_reloc := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_gmc.c driver/core/rdna3_rebar.c driver/core/rdna3_psp.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
+SRCS_hw_cam := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_gmc.c driver/core/rdna3_ih.c driver/core/rdna3_psp.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
 SRCS_pm4 :=
 SRCS_regs :=
 
