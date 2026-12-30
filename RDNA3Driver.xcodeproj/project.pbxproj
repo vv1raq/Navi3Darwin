@@ -502,6 +502,7 @@
 					"$(SRCROOT)/driver/dcn",
 					"$(SRCROOT)/driver/native",
 					"$(SRCROOT)/include",
+					"$(SRCROOT)/generated",
 				);
 				INFOPLIST_FILE = driver/kext/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = RDNA3Driver;
@@ -554,6 +555,7 @@
 					"$(SRCROOT)/driver/dcn",
 					"$(SRCROOT)/driver/native",
 					"$(SRCROOT)/include",
+					"$(SRCROOT)/generated",
 				);
 				INFOPLIST_FILE = driver/kext/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = RDNA3Driver;
