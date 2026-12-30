@@ -313,6 +313,99 @@ uint32_t rdna3_ih_retry_cam_clear_one(rdna3_ih_ring_t* ih, uint32_t newest_index
 /* Clear all CAM entries and reset pending counters. */
 void rdna3_ih_retry_cam_clear_all(rdna3_ih_ring_t* ih);
 
+/* ============================================================================
+ * Hardware Retry CAM Programming (RDNA3 / GFX11)
+ * ============================================================================
+ *
+ * The hardware retry CAM in MMHUB/GFXHUB handles retry page faults by latching
+ * fault information and requiring software to service the mapping before
+ * replaying the fault. This section provides direct hardware CAM programming.
+ *
+ * Hardware CAM registers (MMHUB/GFXHUB, from mmhub_v3_0_2_offset.h):
+ *   VM_L2_CAM_* registers for CAM indexing, matching, and replay
+ */
+
+#define RDNA3_IH_HW_CAM_MAX_ENTRIES  32  /* hardware CAM entries per hub */
+
+/* Hardware CAM entry structure (matches hardware CAM entry format) */
+typedef struct {
+    uint64_t addr;          /* faulting address (48-bit) */
+    uint32_t vmid;          /* VMID (6 bits) */
+    uint32_t pasid;         /* PASID (16 bits) */
+    uint32_t node_id;       /* node ID */
+    uint32_t client_id;     /* client ID */
+    uint32_t source_id;     /* source ID */
+    uint32_t status;        /* fault status */
+    uint8_t  valid;
+    uint8_t  acked;
+    uint8_t  replayed;
+    uint8_t  hub;           /* 0 = GFXHUB, 1 = MMHUB */
+    uint8_t  _pad[3];
+} rdna3_ih_hw_cam_entry_t;
+
+/* Hardware CAM register offsets (per hub, from mmhub_v3_0_2_offset.h) */
+#define RDNA3_IH_HW_CAM_BASE              0x0000  /* base offset in hub register space */
+#define RDNA3_IH_HW_CAM_CNTL              0x00    /* CAM control */
+#define RDNA3_IH_HW_CAM_INDEX             0x04    /* CAM index (read/write) */
+#define RDNA3_IH_HW_CAM_ADDR_LO           0x08    /* fault address low */
+#define RDNA3_IH_HW_CAM_ADDR_HI           0x0C    /* fault address high */
+#define RDNA3_IH_HW_CAM_VMID_PASID        0x10    /* VMID[5:0] | PASID[21:6] */
+#define RDNA3_IH_HW_CAM_NODE_CLIENT       0x14    /* NODE_ID[15:0] | CLIENT_ID[7:0] | SOURCE_ID[7:0] */
+#define RDNA3_IH_HW_CAM_STATUS            0x18    /* fault status */
+#define RDNA3_IH_HW_CAM_REPLAY            0x1C    /* replay control */
+
+/* Hardware CAM control bits */
+#define RDNA3_IH_HW_CAM_CNTL_EN           (1u << 0)  /* CAM enable */
+#define RDNA3_IH_HW_CAM_CNTL_FLUSH        (1u << 1)  /* flush CAM */
+#define RDNA3_IH_HW_CAM_CNTL_AUTO_REPLAY  (1u << 2)  /* auto-replay on mapping fix */
+
+/* Hardware CAM replay control bits */
+#define RDNA3_IH_HW_CAM_REPLAY_VALID      (1u << 0)  /* valid entry to replay */
+#define RDNA3_IH_HW_CAM_REPLAY_INDEX_MASK 0x1F       /* 5-bit CAM index */
+
+/* Initialize hardware retry CAM for a hub.
+ * Returns RDNA3_OK on success, or negative error code. */
+int rdna3_ih_hw_cam_init(rdna3_core_t* c, uint8_t hub);
+
+/* Add or update a hardware CAM entry for a retry fault.
+ * Returns RDNA3_OK on success, RDNA3_E_NOSPC if CAM is full. */
+int rdna3_ih_hw_cam_add(rdna3_core_t* c, uint8_t hub,
+                        const rdna3_ih_hw_cam_entry_t* entry,
+                        uint32_t* out_index);
+
+/* Replay a specific hardware CAM entry (trigger hardware to retry translation).
+ * Returns RDNA3_OK on success. */
+int rdna3_ih_hw_cam_replay(rdna3_core_t* c, uint8_t hub, uint32_t cam_index);
+
+/* Clear a specific hardware CAM entry.
+ * Returns RDNA3_OK on success, RDNA3_E_NOENT if entry not found. */
+int rdna3_ih_hw_cam_clear(rdna3_core_t* c, uint8_t hub, uint32_t cam_index);
+
+/* Clear all hardware CAM entries for a hub.
+ * Returns number of entries cleared. */
+uint32_t rdna3_ih_hw_cam_clear_all(rdna3_core_t* c, uint8_t hub);
+
+/* Get hardware CAM status (number of valid/pending entries).
+ * Returns RDNA3_OK on success, fills pending/valid counts. */
+int rdna3_ih_hw_cam_get_status(rdna3_core_t* c, uint8_t hub,
+                               uint32_t* pending, uint32_t* valid);
+
+/* Read a specific hardware CAM entry.
+ * Returns RDNA3_OK on success, RDNA3_E_NOENT if index invalid. */
+int rdna3_ih_hw_cam_read_entry(rdna3_core_t* c, uint8_t hub,
+                               uint32_t index, rdna3_ih_hw_cam_entry_t* out);
+
+/* Migrate software CAM entries to hardware CAM.
+ * Called after hardware CAM is initialized to sync existing software entries.
+ * Returns number of entries migrated. */
+uint32_t rdna3_ih_migrate_sw_to_hw_cam(rdna3_core_t* c, rdna3_ih_ring_t* ih, uint8_t hub);
+
+/* Enable/disable hardware CAM for a hub. */
+int rdna3_ih_hw_cam_enable(rdna3_core_t* c, uint8_t hub, uint8_t enable);
+
+/* Flush hardware CAM for a hub (wait for all pending replays to complete). */
+int rdna3_ih_hw_cam_flush(rdna3_core_t* c, uint8_t hub);
+
 /* MSI/doorbell self-test diagnostics (no HW side effects except optional MMIO reads).
  * Returns 0 on success; fills out booleans/values when pointers are non-NULL. */
 int rdna3_ih_selftest(rdna3_core_t* c, rdna3_ih_ring_t* ih,

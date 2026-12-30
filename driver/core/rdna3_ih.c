@@ -976,3 +976,306 @@ int rdna3_ih_process(rdna3_core_t* c, rdna3_ih_ring_t* ih)
     return (int)done;
 }
 
+/* ============================================================================
+ * Hardware Retry CAM Implementation (RDNA3 / GFX11)
+ * ============================================================================ */
+
+/* Get hub register base address from IP discovery */
+static uint32_t ih_get_hub_base(rdna3_core_t* c, uint8_t hub)
+{
+    const RDNA3IPEntry* ip = NULL;
+    uint16_t hw_id = hub ? RDNA3_HWID_MMHUB : RDNA3_HWID_GC;
+    if (rdna3_ip_find(c, hw_id, 0, &ip) != RDNA3_OK || !ip->numBase)
+        return 0;
+    return ip->base[0];
+}
+
+/* Read hub register */
+static int ih_hub_reg_read(rdna3_core_t* c, uint8_t hub, uint32_t reg_off, uint32_t* value)
+{
+    uint32_t base = ih_get_hub_base(c, hub);
+    if (!base) return RDNA3_E_NOENT;
+    uint32_t byte_off = (base + reg_off) * 4u;
+    return rdna3_reg_read(c, byte_off, value) ? RDNA3_E_IO : RDNA3_OK;
+}
+
+/* Write hub register */
+static int ih_hub_reg_write(rdna3_core_t* c, uint8_t hub, uint32_t reg_off, uint32_t value)
+{
+    uint32_t base = ih_get_hub_base(c, hub);
+    if (!base) return RDNA3_E_NOENT;
+    uint32_t byte_off = (base + reg_off) * 4u;
+    return rdna3_reg_write(c, byte_off, value) ? RDNA3_E_IO : RDNA3_OK;
+}
+
+/* Initialize hardware retry CAM for a hub */
+int rdna3_ih_hw_cam_init(rdna3_core_t* c, uint8_t hub)
+{
+    if (!c || hub > 1) return RDNA3_E_INVAL;
+    
+    int rc = RDNA3_OK;
+    
+    /* Disable CAM first */
+    rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_CNTL, 0);
+    if (rc) return rc;
+    
+    /* Flush CAM */
+    rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_CNTL, RDNA3_IH_HW_CAM_CNTL_FLUSH);
+    if (rc) return rc;
+    
+    /* Wait for flush to complete */
+    if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+    
+    /* Enable CAM with auto-replay disabled (software controls replay) */
+    rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_CNTL, RDNA3_IH_HW_CAM_CNTL_EN);
+    if (rc) return rc;
+    
+    return RDNA3_OK;
+}
+
+/* Add or update a hardware CAM entry */
+int rdna3_ih_hw_cam_add(rdna3_core_t* c, uint8_t hub,
+                        const rdna3_ih_hw_cam_entry_t* entry,
+                        uint32_t* out_index)
+{
+    if (!c || !entry || hub > 1) return RDNA3_E_INVAL;
+    
+    int rc = RDNA3_OK;
+    uint32_t cam_index = 0xFFFFFFFF;
+    
+    /* Find free CAM slot */
+    for (uint32_t i = 0; i < RDNA3_IH_HW_CAM_MAX_ENTRIES; i++) {
+        int rc = ih_hub_reg_read(c, hub, RDNA3_IH_HW_CAM_INDEX, &cam_index);
+        if (rc) return rc;
+        
+        /* Write index to read entry */
+        rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_INDEX, i);
+        if (rc) return rc;
+        
+        uint32_t cntl = 0;
+        rc = ih_hub_reg_read(c, hub, RDNA3_IH_HW_CAM_CNTL, &cntl);
+        if (rc) return rc;
+        
+        if (!(cntl & (1u << 31))) {  /* valid bit at bit 31 */
+            cam_index = i;
+            break;
+        }
+    }
+    
+    if (cam_index == 0xFFFFFFFF) return RDNA3_E_NOSPC;
+    
+    /* Write CAM entry */
+    rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_INDEX, cam_index);
+    if (rc) return rc;
+    
+    rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_ADDR_LO, (uint32_t)entry->addr);
+    if (rc) return rc;
+    rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_ADDR_HI, (uint32_t)(entry->addr >> 32));
+    if (rc) return rc;
+    rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_VMID_PASID,
+                           (entry->vmid & 0x3F) | ((entry->pasid & 0xFFFFF) << 6));
+    if (rc) return rc;
+    rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_NODE_CLIENT,
+                           (entry->node_id & 0xFFFF) | ((entry->client_id & 0xFF) << 16) |
+                           ((entry->source_id & 0xFF) << 24));
+    if (rc) return rc;
+    rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_STATUS, entry->status);
+    if (rc) return rc;
+    
+    /* Mark as valid */
+    uint32_t cntl = 0;
+    rc = ih_hub_reg_read(c, hub, RDNA3_IH_HW_CAM_CNTL, &cntl);
+    if (rc) return rc;
+    cntl |= (1u << 31);  /* valid bit */
+    rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_CNTL, cntl);
+    if (rc) return rc;
+    
+    if (out_index) *out_index = cam_index;
+    return RDNA3_OK;
+}
+
+/* Replay a specific hardware CAM entry */
+int rdna3_ih_hw_cam_replay(rdna3_core_t* c, uint8_t hub, uint32_t cam_index)
+{
+    if (!c || hub > 1 || cam_index >= RDNA3_IH_HW_CAM_MAX_ENTRIES)
+        return RDNA3_E_INVAL;
+    
+    int rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_REPLAY,
+                              RDNA3_IH_HW_CAM_REPLAY_VALID | (cam_index & RDNA3_IH_HW_CAM_REPLAY_INDEX_MASK));
+    if (rc) return rc;
+    
+    /* Wait for replay to complete */
+    for (uint32_t i = 0; i < 1000; i++) {
+        uint32_t replay = 0;
+        int rc = ih_hub_reg_read(c, hub, RDNA3_IH_HW_CAM_REPLAY, &replay);
+        if (rc) return rc;
+        if ((replay & RDNA3_IH_HW_CAM_REPLAY_VALID) == 0) break;
+        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+    }
+    
+    return RDNA3_OK;
+}
+
+/* Clear a specific hardware CAM entry */
+int rdna3_ih_hw_cam_clear(rdna3_core_t* c, uint8_t hub, uint32_t cam_index)
+{
+    if (!c || hub > 1 || cam_index >= RDNA3_IH_HW_CAM_MAX_ENTRIES)
+        return RDNA3_E_INVAL;
+    
+    int rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_INDEX, cam_index);
+    if (rc) return rc;
+    
+    /* Clear valid bit */
+    uint32_t cntl = 0;
+    rc = ih_hub_reg_read(c, hub, RDNA3_IH_HW_CAM_CNTL, &cntl);
+    if (rc) return rc;
+    cntl &= ~(1u << 31);
+    rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_CNTL, cntl);
+    if (rc) return rc;
+    
+    return RDNA3_OK;
+}
+
+/* Clear all hardware CAM entries for a hub */
+uint32_t rdna3_ih_hw_cam_clear_all(rdna3_core_t* c, uint8_t hub)
+{
+    if (!c || hub > 1) return 0;
+    
+    uint32_t cleared = 0;
+    for (uint32_t i = 0; i < RDNA3_IH_HW_CAM_MAX_ENTRIES; i++) {
+        int rc = rdna3_ih_hw_cam_clear(c, hub, i);
+        if (rc == RDNA3_OK) cleared++;
+    }
+    return cleared;
+}
+
+/* Get hardware CAM status */
+int rdna3_ih_hw_cam_get_status(rdna3_core_t* c, uint8_t hub,
+                               uint32_t* pending, uint32_t* valid)
+{
+    if (!c || hub > 1) return RDNA3_E_INVAL;
+    
+    uint32_t v = 0, p = 0;
+    
+    for (uint32_t i = 0; i < RDNA3_IH_HW_CAM_MAX_ENTRIES; i++) {
+        uint32_t cntl = 0;
+        int rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_INDEX, i);
+        if (rc) continue;
+        rc = ih_hub_reg_read(c, hub, RDNA3_IH_HW_CAM_CNTL, &cntl);
+        if (rc) continue;
+        
+        if (cntl & (1u << 31)) v++;
+        if ((cntl & (1u << 30)) && !(cntl & (1u << 29))) p++;  /* acked && !replayed */
+    }
+    
+    if (pending) *pending = p;
+    if (valid) *valid = v;
+    return RDNA3_OK;
+}
+
+/* Read a specific hardware CAM entry */
+int rdna3_ih_hw_cam_read_entry(rdna3_core_t* c, uint8_t hub,
+                               uint32_t index, rdna3_ih_hw_cam_entry_t* out)
+{
+    if (!c || !out || hub > 1 || index >= RDNA3_IH_HW_CAM_MAX_ENTRIES)
+        return RDNA3_E_INVAL;
+    
+    int rc = ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_INDEX, index);
+    if (rc) return rc;
+    
+    uint32_t cntl = 0;
+    rc = ih_hub_reg_read(c, hub, RDNA3_IH_HW_CAM_CNTL, &cntl);
+    if (rc) return rc;
+    if (!(cntl & (1u << 31))) return RDNA3_E_NOENT;
+    
+    rc = ih_hub_reg_read(c, hub, RDNA3_IH_HW_CAM_ADDR_LO, (uint32_t*)&out->addr);
+    if (rc) return rc;
+    uint32_t hi = 0;
+    rc = ih_hub_reg_read(c, hub, RDNA3_IH_HW_CAM_ADDR_HI, &hi);
+    if (rc) return rc;
+    out->addr |= ((uint64_t)hi << 32);
+    
+    uint32_t vmid_pasid = 0;
+    rc = ih_hub_reg_read(c, hub, RDNA3_IH_HW_CAM_VMID_PASID, &vmid_pasid);
+    if (rc) return rc;
+    out->vmid = vmid_pasid & 0x3F;
+    out->pasid = (vmid_pasid >> 6) & 0xFFFFF;
+    
+    uint32_t node_client = 0;
+    rc = ih_hub_reg_read(c, hub, RDNA3_IH_HW_CAM_NODE_CLIENT, &node_client);
+    if (rc) return rc;
+    out->node_id = node_client & 0xFFFF;
+    out->client_id = (node_client >> 16) & 0xFF;
+    out->source_id = (node_client >> 24) & 0xFF;
+    
+    rc = ih_hub_reg_read(c, hub, RDNA3_IH_HW_CAM_STATUS, &out->status);
+    if (rc) return rc;
+    
+    uint32_t cntl2 = 0;
+    rc = ih_hub_reg_read(c, hub, RDNA3_IH_HW_CAM_CNTL, &cntl2);
+    if (rc) return rc;
+    out->valid = (cntl2 >> 31) & 1;
+    out->acked = (cntl2 >> 30) & 1;
+    out->replayed = (cntl2 >> 29) & 1;
+    out->hub = 0;  /* would need separate tracking */
+    
+    return RDNA3_OK;
+}
+
+/* Migrate software CAM entries to hardware CAM */
+uint32_t rdna3_ih_migrate_sw_to_hw_cam(rdna3_core_t* c, rdna3_ih_ring_t* ih, uint8_t hub)
+{
+    if (!c || !ih || hub > 1) return 0;
+    
+    uint32_t migrated = 0;
+    
+    for (uint32_t i = 0; i < RDNA3_IH_RETRY_CAM_MAX; i++) {
+        const rdna3_ih_retry_cam_t* sw = &ih->retry_cam[i];
+        if (!sw->valid || sw->replayed) continue;
+        
+        rdna3_ih_hw_cam_entry_t hw = {0};
+        hw.addr = sw->addr;
+        hw.vmid = sw->vmid;
+        hw.pasid = sw->pasid;
+        hw.node_id = sw->node_id;
+        hw.client_id = sw->client_id;
+        hw.source_id = sw->source_id;
+        hw.status = sw->status;
+        hw.valid = sw->valid;
+        hw.acked = sw->acked;
+        hw.replayed = sw->replayed;
+        hw.hub = sw->hub;
+        
+        uint32_t hw_index = 0;
+        int rc = rdna3_ih_hw_cam_add(c, hub, &hw, &hw_index);
+        if (rc == RDNA3_OK) {
+            migrated++;
+        }
+    }
+    
+    return migrated;
+}
+
+/* Enable/disable hardware CAM */
+int rdna3_ih_hw_cam_enable(rdna3_core_t* c, uint8_t hub, uint8_t enable)
+{
+    if (!c || hub > 1) return RDNA3_E_INVAL;
+    
+    uint32_t cntl = 0;
+    int rc = ih_hub_reg_read(c, hub, RDNA3_IH_HW_CAM_CNTL, &cntl);
+    if (rc) return rc;
+    
+    if (enable) cntl |= RDNA3_IH_HW_CAM_CNTL_EN;
+    else cntl &= ~RDNA3_IH_HW_CAM_CNTL_EN;
+    
+    return ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_CNTL, cntl);
+}
+
+/* Flush hardware CAM (wait for pending replays) */
+int rdna3_ih_hw_cam_flush(rdna3_core_t* c, uint8_t hub)
+{
+    if (!c || hub > 1) return RDNA3_E_INVAL;
+    
+    return ih_hub_reg_write(c, hub, RDNA3_IH_HW_CAM_CNTL, RDNA3_IH_HW_CAM_CNTL_FLUSH);
+}
+
