@@ -1,3 +1,6 @@
+/// # Safety
+/// `vk_device` must be null or a live handle from `navi3_vk_device_create`.
+#[no_mangle]
 pub unsafe extern "C" fn navi3_device_cleanup(vk_device: *mut c_void) {
     if !vk_device.is_null() {
         shutdown_device_cache(vk_device as *mut VulkanDevice);

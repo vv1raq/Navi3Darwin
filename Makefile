@@ -162,6 +162,23 @@ test-mesa: | $(BUILD)
 
 
 
+# --- macOS IOKit KEXT (requires Xcode on macOS) ---
+KEXT_PROJECT ?= RDNA3Driver.xcodeproj
+KEXT_SCHEME  ?= RDNA3Driver
+KEXT_CONFIG  ?= Release
+KEXT_DERIVED ?= $(BUILD)/DerivedData
+
+.PHONY: kext build-kext
+kext: | $(BUILD)
+	@test "$$(uname -s)" = "Darwin" || { echo "error: kext build requires macOS (xcodebuild)"; exit 1; }
+	command -v xcodebuild >/dev/null 2>&1 || { echo "error: xcodebuild not found (install Xcode / CLT)"; exit 1; }
+	xcodebuild -project "$(KEXT_PROJECT)" -scheme "$(KEXT_SCHEME)" -configuration "$(KEXT_CONFIG)" \
+		-derivedDataPath "$(KEXT_DERIVED)" \
+		CODE_SIGNING_ALLOWED=NO build
+	@echo "Built: $(KEXT_DERIVED)/Build/Products/$(KEXT_CONFIG)/RDNA3Driver.kext"
+
+build-kext: kext
+
 # Build a loadable .metalplugin bundle (macOS).
 # Requires: Xcode/clang, Rust staticlib built for the host.
 #   cd runtime && cargo build --release --features accel
