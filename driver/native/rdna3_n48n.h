@@ -41,6 +41,10 @@
 #include "rdna3_dcn.h"
 #include "rdna3_mes.h"
 
+/* Forward declarations for VCN and RT types */
+typedef struct rdna3_vcn rdna3_vcn_t;
+typedef struct rdna3_rt_device rdna3_rt_device_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -229,14 +233,20 @@ typedef struct {
     uint32_t          m6_table_gen;
     rdna3_mes_t*      mes;            /* optional MES scheduler */
     uint64_t          mes_owner;      /* ownership tag for MES queues (0 => use vmid) */
+    rdna3_vcn_t*      vcn;            /* optional VCN encode/decode */
+    rdna3_rt_device_t* rt;            /* optional RT/Mesh/Tile */
     rdna3_n48n_bo_t   bo[N48N_MAX_BOS];
-    rdna3_n48n_map_t  map[RDNA3_N48N_MAX_MAPS];
+    rdna3_n48n_map_t  maps[RDNA3_N48N_MAX_MAPS];
 } rdna3_n48n_t;
 
 /* Capability bits for portable-core feature gating. */
 #define RDNA3_N48N_CAP_SCANX      (1u << 0)  /* allow selectors 22..26 (software model) */
 #define RDNA3_N48N_CAP_MODE       (1u << 1)  /* platform provides real mode/DAL handling (not set in portable core) */
 #define RDNA3_N48N_CAP_METAL_NUB  (1u << 2)  /* allow metal nub publish/withdraw software state */
+#define RDNA3_N48N_CAP_VCN        (1u << 3)  /* allow VCN encode/decode (requires VCN driver) */
+#define RDNA3_N48N_CAP_RT         (1u << 4)  /* allow Ray Tracing (requires RT driver) */
+#define RDNA3_N48N_CAP_MESH       (1u << 5)  /* allow Mesh Shaders (requires RT driver) */
+#define RDNA3_N48N_CAP_TILE       (1u << 6)  /* allow Tile Shaders (requires RT driver) */
 
 /* `s` must be zeroed. Needs a ready GMC. ring may be NULL. Takes one VMID. */
 int rdna3_n48n_open(rdna3_n48n_t* s, rdna3_core_t* c, rdna3_gmc_t* g, const rdna3_n48n_ring_t* ring);

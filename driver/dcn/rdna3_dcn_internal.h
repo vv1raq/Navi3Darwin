@@ -4,6 +4,7 @@
 #include "rdna3_dcn.h"
 #include "rdna3_fw.h"
 #include "rdna3_vram.h"
+#include "rdna3_smu.h"
 #include <string.h>
 
 #define FLD(v, name) (((v) & RDNA3_DCN_M_##name) >> RDNA3_DCN_S_##name)

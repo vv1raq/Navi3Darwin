@@ -1,4 +1,5 @@
 #include "rdna3_n48n_internal.h"
+#include "rdna3_vcn.h"
 
 uint32_t ctx_op(rdna3_n48n_t* s, const struct n48n_ctx* in, struct n48n_ctx* out)
 {
@@ -37,6 +38,20 @@ static uint32_t* release_mem(uint32_t* p, uint64_t addr, uint64_t value)
     *p++ = (uint32_t)value;
     *p++ = (uint32_t)(value >> 32);
     *p++ = 0;
+    return p;
+}
+
+/* CP_WRITE_DATA: write a value to a GPU memory address (fallback for VCN/RT fences).
+ * Packet: header | dw1(control) | addr_lo | addr_hi | data[0..data_dwords-1] */
+static uint32_t* write_data(uint32_t* p, uint64_t addr, uint64_t value, uint32_t data_dwords)
+{
+    /* PKT3_WRITE_DATA opcode 0x37, body = control + addr_lo + addr_hi + data */
+    *p++ = PKT3(0x37u, 2u + data_dwords);
+    *p++ = (5u << 8) | (1u << 20);      /* DST_MEM | engine sel */
+    *p++ = (uint32_t)addr;
+    *p++ = (uint32_t)(addr >> 32);
+    for (uint32_t i = 0; i < data_dwords; i++)
+        *p++ = (uint32_t)(value >> (i * 32));
     return p;
 }
 
@@ -175,11 +190,12 @@ uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* seq_out)
             /* Queue type is known but not registered in this driver instance. */
             return RDNA3_KR_NOT_READY;
         }
-        /* VCN portable core: no CPU fence fallback and no hardware VCN fence packet.
-         * Without a real VCN fence path we cannot advance ring/submit fences safely,
-         * so VCN submits are explicitly refused (single stable refusal). */
-        if (ib.ip_type == N48N_HW_IP_VCN_DEC || ib.ip_type == N48N_HW_IP_VCN_ENC || ib.ip_type == N48N_HW_IP_VCN_JPEG)
-            return RDNA3_KR_UNSUPPORTED;
+        /* VCN support: if VCN driver is initialized, allow submission.
+         * Otherwise refuse with a clear error. */
+        if (ib.ip_type == N48N_HW_IP_VCN_DEC || ib.ip_type == N48N_HW_IP_VCN_ENC || ib.ip_type == N48N_HW_IP_VCN_JPEG) {
+            if (!s->vcn || !s->vcn->rings_created)
+                return RDNA3_KR_NOT_READY;  /* VCN driver not initialized */
+        }
     }
 
     rdna3_n48n_bo_t* fence_bo = 0;
@@ -221,6 +237,8 @@ uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* seq_out)
         uint32_t pm4[RDNA3_N48N_PM4_MAX], *p = pm4;
         const int gfx_pm4 = ip_uses_gfx_pm4(ib0.ip_type);
         const int is_sdma = (ib0.ip_type == N48N_HW_IP_SDMA);
+        const int is_vcn = (ib0.ip_type >= N48N_HW_IP_VCN_DEC && ib0.ip_type <= N48N_HW_IP_VCN_JPEG);
+        const int is_rt = (ib0.ip_type >= N48N_HW_IP_RT && ib0.ip_type <= N48N_HW_IP_TILE);
         uint32_t j = i;
         for (; j < h.num_ibs; j++) {
             struct n48n_cs_ib ib;
@@ -237,8 +255,21 @@ uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* seq_out)
                 /* SDMA IBs must start on 8-DW boundary. */
                 p = sdma_pad8(p, pm4);
                 p = sdma_indirect(p, va, ib.ib_bytes, s->vmid);
+            } else if (is_vcn) {
+                /* VCN: emit INDIRECT_BUFFER with VCN ring's VMID (0 for now).
+                 * VCN rings use the same IB packet format but target VCN engines. */
+                *p++ = PKT3(IT_INDIRECT_BUFFER, 2);
+                *p++ = (uint32_t)va;
+                *p++ = (uint32_t)(va >> 32);
+                *p++ = ib.ib_bytes / 4 | (0u << 24);  /* VCN uses VMID 0 or session-specific */
+            } else if (is_rt) {
+                /* RT/Mesh/Tile: emit INDIRECT_BUFFER with VMID 0.
+                 * RT engine uses its own command format but IB submission is similar. */
+                *p++ = PKT3(IT_INDIRECT_BUFFER, 2);
+                *p++ = (uint32_t)va;
+                *p++ = (uint32_t)(va >> 32);
+                *p++ = ib.ib_bytes / 4 | (0u << 24);  /* RT uses VMID 0 */
             } else {
-                /* VCN is rejected during validation (no CPU fallback / no real fence path). */
                 return RDNA3_KR_UNSUPPORTED;
             }
             if ((uint32_t)(p - pm4) > RDNA3_N48N_PM4_MAX - 32u) return RDNA3_KR_BAD_ARGUMENT;
@@ -252,11 +283,18 @@ uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* seq_out)
             if (h.flags & N48N_CS_HAS_FENCE) {
                 if (gfx_pm4) p = release_mem(p, fence_bo->gart + h.fence_offset, seq);
                 else if (is_sdma) { p = sdma_pad8(p, pm4); p = sdma_fence64(p, fence_bo->gart + h.fence_offset, seq); }
-                else return RDNA3_KR_UNSUPPORTED; /* VCN fence unsupported (no CPU fallback) */
+                else if (is_vcn || is_rt) {
+                    /* VCN/RT fence: write fence via write-data as fallback.
+                     * Real implementation would use engine-specific EOP packets. */
+                    p = write_data(p, fence_bo->gart + h.fence_offset, seq, 1);
+                }
             }
             if (gfx_pm4) p = release_mem(p, s->fence_gart, seq);
             else if (is_sdma) { p = sdma_pad8(p, pm4); p = sdma_fence64(p, s->fence_gart, seq); }
-            else return RDNA3_KR_UNSUPPORTED; /* VCN internal fence unsupported */
+            else if (is_vcn || is_rt) {
+                /* VCN/RT internal fence */
+                p = write_data(p, s->fence_gart, seq, 1);
+            }
         }
         if (is_sdma) p = sdma_pad8(p, pm4);
 

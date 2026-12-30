@@ -1,4 +1,5 @@
 #include "rdna3_smu.h"
+#include "rdna3_gfx_internal.h"
 #include <string.h>
 
 /* Dword base of the THM block, resolved through IP discovery. */
@@ -231,6 +232,10 @@ int rdna3_smu_write_od_table(rdna3_core_t* c, const rdna3_smu_od_table_t* in)
 #define RDNA3_SMU_PPCLK_DPPCLK  2
 #define RDNA3_SMU_PPCLK_DCFCLK  8
 
+static int smu_dcn_set_dispclk(void* ctx, uint32_t khz) __attribute__((unused));
+static int smu_dcn_set_dppclk(void* ctx, uint32_t pipe, uint32_t khz) __attribute__((unused));
+static int smu_dcn_get_dispclk(void* ctx, uint32_t* out_khz) __attribute__((unused));
+
 static int smu_dcn_set_dispclk(void* ctx, uint32_t khz)
 {
     rdna3_core_t* c = (rdna3_core_t*)ctx;
@@ -366,4 +371,257 @@ const char* rdna3_smu_resp_name(uint32_t resp)
         case RDNA3_SMU_RESP_FAILED:  return "FAILED";
         default:                     return "?";
     }
+}
+
+/* ---- DPM Clock Control ---- */
+
+int rdna3_smu_set_soft_min_freq(rdna3_core_t* c, uint32_t ppclk, uint32_t mhz)
+{
+    if (!c || ppclk >= RDNA3_SMU_PPCLK_COUNT || mhz == 0) return RDNA3_E_INVAL;
+    uint32_t arg = (ppclk << 16) | mhz;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_SET_SOFT_MIN_BY_FREQ, arg, NULL, NULL);
+}
+
+int rdna3_smu_set_hard_min_freq(rdna3_core_t* c, uint32_t ppclk, uint32_t mhz)
+{
+    if (!c || ppclk >= RDNA3_SMU_PPCLK_COUNT || mhz == 0) return RDNA3_E_INVAL;
+    uint32_t arg = (ppclk << 16) | mhz;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_SET_HARD_MIN_BY_FREQ, arg, NULL, NULL);
+}
+
+int rdna3_smu_set_soft_max_freq(rdna3_core_t* c, uint32_t ppclk, uint32_t mhz)
+{
+    if (!c || ppclk >= RDNA3_SMU_PPCLK_COUNT || mhz == 0) return RDNA3_E_INVAL;
+    uint32_t arg = (ppclk << 16) | mhz;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_SET_SOFT_MAX_BY_FREQ, arg, NULL, NULL);
+}
+
+int rdna3_smu_set_hard_max_freq(rdna3_core_t* c, uint32_t ppclk, uint32_t mhz)
+{
+    if (!c || ppclk >= RDNA3_SMU_PPCLK_COUNT || mhz == 0) return RDNA3_E_INVAL;
+    uint32_t arg = (ppclk << 16) | mhz;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_SET_HARD_MAX_BY_FREQ, arg, NULL, NULL);
+}
+
+int rdna3_smu_get_dpm_level_count(rdna3_core_t* c, uint32_t ppclk, uint32_t* count)
+{
+    if (!c || !count || ppclk >= RDNA3_SMU_PPCLK_COUNT) return RDNA3_E_INVAL;
+    uint32_t arg = (ppclk << 16) | 0xFFu;  /* index 0xFF = level count query */
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_GET_DPM_LEVEL_COUNT, arg, count, NULL);
+}
+
+int rdna3_smu_get_dpm_freq_by_index(rdna3_core_t* c, uint32_t ppclk, uint32_t index, uint32_t* mhz)
+{
+    if (!c || !mhz || ppclk >= RDNA3_SMU_PPCLK_COUNT) return RDNA3_E_INVAL;
+    uint32_t arg = (ppclk << 16) | index;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_GET_DPM_FREQ_BY_INDEX, arg, mhz, NULL);
+}
+
+int rdna3_smu_get_dpm_voltage(rdna3_core_t* c, uint32_t ppclk, uint32_t* mv)
+{
+    if (!c || !mv || ppclk >= RDNA3_SMU_PPCLK_COUNT) return RDNA3_E_INVAL;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_GET_DPM_VOLTAGE, ppclk, mv, NULL);
+}
+
+/* ---- Power Profile Management ---- */
+
+int rdna3_smu_get_power_profile_mode(rdna3_core_t* c, uint32_t* mode)
+{
+    if (!c || !mode) return RDNA3_E_INVAL;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_GET_POWER_PROFILE_MODE, 0, mode, NULL);
+}
+
+int rdna3_smu_set_power_profile_mode(rdna3_core_t* c, uint32_t mode)
+{
+    if (!c) return RDNA3_E_INVAL;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_SET_POWER_PROFILE_MODE, mode, NULL, NULL);
+}
+
+/* ---- GFXOFF Control ---- */
+
+int rdna3_smu_enter_gfxoff(rdna3_core_t* c)
+{
+    if (!c) return RDNA3_E_INVAL;
+    /* Request GFXOFF entry; SMU will coordinate with RLC PG/CG */
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_ENTER_GFXOFF, 0, NULL, NULL);
+}
+
+int rdna3_smu_exit_gfxoff(rdna3_core_t* c)
+{
+    if (!c) return RDNA3_E_INVAL;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_EXIT_GFXOFF, 0, NULL, NULL);
+}
+
+int rdna3_smu_notify_gfxoff_state(rdna3_core_t* c, uint8_t entering)
+{
+    if (!c) return RDNA3_E_INVAL;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_NOTIFY_GFXOFF_STATE, entering, NULL, NULL);
+}
+
+/* ---- PPT / TDC Limits ---- */
+
+int rdna3_smu_set_ppt_limit(rdna3_core_t* c, uint32_t watts_x100)
+{
+    if (!c) return RDNA3_E_INVAL;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_SET_PPT_LIMIT, watts_x100, NULL, NULL);
+}
+
+int rdna3_smu_set_tdc_limit(rdna3_core_t* c, uint32_t amps_x100)
+{
+    if (!c) return RDNA3_E_INVAL;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_SET_TDC_LIMIT, amps_x100, NULL, NULL);
+}
+
+int rdna3_smu_get_thermal_limit(rdna3_core_t* c, int16_t* temp_c)
+{
+    if (!c || !temp_c) return RDNA3_E_INVAL;
+    uint32_t out = 0;
+    int rc = rdna3_smu_send(c, RDNA3_SMU_MSG_GET_THERMAL_LIMIT, 0, &out, NULL);
+    if (rc) return rc;
+    *temp_c = (int16_t)out;
+    return RDNA3_OK;
+}
+
+/* ---- Fan Control via SMU ---- */
+
+int rdna3_smu_set_fan_speed_rpm(rdna3_core_t* c, uint32_t rpm)
+{
+    if (!c) return RDNA3_E_INVAL;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_SET_FAN_SPEED_RPM, rpm, NULL, NULL);
+}
+
+int rdna3_smu_set_fan_speed_pwm(rdna3_core_t* c, uint8_t pwm_percent)
+{
+    if (!c) return RDNA3_E_INVAL;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_SET_FAN_SPEED_PWM, pwm_percent, NULL, NULL);
+}
+
+/* ---- PCIe Link Power Management ---- */
+
+int rdna3_smu_set_pcie_speed_cap(rdna3_core_t* c, uint8_t target_speed)
+{
+    if (!c || target_speed < 1 || target_speed > 4) return RDNA3_E_INVAL;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_SET_PCIE_SPEED_CAP, target_speed, NULL, NULL);
+}
+
+int rdna3_smu_set_pcie_width_cap(rdna3_core_t* c, uint8_t target_width)
+{
+    if (!c) return RDNA3_E_INVAL;
+    if (target_width != 1 && target_width != 2 && target_width != 4 &&
+        target_width != 8 && target_width != 16) return RDNA3_E_INVAL;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_SET_PCIE_WIDTH_CAP, target_width, NULL, NULL);
+}
+
+int rdna3_smu_enable_l1_l2(rdna3_core_t* c, uint32_t l1_l2_mask)
+{
+    if (!c) return RDNA3_E_INVAL;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_ENABLE_L1_L2, l1_l2_mask, NULL, NULL);
+}
+
+/* ---- S0ix / Deep Sleep ---- */
+
+int rdna3_smu_allow_s0ix(rdna3_core_t* c, uint8_t allow)
+{
+    if (!c) return RDNA3_E_INVAL;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_ALLOW_S0IX, allow, NULL, NULL);
+}
+
+int rdna3_smu_get_s0ix_status(rdna3_core_t* c, uint64_t* residency_us)
+{
+    if (!c || !residency_us) return RDNA3_E_INVAL;
+    /* SMU returns 64-bit residency in two 32-bit halves via arg register */
+    uint32_t lo = 0, hi = 0;
+    int rc = rdna3_smu_send(c, RDNA3_SMU_MSG_GET_S0IX_STATUS, 0, &lo, NULL);
+    if (rc) return rc;
+    /* For 64-bit return, the SMU may use a different convention; try reading again */
+    rc = rdna3_smu_send(c, RDNA3_SMU_MSG_GET_S0IX_STATUS, 1, &hi, NULL);
+    if (rc) return rc;
+    *residency_us = ((uint64_t)hi << 32) | lo;
+    return RDNA3_OK;
+}
+
+/* ---- BACO (Bus Active, Chip Off) ---- */
+
+int rdna3_smu_baco_enter(rdna3_core_t* c)
+{
+    if (!c) return RDNA3_E_INVAL;
+    /* BACO entry: full dGPU power off while keeping PCIe link alive.
+     * Requires: GFXOFF entered, display off, SMU firmware supports it. */
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_BACO_ENTER, 0, NULL, NULL);
+}
+
+int rdna3_smu_baco_exit(rdna3_core_t* c)
+{
+    if (!c) return RDNA3_E_INVAL;
+    return rdna3_smu_send(c, RDNA3_SMU_MSG_BACO_EXIT, 0, NULL, NULL);
+}
+
+int rdna3_smu_get_baco_state(rdna3_core_t* c, uint8_t* state)
+{
+    if (!c || !state) return RDNA3_E_INVAL;
+    uint32_t out = 0;
+    int rc = rdna3_smu_send(c, RDNA3_SMU_MSG_GET_BACO_STATE, 0, &out, NULL);
+    if (rc) return rc;
+    *state = (uint8_t)out;
+    return RDNA3_OK;
+}
+
+/* ---- RLC Power Gating (PG/CG) ---- */
+
+/* RLC CGCG (Clock Gating) control registers (GC 11.0, base index 1) */
+#define RDNA3_RLC_CGCG_CGLS_CTRL        0x2B86u
+#define RDNA3_RLC_CGCG_CGLS_CTRL__CGCG_EN_MASK  0x00000001u
+#define RDNA3_RLC_CGCG_CGLS_CTRL__CGCG_EN_SHIFT 0
+
+#define RDNA3_RLC_PG_CNTL               0x2B84u
+#define RDNA3_RLC_PG_CNTL__PG_EN_MASK   0x00000001u
+#define RDNA3_RLC_PG_CNTL__PG_EN_SHIFT  0
+#define RDNA3_RLC_PG_CNTL__SMU_HANDSHAKE_OFF_MASK  0x00000010u
+#define RDNA3_RLC_PG_CNTL__SMU_HANDSHAKE_OFF_SHIFT 4
+
+static int rlc_reg_read(rdna3_core_t* c, const rdna3_gfx_t* gfx, uint32_t reg, uint32_t* out)
+{
+    if (!c || !gfx || !gc_has_base1(gfx) || !out) return RDNA3_E_INVAL;
+    uint32_t byte_off = (gfx->gc_base1 + reg) * 4u;
+    return rdna3_reg_read(c, byte_off, out) ? RDNA3_E_IO : RDNA3_OK;
+}
+
+static int rlc_reg_write(rdna3_core_t* c, const rdna3_gfx_t* gfx, uint32_t reg, uint32_t val)
+{
+    if (!c || !gfx || !gc_has_base1(gfx)) return RDNA3_E_INVAL;
+    uint32_t byte_off = (gfx->gc_base1 + reg) * 4u;
+    return rdna3_reg_write(c, byte_off, val) ? RDNA3_E_IO : RDNA3_OK;
+}
+
+int rdna3_rlc_enable_cgcg(rdna3_core_t* c, const rdna3_gfx_t* gfx, uint8_t enable)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    uint32_t v = 0;
+    int rc = rlc_reg_read(c, gfx, RDNA3_RLC_CGCG_CGLS_CTRL, &v);
+    if (rc) return rc;
+    if (enable) v |= RDNA3_RLC_CGCG_CGLS_CTRL__CGCG_EN_MASK;
+    else        v &= ~RDNA3_RLC_CGCG_CGLS_CTRL__CGCG_EN_MASK;
+    return rlc_reg_write(c, gfx, RDNA3_RLC_CGCG_CGLS_CTRL, v);
+}
+
+int rdna3_rlc_enable_pg(rdna3_core_t* c, const rdna3_gfx_t* gfx, uint8_t enable)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    uint32_t v = 0;
+    int rc = rlc_reg_read(c, gfx, RDNA3_RLC_PG_CNTL, &v);
+    if (rc) return rc;
+    if (enable) v |= RDNA3_RLC_PG_CNTL__PG_EN_MASK;
+    else        v &= ~RDNA3_RLC_PG_CNTL__PG_EN_MASK;
+    return rlc_reg_write(c, gfx, RDNA3_RLC_PG_CNTL, v);
+}
+
+int rdna3_rlc_gfxoff_handshake(rdna3_core_t* c, const rdna3_gfx_t* gfx, uint8_t enable)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    uint32_t v = 0;
+    int rc = rlc_reg_read(c, gfx, RDNA3_RLC_PG_CNTL, &v);
+    if (rc) return rc;
+    if (enable) v |= RDNA3_RLC_PG_CNTL__SMU_HANDSHAKE_OFF_MASK;
+    else        v &= ~RDNA3_RLC_PG_CNTL__SMU_HANDSHAKE_OFF_MASK;
+    return rlc_reg_write(c, gfx, RDNA3_RLC_PG_CNTL, v);
 }

@@ -1,4 +1,6 @@
 #include "rdna3_n48n_internal.h"
+#include "rdna3_vcn.h"
+#include "rdna3_rt.h"
 #include <string.h>
 
 

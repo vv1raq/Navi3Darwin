@@ -195,14 +195,35 @@ bool RDNA3Driver::start(IOService* provider)
 
     // Firmware and queue initialization are driven by user-space uploads (kRDNA3LoadFirmware /
     // kRDNA3LoadFirmwareVram / kRDNA3LoadGCFirmware) once bring-up mode is enabled.
+
+    /* Initialize bringupFlags from personality properties. */
+    ivars->bringupFlags = 0;
+    if (OSDynamicCast(OSBoolean, getProperty("RDNA3DMUBLoad")) == kOSBooleanTrue)
+        ivars->bringupFlags |= RDNA3_DCN_BRINGUP_DMUB;
+    if (OSDynamicCast(OSBoolean, getProperty("RDNA3PSPLoad")) == kOSBooleanTrue)
+        ivars->bringupFlags |= RDNA3_DCN_BRINGUP_DCCG | RDNA3_DCN_BRINGUP_LINK; /* implies clock control */
+    if (OSDynamicCast(OSBoolean, getProperty("RDNA3Bringup")) == kOSBooleanTrue)
+        ivars->bringupFlags |= RDNA3_DCN_BRINGUP_MODESET;
+    if (ivars->bringupFlags & RDNA3_DCN_BRINGUP_DMUB)
+        ivars->bringupFlags |= RDNA3_DCN_BRINGUP_ALL;
+
     PMinit();
     ivars->pmInitialized = true;
     provider->joinPMtree(this);
+
+    /* Power states:
+     * 0: Off / Sleep (BACO - Bus Active Chip Off, full dGPU power gate)
+     * 1: GFXOFF (graphics engine power gated, display/memory alive)
+     * 2: Idle (clocks gated, engines ready)
+     * 3: Performance (full clocks, all engines active)
+     */
     static IOPMPowerState kPowerStates[] = {
-        { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-        { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
+        { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },                                    // 0: Off/Sleep (BACO)
+        { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },   // 1: GFXOFF
+        { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },   // 2: Idle
+        { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }    // 3: Performance
     };
-    registerPowerDriver(this, kPowerStates, 2);
+    registerPowerDriver(this, kPowerStates, 4);
 
     ivars->started = true;
 
@@ -1157,6 +1178,78 @@ void RDNA3Driver::StartFirmware()
         return;
     }
     LOG("FW: CP running, fence %llu written by the GPU", (unsigned long long)fence);
+
+    /* Initialize VCN (Video Core Next) encode/decode if firmware was loaded */
+    if (ivars->pspBoot.vcn.data && ivars->vcn) {
+        rdna3_vcn_config_t vcn_cfg = {
+            .dec_ring_size = 64 << 10,
+            .enc_ring_size = 64 << 10,
+            .jpeg_ring_size = 16 << 10,
+            .enable_clock_gating = 1,
+        };
+        rc = rdna3_vcn_init(&ivars->core, ivars->vcn, &ivars->gmc, &vcn_cfg);
+        if (!rc) {
+            /* Load VCN firmware via PSP (already done in psp_load_all) */
+            /* VCN firmware is loaded as part of psp_load_all() */
+            rc = rdna3_vcn_start(&ivars->core, ivars->vcn);
+            if (!rc) {
+                LOG("FW: VCN encode/decode ready (version 0x%x)", ivars->vcn->vcn_version);
+            } else {
+                LOG("FW: VCN start failed: %d", rc);
+                rdna3_vcn_fini(&ivars->core, ivars->vcn);
+            }
+        } else {
+            LOG("FW: VCN init failed: %d", rc);
+        }
+    }
+
+    /* Initialize RT (Ray Tracing / Mesh / Tile Shaders) if firmware was loaded */
+    if (ivars->pspBoot.vcn.data && ivars->rt) {  /* RT firmware loaded as part of VCN/PSP load */
+        rc = rdna3_rt_init(&ivars->core, ivars->rt, &ivars->gmc, 64 << 20);  /* 64 MB scratch pool */
+        if (!rc) {
+            rc = rdna3_rt_start(&ivars->core, ivars->rt);
+            if (!rc) {
+                LOG("FW: RT/Mesh/Tile ready (version 0x%x)", ivars->rt->rt_version);
+            } else {
+                LOG("FW: RT start failed: %d", rc);
+                rdna3_rt_fini(&ivars->core, ivars->rt);
+            }
+        } else {
+            LOG("FW: RT init failed: %d", rc);
+        }
+    }
+
+    /* Initialize AZALIA (HD Audio) if IP present */
+    if (ivars->azalia) {
+        rc = rdna3_azalia_init(&ivars->core, ivars->azalia, &ivars->gmc);
+        if (!rc) {
+            rc = rdna3_azalia_start(&ivars->core, ivars->azalia);
+            if (!rc) {
+                LOG("FW: AZALIA (HD Audio) ready (version %u.%u)", ivars->azalia->az_major, ivars->azalia->az_minor);
+            } else {
+                LOG("FW: AZALIA start failed: %d", rc);
+                rdna3_azalia_fini(&ivars->core, ivars->azalia);
+            }
+        } else {
+            LOG("FW: AZALIA init failed: %d", rc);
+        }
+    }
+
+    /* Initialize ACP (Audio Co-Processor) if IP present */
+    if (ivars->acp) {
+        rc = rdna3_acp_init(&ivars->core, ivars->acp, &ivars->gmc, 64 << 10, 64);
+        if (!rc) {
+            rc = rdna3_acp_start(&ivars->core, ivars->acp);
+            if (!rc) {
+                LOG("FW: ACP ready (version 0x%x)", ivars->acp->fw_version);
+            } else {
+                LOG("FW: ACP start failed: %d", rc);
+                rdna3_acp_fini(&ivars->core, ivars->acp);
+            }
+        } else {
+            LOG("FW: ACP init failed: %d", rc);
+        }
+    }
 }
 
 // Gated by RDNA3Bringup + RDNA3DMUBLoad. Restarting DMCUB may drop the boot display.
@@ -1391,39 +1484,123 @@ IOReturn RDNA3Driver::setPowerState(unsigned long powerStateOrdinal, IOService* 
 {
     if (!ivars) return IOPMAckImplied;
 
-    if (powerStateOrdinal == 0) {
-        DriverLock(ivars);
-        if (ivars->started && !ivars->stopping && !ivars->suspended) {
-            ivars->suspended = true;
-            if (ivars->coreReady) {
-                (void)rdna3_mes_stop(&ivars->core, &ivars->mes);
-                ivars->mes.running = 0; ivars->mes.booted = 0;
-                ivars->mes.kiq_booted = 0;
-                (void)rdna3_gfx_stop(&ivars->core, &ivars->gfx);
-                if (ivars->sdma.num_instances > 0)
-                    (void)rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
-            }
-            StopIH();
-            ivars->dmub.ready = 0;
-            LOG("PM: suspended (engines halted, IH stopped; FW/CP reload required on wake)");
-        }
-        DriverUnlock(ivars);
-        return IOPMAckImplied;
-    }
+    uint32_t bringup_flags = ivars->bringupFlags;
 
     DriverLock(ivars);
-    if (ivars->started && !ivars->stopping && ivars->suspended) {
-        ivars->suspended = false;
-        /* Re-arm IH after wake. Engines/firmware are not restarted automatically. */
-        if (ivars->ringsCreated && !ivars->ihMemoryLeaked) {
-            (void)InitIH();
-            if (ivars->ihReady) {
-                for (uint32_t i = 0; i < ivars->core.nrings; i++)
-                    (void)rdna3_ring_irq_attach(&ivars->core, i);
+
+    switch (powerStateOrdinal) {
+    case 0:  /* Off / Sleep -> BACO (full dGPU power gate) */
+        if (ivars->started && !ivars->stopping && !ivars->suspended) {
+            ivars->suspended = true;
+            LOG("PM: entering sleep (BACO)");
+
+            /* 1. Prepare GFX for sleep (halt CP/ME/MEC, stop RLC) */
+            if (ivars->coreReady) {
+                (void)rdna3_gfx_prepare_sleep(&ivars->core, &ivars->gfx);
+            }
+
+            /* 2. Prepare DCN for sleep (gate clocks, disable pipes, gate PHYs) */
+            if (ivars->dmub.ready) {
+                (void)rdna3_dcn_prepare_sleep(&ivars->core, bringup_flags);
+            }
+
+            /* 3. Stop MES */
+            if (ivars->coreReady) {
+                (void)rdna3_mes_stop(&ivars->core, &ivars->mes);
+                ivars->mes.running = 0; ivars->mes.booted = 0; ivars->mes.kiq_booted = 0;
+            }
+
+            /* 4. Stop SDMA */
+            if (ivars->sdma.num_instances > 0) {
+                (void)rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
+            }
+
+            /* 5. Stop IH */
+            StopIH();
+
+            /* 6. Request BACO entry via SMU (full dGPU power off) */
+            if (ivars->core.smu_valid) {
+                (void)rdna3_smu_baco_enter(&ivars->core);
+            }
+
+            ivars->dmub.ready = 0;
+            LOG("PM: suspended (BACO entered; full reload required on wake)");
+        }
+        break;
+
+    case 1:  /* GFXOFF (graphics engine power gated, display/memory alive) */
+        if (ivars->started && !ivars->stopping) {
+            if (!ivars->suspended) {
+                /* Transition from Performance/Idle -> GFXOFF */
+                LOG("PM: entering GFXOFF");
+
+                if (ivars->coreReady && ivars->core.smu_valid) {
+                    (void)rdna3_gfx_enter_gfxoff(&ivars->core, &ivars->gfx);
+                }
+
+                /* Keep display alive but reduce clocks */
+                if (ivars->dmub.ready) {
+                    (void)rdna3_dcn_clocks_gate(&ivars->core, RDNA3_DCN_PM_DISPCLK_GATE | RDNA3_DCN_PM_DPPCLK_GATE, 1);
+                }
+
+                ivars->suspended = true;  /* reuse suspended flag for GFXOFF state */
+            } else if (ivars->suspended) {
+                /* Transition from BACO (0) -> GFXOFF (1): exit BACO, enter GFXOFF */
+                LOG("PM: exiting BACO, entering GFXOFF");
+
+                if (ivars->core.smu_valid) {
+                    (void)rdna3_smu_baco_exit(&ivars->core);
+                }
+
+                if (ivars->coreReady && ivars->core.smu_valid) {
+                    (void)rdna3_gfx_enter_gfxoff(&ivars->core, &ivars->gfx);
+                }
+
+                ivars->suspended = true;
             }
         }
-        LOG("PM: resumed (IH rearmed; CP/MES/SDMA firmware reload may be required)");
+        break;
+
+    case 2:  /* Idle (clocks gated, engines ready) */
+        if (ivars->started && !ivars->stopping) {
+            if (ivars->suspended) {
+                /* Transition from GFXOFF/BACO -> Idle */
+                LOG("PM: exiting GFXOFF/BACO to Idle");
+
+                if (ivars->coreReady && ivars->core.smu_valid) {
+                    (void)rdna3_gfx_exit_gfxoff(&ivars->core, &ivars->gfx);
+                }
+
+                /* Restore display clocks to minimum */
+                if (ivars->dmub.ready) {
+                    (void)rdna3_dcn_clocks_gate(&ivars->core, RDNA3_DCN_PM_ALL, 0);
+                }
+
+                ivars->suspended = false;
+            }
+        }
+        break;
+
+    case 3:  /* Performance (full clocks, all engines active) */
+        if (ivars->started && !ivars->stopping) {
+            if (ivars->suspended) {
+                /* Transition from Idle/GFXOFF -> Performance */
+                LOG("PM: entering Performance state");
+
+                /* Ensure display clocks are at performance levels */
+                if (ivars->dmub.ready) {
+                    (void)rdna3_dcn_clocks_set_min(&ivars->core, 800000, 800000, 200000, bringup_flags);
+                }
+
+                ivars->suspended = false;
+            }
+        }
+        break;
+
+    default:
+        break;
     }
+
     DriverUnlock(ivars);
     return IOPMAckImplied;
 }

@@ -1,4 +1,5 @@
 #include "rdna3_n48n_internal.h"
+#include "rdna3_dcn.h"
 
 void rdna3_n48n_scanout_set_mode(rdna3_n48n_t* s, uint32_t w, uint32_t h, uint32_t pitch_px,
                                  uint32_t refresh_mhz, uint64_t console_mc)

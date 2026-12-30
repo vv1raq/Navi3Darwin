@@ -216,6 +216,25 @@ int rdna3_gfx_rlc_program_csib(rdna3_core_t* c, rdna3_gfx_t* gfx, uint64_t gpu_a
 /* Copy CSIB payload from a DMA slot into a pinned/mapped buffer and program RLC_CSIB_*. */
 int rdna3_gfx_load_csib(rdna3_core_t* c, rdna3_gfx_t* gfx, uint32_t dma_slot, uint32_t size_bytes);
 
+/* ---- Power Management ---- */
+
+/* GFXOFF sequence: coordinate RLC PG/CG with SMU for graphics engine power gating.
+ * Requires: RLC loaded, CP idle, SMU probed. */
+int rdna3_gfx_enter_gfxoff(rdna3_core_t* c, rdna3_gfx_t* gfx);
+int rdna3_gfx_exit_gfxoff(rdna3_core_t* c, rdna3_gfx_t* gfx);
+
+/* RLC PG/CG control (independent of GFXOFF, for runtime power management). */
+int rdna3_gfx_rlc_enable_pg(rdna3_core_t* c, rdna3_gfx_t* gfx, uint8_t enable);
+int rdna3_gfx_rlc_enable_cgcg(rdna3_core_t* c, rdna3_gfx_t* gfx, uint8_t enable);
+
+/* Sleep/wake preparation: quiesce engines, save/restore minimal state.
+ * These are called from the KEXT setPowerState handler. */
+int rdna3_gfx_prepare_sleep(rdna3_core_t* c, rdna3_gfx_t* gfx);
+int rdna3_gfx_resume_wake(rdna3_core_t* c, rdna3_gfx_t* gfx);
+
+/* PCIe link power management (L1/L2 sub-states) via SMU. */
+int rdna3_gfx_pcie_set_l1_l2(rdna3_core_t* c, rdna3_gfx_t* gfx, uint8_t enable);
+
 #ifdef __cplusplus
 }
 #endif

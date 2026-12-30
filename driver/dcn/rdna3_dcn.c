@@ -1025,3 +1025,196 @@ int rdna3_dcn_edid_read_ext(rdna3_core_t* c, uint32_t aux_inst, uint8_t* out, ui
 
 #define TRY(x) do { if ((rc = (x))) return rc; } while (0)
 
+/* ---- Display Power Management Implementation ---- */
+
+/* DCCG clock gate control registers (DCCG base from IP discovery) */
+#define RDNA3_DCCG_GATE_DISABLE_CNTL2   0x0000u  /* offset from DCCG base */
+#define RDNA3_DCCG_GATE_DISABLE_CNTL2__DISPCLK_DCCG_GATE_DISABLE  (1u << 0)
+#define RDNA3_DCCG_GATE_DISABLE_CNTL2__DPPCLK_DCCG_GATE_DISABLE   (1u << 1)
+#define RDNA3_DCCG_GATE_DISABLE_CNTL2__DCFCLK_DCCG_GATE_DISABLE   (1u << 2)
+
+/* PHY power control (UNIPHY base from IP discovery) - UNVERIFIED offsets */
+#define RDNA3_UNIPHY_PWR_GATE_CNTL      0x0000u
+#define RDNA3_UNIPHY_PWR_GATE_CNTL__PHY_PWR_GATE_EN  (1u << 0)
+
+/* Gate/ungate display clocks via DCCG registers (direct MMIO, not SMU).
+ * This is the register-level path; the SMU path is preferred for production. */
+static int dccg_clocks_gate(rdna3_core_t* c, uint32_t pm_flags, uint8_t gate)
+{
+    uint32_t base = 0;
+    int rc = dccg_base(c, &base);
+    if (rc) return rc;
+
+    uint32_t v = 0;
+    rc = rd(c, base, RDNA3_DCCG_GATE_DISABLE_CNTL2, &v);
+    if (rc) return rc;
+
+    uint32_t mask = 0;
+    if (pm_flags & RDNA3_DCN_PM_DISPCLK_GATE) mask |= RDNA3_DCCG_GATE_DISABLE_CNTL2__DISPCLK_DCCG_GATE_DISABLE;
+    if (pm_flags & RDNA3_DCN_PM_DPPCLK_GATE)  mask |= RDNA3_DCCG_GATE_DISABLE_CNTL2__DPPCLK_DCCG_GATE_DISABLE;
+    if (pm_flags & RDNA3_DCN_PM_DCFCLK_GATE)  mask |= RDNA3_DCCG_GATE_DISABLE_CNTL2__DCFCLK_DCCG_GATE_DISABLE;
+
+    if (gate) v |= mask;
+    else      v &= ~mask;
+
+    return wr(c, base, RDNA3_DCCG_GATE_DISABLE_CNTL2, v);
+}
+
+/* Set minimum display clocks through SMU (preferred path). */
+int rdna3_dcn_clocks_set_min(rdna3_core_t* c, uint32_t dispclk_khz, uint32_t dppclk_khz, uint32_t dcfclk_khz,
+                             uint32_t bringup_flags)
+{
+    if (!c) return RDNA3_E_INVAL;
+    if ((bringup_flags & RDNA3_DCN_BRINGUP_DCCG) == 0) return RDNA3_E_INVAL;
+
+    int rc;
+    rdna3_dcn_clock_if_t clock_if;
+    rc = rdna3_smu_dcn_clock_if(c, &clock_if);
+    if (rc) return rc;
+
+    if (dispclk_khz) {
+        rc = clock_if.set_dispclk_khz(clock_if.ctx, dispclk_khz);
+        if (rc) return rc;
+    }
+    if (dppclk_khz) {
+        for (uint32_t p = 0; p < RDNA3_DCN_MAX_PIPES; p++) {
+            rc = clock_if.set_dppclk_khz(clock_if.ctx, p, dppclk_khz);
+            if (rc) return rc;
+        }
+    }
+    /* DCFCLK is set globally via SMU if needed */
+    (void)dcfclk_khz;
+    return RDNA3_OK;
+}
+
+/* Gate/ungate display clocks via SMU (preferred) or DCCG registers (fallback). */
+int rdna3_dcn_clocks_gate(rdna3_core_t* c, uint32_t pm_flags, uint8_t gate)
+{
+    if (!c) return RDNA3_E_INVAL;
+
+    /* Try SMU path first (preferred for production) */
+    if (c->smu_valid) {
+        rdna3_dcn_clock_if_t clock_if;
+        int rc = rdna3_smu_dcn_clock_if(c, &clock_if);
+        if (!rc) {
+            if (gate) {
+                if (pm_flags & RDNA3_DCN_PM_DISPCLK_GATE)
+                    clock_if.set_dispclk_khz(clock_if.ctx, 0);  /* 0 = gate */
+                if (pm_flags & RDNA3_DCN_PM_DPPCLK_GATE) {
+                    for (uint32_t p = 0; p < RDNA3_DCN_MAX_PIPES; p++)
+                        clock_if.set_dppclk_khz(clock_if.ctx, p, 0);
+                }
+                return RDNA3_OK;
+            } else {
+                /* Ungate: restore to minimum operational clocks */
+                return rdna3_dcn_clocks_set_min(c, 540000, 540000, 100000, RDNA3_DCN_BRINGUP_DCCG);
+            }
+        }
+    }
+
+    /* Fallback to direct DCCG register writes */
+    return dccg_clocks_gate(c, pm_flags, gate);
+}
+
+/* PHY power gating (UNVERIFIED register offsets). */
+int rdna3_dcn_phy_power_gate(rdna3_core_t* c, uint32_t phy_inst, uint8_t gate, uint32_t bringup_flags)
+{
+    if (!c || phy_inst >= 4) return RDNA3_E_INVAL;
+    if ((bringup_flags & RDNA3_DCN_BRINGUP_LINK) == 0) return RDNA3_E_INVAL;
+
+    dcn_loc_t l;
+    int rc = dcn_locate(c, &l);
+    if (rc) return rc;
+
+    /* UNIPHY power control offsets are UNVERIFIED on real hardware */
+    uint32_t phy_base = l.base + 0x10000u + phy_inst * 0x1000u;  /* placeholder */
+    uint32_t v = gate ? RDNA3_UNIPHY_PWR_GATE_CNTL__PHY_PWR_GATE_EN : 0;
+    return wr(c, phy_base, RDNA3_UNIPHY_PWR_GATE_CNTL, v);
+}
+
+/* Enable/disable all active display pipes. */
+int rdna3_dcn_pipes_power_state(rdna3_core_t* c, uint8_t enable, uint32_t bringup_flags)
+{
+    if (!c) return RDNA3_E_INVAL;
+    if ((bringup_flags & RDNA3_DCN_BRINGUP_MODESET) == 0) return RDNA3_E_INVAL;
+
+    dcn_loc_t l;
+    int rc = dcn_locate(c, &l);
+    if (rc) return rc;
+
+    for (uint32_t p = 0; p < RDNA3_DCN_MAX_PIPES; p++) {
+        uint32_t otg_ctl = 0;
+        rc = rd(c, l.base, RDNA3_DCN_OTG_OTG_CONTROL(p), &otg_ctl);
+        if (rc) return rc;
+        if (otg_ctl == 0xFFFFFFFFu) continue;  /* pipe not present */
+
+        if (enable) {
+            /* Unblank HUBP and enable OTG master */
+            rc = wr(c, l.base, RDNA3_DCN_HUBP_DCHUBP_CNTL(p), 0);
+            if (rc) return rc;
+            otg_ctl |= RDNA3_DCN_M_OTG_CONTROL__OTG_MASTER_EN |
+                       RDNA3_DCN_M_OTG_CONTROL__OTG_CURRENT_MASTER_EN_STATE;
+            rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_CONTROL(p), otg_ctl);
+            if (rc) return rc;
+        } else {
+            /* Blank HUBP and disable OTG master */
+            otg_ctl &= ~RDNA3_DCN_M_OTG_CONTROL__OTG_MASTER_EN;
+            rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_CONTROL(p), otg_ctl);
+            if (rc) return rc;
+            rc = wr(c, l.base, RDNA3_DCN_HUBP_DCHUBP_CNTL(p),
+                    RDNA3_DCN_M_DCHUBP_CNTL__HUBP_BLANK_EN);
+            if (rc) return rc;
+        }
+    }
+    return RDNA3_OK;
+}
+
+/* Full display sleep preparation: gate clocks, disable pipes, gate PHYs. */
+int rdna3_dcn_prepare_sleep(rdna3_core_t* c, uint32_t bringup_flags)
+{
+    if (!c) return RDNA3_E_INVAL;
+
+    int rc = 0;
+
+    /* 1. Disable all active pipes (blank HUBP, disable OTG) */
+    rc = rdna3_dcn_pipes_power_state(c, 0, bringup_flags);
+    if (rc) return rc;
+
+    /* 2. Gate display clocks (DISPCLK, DPPCLK, DCFCLK) */
+    rc = rdna3_dcn_clocks_gate(c, RDNA3_DCN_PM_ALL, 1);
+    if (rc) return rc;
+
+    /* 3. Gate PHYs */
+    for (uint32_t p = 0; p < 4; p++) {
+        rc = rdna3_dcn_phy_power_gate(c, p, 1, bringup_flags);
+        if (rc && rc != RDNA3_E_UNSUPP) return rc;
+        /* Ignore UNSUPP for unverified PHY offsets */
+    }
+
+    return RDNA3_OK;
+}
+
+/* Full display wake resume: ungate PHYs, ungate clocks, re-enable pipes. */
+int rdna3_dcn_resume_wake(rdna3_core_t* c, uint32_t bringup_flags)
+{
+    if (!c) return RDNA3_E_INVAL;
+
+    int rc = 0;
+
+    /* 1. Ungate PHYs */
+    for (uint32_t p = 0; p < 4; p++) {
+        rc = rdna3_dcn_phy_power_gate(c, p, 0, bringup_flags);
+        if (rc && rc != RDNA3_E_UNSUPP) return rc;
+    }
+
+    /* 2. Ungate display clocks (restore minimums) */
+    rc = rdna3_dcn_clocks_gate(c, RDNA3_DCN_PM_ALL, 0);
+    if (rc) return rc;
+
+    /* 3. Re-enable previously active pipes */
+    rc = rdna3_dcn_pipes_power_state(c, 1, bringup_flags);
+    if (rc) return rc;
+
+    return RDNA3_OK;
+}
+

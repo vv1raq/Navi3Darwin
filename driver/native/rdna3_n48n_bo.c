@@ -94,8 +94,8 @@ uint32_t bo_free(rdna3_n48n_t* s, uint64_t h)
             if (s->scanx.slot_used[i] && s->scanx.slot_bo[i] == h) return RDNA3_KR_BUSY;
     }
     for (uint32_t i = 0; i < RDNA3_N48N_MAX_MAPS; i++) {
-        if (s->map[i].handle != h) continue;
-        uint32_t kr = unmap_one(s, &s->map[i]);
+        if (s->maps[i].handle != h) continue;
+        uint32_t kr = unmap_one(s, &s->maps[i]);
         if (kr) return kr;
     }
     if (b->gart) {
@@ -208,7 +208,7 @@ uint32_t bo_import_host(rdna3_n48n_t* s, const uint64_t* sin, uint64_t* out)
     if (gpu_va_in) {
         /* Find a free map slot first. */
         uint32_t slot = 0;
-        while (slot < RDNA3_N48N_MAX_MAPS && s->map[slot].handle) slot++;
+        while (slot < RDNA3_N48N_MAX_MAPS && s->maps[slot].handle) slot++;
         if (slot == RDNA3_N48N_MAX_MAPS) {
             s->used_import -= size;
             s->importer.unpin(s->importer.ctx, host_va, size, b->import_tbl.cpu, npages);
@@ -244,9 +244,9 @@ uint32_t bo_import_host(rdna3_n48n_t* s, const uint64_t* sin, uint64_t* out)
             }
             i += run;
         }
-        s->map[slot].va = map_va;
-        s->map[slot].size = size;
-        s->map[slot].handle = h;
+        s->maps[slot].va = map_va;
+        s->maps[slot].size = size;
+        s->maps[slot].handle = h;
         out[2] = map_va;
     } else {
         out[2] = 0;
@@ -275,7 +275,7 @@ uint32_t gem_va(rdna3_n48n_t* s, const struct n48n_gem_va* v)
         if (!v->map_size || (v->map_size & (PAGE - 1)) || (va & (PAGE - 1)))
             return RDNA3_KR_BAD_ARGUMENT;
         for (uint32_t i = 0; i < RDNA3_N48N_MAX_MAPS; i++) {
-            rdna3_n48n_map_t* m = &s->map[i];
+            rdna3_n48n_map_t* m = &s->maps[i];
             if (m->handle == v->handle && m->va == va && m->size == v->map_size)
                 return unmap_one(s, m);
         }
@@ -299,7 +299,7 @@ uint32_t gem_va(rdna3_n48n_t* s, const struct n48n_gem_va* v)
         return RDNA3_KR_BAD_ARGUMENT;
 
     uint32_t slot = 0;
-    while (slot < RDNA3_N48N_MAX_MAPS && s->map[slot].handle) slot++;
+    while (slot < RDNA3_N48N_MAX_MAPS && s->maps[slot].handle) slot++;
     if (slot == RDNA3_N48N_MAX_MAPS) return RDNA3_KR_NO_RESOURCES;
 
     int rc = RDNA3_OK;
@@ -338,9 +338,9 @@ uint32_t gem_va(rdna3_n48n_t* s, const struct n48n_gem_va* v)
             return kr_of(rc);
         }
     }
-    s->map[slot].va = va;
-    s->map[slot].size = v->map_size;
-    s->map[slot].handle = v->handle;
+    s->maps[slot].va = va;
+    s->maps[slot].size = v->map_size;
+    s->maps[slot].handle = v->handle;
     return RDNA3_KR_SUCCESS;
 }
 

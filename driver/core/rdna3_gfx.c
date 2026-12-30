@@ -548,3 +548,195 @@ int rdna3_gfx_mec_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
     return RDNA3_OK;
 }
 
+/* ---- Power Management Implementation ---- */
+
+#include "rdna3_smu.h"
+
+/* Wait for CP to be fully idle (no active rings, CP_STAT == 0). */
+static int gfx_wait_cp_idle(rdna3_core_t* c, rdna3_gfx_t* gfx, uint32_t timeout_ms)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    for (uint32_t i = 0; i < timeout_ms; i++) {
+        uint32_t rb_active = 0, cp_stat = 0;
+        int rc = gfx_read_reg(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), &rb_active);
+        if (rc) return rc;
+        rc = gfx_read_reg(c, gc_reg0(gfx, GC_CP_STAT), &cp_stat);
+        if (rc) return rc;
+        if ((rb_active & 1u) == 0 && cp_stat == 0)
+            return RDNA3_OK;
+        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+    }
+    return RDNA3_E_TIMEDOUT;
+}
+
+/* GFXOFF Entry Sequence (amdgpu gfx_v11_0_gfxoff_enter):
+ * 1. Ensure CP is idle (no active rings)
+ * 2. Disable RLC clock gating (CGCG)
+ * 3. Enable RLC power gating (PG) with SMU handshake
+ * 4. Notify SMU of GFXOFF entry
+ * 5. SMU coordinates hardware power gating
+ */
+int rdna3_gfx_enter_gfxoff(rdna3_core_t* c, rdna3_gfx_t* gfx)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
+    if (!gfx->rlc_loaded || !gfx->rlc_running) return RDNA3_E_NOTREADY;
+    if (!c->smu_valid) return RDNA3_E_NOTREADY;  /* SMU must be probed */
+
+    int rc;
+
+    /* 1. Wait for CP to be fully idle */
+    rc = gfx_wait_cp_idle(c, gfx, 100);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
+    /* 2. Disable RLC clock gating (CGCG) */
+    rc = rdna3_rlc_enable_cgcg(c, gfx, 0);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
+    /* 3. Enable RLC power gating with SMU handshake */
+    rc = rdna3_rlc_gfxoff_handshake(c, gfx, 1);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+    rc = rdna3_rlc_enable_pg(c, gfx, 1);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
+    /* 4. Notify SMU to enter GFXOFF */
+    rc = rdna3_smu_notify_gfxoff_state(c, 1);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
+    rc = rdna3_smu_enter_gfxoff(c);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
+    /* 5. Halt CP/ME/MEC to ensure they don't fetch while powered down */
+    (void)halt_cp_gfx(c, gfx);
+    (void)halt_mec_rs64(c, gfx);
+
+    gfx->gfx_enabled = 0;
+    return RDNA3_OK;
+}
+
+/* GFXOFF Exit Sequence (amdgpu gfx_v11_0_gfxoff_exit):
+ * 1. Notify SMU of GFXOFF exit
+ * 2. Disable RLC power gating
+ * 3. Re-enable RLC clock gating (CGCG)
+ * 4. Restart CP/ME/MEC
+ */
+int rdna3_gfx_exit_gfxoff(rdna3_core_t* c, rdna3_gfx_t* gfx)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
+    if (!c->smu_valid) return RDNA3_E_NOTREADY;
+
+    int rc;
+
+    /* 1. Notify SMU to exit GFXOFF */
+    rc = rdna3_smu_notify_gfxoff_state(c, 0);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
+    rc = rdna3_smu_exit_gfxoff(c);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
+    /* 2. Disable RLC power gating */
+    rc = rdna3_rlc_enable_pg(c, gfx, 0);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
+    rc = rdna3_rlc_gfxoff_handshake(c, gfx, 0);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
+    /* 3. Re-enable RLC clock gating */
+    rc = rdna3_rlc_enable_cgcg(c, gfx, 1);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
+    /* 4. Restart CP (ME/PFP) */
+    rc = rdna3_gfx_start(c, gfx);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
+    /* 5. Restart MEC (compute) */
+    rc = rdna3_gfx_mec_start(c, gfx);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
+    return RDNA3_OK;
+}
+
+/* RLC Power Gating (PG) control */
+int rdna3_gfx_rlc_enable_pg(rdna3_core_t* c, rdna3_gfx_t* gfx, uint8_t enable)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    return rdna3_rlc_enable_pg(c, gfx, enable);
+}
+
+/* RLC Clock Gating (CGCG) control */
+int rdna3_gfx_rlc_enable_cgcg(rdna3_core_t* c, rdna3_gfx_t* gfx, uint8_t enable)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    return rdna3_rlc_enable_cgcg(c, gfx, enable);
+}
+
+/* Sleep preparation: quiesce all engines, halt CP/ME/MEC, stop RLC.
+ * Called from KEXT setPowerState(0). Does NOT enter GFXOFF/BACO;
+ * that requires explicit SMU coordination. */
+int rdna3_gfx_prepare_sleep(rdna3_core_t* c, rdna3_gfx_t* gfx)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+
+    int rc;
+
+    /* 1. Wait for CP to be idle */
+    rc = gfx_wait_cp_idle(c, gfx, 100);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
+    /* 2. Halt CP (ME/PFP) */
+    rc = halt_cp_gfx(c, gfx);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
+    /* 3. Halt MEC (compute) */
+    rc = halt_mec_rs64(c, gfx);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
+    /* 4. Stop RLC (disable, clear PG/CG) */
+    if (gfx->rlc_running) {
+        rc = rlc_stop(c, gfx);
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+    }
+
+    gfx->gfx_enabled = 0;
+    return RDNA3_OK;
+}
+
+/* Wake resume: restart RLC, CP, MEC.
+ * Called from KEXT setPowerState(1). Does NOT automatically reload firmware;
+ * if firmware was lost (BACO), caller must reload before calling this. */
+int rdna3_gfx_resume_wake(rdna3_core_t* c, rdna3_gfx_t* gfx)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
+    if (!gc_has_base1(gfx)) return RDNA3_E_UNSUPP;
+    if (!gfx->rlc_loaded || !gfx->pfp_loaded || !gfx->me_loaded || !gfx->mec_loaded)
+        return RDNA3_E_NOTREADY;
+
+    int rc;
+
+    /* 1. Start RLC (already loaded) */
+    if (!gfx->rlc_running) {
+        rc = rdna3_gfx_load_ucode(c, gfx, RDNA3_FW_RLC, gfx->rs64[0].slot, 0);  /* re-load RLC if needed */
+        if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, rc);
+    }
+
+    /* 2. Restart CP (ME/PFP) */
+    rc = rdna3_gfx_start(c, gfx);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RING, rc);
+
+    /* 3. Restart MEC (compute) */
+    rc = rdna3_gfx_mec_start(c, gfx);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RING, rc);
+
+    return RDNA3_OK;
+}
+
+/* PCIe L1/L2 link power management via SMU */
+int rdna3_gfx_pcie_set_l1_l2(rdna3_core_t* c, rdna3_gfx_t* gfx, uint8_t enable)
+{
+    if (!c) return RDNA3_E_INVAL;
+    (void)gfx;
+    uint32_t mask = enable ? 0x3u : 0u;  /* L1SS + L2 */
+    return rdna3_smu_enable_l1_l2(c, mask);
+}
+

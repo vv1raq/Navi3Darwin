@@ -29,6 +29,9 @@
 #include "rdna3_ih.h"
 #include "rdna3_mes.h"
 #include "rdna3_fw.h"
+#include "rdna3_vcn.h"
+#include "rdna3_rt.h"
+#include "rdna3_audio.h"
 #include <libkern/OSKextLib.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
@@ -70,12 +73,17 @@ struct RDNA3Driver::IVars {
     uint32_t      sdma_ring_gart_pages;
     rdna3_ih_ring_t ih;
     rdna3_mes_t   mes;
+    rdna3_vcn_t*  vcn;                     // optional VCN encode/decode
+    rdna3_rt_device_t* rt;                 // optional RT/Mesh/Tile
+    rdna3_azalia_t* azalia;                // optional AZALIA (HD Audio)
+    rdna3_acp_t* acp;                      // optional ACP (Audio Co-Processor)
     rdna3_dcn_dmub_t dmub;                  // ready only after LoadDMUB()
     rdna3_psp_ring_t psp_ring;              // KM ring + TMR, created on first PSP load
     bool          pspOwnsFirmware;          // LoadAllFirmware() ran: no direct loads
     bool          pspFwLoaded;              // ...and succeeded: pspBoot is valid
     bool          dmubAttempted;            // LoadDMUB() ran once for this load
     rdna3_psp_boot_info_t pspBoot;
+    uint32_t      bringupFlags;             // RDNA3_DCN_BRINGUP_* flags from personality
     bool          ihReady;                  // the IH ring is enabled and the handler may run
     bool          ihMemoryLeaked;           // IH disable failed: DMA memory must not be freed
     uint32_t      ihLogBudget;              // rate limit for fault logging

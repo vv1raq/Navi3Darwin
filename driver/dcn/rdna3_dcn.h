@@ -29,6 +29,10 @@
 #include "rdna3_dcn_regs.h"
 #include "rdna3_fw.h"
 
+/* Forward declaration for HDMI types */
+struct rdna3_hdmi_phy_config;
+struct rdna3_dcn_timing;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -111,6 +115,15 @@ enum {
     RDNA3_DCN_BRINGUP_LINK    = 1u << 2, /* DIO/HPO/AUX/PHY */
     RDNA3_DCN_BRINGUP_MODESET = 1u << 3,
     RDNA3_DCN_BRINGUP_ALL     = 0xFu
+};
+
+/* Display power management flags. */
+enum {
+    RDNA3_DCN_PM_DISPCLK_GATE = 1u << 0,  /* gate DISPCLK DCCG */
+    RDNA3_DCN_PM_DPPCLK_GATE  = 1u << 1,  /* gate DPPCLK DCCG */
+    RDNA3_DCN_PM_DCFCLK_GATE  = 1u << 2,  /* gate DCFCLK DCCG */
+    RDNA3_DCN_PM_PHY_GATE     = 1u << 3,  /* gate PHY power */
+    RDNA3_DCN_PM_ALL          = 0xFu
 };
 
 /* AUX/DPCD result. */
@@ -582,6 +595,28 @@ int rdna3_dcn_cursor_set_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pip
                             const rdna3_dcn_cursor_t* cur, uint32_t bringup_flags);
 int rdna3_dcn_plane_set_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pipe, uint32_t plane,
                            const rdna3_dcn_plane_sm_t* pl, uint32_t bringup_flags);
+
+/* ---- Display Power Management ---- */
+
+/* Gate/ungate display clocks via SMU (DISPCLK, DPPCLK, DCFCLK).
+ * Requires RDNA3_DCN_BRINGUP_DCCG and SMU probed. */
+int rdna3_dcn_clocks_gate(rdna3_core_t* c, uint32_t pm_flags, uint8_t gate);
+int rdna3_dcn_clocks_set_min(rdna3_core_t* c, uint32_t dispclk_khz, uint32_t dppclk_khz, uint32_t dcfclk_khz,
+                             uint32_t bringup_flags);
+
+/* PHY power gating (UNIPHY). bringup-gated, UNVERIFIED offsets. */
+int rdna3_dcn_phy_power_gate(rdna3_core_t* c, uint32_t phy_inst, uint8_t gate, uint32_t bringup_flags);
+
+/* Display pipe power state: disable/enable pipes for sleep/wake.
+ * This blanks HUBP and clears OTG master enable for all active pipes (gate)
+ * or re-enables previously active pipes (ungate). */
+int rdna3_dcn_pipes_power_state(rdna3_core_t* c, uint8_t enable, uint32_t bringup_flags);
+
+/* Full display sleep/wake preparation (called from KEXT setPowerState).
+ * Sleep: gates clocks, disables pipes, gates PHYs.
+ * Wake: ungates PHYs, ungates clocks, re-enables pipes. */
+int rdna3_dcn_prepare_sleep(rdna3_core_t* c, uint32_t bringup_flags);
+int rdna3_dcn_resume_wake(rdna3_core_t* c, uint32_t bringup_flags);
 
 #ifdef __cplusplus
 }

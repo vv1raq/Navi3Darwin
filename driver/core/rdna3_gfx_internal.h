@@ -298,9 +298,7 @@ static inline int gfx_fail(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_stage_t 
     return err;
 }
 
-/* Bitfield helper for the constants-init registers (mask/shift style). */
-#define GFX11_SET_FIELD(val, mask, shift, field_val) \
-    (((uint32_t)(val) & ~(uint32_t)(mask)) | (((uint32_t)(field_val) << (uint32_t)(shift)) & (uint32_t)(mask)))
+#include "gfx11_regs.h"
 
 /* GRBM_GFX_CNTL: select the ME/PIPE/VMID the following per-VMID registers
  * (SH_MEM_CONFIG etc.) apply to. gfx_v11_0's grbm_select(). */

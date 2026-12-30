@@ -142,6 +142,9 @@ enum {
 #define N48N_HW_IP_VCN_DEC        6u
 #define N48N_HW_IP_VCN_ENC        7u
 #define N48N_HW_IP_VCN_JPEG       8u
+#define N48N_HW_IP_RT             9u   /* Ray Tracing (BVH build, dispatch rays) */
+#define N48N_HW_IP_MESH           10u  /* Mesh Shaders (task/mesh) */
+#define N48N_HW_IP_TILE           11u  /* Tile Shaders */
 #define N48N_IB_FLAG_CE                  (1u << 0)   /* Unsupported */
 #define N48N_IB_FLAG_PREAMBLE            (1u << 1)   /* accepted, ignored: a preamble is always executed */
 #define N48N_IB_FLAG_PREEMPT             (1u << 2)   /* accepted, ignored */
