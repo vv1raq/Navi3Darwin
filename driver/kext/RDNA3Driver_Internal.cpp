@@ -1180,7 +1180,7 @@ void RDNA3Driver::StartFirmware()
     LOG("FW: CP running, fence %llu written by the GPU", (unsigned long long)fence);
 
     /* Initialize VCN (Video Core Next) encode/decode if firmware was loaded */
-    if (ivars->pspBoot.vcn.data && ivars->vcn) {
+    if (ivars->pspFwLoaded && ivars->vcn) {
         rdna3_vcn_config_t vcn_cfg = {
             .dec_ring_size = 64 << 10,
             .enc_ring_size = 64 << 10,
@@ -1204,7 +1204,7 @@ void RDNA3Driver::StartFirmware()
     }
 
     /* Initialize RT (Ray Tracing / Mesh / Tile Shaders) if firmware was loaded */
-    if (ivars->pspBoot.vcn.data && ivars->rt) {  /* RT firmware loaded as part of VCN/PSP load */
+    if (ivars->pspFwLoaded && ivars->rt) {
         rc = rdna3_rt_init(&ivars->core, ivars->rt, &ivars->gmc, 64 << 20);  /* 64 MB scratch pool */
         if (!rc) {
             rc = rdna3_rt_start(&ivars->core, ivars->rt);
