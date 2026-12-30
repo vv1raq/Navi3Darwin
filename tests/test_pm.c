@@ -272,10 +272,14 @@ int main(void) {
     rlc[0x44] = 0x01; rlc[0x45] = 0x00; rlc[0x46] = 0x00; rlc[0x47] = 0x00;  /* ucode version */
 
     rc = rdna3_gfx_load_ucode(&core, &gfx, RDNA3_FW_RLC, rlc_slot, 64ull << 10);
+    (void)rdna3_dma_free(&core, rlc_slot);
     if (rc) {
         printf("SKIP (mock cannot fully emulate RLC ucode load, rc=%d)\n", rc);
-        printf("test_pm: OK (SMU/GMC smoke passed)\n");
-        return 0;
+    } else {
+        PASS();
     }
-    PASS();
+    rdna3_gmc_fini(&core, &gmc);
+    rdna3_core_shutdown(&core);
+    printf("test_pm: OK (SMU/GMC smoke passed)\n");
+    return 0;
 }
