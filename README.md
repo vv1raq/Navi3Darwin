@@ -1,67 +1,51 @@
-﻿# Navi3Darwin
+# Navi3Darwin
 
 Experimental macOS driver for AMD RDNA 3 (Navi 3x) GPUs.
 
-**Main device: AMD RX 7800 XT**
-
-**Current version: 0.0.1e (pre-alpha, experimental).**
+**Main target:** AMD RX 7800 XT (Navi 32, `0x747E`)  
+**Status:** pre-alpha / experimental (no hardware-validated acceleration, Metal, or display output yet)  
+**Current version:** 0.0.1e
 
 ## Overview
 
-Navi3Darwin is an independent, from-scratch driver project targeting AMD Radeon RX 7000 series GPUs (Navi 31/32/33) on macOS. It does not depend on, fork from, or reuse code from any existing third-party macOS GPU driver project.
+Navi3Darwin is an independent, from-scratch driver project for AMD Radeon RX 7000 series GPUs (Navi 31/32/33) on macOS. It is not based on or derived from any existing third-party macOS GPU driver project.
 
-Apple's native AMD driver stack ends at RDNA 2 (Navi 2x); RDNA 3 devices are not recognized or initialized by `AMDRadeonX6000`. This project implements its own kernel-mode and user-mode components to bring up RDNA 3 hardware on macOS.
+Apple's native AMD stack ends at RDNA 2 (Navi 2x); RDNA 3 devices are not initialized by `AMDRadeonX6000`. This project implements its own kernel-mode and user-mode components for RDNA 3 bring-up.
 
-## Project status
+## Current Status
 
-**Pre-alpha: the core driver logic is implemented and host-tested; hardware validation is the next milestone.**
+**Pre-alpha.** Core driver logic is implemented and host-tested; real hardware validation is the next milestone.
 
-| Area | State |
-|---|---|
-| PCI attach, IP discovery, read-only default | Implemented, mock-tested |
-| PSP, SMU, GMC/GPUVM, interrupts | Implemented to varying degrees, bring-up gated |
-| GFX, MES, SDMA, rings | Implemented to varying degrees, bring-up gated |
-| DCN 3.2 display | Partial, bring-up gated |
-| Vulkan/Metal runtime, MSL compiler | Partial (subset) |
+| Area | Status | Notes |
+|---|---|---|
+| PCI attach / IP discovery / read-only default | Implemented | Mock-tested; bring-up gated for hardware writes |
+| PSP / SMU / GMC-GPUVM / interrupts | Implemented (partial) | Bring-up gated; not hardware-validated |
+| GFX / MES / SDMA / rings | Implemented (partial) | Bring-up gated; not hardware-validated |
+| DCN 3.2 display | Partial | Scanout/modeset/HPD/EDID/link paths implemented in code; cold bring-up not hardware-validated |
+| Vulkan/Metal runtime + MSL compiler | Partial | Software/mock-tested; no end-to-end RDNA 3 hardware validation |
+| KEXT build/packaging | Working on macOS | Xcode build, bundle check, package script, release artifacts |
 
-Tests (2026-12-29, Linux): `make test-c` passes; `cargo test --features accel` passes (132 tests, Rust 1.91). Tests that need remu or a software Vulkan driver may skip.
-
-**Not yet available:** nothing has been run on real RDNA 3 hardware, so there is no confirmed acceleration, Metal or display output. See the [support matrix](docs/support-matrix.md) for per-feature detail.
+**Validated on host (macOS):** `make test` (C mock tests + remu ISA oracle + Rust tests + optional software Vulkan test), `make test-kext`, `make test-metal-plugin`, `make metal-plugin-bundle`, `make kext` / Xcode KEXT build.  
+**Not validated:** real RDNA 3 hardware bring-up, firmware load on hardware, ring submission on hardware, display output, Metal acceleration.
 
 **Next milestone (RX 7800 XT):** KEXT loads, IP discovery succeeds, PSP reports SOS alive.
 
 ## Architecture
 
-The driver is split into two independent components:
+### Kernel (IOKit KEXT)
+- Claims the RDNA 3 PCIe device, maps MMIO/BARs, allocates DMA memory.
+- Loads/bundles Navi 31/32/33 firmware blobs (`driver/kext/Resources/`).
+- Implements PSP bootstrap, IP discovery, SMU mailbox, GMC/GPUVM, IH/interrupts, GFX/MES/SDMA rings, DCN display paths, and N48N kernel ABI for the RADV path.
+- Default mode is read-only (`RDNA3Bringup=false` in `driver/kext/Info.plist`).
 
-**Kernel-mode driver** — claims the PCIe device, maps MMIO BARs, allocates DMA memory, and loads PSP firmware. Implemented as an IOKit kernel extension (KEXT) matching the RDNA 3 PCI device.
+### User-space runtime
+- Rust runtime/CLI (`rdna3ctl`) in `runtime/` for KEXT ABI and PM4 command buffers.
+- `accel` feature: MSL/AIR-to-SPIR-V path and Vulkan/RADV bridge.
+- Objective-C Metal plugin (`runtime/metal_plugin/`) exposes a Metal-shaped API on top of the bridge (experimental, not hardware-validated).
 
-**User-mode runtime** — Rust library/CLI (`rdna3ctl`) that speaks the KEXT ABI and builds PM4 command buffers. With the `accel` feature it compiles MSL/AIR to SPIR-V and drives a Vulkan/RADV bridge; the `runtime/metal_plugin` Objective-C layer exposes a Metal-shaped API on top of that bridge (not hardware-validated).
+## Build
 
-Core work:
-
-- **PSP firmware loading** — stage bundled RDNA 3 firmware blobs (from `linux-firmware`, validated on the host and bundled in the KEXT) into DMA memory and trigger PSP authentication/loading.
-- **IP discovery** — read the firmware's IP discovery table from VRAM and build the list of IP blocks (GC, SDMA, MMHUB, NBIO, MP0, ...) with their register bases. Printed to the log at start and by `rdna3ctl ip`.
-- **SMU v13 mailbox** — talk to the power management firmware (MP1 v13.x) and read back its firmware version, driver interface version and running features (`rdna3ctl smu`). Read-only queries only, and only in bring-up mode.
-- **Interrupts** — MSI through an IOKit interrupt event source (workloop), IH v6 ring setup and vector dispatch (CP end-of-pipe, CP faults, GPUVM page faults). Only in bring-up mode; see [docs/DRIVER.md](docs/DRIVER.md#interrupts).
-- **GMC / GPUVM** — apertures, GART, page tables, VMIDs and TLB flush.
-- **GC 11 command processor** — load and start the RLC, load PFP/ME/MEC (RS64) firmware, set up one graphics ring; MES pipe-0 boot.
-- **RADV backend** — kernel side of the N48N user client used by the patched Mesa (see below).
-- **DCN 3.2 display (boot + bringup)** — read back firmware-lit framebuffers (all pipes), stable scanout/page-flip path (address update under SURFACE_UPDATE_LOCK, flip status), polled vblank status/wait, modesetting for linear buffers (OTG timing + HUBP surface programming, bringup-gated), HPD sense/read, DP AUX/DPCD/EDID read, minimal DP link-training state machine, and logical output enumeration. Cold DP bring-up (DMUB boot, PHY through DMUB VBIOS commands, MPC, DIO, link training) is implemented but unverified on hardware; per-pipe DPPCLK/DP DTO, watermark writes and DPP/OPP setup are included; DML, HUBP DLG/TTU, power gating and HDMI are still missing.
-- **Read-only default** — no hardware writes unless explicitly enabled.
-
-## What Is Needed
-
-**Testers with RX 7000 series cards.** The code cannot be validated on real RDNA 3 hardware by the developer. If you have any RDNA 3 card (RX 7600 / 7700 XT / 7800 XT / 7900 XTX, etc.) and are willing to test bring-up mode in a Hackintosh environment, please open an issue with:
-
-- Exact card model and PCI ID
-- macOS version
-- Boot log (`dmesg` or relevant Console output)
-- Whether PSP load timeout, GC register read failure, or kernel panic occurs
-
-## Build and Usage
-
-Host tests (any system with a C compiler and Cargo):
+### Host tests
 
 ```bash
 git clone https://github.com/vv1raq/Navi3Darwin.git
@@ -69,58 +53,83 @@ cd Navi3Darwin
 make test
 ```
 
-`make test` runs the test layers in one pass:
+`make test` runs:
+1. `make test-c` — C driver tests against the mock HAL/register layer.
+2. `make test-remu` — RDNA3 ISA oracle tests (optional; clones/builds remu if needed; skips gracefully if unavailable).
+3. `make test-rust` — Rust runtime tests (`cargo test` + `cargo test --features accel`).
+4. `make test-vulkan-soft` — software Vulkan smoke test (lavapipe/SwiftShader; skips if no ICD is available).
 
-1. **C driver tests** (`make test-c`) — core/ring/discovery/SMU/GMC/PSP/firmware/IH/GFX/SDMA/MES/DCN/N48N against the mock HAL and register layer in `tests/`.
-2. **remu RDNA3 ISA oracle** (`make test-remu`) — hand-encoded gfx1100 kernels run on the external [remu](https://github.com/Qazalin/remu) emulator to check SALU/VALU shader semantics. `make test` clones and builds remu into the ignored `build/remu/` (override with `REMU_REPO` or `REMU_LIB`); if it cannot be built, the tests print `SKIP` and the rest of the suite still runs.
-3. **Rust runtime tests** (`make test-rust`) — `cargo test && cargo test --features accel`, covering protocol/ABI layout tests plus MSL/AIR->SPIR-V translation and the Vulkan/Metal bridge.
-4. **Software Vulkan test** (`make test-vulkan-soft`) — runs a compiled MSL compute kernel through `rdna3::metal` -> SPIR-V -> Vulkan on Mesa lavapipe or SwiftShader, so the Vulkan path is exercised without a GPU. It auto-detects a software ICD manifest or accepts `NAVI3_SOFTWARE_VK_ICD=/path/to/manifest.json`; if none is installed it prints `SKIP`.
+Useful targets:
+- `make test-kext` — C++ KEXT mock/lifecycle/ABI tests.
+- `make test-metal-plugin` — syntax-check Objective-C Metal plugin against macOS SDK.
+- `make check-kext` — verify a built `RDNA3Driver.kext` bundle/firmware.
 
-`make test-metal-plugin` syntax-checks the Objective-C Metal plugin against the macOS SDK (no link, no GPU). Real rendering requires a macOS system with Vulkan loader + RADV ICD and an AMD RDNA 3 GPU.
-
-### Kernel extension (KEXT)
-
-The driver is an IOKit kernel extension (KEXT). The repository includes `RDNA3Driver.xcodeproj`; open it in Xcode or build from the command line:
+### macOS KEXT (Xcode)
 
 ```bash
-xcodebuild -project RDNA3Driver.xcodeproj -scheme RDNA3Driver -configuration Release build
+make kext
+# or:
+xcodebuild -project RDNA3Driver.xcodeproj -scheme RDNA3Driver -configuration Release CODE_SIGNING_ALLOWED=NO build
 ```
 
-The checked-in project builds unsigned (`CODE_SIGNING_ALLOWED = NO`), so no Apple account is needed just to compile. Loading a KEXT on macOS requires a kext-enabled build/signing setup and the appropriate system policy (for example, reduced security / kext consent depending on macOS version). Hardware initialization is enabled by the `RDNA3Bringup` property in `driver/kext/Info.plist` (default `false`). The KEXT bundles the Navi 31/32/33 firmware blobs from `driver/kext/Resources/` in `Contents/Resources`; verify a build with `./tools/check-kext-bundle.sh --device 0x747E` (`make check-kext`). See [docs/BRINGUP_RX7800XT.md](docs/BRINGUP_RX7800XT.md) for the RX 7800 XT bring-up runbook and [docs/RECOVERY_RUNBOOK.md](docs/RECOVERY_RUNBOOK.md) for failure diagnostics/recovery.
+Output: `build/DerivedData/Build/Products/Release/RDNA3Driver.kext` (with `make kext`).
 
-## Known Limitations
+The checked-in project builds unsigned. Loading a KEXT requires appropriate macOS security/kext consent settings. Hardware initialization is controlled by `RDNA3Bringup` in `driver/kext/Info.plist` (default `false`).
 
-- **Vulkan/Metal graphics bridge is implemented but not hardware-verified.** The runtime loads the
-  system Vulkan loader, enumerates AMD physical devices, creates an AMD logical device/graphics queue
-  through the installed RADV-compatible ICD, and translates recorded Metal commands into Vulkan
-  submissions (buffers/textures/samplers, MSL->SPIR-V compute/graphics pipelines, render passes,
-  descriptor bindings, draws/dispatches, blits/mipmaps). No AMD RDNA 3 hardware/RADV runtime was
-  available for end-to-end validation in this environment.
-- **Custom CAMetalLayer/IOSurface scanout/standalone WSI is implemented in the Metal plugin.** `Navi3MetalLayer` is a CAMetalLayer-compatible layer that vends `Navi3MetalDrawable` objects backed by `Navi3MetalTexture` + `IOSurface`. `presentDrawable:` forwards to the drawable/layer presentation path, rendered frames are read back into IOSurfaces, and `Navi3StandalonePresenter` can display them in a standalone AppKit window or headless scanout sink without relying on the system CAMetalLayer. The new sources are wired into the Makefile and Xcode project; the path is still not hardware-validated in this environment.
-- The MSL compiler covers a broad practical subset for graphics/compute bring-up (preprocessor conditionals/macros, enums, `sizeof`/`alignof`, `auto`, global threadgroup/device/constant-buffer variables, atomics/fences, SIMD-group ops, array/depth/MS/cube-array texture forms, sample/gather/read/write/query texture ops, interpolation/clip-cull/sample-mask builtins, matrix helpers, and `typedef`/`using` aliases), but it is still not a full Metal shader compiler (no templates/metaprogramming/overloads, incomplete stdlib/attribute/type coverage, and not full preprocessor semantics). The old AIR/LLVM textual IR translator remains available for tests but is not a full Metal AIR frontend.
-- Display: modeset/page-flip/HPD/EDID/link paths are implemented in core + ABI but are bringup-gated and not hardware-validated; full DCN cold bring-up (DIO/PHY/MPC/DMUB messaging, HDMI/DP PHY programming) is incomplete
-- Nothing has been run on real RDNA 3 hardware; all driver code is tested against mocks only
-- No signed binary or installer is shipped; build and sign the `.kext` yourself
-- User clients do not check privileges yet: any local process can open the driver
-- No stability guarantee; may cause hangs or panics
+Verify bundle/firmware:
+
+```bash
+./tools/check-kext-bundle.sh --device 0x747E
+# or: make check-kext
+```
+
+See [docs/BRINGUP_RX7800XT.md](docs/BRINGUP_RX7800XT.md) and [docs/RECOVERY_RUNBOOK.md](docs/RECOVERY_RUNBOOK.md).
+
+### Metal plugin bundle (macOS)
+
+```bash
+cd runtime && cargo build --release --features accel
+cd ..
+make metal-plugin-bundle
+```
+
+Output: `build/Navi3MetalPlugin.metalplugin`.
+
+## What Is Needed
+
+**Testers with RX 7000 series cards** (RX 7600 / 7700 XT / 7800 XT / 7900 XTX / etc.) willing to test bring-up in a controlled macOS/Hackintosh environment.
+
+Please open an issue with:
+- exact GPU model and PCI ID
+- macOS version and boot setup
+- relevant boot log (`dmesg` / Console)
+- result (panic, PSP timeout, IP discovery failure, etc.)
+
+## Limitations
+
+- No real RDNA 3 hardware validation yet.
+- No confirmed 3D/compute acceleration, Metal output, or display output on hardware.
+- Vulkan/Metal bridge is implemented but not end-to-end hardware-verified.
+- CAMetalLayer/IOSurface/standalone presenter path exists but is not hardware-verified.
+- MSL compiler supports a practical subset, not full Metal.
+- DCN cold bring-up/power management/HDMI/full DML path is incomplete.
+- KEXT is unsigned; no installer is shipped.
+- User clients do not enforce privilege checks yet.
+- Experimental software: may hang or panic.
+
+## RADV (Mesa) Darwin patches
+
+`mesa-patches/` contains the RADV macOS backend patch series on a pinned Mesa commit: 0001-0009 from [Cobalt64](https://github.com/Almosst-DEV/Cobalt64) (MIT), plus 0010-0011 from this project. `driver/native/` provides the kernel-side N48N ABI.
+
+N48N highlights:
+- ABI 1.0 selectors 0..8 (Hello/QueryInfo/ReadRegs/BoCreate/BoFree/GemVa/Ctx/Submit/WaitSeq)
+- host-memory import (selector 21, ABI 1.9)
+- scanout/WSI selectors 9..14 (software-tracked state machine; real DCN programming still pending)
+- GFX/COMPUTE + SDMA submit routing
+- VRAM/GTT BO path with fallback where allowed
+
+Status/details: [docs/DRIVER.md](docs/DRIVER.md#n48n-radv-backend) and `mesa-patches/README.txt`.
 
 ## License
 
 BSD-3-Clause.
-
-## RADV (Mesa) Darwin patches
-
-`mesa-patches/` holds the RADV macOS backend as a patch series on a pinned Mesa commit: 0001-0009 from [Cobalt64](https://github.com/Almosst-DEV/Cobalt64), MIT, plus 0010-0011 from this project (chip selection and IOKit lookup of the `RDNA3Driver` extension). `driver/native/` is the kernel side of that ABI.
-
-Current N48N core (`driver/native/rdna3_n48n.c`):
-- ABI 1.0 selectors 0..8: Hello/QueryInfo/ReadRegs/BoCreate/BoFree/GemVa/Ctx/Submit/WaitSeq.
-- Host-memory import (selector 21, ABI 1.9): page-aligned caller memory imported as a SYSTEM BO, with ownership/lifecycle validation and per-client caps.
-- Scanout/WSI selectors 9..14 (ABI 1.1): Query/Acquire/Register/Present/Status/Release with software-tracked state machine (validates BO/geometry/pitch/format, tracks slots/latches/presents). Real DCN programming remains a platform wiring task.
-- Multi-queue submit routing: GFX/COMPUTE use GFX PM4 IB packets; SDMA uses SDMA IB packets (8-DW aligned). Queue emitters are registered via `rdna3_n48n_set_queue()`.
-- VRAM path: BOs use the GMC VRAM allocator when available (physical VRAM domain) with GTT/system fallback where allowed.
-- Synchronization: optional internal lock (`rdna3_n48n_set_lock`) serializes call/close/set_queue; when unset caller must serialize.
-
-The KEXT wires `rdna3_gfx_ring_emit()` into `OpenNative()` in bring-up mode, but `Submit` answers NotReady until the CP is enabled. RS64 `gc_11_0_0_pfp/me/mec.bin` images are loaded by the RS64 direct loader (untested on hardware). The KEXT compiles with the included Xcode project on macOS (MacKernelSDK / Xcode kernel headers as configured by the project). The RADV macOS backend has been built successfully on macOS (x86_64, patched Mesa `26.3.0-devel`, `libvulkan_radeon.dylib` + ICD manifest), but it has not been loaded by a Vulkan loader or run on a GPU. Status: `mesa-patches/README.txt` and [docs/DRIVER.md](docs/DRIVER.md#n48n-radv-backend).
-
-
-
