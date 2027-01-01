@@ -246,6 +246,10 @@ enum Expr {
     Member(Box<Expr>, String, bool),
     Index(Box<Expr>, Box<Expr>),
     InitList(Vec<Expr>),
+    /// `a, b` in a `for` step.
+    Comma(Vec<Expr>),
+    /// `name<T, ...>(args)` with explicit template type arguments.
+    TemplateCall(String, Vec<Ty>, Vec<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -257,6 +261,8 @@ struct SwitchCase {
 #[derive(Clone, Debug)]
 enum Stmt {
     Block(Vec<Stmt>),
+    /// `T a, b;` declares into the enclosing scope, unlike a block.
+    DeclGroup(Vec<Stmt>),
     Decl(Ty, String, Option<Expr>),
     Expr(Expr),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),

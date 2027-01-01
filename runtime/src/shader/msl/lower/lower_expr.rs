@@ -232,6 +232,11 @@ impl Compiler {
                     ));
                 }
                 let ids: Vec<u32> = parts.into_iter().map(|(id, _)| id).collect();
+                // `uint3(int3_value)`: the single part is already the result,
+                // and OpCompositeConstruct needs at least two constituents.
+                if let [only] = ids[..] {
+                    return Ok(Val::R(only, ty.clone()));
+                }
                 let out = self.composite_construct(ctx, ty, &ids)?;
                 Ok(Val::R(out, ty.clone()))
             }
@@ -352,7 +357,7 @@ impl Compiler {
                     return Ok(result);
                 }
                 // Try template instantiation for user-defined template functions.
-                if let Some(result) = self.try_call_template_user(ctx, norm, args)? {
+                if let Some(result) = self.try_call_template_user(ctx, norm, &[], args)? {
                     return Ok(result);
                 }
                 if let Some(result) = self.library_call(ctx, norm, args)? {
@@ -561,6 +566,7 @@ impl Compiler {
         &mut self,
         ctx: &mut FnCtx,
         name: &str,
+        explicit: &[Ty],
         args: &[Expr],
     ) -> Result<Option<Val>, String> {
         let candidates: Vec<TemplateFuncDef> = self
@@ -599,8 +605,19 @@ impl Compiler {
                     subs.remove(&(0xFFFF_0000 + i as u32));
                 }
             }
-            // Deduce type params from args.
-            for (p, at) in tmpl.func.params.iter().zip(arg_types.iter()) {
+            if explicit.len() > tmpl.params.len() {
+                continue;
+            }
+            for (i, ty) in explicit.iter().enumerate() {
+                if !matches!(tmpl.params[i], TemplateParam::Type(_)) {
+                    ok = false;
+                }
+                subs.insert(0xFFFF_0000 + i as u32, ty.clone());
+            }
+            // Deduce the remaining type params from args. With every parameter
+            // given explicitly, arguments just convert to the declared types.
+            let deduce = explicit.len() < tmpl.params.len();
+            for (p, at) in tmpl.func.params.iter().zip(arg_types.iter()).filter(|_| deduce) {
                 if !deduce_template_type(&p.ty, at, &tmpl.params, &mut subs) {
                     ok = false;
                     break;
@@ -1340,6 +1357,9 @@ impl Compiler {
         }
         if name.starts_with("simd_") {
             return self.simd_intrinsic(ctx, name, args);
+        }
+        if let Some(v) = self.extra_builtin(ctx, name, args)? {
+            return Ok(v);
         }
         match name {
             "discard_fragment" => {

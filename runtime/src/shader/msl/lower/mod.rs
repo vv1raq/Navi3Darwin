@@ -149,6 +149,12 @@ impl Compiler {
         if let Some(&id) = self.ty_cache.get(ty) {
             return Ok(id);
         }
+        // SPIR-V forbids declaring the same vector type twice.
+        if let Ty::PackedVector(elem, n) = ty {
+            let id = self.ty_id(&Ty::Vector(elem.clone(), *n))?;
+            self.ty_cache.insert(ty.clone(), id);
+            return Ok(id);
+        }
         let id = self.id();
         let words: Vec<u32> = match ty {
             Ty::Void => vec![hdr(19, 2), id],
@@ -943,5 +949,6 @@ include!("lower_expr.rs");
 include!("sample_helpers.rs");
 include!("lower_stmt.rs");
 include!("calls.rs");
+include!("builtins.rs");
 include!("entry_helpers.rs");
 include!("entry.rs");

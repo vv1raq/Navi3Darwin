@@ -60,3 +60,17 @@ component selection. Storage images require storage usage and cannot select
 a mip level in a read. Sequentially consistent atomics are lowered to
 acquire, release or acquire-release according to operation. This does not
 preserve a global sequentially consistent order.
+
+## Additional language features and builtins
+
+Range-for over local arrays (by value or `const auto&`), comma-separated `for`
+steps, `T{...}` construction, explicit template type arguments, `!` on boolean
+vectors, `signbit`, `ldexp`, `modf`, `frexp`, `sincos`, 4x8 and 2x16 norm
+pack/unpack, `rotate`, `extract_bits`, `insert_bits`, `absdiff`, `hadd`,
+`rhadd`, `mul24`, `mad24` and unsigned `addsat`/`subsat`. Integer helpers
+listed here accept 32-bit types.
+
+Still unsupported: user operator overloading, C-style pointer casts such as
+`(device atomic_uint*)p`, `sizeof(variable)`, `mulhi` and signed
+`addsat`/`subsat`. These features are validated with spirv-val only and have
+not been executed on a GPU.

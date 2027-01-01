@@ -100,6 +100,12 @@ fn substitute_expr(e: &Expr, subs: &HashMap<u32, Ty>) -> Expr {
         Expr::Cast(ty, x, k) => Expr::Cast(substitute_ty_static(ty, subs), Box::new(substitute_expr(x, subs)), *k),
         Expr::Member(x, name, arrow) => Expr::Member(Box::new(substitute_expr(x, subs)), name.clone(), *arrow),
         Expr::Index(a, i) => Expr::Index(Box::new(substitute_expr(a, subs)), Box::new(substitute_expr(i, subs))),
+        Expr::Comma(items) => Expr::Comma(items.iter().map(|i| substitute_expr(i, subs)).collect()),
+        Expr::TemplateCall(name, types, args) => Expr::TemplateCall(
+            name.clone(),
+            types.iter().map(|t| substitute_ty_static(t, subs)).collect(),
+            args.iter().map(|a| substitute_expr(a, subs)).collect(),
+        ),
         Expr::InitList(items) => Expr::InitList(items.iter().map(|i| substitute_expr(i, subs)).collect()),
         _ => e.clone(),
     }
@@ -107,6 +113,7 @@ fn substitute_expr(e: &Expr, subs: &HashMap<u32, Ty>) -> Expr {
 
 fn substitute_stmt(s: &Stmt, subs: &HashMap<u32, Ty>) -> Stmt {
     match s {
+        Stmt::DeclGroup(items) => Stmt::DeclGroup(items.iter().map(|i| substitute_stmt(i, subs)).collect()),
         Stmt::Block(items) => Stmt::Block(items.iter().map(|i| substitute_stmt(i, subs)).collect()),
         Stmt::Decl(ty, name, init) => Stmt::Decl(substitute_ty_static(ty, subs), name.clone(), init.as_ref().map(|e| substitute_expr(e, subs))),
         Stmt::Expr(e) => Stmt::Expr(substitute_expr(e, subs)),

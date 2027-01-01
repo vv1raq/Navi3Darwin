@@ -126,6 +126,12 @@ impl Compiler {
             return Ok(());
         }
         match s {
+            Stmt::DeclGroup(decls) => {
+                for st in decls {
+                    self.emit_stmt(ctx, st)?;
+                }
+                Ok(())
+            }
             Stmt::Block(stmts) => {
                 ctx.scopes.push(HashMap::new());
                 for st in stmts {

@@ -289,7 +289,10 @@ impl Compiler {
             | (Ty::PackedVector(fe, fn_), Ty::Vector(te, tn))
                 if fn_ == tn =>
             {
-                if is_numeric_scalar(fe) && is_numeric_scalar(te) {
+                if fe == te && self.ty_id(from)? == self.ty_id(to)? {
+                    // packed_float3 <-> float3: one SPIR-V vector type.
+                    Ok(id)
+                } else if is_numeric_scalar(fe) && is_numeric_scalar(te) {
                     self.convert_scalar(ctx, id, from, to)
                 } else if matches!(**fe, Ty::Bool) && is_numeric_scalar(te) {
                     let one = self.const_bits(te, 1)?;
@@ -625,6 +628,16 @@ impl Compiler {
                     self.index_rvalue(ctx, id, &ty, lit, iid)
                 }
             }
+            Expr::Comma(items) => {
+                let mut last = Val::Void;
+                for item in items {
+                    last = self.eval(ctx, item)?;
+                }
+                Ok(last)
+            }
+            Expr::TemplateCall(name, types, args) => self
+                .try_call_template_user(ctx, name, types, args)?
+                .ok_or_else(|| format!("no matching template `{name}`")),
             Expr::InitList(_) => Err("initializer list requires a target type".into()),
         }
     }
@@ -965,11 +978,15 @@ impl Compiler {
             UnOp::Not => {
                 let v = self.eval(ctx, inner)?;
                 let (id, ty) = self.as_rvalue(ctx, v)?;
-                let id = self.to_bool(ctx, id, &ty)?;
-                let tid = self.ty_id(&Ty::Bool)?;
+                // `!` on a boolean vector is component-wise.
+                let (id, ty) = match ty {
+                    Ty::Vector(ref elem, _) if **elem == Ty::Bool => (id, ty),
+                    _ => (self.to_bool(ctx, id, &ty)?, Ty::Bool),
+                };
+                let tid = self.ty_id(&ty)?;
                 let out = self.id();
                 self.emit(ctx, 168, &[tid, out, id]);
-                Ok(Val::R(out, Ty::Bool))
+                Ok(Val::R(out, ty))
             }
             UnOp::BitNot => {
                 let v = self.eval(ctx, inner)?;

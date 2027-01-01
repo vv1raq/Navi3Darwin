@@ -166,7 +166,7 @@ impl Parser {
             if decls.len() == 1 {
                 return Ok(decls.pop().unwrap());
             }
-            return Ok(Stmt::Block(decls));
+            return Ok(Stmt::DeclGroup(decls));
         }
         let pty = self.parse_type(q.space)?;
         if pty.ty == Ty::Void {
@@ -195,8 +195,54 @@ impl Parser {
         if decls.len() == 1 {
             Ok(decls.pop().unwrap())
         } else {
-            Ok(Stmt::Block(decls))
+            Ok(Stmt::DeclGroup(decls))
         }
+    }
+
+    /// `for (T v : array) body`, desugared to an indexed loop over a copy of
+    /// each element. Call after `for (`; returns `None` for an ordinary `for`.
+    fn parse_range_for(&mut self) -> Result<Option<Stmt>, String> {
+        let save = self.pos;
+        if !self.starts_decl() {
+            return Ok(None);
+        }
+        let q = self.parse_quals()?;
+        let (ty, is_ref) = if self.eat_ident_kw("auto") {
+            (None, self.eat_op("&"))
+        } else {
+            let p = self.parse_type(q.space)?;
+            (Some(p.ty), p.is_ref)
+        };
+        let name = self.expect_ident()?;
+        if !self.eat_op(":") {
+            self.pos = save;
+            return Ok(None);
+        }
+        if is_ref && !q.is_const {
+            return self.err("range-for over a mutable reference is not supported");
+        }
+        let range = self.parse_expr()?;
+        self.expect_op(")")?;
+        let body = self.parse_stmt()?;
+        // The token position makes the counter unique across nested loops.
+        let counter = format!("__range{save}");
+        let index = Expr::Ident(counter.clone());
+        let size = Expr::Call(
+            Box::new(Expr::Member(Box::new(range.clone()), "size".into(), false)),
+            Vec::new(),
+        );
+        let int = Ty::Int(32, false);
+        let item = Expr::Index(Box::new(range), Box::new(index.clone()));
+        let element = match ty {
+            Some(ty) => Stmt::Decl(ty, name, Some(item)),
+            None => Stmt::DeclAuto(name, item),
+        };
+        Ok(Some(Stmt::For(
+            Some(Box::new(Stmt::Decl(int, counter, Some(const_int_expr(0))))),
+            Some(Expr::Binary(BinOp::Lt, Box::new(index.clone()), Box::new(size))),
+            Some(Expr::Unary(UnOp::PreInc, Box::new(index))),
+            Box::new(Stmt::Block(vec![element, body])),
+        )))
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
@@ -265,6 +311,9 @@ impl Parser {
         if self.at_ident("for") {
             self.pos += 1;
             self.expect_op("(")?;
+            if let Some(stmt) = self.parse_range_for()? {
+                return Ok(stmt);
+            }
             let init = if self.eat_op(";") {
                 None
             } else if self.starts_decl() {
@@ -284,9 +333,12 @@ impl Parser {
             let step = if self.eat_op(")") {
                 None
             } else {
-                let e = self.parse_expr()?;
+                let mut items = vec![self.parse_expr()?];
+                while self.eat_op(",") {
+                    items.push(self.parse_expr()?);
+                }
                 self.expect_op(")")?;
-                Some(e)
+                if items.len() == 1 { items.pop() } else { Some(Expr::Comma(items)) }
             };
             let body = Box::new(self.parse_stmt()?);
             return Ok(Stmt::For(init, cond, step, body));
@@ -694,6 +746,26 @@ impl Parser {
                 CastKind::Convert
             };
             return Ok(Expr::Cast(ty, Box::new(e), kind));
+        }
+        if self.at_op("<") && self.template_funcs.iter().any(|t| t.func.name == name) {
+            self.pos += 1;
+            let mut types = Vec::new();
+            loop {
+                types.push(self.parse_type(None)?.ty);
+                if !self.eat_op(",") {
+                    break;
+                }
+            }
+            self.expect_op(">")?;
+            self.expect_op("(")?;
+            let args = self.parse_call_args(")")?;
+            return Ok(Expr::TemplateCall(name, types, args));
+        }
+        if self.looks_like_ctor_name(&name) && self.at_op("{") {
+            let ty = self.parse_known_type(&name)?;
+            self.pos += 1;
+            let args = self.parse_call_args("}")?;
+            return Ok(Expr::Construct(ty, args));
         }
         if self.looks_like_ctor_name(&name) && (self.at_op("(") || self.at_op("<")) {
             let save = self.pos;
