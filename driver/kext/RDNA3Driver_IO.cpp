@@ -6,6 +6,7 @@ IOReturn RDNA3Driver::newUserClient(task_t owningTask, void* securityID, UInt32 
     if (!handler) return kIOReturnBadArgument;
     *handler = nullptr;
     if (!DriverReady(ivars)) return kIOReturnNotReady;
+    if (type == N48N_UC_TYPE && !BringupRequested()) return kIOReturnNotReady;
 
     IOUserClient* client = nullptr;
     if (type == N48N_UC_TYPE)
@@ -44,7 +45,7 @@ kern_return_t RDNA3Driver::ReadReg(uint32_t o, uint32_t* v)
 }
 kern_return_t RDNA3Driver::AllocDMA(uint64_t size, uint32_t* slot, uint64_t* iova)
 {
-    if (!DriverReady(ivars) || !slot || !iova) return kIOReturnNotReady;
+    if (!DriverReady(ivars) || !BringupRequested() || !slot || !iova) return kIOReturnNotReady;
     return K(rdna3_dma_alloc(&ivars->core, size, slot, iova));
 }
 kern_return_t RDNA3Driver::FreeDMA(uint32_t slot)

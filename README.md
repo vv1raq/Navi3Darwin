@@ -36,7 +36,8 @@ Apple's native AMD stack ends at RDNA 2 (Navi 2x); RDNA 3 devices are not initia
 - Claims the RDNA 3 PCIe device, maps MMIO/BARs, allocates DMA memory.
 - Loads/bundles Navi 31/32/33 firmware blobs (`driver/kext/Resources/`).
 - Implements PSP bootstrap, IP discovery, SMU mailbox, GMC/GPUVM, IH/interrupts, GFX/MES/SDMA rings, DCN display paths, and N48N kernel ABI for the RADV path.
-- Default mode is read-only (`RDNA3Bringup=false` in `driver/kext/Info.plist`).
+- **Safe Probe is enabled by default.** The KEXT reports PCI identity and BAR sizes in IORegistry without opening the provider or enabling MMIO, DMA, power management, the accelerator or user clients. See the [boot diagnostics checklist](docs/RECOVERY_RUNBOOK.md#pci-only-first-boot).
+- Only an explicit boolean `RDNA3SafeProbe=false` permits IP discovery, which writes MMIO index registers. Hardware bring-up additionally requires `RDNA3Bringup=true` and matching IP versions.
 
 ### User-space runtime
 - Rust runtime/CLI (`rdna3ctl`) in `runtime/` for KEXT ABI and PM4 command buffers.

@@ -44,6 +44,8 @@ void RDNA3Accelerator::free()
 
 bool RDNA3Accelerator::start(IOService* provider)
 {
+    if (!provider || provider->getProperty("RDNA3AcceleratorReady") != kOSBooleanTrue)
+        return false;
     IOLog("RDNA3Accelerator::start provider=%s\n", provider ? provider->getName() : "(null)");
 
     if (!RDNA3_ACCELERATOR_BASE_CLASS::start(provider)) {
@@ -151,7 +153,7 @@ IOReturn RDNA3Accelerator::allocateSharedMemoryLocked(UInt32 type, IOOptionBits 
         buf->release();
         return kIOReturnNoMemory;
     }
-    bzero(bytes, (size_t)alignedSize);
+    memset(bytes, 0, (size_t)alignedSize);
 
     IOMemoryDescriptor* previous = slot.memory;
     slot.memory = buf;

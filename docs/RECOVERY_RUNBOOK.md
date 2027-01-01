@@ -9,6 +9,42 @@ Authoritative status: [support-matrix.md](support-matrix.md),
 [hw-validation-matrix.md](hw-validation-matrix.md), [BRINGUP_RX7800XT.md](BRINGUP_RX7800XT.md),
 [DRIVER.md](DRIVER.md).
 
+## PCI-only first boot
+
+If a test machine repeatedly restarts, revert to the known-working EFI or disable
+the KEXT in OpenCore first. Record whether the machine boots with the driver
+disabled. Keep a working recovery boot available and save any existing panic report.
+Do not enable hardware bring-up to diagnose a boot loop.
+
+For RX 7900 XT (Navi 31, PCI `1002:744c`), check the newly built bundle on the
+build Mac and confirm the default personality before a controlled test.
+
+```bash
+KEXT=/path/to/RDNA3Driver.kext
+./tools/check-kext-bundle.sh --device 0x744C --kext "$KEXT"
+/usr/libexec/PlistBuddy -c 'Print :IOKitPersonalities:RDNA3Driver' "$KEXT/Contents/Info.plist"
+```
+
+Keep `RDNA3SafeProbe=true` and all other driver switches false. After a successful
+test boot, capture the provider properties and the kernel log.
+
+```bash
+ioreg -r -c RDNA3Driver -l
+log show --last boot --predicate 'eventMessage CONTAINS "RDNA3:"'
+```
+
+Expect `RDNA3Mode = PCI-only`, the device ID and BAR sizes. No accelerator or
+user client should be available. If the machine still restarts, revert the EFI
+and collect the panic backtrace or a photo of the last verbose messages, the
+exact KEXT revision and plist, OS and OpenCore versions, other graphics KEXTs,
+boot arguments and PCI/ReBAR settings. Redact serial numbers and identifiers.
+
+The commands using `rdna3ctl` below require a later stage with Safe Probe
+explicitly disabled. Discovery enables PCI memory access if needed and writes
+the VRAM index registers. It can fail on a busy PCI provider. Hardware bring-up
+additionally requires a complete matching firmware IP catalog. PM and accelerator
+publication are separate experimental opt-ins checked at startup.
+
 ## Golden rules
 
 - **Default to read-only.** Keep `RDNA3Bringup=false` until Stage A evidence is captured.

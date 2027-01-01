@@ -2,6 +2,36 @@
 
 OSDefineMetaClassAndStructors(RDNA3Driver, IOService)
 
+static bool MatchesFirmwareCatalog(rdna3_core_t* core)
+{
+    const auto* cat = rdna3_fw_catalog_for(core->info.vendorID, core->info.deviceID);
+    if (!cat || !core->ip_valid || (core->ip_info.flags & kRDNA3IPFlagTruncated)) return false;
+    static const struct { uint32_t id; rdna3_fw_kind_t kind; } blocks[] = {
+        { RDNA3_HWID_MP0, RDNA3_FW_SOS }, { RDNA3_HWID_MP1, RDNA3_FW_SMU },
+        { RDNA3_HWID_GC, RDNA3_FW_PFP }, { RDNA3_HWID_SDMA0, RDNA3_FW_SDMA },
+        { RDNA3_HWID_VCN, RDNA3_FW_VCN }
+    };
+    for (const auto& block : blocks) {
+        const RDNA3IPEntry* ip = nullptr;
+        if (rdna3_ip_find(core, block.id, 0, &ip) || !ip || !ip->numBase ||
+            rdna3_fw_catalog_check(cat, block.kind, ip->major, ip->minor, ip->revision)) {
+            LOG("FW: missing or mismatched %s IP %u", cat->family, block.id);
+            return false;
+        }
+    }
+    return true;
+}
+
+static void ClosePCI(RDNA3Driver* driver, RDNA3Driver::IVars* iv)
+{
+    if (!iv->opened) return;
+    if (iv->enabledMaster) iv->pci->setBusMasterEnable(false);
+    if (iv->enabledMemory) iv->pci->setMemoryEnable(false);
+    iv->enabledMemory = iv->enabledMaster = false;
+    iv->pci->close(driver);
+    iv->opened = false;
+}
+
 void RDNA3Driver::Lock() { DriverLock(ivars); }
 void RDNA3Driver::Unlock() { DriverUnlock(ivars); }
 
@@ -53,21 +83,7 @@ bool RDNA3Driver::start(IOService* provider)
     if (!ivars->pci) return false;
     ivars->pci->retain();
 
-    ivars->workLoop = IOWorkLoop::workLoop();
-    if (!ivars->workLoop) {
-        LOG("failed to create workloop");
-        RollbackBringup(true);
-        return false;
-    }
-
-    if (!ivars->pci->open(this)) {
-        LOG("PCI open failed");
-        RollbackBringup(true);
-        return false;
-    }
-    ivars->opened = true;
-    ivars->pci->setBusMasterEnable(true);
-    ivars->pci->setMemoryEnable(true);
+    removeProperty("RDNA3AcceleratorReady");
 
     rdna3_hal_t hal = {};
     hal.ctx = ivars;
@@ -89,18 +105,54 @@ bool RDNA3Driver::start(IOService* provider)
     hal.mmio_write64 = hMmioWrite64;
 
     int rc = rdna3_core_init(&ivars->core, &hal);
-    if (!rc) rc = rdna3_core_probe(&ivars->core);
+    if (!rc) rc = rdna3_core_probe_passive(&ivars->core);
     if (rc) {
         LOG("probe failed %d", rc);
         RollbackBringup(true);
         return false;
     }
-    ivars->coreReady = true;
+    setProperty("RDNA3DeviceID", (unsigned long long)ivars->core.info.deviceID, 16);
+    setProperty("RDNA3VRAMBarBytes", ivars->core.vram_bar_size, 64);
+    setProperty("RDNA3MMIOBarBytes", ivars->core.mmio_size, 64);
     LOG("GPU %04x:%04x rev %02x, MMIO BAR%u (%llu KB), VRAM BAR%u (%llu MB), doorbell BAR%u (%llu KB)",
         ivars->core.info.vendorID, ivars->core.info.deviceID, ivars->core.info.revision,
         ivars->core.mmio_bar, (unsigned long long)(ivars->core.mmio_size >> 10),
         ivars->core.vram_bar, (unsigned long long)(ivars->core.vram_bar_size >> 20),
         ivars->core.doorbell_bar, (unsigned long long)(ivars->core.doorbell_bar_size >> 10));
+
+    // Missing or malformed settings must never enable hardware access.
+    if (getProperty("RDNA3SafeProbe") != kOSBooleanFalse) {
+        setProperty("RDNA3Mode", "PCI-only");
+        LOG("Safe Probe: PCI metadata only; no PCI open, MMIO, DMA, PM or accelerator");
+        registerService();
+        return true; // started stays false: reject both user-client types.
+    }
+    ivars->workLoop = IOWorkLoop::workLoop();
+    if (!ivars->workLoop || ivars->pci->isOpen() || !ivars->pci->open(this)) {
+        LOG("cannot start discovery: unavailable workloop or PCI provider busy");
+        RollbackBringup(true);
+        return false;
+    }
+    ivars->opened = true;
+    const uint16_t command = ivars->pci->configRead16(kIOPCIConfigCommand);
+    if (command == 0xffff) { RollbackBringup(true); return false; }
+    ivars->enabledMemory = !(command & 2);
+    if (ivars->enabledMemory) ivars->pci->setMemoryEnable(true);
+    ivars->coreReady = true;
+    setProperty("RDNA3Mode", "Discovery");
+    LOG("Discovery: reading IP table before enabling engines");
+    DiscoverIPs();
+    if (getProperty("RDNA3Bringup") == kOSBooleanTrue) {
+        if (!MatchesFirmwareCatalog(&ivars->core)) {
+            LOG("bring-up refused: IP discovery does not match PCI firmware catalog");
+            RollbackBringup(true);
+            return false;
+        }
+        ivars->enabledMaster = !(command & 4);
+        if (ivars->enabledMaster) ivars->pci->setBusMasterEnable(true);
+        ivars->hardwareEnabled = true;
+        setProperty("RDNA3Mode", "Bringup");
+    }
 
     rdna3_rebar_t rebar;
     if (!rdna3_rebar_query(&ivars->core, &rebar))
@@ -111,7 +163,7 @@ bool RDNA3Driver::start(IOService* provider)
 
     /* Explicitly gated BAR0 resize path (bring-up only, no HW validation).
      * Dangerous: disabled by default. Requires RDNA3Bringup + RDNA3RebarResize and
-     * optional RDNA3RebarMB target. Runs before discovery/MMIO-heavy bring-up. */
+     * optional RDNA3RebarMB target. Runs after IP validation, before PSP. */
     OSBoolean* rebarGate = OSDynamicCast(OSBoolean, getProperty("RDNA3RebarResize"));
     OSNumber* rebarMB = OSDynamicCast(OSNumber, getProperty("RDNA3RebarMB"));
     if (BringupRequested() && rebarGate == kOSBooleanTrue && rebarMB) {
@@ -140,8 +192,6 @@ bool RDNA3Driver::start(IOService* provider)
             LOG("BAR0 resize: requested %llu MB but no resizable BAR0 capability/query failed", want >> 20);
         }
     }
-
-    DiscoverIPs();
 
     // Read-only: MC base of VRAM and the BAR0-visible size. Needed to stage the SOS through
     // BAR0 before the GMC is programmed (see LoadFirmwareVram()). Runs in every mode.
@@ -190,62 +240,55 @@ bool RDNA3Driver::start(IOService* provider)
                 "kRDNA3LoadFirmware; GMC/SMU/ring/FW bring-up deferred");
         }
     } else {
-        LOG("PSP, SMU and GMC skipped (read-only mode)");
+        LOG("PSP, SMU and GMC skipped (discovery mode)");
     }
 
     // Firmware and queue initialization are driven by user-space uploads (kRDNA3LoadFirmware /
     // kRDNA3LoadFirmwareVram / kRDNA3LoadGCFirmware) once bring-up mode is enabled.
 
-    /* Initialize bringupFlags from personality properties. */
-    ivars->bringupFlags = 0;
-    if (OSDynamicCast(OSBoolean, getProperty("RDNA3DMUBLoad")) == kOSBooleanTrue)
-        ivars->bringupFlags |= RDNA3_DCN_BRINGUP_DMUB;
-    if (OSDynamicCast(OSBoolean, getProperty("RDNA3PSPLoad")) == kOSBooleanTrue)
-        ivars->bringupFlags |= RDNA3_DCN_BRINGUP_DCCG | RDNA3_DCN_BRINGUP_LINK; /* implies clock control */
-    if (OSDynamicCast(OSBoolean, getProperty("RDNA3Bringup")) == kOSBooleanTrue)
-        ivars->bringupFlags |= RDNA3_DCN_BRINGUP_MODESET;
-    if (ivars->bringupFlags & RDNA3_DCN_BRINGUP_DMUB)
-        ivars->bringupFlags |= RDNA3_DCN_BRINGUP_ALL;
+    const bool ready = BringupRequested() && ivars->gmc.ready && ivars->ringsCreated &&
+                       ivars->pspFwLoaded && ivars->gfx.gfx_enabled;
+    if (BringupRequested()) {
+        ivars->bringupFlags = 0;
+        if (OSDynamicCast(OSBoolean, getProperty("RDNA3DMUBLoad")) == kOSBooleanTrue)
+            ivars->bringupFlags |= RDNA3_DCN_BRINGUP_DMUB;
+        if (OSDynamicCast(OSBoolean, getProperty("RDNA3PSPLoad")) == kOSBooleanTrue)
+            ivars->bringupFlags |= RDNA3_DCN_BRINGUP_DCCG | RDNA3_DCN_BRINGUP_LINK; /* implies clock control */
+        if (OSDynamicCast(OSBoolean, getProperty("RDNA3Bringup")) == kOSBooleanTrue)
+            ivars->bringupFlags |= RDNA3_DCN_BRINGUP_MODESET;
+        if (ivars->bringupFlags & RDNA3_DCN_BRINGUP_DMUB)
+            ivars->bringupFlags |= RDNA3_DCN_BRINGUP_ALL;
+    }
+    if (ready && ivars->core.smu_valid && getProperty("RDNA3EnablePM") == kOSBooleanTrue) {
+        PMinit();
+        ivars->pmInitialized = true;
+        provider->joinPMtree(this);
 
-    PMinit();
-    ivars->pmInitialized = true;
-    provider->joinPMtree(this);
-
-    /* Power states:
-     * 0: Off / Sleep (BACO - Bus Active Chip Off, full dGPU power gate)
-     * 1: GFXOFF (graphics engine power gated, display/memory alive)
-     * 2: Idle (clocks gated, engines ready)
-     * 3: Performance (full clocks, all engines active)
-     */
-    static IOPMPowerState kPowerStates[] = {
-        { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },                                    // 0: Off/Sleep (BACO)
-        { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },   // 1: GFXOFF
-        { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },   // 2: Idle
-        { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }    // 3: Performance
-    };
-    registerPowerDriver(this, kPowerStates, 4);
+        /* Power states:
+         * 0: Off / Sleep (BACO - Bus Active Chip Off, full dGPU power gate)
+         * 1: GFXOFF (graphics engine power gated, display/memory alive)
+         * 2: Idle (clocks gated, engines ready)
+         * 3: Performance (full clocks, all engines active)
+         */
+        static IOPMPowerState kPowerStates[] = {
+            { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },                                    // 0: Off/Sleep (BACO)
+            { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },   // 1: GFXOFF
+            { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },   // 2: Idle
+            { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }    // 3: Performance
+        };
+        registerPowerDriver(this, kPowerStates, 4);
+    }
 
     ivars->started = true;
-
-    // ---------------------------------------------------------------------
-    // Metal visibility (variant A1, personality-based matching only)
-    //
-    // - RDNA3Accelerator is declared in driver/kext/Info.plist with
-    //   IOProviderClass=RDNA3Driver and IOMatchCategory=IOAccelerator.
-    // - IOKit will instantiate/start RDNA3Accelerator AFTER this provider is
-    //   published by registerService() below. No manual alloc/init/attach here:
-    //   that would create a second unmanaged instance conflicting with matching.
-    //
-    // Ordering rule: all setProperty() calls that must be visible to matchers
-    // MUST happen BEFORE registerService() publishes this node.
-    // ---------------------------------------------------------------------
-    setProperty("MetalPluginName", "Navi3MetalPlugin");
-    setProperty("MetalPluginClassName", "Navi3MetalDevice");
-    setProperty("MetalPlugin", "Navi3MetalPlugin");
-    setProperty("IOAcceleratorFamily", true);
-    setProperty("IOAcceleratorClassName", "RDNA3Accelerator");
-
-    registerService();  // line 536 in original: publish RDNA3Driver -> triggers RDNA3Accelerator matching
+    if (ready && getProperty("RDNA3EnableAccelerator") == kOSBooleanTrue) {
+        setProperty("MetalPluginName", "Navi3MetalPlugin");
+        setProperty("MetalPluginClassName", "Navi3MetalDevice");
+        setProperty("MetalPlugin", "Navi3MetalPlugin");
+        setProperty("IOAcceleratorFamily", true);
+        setProperty("IOAcceleratorClassName", "RDNA3Accelerator");
+        setProperty("RDNA3AcceleratorReady", kOSBooleanTrue);
+    }
+    registerService();
     return true;
 }
 
@@ -734,7 +777,7 @@ kern_return_t RDNA3Driver::LoadFirmwareVram(uint32_t slot, uint32_t size, uint64
 bool RDNA3Driver::PSPLoadRequested()
 {
     OSBoolean* b = OSDynamicCast(OSBoolean, getProperty("RDNA3PSPLoad"));
-    return (b == kOSBooleanTrue);
+    return ivars && ivars->hardwareEnabled && b == kOSBooleanTrue;
 }
 
 // Creates the PSP KM ring and TMR on first use. Needs the GMC (buffers are GART mapped).
@@ -899,7 +942,7 @@ void RDNA3Driver::DiscoverIPs()
 bool RDNA3Driver::BringupRequested()
 {
     OSBoolean* b = OSDynamicCast(OSBoolean, getProperty("RDNA3Bringup"));
-    return (b == kOSBooleanTrue);
+    return ivars && ivars->hardwareEnabled && b == kOSBooleanTrue;
 }
 
 // SMU v13 probe (read-only queries over the MP1 mailbox). Not fatal. Needs IP discovery, because the
@@ -1377,6 +1420,11 @@ void RDNA3Driver::ResetRuntimeState()
 void RDNA3Driver::TeardownHardware()
 {
     if (!ivars) return;
+    if (!ivars->hardwareEnabled) {
+        if (ivars->coreReady) rdna3_core_shutdown(&ivars->core);
+        ivars->coreReady = false;
+        return;
+    }
 
     /* Best-effort: never leave half-stopped state behind on a failing halt. */
     if (ivars->coreReady) {
@@ -1455,6 +1503,7 @@ void RDNA3Driver::TeardownHardware()
 
     ivars->gmc.ready = 0;
     ivars->ringsCreated = false;
+    ivars->hardwareEnabled = false;
 }
 
 void RDNA3Driver::RollbackBringup(bool closeProviderResources)
@@ -1469,7 +1518,7 @@ void RDNA3Driver::RollbackBringup(bool closeProviderResources)
             for (int i = 0; i < 6; i++) {
                 if (ivars->barMap[i]) { ivars->barMap[i]->release(); ivars->barMap[i] = nullptr; }
             }
-            if (ivars->opened) { ivars->pci->close(this); ivars->opened = false; }
+            ClosePCI(this, ivars);
             OSSafeReleaseNULL(ivars->pci);
         }
         OSSafeReleaseNULL(ivars->workLoop);
@@ -1488,6 +1537,12 @@ IOReturn RDNA3Driver::setPowerState(unsigned long powerStateOrdinal, IOService* 
 
     DriverLock(ivars);
 
+    if (!ivars->pmInitialized || !ivars->hardwareEnabled || !ivars->coreReady ||
+        !ivars->started || ivars->stopping || ivars->recovering || !ivars->gmc.ready ||
+        !ivars->ringsCreated || !ivars->pspFwLoaded || !ivars->core.smu_valid) {
+        DriverUnlock(ivars);
+        return IOPMAckImplied;
+    }
     switch (powerStateOrdinal) {
     case 0:  /* Off / Sleep -> BACO (full dGPU power gate) */
         if (ivars->started && !ivars->stopping && !ivars->suspended) {
@@ -1495,7 +1550,7 @@ IOReturn RDNA3Driver::setPowerState(unsigned long powerStateOrdinal, IOService* 
             LOG("PM: entering sleep (BACO)");
 
             /* 1. Prepare GFX for sleep (halt CP/ME/MEC, stop RLC) */
-            if (ivars->coreReady) {
+            if (ivars->gfx.gfx_enabled) {
                 (void)rdna3_gfx_prepare_sleep(&ivars->core, &ivars->gfx);
             }
 
@@ -1505,13 +1560,13 @@ IOReturn RDNA3Driver::setPowerState(unsigned long powerStateOrdinal, IOService* 
             }
 
             /* 3. Stop MES */
-            if (ivars->coreReady) {
+            if (ivars->mes.running || ivars->mes.booted || ivars->mes.kiq_booted) {
                 (void)rdna3_mes_stop(&ivars->core, &ivars->mes);
                 ivars->mes.running = 0; ivars->mes.booted = 0; ivars->mes.kiq_booted = 0;
             }
 
             /* 4. Stop SDMA */
-            if (ivars->sdma.num_instances > 0) {
+            if (ivars->sdma.num_instances > 0 && ivars->sdma.ring[0].enabled) {
                 (void)rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
             }
 
@@ -1618,6 +1673,7 @@ void RDNA3Driver::stop(IOService* provider)
 
     ivars->stopping = true;
     ivars->started = false;
+    removeProperty("RDNA3AcceleratorReady");
     DriverLock(ivars);
 
     TeardownHardware();
@@ -1627,7 +1683,7 @@ void RDNA3Driver::stop(IOService* provider)
         for (int i = 0; i < 6; i++) {
             if (ivars->barMap[i]) { ivars->barMap[i]->release(); ivars->barMap[i] = nullptr; }
         }
-        if (ivars->opened) { ivars->pci->close(this); ivars->opened = false; }
+        ClosePCI(this, ivars);
         OSSafeReleaseNULL(ivars->pci);
     }
     OSSafeReleaseNULL(ivars->workLoop);

@@ -79,6 +79,7 @@ pub enum Command {
         base_instance: u32,
     },
     BeginCompute,
+    ComputeBarrier,
     EndCompute,
     SetComputePipeline(*mut ComputePipeline),
     Dispatch {
@@ -150,6 +151,7 @@ pub enum Command {
         index_type: u32,
     },
     DispatchIndirect {
+        local: Option<[u32; 3]>,
         buffer: *mut Buffer,
         offset: u64,
     },

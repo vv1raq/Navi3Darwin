@@ -41,6 +41,7 @@ SRCS_audio := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_gmc.c driv
 SRCS_hdmi := $(CORE) $(DISC) driver/gmc/rdna3_gmc.c driver/dcn/rdna3_hdmi.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/dcn/rdna3_dcn_replay.c driver/dcn/mode_timing.c driver/core/rdna3_psp.c driver/core/rdna3_ring.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
 SRCS_rebar_reloc := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_gmc.c driver/core/rdna3_rebar.c driver/core/rdna3_psp.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
 SRCS_hw_cam := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_gmc.c driver/core/rdna3_ih.c driver/core/rdna3_psp.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
+TESTS += dispatch
 SRCS_pm4 :=
 SRCS_regs :=
 
@@ -67,6 +68,8 @@ test-c: $(TESTS:%=$(BUILD)/test_%)
 	@set -e; for t in $^; do $$t; done
 
 .SECONDEXPANSION:
+$(BUILD)/test_dispatch: runtime/metal_plugin/Navi3Dispatch.h
+$(BUILD)/test_pm $(BUILD)/test_vcn: tests/mock_dma_alloc.h
 $(BUILD)/test_%: tests/test_%.c $$(SRCS_$$*) $(HDRS) | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) $(SRCS_$*) $< -o $@
 
@@ -218,6 +221,7 @@ build-metal-plugin: metal-plugin-bundle
 KEXT_CXX_SRCS := driver/kext/RDNA3Driver_Internal.cpp driver/kext/RDNA3Driver_IO.cpp driver/kext/RDNA3Accelerator.cpp driver/kext/RDNA3UserClient.cpp driver/kext/RDNA3NativeClient.cpp driver/kext/RDNA3Framebuffer.cpp \
   mocks/xnu/mock_impl.cpp
 KEXT_C_SRCS := $(CORE) $(DISC) driver/core/rdna3_psp.c driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver/core/rdna3_gfx_rlc.c driver/core/rdna3_gfx_ring.c driver/core/rdna3_ih.c driver/core/rdna3_mes.c driver/core/rdna3_mes_log.c driver/core/rdna3_mes_computeq.c driver/core/rdna3_sdma.c driver/core/rdna3_rebar.c driver/gmc/rdna3_gmc.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/dcn/rdna3_dcn_replay.c driver/dcn/mode_timing.c driver/smu/rdna3_smu.c driver/native/rdna3_n48n.c driver/native/rdna3_n48n_bo.c driver/native/rdna3_n48n_submit.c driver/native/rdna3_n48n_scanout.c
+KEXT_C_SRCS += driver/core/rdna3_vcn.c driver/core/rdna3_rt.c driver/core/rdna3_audio.c driver/gmc/rdna3_addrlib.c
 KEXT_C_OBJS := $(KEXT_C_SRCS:%.c=$(BUILD)/kext_%.o)
 
 $(BUILD)/kext_%.o: %.c $(HDRS) | $(BUILD)

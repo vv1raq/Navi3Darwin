@@ -1,5 +1,6 @@
 #pragma once
 #include "IOMemoryDescriptor.h"
+#include "tests/mock_dma_alloc.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -7,11 +8,11 @@ class IOBufferMemoryDescriptor : public IOMemoryDescriptor {
     void* buf = nullptr; uint64_t size = 0; IOPhysicalAddress phys = 0; bool owner = true;
 public:
     IOBufferMemoryDescriptor() = default;
-    ~IOBufferMemoryDescriptor() override { if(owner && buf) { ::free(buf); buf = nullptr; } }
+    ~IOBufferMemoryDescriptor() override { if(owner && buf) { ::mock_page_free(buf); buf = nullptr; } }
     static IOBufferMemoryDescriptor* inTaskWithOptions(task_t /*task*/, IOOptionBits /*options*/, vm_size_t capacity, vm_offset_t /*alignment*/ = 0) {
         auto* d = new IOBufferMemoryDescriptor();
         d->size = capacity;
-        d->buf = aligned_alloc(4096, (capacity + 4095ull) & ~4095ull);
+        d->buf = mock_page_alloc((capacity + 4095ull) & ~4095ull);
         if(!d->buf) { delete d; return nullptr; }
         memset(d->buf, 0, (size_t)((capacity + 4095ull) & ~4095ull));
         d->phys = (IOPhysicalAddress)(uintptr_t)d->buf; // host-backed "DMA" for mock

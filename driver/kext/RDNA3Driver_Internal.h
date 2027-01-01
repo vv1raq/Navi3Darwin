@@ -54,6 +54,9 @@ struct RDNA3Driver::IVars {
     IOInterruptEventSource* irqSource;
     IOLock*       lock;                     // serializes driver state / userclient calls
     bool          opened;
+    bool          hardwareEnabled;          // validated IP catalog and explicit bring-up
+    bool          enabledMemory;
+    bool          enabledMaster;
     bool          started;                  // start() completed and service is live
     bool          stopping;                 // stop() in progress; reject new work
     bool          recovering;               // recovery/reset in progress
@@ -110,7 +113,7 @@ struct RDNA3Driver::IVars {
 
 static inline IOMemoryMap* BarMap(RDNA3Driver::IVars* iv, uint8_t bar)
 {
-    if (bar >= 6) return nullptr;
+    if (!iv || !iv->opened || !iv->pci || bar >= 6) return nullptr;
     if (iv->barMap[bar]) return iv->barMap[bar];
     IODeviceMemory* mem = iv->pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + (bar * 4));
     if (!mem) return nullptr;
@@ -157,7 +160,8 @@ static int hMmioRead32(void* c, uint8_t bar, uint32_t o, uint32_t* v)
 {
     auto* iv = (RDNA3Driver::IVars*)c;
     IOMemoryMap* map = BarMap(iv, bar);
-    if (!map) return RDNA3_E_IO;
+    if (!v || !map || !map->getVirtualAddress() ||
+        !rdna3_mmio_range_valid(map->getLength(), o, 4)) return RDNA3_E_IO;
     volatile uint32_t* base = (volatile uint32_t*)(uintptr_t)map->getVirtualAddress();
     *v = base[o / 4];
     return 0;
@@ -166,7 +170,8 @@ static int hMmioWrite32(void* c, uint8_t bar, uint32_t o, uint32_t v)
 {
     auto* iv = (RDNA3Driver::IVars*)c;
     IOMemoryMap* map = BarMap(iv, bar);
-    if (!map) return RDNA3_E_IO;
+    if (!map || !map->getVirtualAddress() ||
+        !rdna3_mmio_range_valid(map->getLength(), o, 4)) return RDNA3_E_IO;
     volatile uint32_t* base = (volatile uint32_t*)(uintptr_t)map->getVirtualAddress();
     base[o / 4] = v;
     OSSynchronizeIO();
@@ -176,7 +181,8 @@ static int hMmioWrite64(void* c, uint8_t bar, uint32_t o, uint64_t v)
 {
     auto* iv = (RDNA3Driver::IVars*)c;
     IOMemoryMap* map = BarMap(iv, bar);
-    if (!map) return RDNA3_E_IO;
+    if (!map || !map->getVirtualAddress() ||
+        !rdna3_mmio_range_valid(map->getLength(), o, 8)) return RDNA3_E_IO;
     volatile uint32_t* base = (volatile uint32_t*)(uintptr_t)map->getVirtualAddress();
     // low dword last (matches doorbell convention in core fallback)
     base[o / 4 + 1] = (uint32_t)(v >> 32);
@@ -260,12 +266,13 @@ static int hBarReassign(void* c, uint8_t bar, uint64_t size)
 static int hDmaAlloc(void* c, uint64_t size, void** opaque, uint64_t* iova)
 {
     auto* iv = (RDNA3Driver::IVars*)c;
+    if (!iv || !iv->opened || !iv->hardwareEnabled) return RDNA3_E_NOTREADY;
     IOBufferMemoryDescriptor* buf = IOBufferMemoryDescriptor::inTaskWithOptions(
         kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryKernelUserShared,
         size, 4096);
     if (!buf) return RDNA3_E_NOMEM;
     buf->setLength(size);
-    bzero(buf->getBytesNoCopy(), (size_t)size);
+    memset(buf->getBytesNoCopy(), 0, (size_t)size);
 
     IODMACommand* cmd = IODMACommand::withSpecification(
         kIODMACommandOutputHost64, 48, 0x000FFFFFFFFFF000ULL,
@@ -354,7 +361,7 @@ static kern_return_t K(int rc)
 
 static inline bool DriverReady(RDNA3Driver::IVars* iv)
 {
-    return iv && iv->started && !iv->stopping && !iv->suspended;
+    return iv && iv->coreReady && iv->started && !iv->stopping && !iv->suspended;
 }
 
 static inline bool DriverBringupReady(RDNA3Driver::IVars* iv)

@@ -46,8 +46,19 @@ public:
     virtual void joinPMtree(IOService*) {}
     virtual void PMinit() {}
     virtual void PMstop() {}
-    virtual bool open(IOService* /*forClient*/, IOOptionBits = 0) { return true; }
-    virtual void close(IOService* /*forClient*/, IOOptionBits = 0) {}
+    IOService* openClient = nullptr;
+    virtual bool isOpen(const IOService* client = nullptr) const {
+        return openClient && (!client || client == openClient);
+    }
+    virtual bool open(IOService* client, IOOptionBits = 0) {
+        if (openClient && openClient != client) return false;
+        openClient = client;
+        return true;
+    }
+    virtual void close(IOService* client, IOOptionBits = 0) {
+        if (openClient == client) openClient = nullptr;
+    }
+    void removeProperty(const char* key) { if (properties) properties->removeObject(key); }
     virtual void retain() override { OSObject::retain(); }
     virtual void release() override { OSObject::release(); }
     OSObject* getProperty(const char* key) const { return properties ? properties->getObject(key) : nullptr; }

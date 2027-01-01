@@ -5,12 +5,13 @@
 #include "rdna3_core.h"
 
 static uint16_t g_cmd;
+static uint16_t device_id = 0x744C;
 static uint32_t g_regs[0x20000];       /* 512 KB */
 static int g_live_dma;
 
 static int cfg_r(void* c, uint16_t o, uint16_t* v) {
     (void)c;
-    switch (o) { case 0: *v = 0x1002; break; case 2: *v = 0x747E; break;
+    switch (o) { case 0: *v = 0x1002; break; case 2: *v = device_id; break;
                  case 4: *v = g_cmd; break; case 8: *v = 0xC8; break; default: *v = 0; }
     return 0;
 }
@@ -63,6 +64,15 @@ int main(void)
     rdna3_hal_t hal = { 0, cfg_r, cfg_w, bar, mr, mw, da, df, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     rdna3_core_t core;
     assert(rdna3_core_init(&core, &hal) == RDNA3_OK);
+    assert(rdna3_core_probe_passive(&core) == RDNA3_OK);
+    assert(core.info.deviceID == 0x744C && core.mmio_bar == 5 && !g_cmd && !g_live_dma);
+    assert(rdna3_mmio_range_valid(16, 12, 4));
+    assert(rdna3_mmio_range_valid(16, 8, 8));
+    assert(!rdna3_mmio_range_valid(15, 8, 8));
+    assert(!rdna3_mmio_range_valid(16, 4, 8));
+    assert(!rdna3_mmio_range_valid(3, 0, 4));
+    assert(!rdna3_mmio_range_valid(16, UINT32_MAX - 3, 4));
+    device_id = 0x747E;
     assert(rdna3_core_probe(&core) == RDNA3_OK);
     assert(core.info.deviceID == 0x747E && core.info.revision == 0xC8);
     assert(core.mmio_bar == 5);                 /* the doorbell BAR2 must not be selected */

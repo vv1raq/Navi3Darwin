@@ -23,19 +23,16 @@
             <key>IOMatchCategory</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
             <!-- Bring-up mode: allows the optional hardware writes (PSP, GMC, SMU, IH, GFX/MES bring-up).
                  Leave false for the default read-only behaviour. -->
+            <!-- Only an explicit false permits MMIO discovery. -->
+            <key>RDNA3SafeProbe</key><true/>
+            <key>RDNA3EnablePM</key><false/>
+            <key>RDNA3EnableAccelerator</key><false/>
             <key>RDNA3Bringup</key><false/>
             <key>RDNA3PSPLoad</key><false/>
             <!-- Load the full firmware set through the PSP (requires RDNA3Bringup + RDNA3PSPLoad). -->
             <key>RDNA3PSPLoadAll</key><false/>
             <!-- Load DMUB from Contents/Resources/dcn_3_2_N_dmcub.bin (needs RDNA3Bringup). -->
             <key>RDNA3DMUBLoad</key><false/>
-            <!-- Metal plugin: macOS reads these two keys from the IORegistry
-                 entry to find the Metal device bundle. Kept here for debug/compat;
-                 the accelerator nub (RDNA3Accelerator) is the node Metal should match. -->
-            <key>MetalPluginName</key>
-            <string>Navi3MetalPlugin</string>
-            <key>MetalPluginClassName</key>
-            <string>Navi3MetalDevice</string>
         </dict>
 
         <!-- Variant A1: accelerator nub, personality-based matching only.
@@ -51,6 +48,8 @@
                  If no match, try IOMatchCategory=IOAccelerator. -->
             <key>IOMatchCategory</key><string>IOAccelerator</string>
             <key>IOProviderClass</key><string>RDNA3Driver</string>
+            <key>IOPropertyMatch</key>
+            <dict><key>RDNA3AcceleratorReady</key><true/></dict>
 
             <!-- FIRST BRING-UP: IOUserClientClass intentionally omitted.
                  IOAccelerationUserClient expects IOAccel shared/user-client methods.

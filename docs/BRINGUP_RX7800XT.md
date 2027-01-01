@@ -7,8 +7,8 @@ Hackintosh (PCIe dGPUs are not supported on Apple Silicon).
 There is no graphics/display bring-up guarantee and no stability guarantee:
 a wrong write can hang the GPU, black-screen the boot display or panic the
 kernel. Use a test machine or a recovery boot, keep backups, and capture logs
-at every stage. All bring-up properties in `driver/kext/Info.plist` default to
-`false` (read-only mode).
+at every stage. Start with [PCI-only Safe Probe](RECOVERY_RUNBOOK.md#pci-only-first-boot)
+using device `0x747E`. Keep the default `RDNA3SafeProbe=true` for that test.
 
 Related docs:
 - [DRIVER.md](DRIVER.md) - architecture, register paths and firmware catalog.
@@ -145,7 +145,10 @@ Flags (all in `IOKitPersonalities:RDNA3Driver`):
 
 | Flag | Effect |
 |---|---|
-| `RDNA3Bringup` | Master switch for all writes. `false` = read-only baseline. |
+| `RDNA3SafeProbe` | Defaults to true. Only boolean false permits discovery and user clients. |
+| `RDNA3Bringup` | Enables hardware bring-up after discovery and catalog validation. |
+| `RDNA3EnablePM` | Opt into power management only if GFX, rings, firmware, GMC and SMU are ready at startup. |
+| `RDNA3EnableAccelerator` | Opt into the experimental accelerator only if GFX, rings, firmware and GMC are ready at startup. |
 | `RDNA3PSPLoad` | Route PFP/ME/MEC/IMU and DMUB loads through the PSP (`LOAD_IP_FW`). |
 | `RDNA3PSPLoadAll` | With `RDNA3PSPLoad`, load the whole bundled set in `Start()` via PSP (`rdna3_psp_load_all()`). |
 | `RDNA3DMUBLoad` | Load and start `dcn_3_2_N_dmcub.bin` (restarts DMCUB; may blank boot display). |
@@ -189,9 +192,11 @@ tools/collect-bringup.sh --stage stageA --last 10m
 Pass `--runtime /path/to/rdna3ctl` if it is not on `PATH` or in
 `runtime/target/release/`.
 
-## 5. Stage A - read-only baseline (`RDNA3Bringup=false`)
+## 5. Stage A - IP discovery (`RDNA3Bringup=false`)
 
-This is the default in the checked-in KEXT. Load it and record:
+After the PCI-only test, explicitly set `RDNA3SafeProbe=false` for this and
+subsequent stages. Keep all other flags false for Stage A. This step may enable
+PCI memory decoding and writes MMIO index registers to read VRAM. Load it and record:
 
 ```bash
 rdna3ctl info
@@ -206,7 +211,7 @@ Expected in `stageA.log`:
 - `RDNA3: GPU 1002:747e rev .., MMIO BAR..` and BAR sizes;
 - `RDNA3: IP discovery: ... IPs` and one `  <IP>(id) #n vX.Y.Z ...` line per block;
 - `RDNA3: VRAM aperture: fb_start 0x..., ... MB BAR0 visible`;
-- `RDNA3: PSP, SMU and GMC skipped (read-only mode)`.
+- `RDNA3: PSP, SMU and GMC skipped (discovery mode)`.
 
 Check `rdna3ctl ip` against the table in section 1. Key rows to confirm before
 any bring-up stage:

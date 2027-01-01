@@ -4,6 +4,7 @@
 #include <map>
 #include <vector>
 
+#define kIOPCIConfigCommand 0x04
 #define kIOPCIConfigBaseAddress0 0x10
 #define kIOPCIConfigBaseAddress1 0x14
 #define kIOPCIConfigBaseAddress2 0x18

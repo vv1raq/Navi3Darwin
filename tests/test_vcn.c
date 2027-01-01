@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "mock_dma_alloc.h"
 
 #define TEST(name) do { printf("TEST %s: ", name); fflush(stdout); } while (0)
 #define PASS() do { printf("PASS\n"); } while (0)
@@ -13,6 +14,7 @@
 
 /* Mock HAL implementation */
 static uint32_t mock_regs[65536];
+static uint32_t fail_reg = UINT32_MAX;
 static uint8_t mock_bar_type[6];
 static uint64_t mock_bar_size[6];
 static uint8_t mock_bar_index[6];
@@ -51,6 +53,7 @@ static int mock_bar_info(void* ctx, uint8_t i, uint8_t* idx, uint64_t* sz, uint8
 static int mock_mmio_read32(void* ctx, uint8_t bar, uint32_t off, uint32_t* v) {
     (void)ctx; (void)bar;
     uint32_t idx = off / 4;
+    if (idx == fail_reg) return -1;
     if (idx < 65536) *v = mock_regs[idx];
     else *v = 0xFFFFFFFFu;
     return 0;
@@ -59,6 +62,7 @@ static int mock_mmio_read32(void* ctx, uint8_t bar, uint32_t off, uint32_t* v) {
 static int mock_mmio_write32(void* ctx, uint8_t bar, uint32_t off, uint32_t v) {
     (void)ctx; (void)bar;
     uint32_t idx = off / 4;
+    if (idx == fail_reg) return -1;
     if (idx < 65536) mock_regs[idx] = v;
     return 0;
 }
@@ -66,14 +70,14 @@ static int mock_mmio_write32(void* ctx, uint8_t bar, uint32_t off, uint32_t v) {
 static int mock_dma_alloc(void* ctx, uint64_t sz, void** opaque, uint64_t* iova) {
     (void)ctx;
     size_t aligned = (size_t)((sz + 4095ull) & ~4095ull);
-    void* p = aligned_alloc(4096, aligned);
+    void* p = mock_page_alloc(aligned);
     if (!p) return -1;
     memset(p, 0, aligned);
     *opaque = p;
     *iova = (uint64_t)(uintptr_t)p;
     return 0;
 }
-static void mock_dma_free(void* ctx, void* opaque) { (void)ctx; free(opaque); }
+static void mock_dma_free(void* ctx, void* opaque) { (void)ctx; mock_page_free(opaque); }
 static void mock_delay_ms(void* ctx, uint32_t ms) { (void)ctx; (void)ms; }
 static void* mock_dma_cpu(void* ctx, void* opaque) { (void)ctx; return opaque; }
 
@@ -154,6 +158,69 @@ int main(void) {
     if (rc) FAIL("vcn_probe failed");
     if (vcn.vcn_version != RDNA3_VCN_VERSION_4_0_0 &&
         vcn.vcn_version != RDNA3_VCN_VERSION_4_0_4) FAIL("wrong VCN version");
+    PASS();
+
+    TEST("VCN register errors");
+    if (rdna3_vcn_set_clock_gating(&core, &vcn, 1)) FAIL("enable failed");
+    uint32_t gate = vcn.vcn_base + RDNA3_VCN_REG_VCPU_CLOCK_GATING;
+    uint32_t before = mock_regs[gate];
+    fail_reg = vcn.vcn_base + RDNA3_VCN_REG_VCPU_ENGINE_CLOCK_GATING;
+    if (rdna3_vcn_set_clock_gating(&core, &vcn, 0) != RDNA3_E_IO ||
+        !vcn.clock_gating_enabled || mock_regs[gate] != before) FAIL("clock gating rollback failed");
+    fail_reg = UINT32_MAX;
+    uint32_t snapshot = UINT32_MAX;
+    fail_reg = vcn.vcn_base + RDNA3_VCN_REG_STATUS_ENC_0;
+    if (rdna3_vcn_get_status(&core, &vcn, &snapshot) != RDNA3_E_IO ||
+        snapshot != UINT32_MAX) FAIL("partial snapshot published");
+    fail_reg = UINT32_MAX;
+    if (rdna3_vcn_set_clock_gating(&core, &vcn, 0)) FAIL("disable failed");
+    PASS();
+
+    TEST("VCN DMA fence and circular queue");
+    {
+        rdna3_vcn_t q = vcn;
+        uint32_t slot;
+        uint64_t addr;
+        if (rdna3_dma_alloc(&core, 4096, &slot, &addr)) FAIL("DMA allocation");
+        uint32_t* words = mock_dma_cpu(NULL, core.dma[slot].opaque);
+        words[32] = 7;
+        if (rdna3_vcn_wait_fence(&core, &q, addr + 128, 7, 0) ||
+            rdna3_vcn_wait_fence(&core, &q, addr + 128, 8, 2) != RDNA3_E_TIMEDOUT ||
+            rdna3_vcn_wait_fence(&core, &q, addr + 129, 7, 0) != RDNA3_E_INVAL ||
+            rdna3_vcn_wait_fence(&core, &q, addr + 4096, 7, 0) != RDNA3_E_NOENT ||
+            core.dma[slot].pins) FAIL("DMA fence");
+        q.rings_created = q.jpeg_fw_loaded = q.sessions[0].used = 1;
+        const rdna3_vcn_ring_id_t rings[] = {
+            RDNA3_VCN_RING_DEC_0, RDNA3_VCN_RING_ENC_0, RDNA3_VCN_RING_JPEG
+        };
+        const rdna3_vcn_session_type_t types[] = {
+            RDNA3_VCN_SESSION_DECODE_H264, RDNA3_VCN_SESSION_ENCODE_H265, RDNA3_VCN_SESSION_JPEG_DEC
+        };
+        int (*submit[])(rdna3_core_t*, rdna3_vcn_t*, const rdna3_vcn_job_t*) = {
+            rdna3_vcn_dec_submit, rdna3_vcn_enc_submit, rdna3_vcn_jpeg_submit
+        };
+        for (unsigned i = 0; i < 3; ++i) {
+            q.sessions[0].type = types[i];
+            q.ring_slots[rings[i]] = slot;
+            q.ring_sizes[rings[i]] = 48;
+            q.ring_iovas[rings[i]] = addr;
+            words[0] = words[1] = 0;
+            rdna3_vcn_job_t job = { .session_handle = 1, .session_type = types[i],
+                .cmd_buf_mc = addr + 256, .cmd_buf_size = 32, .fence_mc = addr + 128, .fence_value = 8 };
+            if (i == 0) {
+                fail_reg = q.vcn_base + RDNA3_VCN_REG_CMD_DEC_0;
+                if (submit[i](&core, &q, &job) != RDNA3_E_IO || words[0]) FAIL("doorbell rollback");
+                fail_reg = UINT32_MAX;
+            }
+            if (submit[i](&core, &q, &job) || words[0] != 9 || words[1] || words[9] != 8)
+                FAIL("first packet");
+            job.fence_value++;
+            if (submit[i](&core, &q, &job) != RDNA3_E_BUSY || words[9] != 8) FAIL("full queue");
+            words[1] = 9;
+            if (submit[i](&core, &q, &job) || words[0] != 8 || words[8] != 9) FAIL("wrap");
+        }
+        if (rdna3_dma_free(&core, slot)) FAIL("DMA release");
+    }
     PASS();
 
     /* Test 2: GMC Init (required for VCN) */

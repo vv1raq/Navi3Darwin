@@ -535,6 +535,16 @@ pub unsafe extern "C" fn navi3_cmd_set_compute_pipeline(
 /// # Safety
 /// `cmdbuf` must be a live command buffer.
 #[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_compute_barrier(cmdbuf: *mut c_void) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    if require_state(cb, EncodingState::Compute, "memoryBarrier") {
+        cb.push(Command::ComputeBarrier);
+    }
+}
+
+/// # Safety
+/// `cmdbuf` must be a live command buffer.
+#[no_mangle]
 pub unsafe extern "C" fn navi3_cmd_dispatch(
     cmdbuf: *mut c_void,
     groups_x: u32,
@@ -603,7 +613,21 @@ pub unsafe extern "C" fn navi3_cmd_dispatch_indirect(
 ) {
     let Some(cb) = cmd_slot(cmdbuf) else { return };
     if !require_state(cb, EncodingState::Compute, "dispatchIndirect") { return; }
-    cb.push(Command::DispatchIndirect { buffer: buffer as *mut Buffer, offset });
+    cb.push(Command::DispatchIndirect { buffer: buffer as *mut Buffer, offset, local: None });
+}
+
+/// # Safety
+/// The command buffer and indirect buffer must remain live through submission.
+#[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_dispatch_indirect_local(
+    cmdbuf: *mut c_void, buffer: *mut c_void, offset: u64, x: u32, y: u32, z: u32,
+) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    if require_state(cb, EncodingState::Compute, "dispatchIndirect") {
+        cb.push(Command::DispatchIndirect {
+            buffer: buffer as *mut Buffer, offset, local: Some([x, y, z]),
+        });
+    }
 }
 
 /// # Safety

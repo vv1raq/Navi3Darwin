@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "mock_dma_alloc.h"
 
 #define TEST(name) do { printf("TEST %s: ", name); fflush(stdout); } while (0)
 #define PASS() do { printf("PASS\n"); } while (0)
@@ -21,8 +22,6 @@ static uint32_t mock_vendor = 0x1002;
 static uint32_t mock_device = 0x747E;  /* Navi 32 */
 static uint32_t mock_revision = 0x00;
 static uint32_t mock_command = 0;
-static int mock_smu_probed = 0;
-static int mock_gmc_ready = 0;
 
 static int mock_cfg_read16(void* ctx, uint16_t off, uint16_t* v) {
     (void)ctx;
@@ -104,7 +103,7 @@ static int mock_mmio_write32(void* ctx, uint8_t bar, uint32_t off, uint32_t v) {
 static int mock_dma_alloc(void* ctx, uint64_t sz, void** opaque, uint64_t* iova) {
     (void)ctx;
     size_t aligned = (size_t)((sz + 4095ull) & ~4095ull);
-    void* p = aligned_alloc(4096, aligned);
+    void* p = mock_page_alloc(aligned);
     if (!p) return -1;
     memset(p, 0, aligned);
     *opaque = p;
@@ -112,7 +111,7 @@ static int mock_dma_alloc(void* ctx, uint64_t sz, void** opaque, uint64_t* iova)
     return 0;
 }
 
-static void mock_dma_free(void* ctx, void* opaque) { (void)ctx; free(opaque); }
+static void mock_dma_free(void* ctx, void* opaque) { (void)ctx; mock_page_free(opaque); }
 
 static void mock_delay_ms(void* ctx, uint32_t ms) { (void)ctx; (void)ms; }
 
@@ -228,7 +227,6 @@ int main(void) {
     TEST("SMU probe");
     rc = rdna3_smu_probe(&core);
     if (rc) FAIL("smu_probe failed");
-    mock_smu_probed = 1;
     PASS();
 
     /* Test 2: GMC Init */
@@ -237,7 +235,6 @@ int main(void) {
     rdna3_gmc_config_t cfg = { .gart_size = 512ull << 20 };
     rc = rdna3_gmc_init(&core, &gmc, &cfg);
     if (rc) { printf("FAIL: gmc_init failed rc=%d\n", rc); return -1; }
-    mock_gmc_ready = 1;
     PASS();
 
     /* Test 3: GFX Probe + RLC load */

@@ -267,13 +267,7 @@ int rdna3_vcn_start(rdna3_core_t* c, rdna3_vcn_t* vcn)
 
     int rc = RDNA3_OK;
 
-    /* Enable VCPU clock gating */
-    rc = rdna3_vcn_reg_write(c, vcn, RDNA3_VCN_REG_VCPU_CLOCK_GATING,
-                             VCN_CLOCK_GATING_DYN | VCN_CLOCK_GATING_STATIC | VCN_CLOCK_GATING_CGC);
-    if (rc) return rc;
-
-    /* Enable engine clock gating */
-    rc = rdna3_vcn_reg_write(c, vcn, RDNA3_VCN_REG_VCPU_ENGINE_CLOCK_GATING, 0xFFFFFFFFu);
+    rc = rdna3_vcn_set_clock_gating(c, vcn, 1);
     if (rc) return rc;
 
     /* Ring doorbells */
@@ -287,7 +281,6 @@ int rdna3_vcn_start(rdna3_core_t* c, rdna3_vcn_t* vcn)
         if (rc) return rc;
     }
 
-    vcn->clock_gating_enabled = 1;
     return RDNA3_OK;
 }
 
@@ -296,12 +289,7 @@ int rdna3_vcn_stop(rdna3_core_t* c, rdna3_vcn_t* vcn)
     if (!c || !vcn) return RDNA3_E_INVAL;
     if (!vcn->rings_created) return RDNA3_OK;
 
-    /* Disable clock gating */
-    rdna3_vcn_reg_write(c, vcn, RDNA3_VCN_REG_VCPU_CLOCK_GATING, 0);
-    rdna3_vcn_reg_write(c, vcn, RDNA3_VCN_REG_VCPU_ENGINE_CLOCK_GATING, 0);
-
-    vcn->clock_gating_enabled = 0;
-    return RDNA3_OK;
+    return rdna3_vcn_set_clock_gating(c, vcn, 0);
 }
 
 int rdna3_vcn_fini(rdna3_core_t* c, rdna3_vcn_t* vcn)
@@ -551,6 +539,43 @@ int rdna3_vcn_enc_session_destroy(rdna3_core_t* c, rdna3_vcn_t* vcn,
 
 /* ---- Job Submission ---- */
 
+/* Portable ring model: two cursor words, then a circular payload in dwords.
+ * The caller serializes producers. Leave one word unused to distinguish full. */
+static int vcn_queue_job(rdna3_core_t* c, rdna3_vcn_t* vcn, const rdna3_vcn_job_t* job,
+                         rdna3_vcn_ring_id_t ring, uint32_t cmd, uint32_t reg)
+{
+    if (!job->cmd_buf_size || (job->cmd_buf_mc & 3) || (job->fence_mc & 3) ||
+        job->cmd_buf_mc > UINT64_MAX - (job->cmd_buf_size - 1u))
+        return RDNA3_E_INVAL;
+    if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
+    uint32_t slot = vcn->ring_slots[ring];
+    void* opaque = NULL;
+    int rc = rdna3_dma_get(c, slot, &opaque);
+    if (rc) return rc;
+    uint32_t size = vcn->ring_sizes[ring];
+    if (size < 12 * sizeof(uint32_t) || size % 4 || size > c->dma[slot].size ||
+        vcn->ring_iovas[ring] != c->dma[slot].iova) return RDNA3_E_INVAL;
+    uint32_t* words = c->hal.dma_cpu(c->hal.ctx, opaque);
+    if (!words) return RDNA3_E_IO;
+    uint32_t capacity = size / 4 - 2;
+    uint32_t w = __atomic_load_n(words, __ATOMIC_RELAXED);
+    uint32_t r = __atomic_load_n(words + 1, __ATOMIC_ACQUIRE);
+    if (w >= capacity || r >= capacity) return RDNA3_E_IO;
+    const uint32_t packet[] = {
+        VCN_CMD_HDR(cmd, 8), job->session_handle, (uint32_t)job->cmd_buf_mc,
+        (uint32_t)(job->cmd_buf_mc >> 32), job->cmd_buf_size,
+        (uint32_t)job->fence_mc, (uint32_t)(job->fence_mc >> 32), job->fence_value, 0
+    };
+    const uint32_t count = sizeof(packet) / sizeof(packet[0]);
+    if ((r + capacity - w - 1) % capacity < count) return RDNA3_E_BUSY;
+    for (uint32_t i = 0; i < count; ++i)
+        words[2 + (w + i) % capacity] = packet[i];
+    __atomic_store_n(words, (w + count) % capacity, __ATOMIC_RELEASE);
+    rc = rdna3_vcn_reg_write(c, vcn, reg, vcn_doorbell_offset(ring));
+    if (rc) __atomic_store_n(words, w, __ATOMIC_RELEASE);
+    return rc;
+}
+
 int rdna3_vcn_dec_submit(rdna3_core_t* c, rdna3_vcn_t* vcn,
                          const rdna3_vcn_job_t* job)
 {
@@ -563,29 +588,9 @@ int rdna3_vcn_dec_submit(rdna3_core_t* c, rdna3_vcn_t* vcn,
 
     rdna3_vcn_ring_id_t ring = vcn_session_to_ring(type);
     if (ring >= RDNA3_VCN_RING_COUNT) return RDNA3_E_UNSUPP;
-
-    /* Build decode job packet */
-    uint32_t* ring_cpu = NULL;
-    void* opaque = NULL;
-    rdna3_dma_get(c, vcn->ring_slots[ring], &opaque);
-    ring_cpu = c->hal.dma_cpu(c->hal.ctx, opaque);
-
-    if (ring_cpu) {
-        ring_cpu[0] = VCN_CMD_HDR(RDNA3_VCN_CMD_DECODE_START, 8);
-        ring_cpu[1] = job->session_handle;
-        ring_cpu[2] = (uint32_t)job->cmd_buf_mc;
-        ring_cpu[3] = (uint32_t)(job->cmd_buf_mc >> 32);
-        ring_cpu[4] = job->cmd_buf_size;
-        ring_cpu[5] = (uint32_t)job->fence_mc;
-        ring_cpu[6] = (uint32_t)(job->fence_mc >> 32);
-        ring_cpu[7] = job->fence_value;
-        ring_cpu[8] = 0;
-
-        uint32_t doorbell = vcn_doorbell_offset(ring);
-        rdna3_vcn_reg_write(c, vcn, RDNA3_VCN_REG_CMD_DEC_0 + ring, doorbell);
-    }
-
-    return RDNA3_OK;
+    if (job->session_type != type) return RDNA3_E_INVAL;
+    return vcn_queue_job(c, vcn, job, ring,
+        RDNA3_VCN_CMD_DECODE_START, RDNA3_VCN_REG_CMD_DEC_0 + ring);
 }
 
 int rdna3_vcn_enc_submit(rdna3_core_t* c, rdna3_vcn_t* vcn,
@@ -601,28 +606,9 @@ int rdna3_vcn_enc_submit(rdna3_core_t* c, rdna3_vcn_t* vcn,
 
     rdna3_vcn_ring_id_t ring = vcn_session_to_ring(type);
     if (ring >= RDNA3_VCN_RING_COUNT) return RDNA3_E_UNSUPP;
-
-    uint32_t* ring_cpu = NULL;
-    void* opaque = NULL;
-    rdna3_dma_get(c, vcn->ring_slots[ring], &opaque);
-    ring_cpu = c->hal.dma_cpu(c->hal.ctx, opaque);
-
-    if (ring_cpu) {
-        ring_cpu[0] = VCN_CMD_HDR(RDNA3_VCN_CMD_ENCODE_START, 8);
-        ring_cpu[1] = job->session_handle;
-        ring_cpu[2] = (uint32_t)job->cmd_buf_mc;
-        ring_cpu[3] = (uint32_t)(job->cmd_buf_mc >> 32);
-        ring_cpu[4] = job->cmd_buf_size;
-        ring_cpu[5] = (uint32_t)job->fence_mc;
-        ring_cpu[6] = (uint32_t)(job->fence_mc >> 32);
-        ring_cpu[7] = job->fence_value;
-        ring_cpu[8] = 0;
-
-        uint32_t doorbell = vcn_doorbell_offset(ring);
-        rdna3_vcn_reg_write(c, vcn, RDNA3_VCN_REG_CMD_ENC_0 + (ring - RDNA3_VCN_RING_ENC_0), doorbell);
-    }
-
-    return RDNA3_OK;
+    if (job->session_type != type) return RDNA3_E_INVAL;
+    return vcn_queue_job(c, vcn, job, ring,
+        RDNA3_VCN_CMD_ENCODE_START, RDNA3_VCN_REG_CMD_ENC_0 + (ring - RDNA3_VCN_RING_ENC_0));
 }
 
 int rdna3_vcn_jpeg_submit(rdna3_core_t* c, rdna3_vcn_t* vcn,
@@ -638,30 +624,10 @@ int rdna3_vcn_jpeg_submit(rdna3_core_t* c, rdna3_vcn_t* vcn,
 
     rdna3_vcn_ring_id_t ring = RDNA3_VCN_RING_JPEG;
     if (ring >= RDNA3_VCN_RING_COUNT) return RDNA3_E_UNSUPP;
-
-    uint32_t* ring_cpu = NULL;
-    void* opaque = NULL;
-    rdna3_dma_get(c, vcn->ring_slots[ring], &opaque);
-    ring_cpu = c->hal.dma_cpu(c->hal.ctx, opaque);
-
-    if (ring_cpu) {
-        uint32_t cmd = (type == RDNA3_VCN_SESSION_JPEG_ENC) ?
-                       RDNA3_VCN_CMD_JPEG_ENCODE : RDNA3_VCN_CMD_JPEG_DECODE;
-        ring_cpu[0] = VCN_CMD_HDR(cmd, 8);
-        ring_cpu[1] = job->session_handle;
-        ring_cpu[2] = (uint32_t)job->cmd_buf_mc;
-        ring_cpu[3] = (uint32_t)(job->cmd_buf_mc >> 32);
-        ring_cpu[4] = job->cmd_buf_size;
-        ring_cpu[5] = (uint32_t)job->fence_mc;
-        ring_cpu[6] = (uint32_t)(job->fence_mc >> 32);
-        ring_cpu[7] = job->fence_value;
-        ring_cpu[8] = 0;
-
-        uint32_t doorbell = vcn_doorbell_offset(ring);
-        rdna3_vcn_reg_write(c, vcn, RDNA3_VCN_REG_CMD_JPEG_0, doorbell);
-    }
-
-    return RDNA3_OK;
+    if (job->session_type != type) return RDNA3_E_INVAL;
+    return vcn_queue_job(c, vcn, job, ring,
+        type == RDNA3_VCN_SESSION_JPEG_ENC ? RDNA3_VCN_CMD_JPEG_ENCODE : RDNA3_VCN_CMD_JPEG_DECODE,
+        RDNA3_VCN_REG_CMD_JPEG_0);
 }
 
 int rdna3_vcn_wait_fence(rdna3_core_t* c, rdna3_vcn_t* vcn,
@@ -671,26 +637,33 @@ int rdna3_vcn_wait_fence(rdna3_core_t* c, rdna3_vcn_t* vcn,
     if (!c || !vcn) return RDNA3_E_INVAL;
     if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
 
-    /* Map fence address to CPU */
-    uint64_t gpu = 0;
-    uint32_t npages = 1;
-    uint64_t* pages = (uint64_t*)&fence_mc;
-    (void)pages;
-    int rc = vcn->mapper.map(vcn->mapper.ctx, fence_mc, npages, &gpu);
-    if (rc) return rc;
-
-    volatile uint32_t* fence_cpu = (volatile uint32_t*)vcn->mapper.ctx;  /* simplified */
-
-    for (uint32_t i = 0; i < timeout_ms; i++) {
-        if (*fence_cpu >= fence_value) {
-            vcn->mapper.unmap(vcn->mapper.ctx, gpu, npages);
-            return RDNA3_OK;
+    if (fence_mc & 3) return RDNA3_E_INVAL;
+    /* Only direct IOVAs backed by a live, CPU-visible DMA allocation. */
+    for (uint32_t slot = 0; slot < RDNA3_MAX_DMA; ++slot) {
+        rdna3_dma_slot_t* dma = &c->dma[slot];
+        if (!dma->used || fence_mc < dma->iova || dma->size < 4) continue;
+        uint64_t offset = fence_mc - dma->iova;
+        if (offset > dma->size - 4) continue;
+        int rc = rdna3_dma_pin(c, slot);
+        if (rc) return rc;
+        uint8_t* base = c->hal.dma_cpu(c->hal.ctx, dma->opaque);
+        rc = RDNA3_E_IO;
+        if (base) {
+            uint32_t* fence = (uint32_t*)(base + offset);
+            rc = RDNA3_E_TIMEDOUT;
+            for (;;) {
+                uint32_t current = __atomic_load_n(fence, __ATOMIC_ACQUIRE);
+                if (current - fence_value < 0x80000000u) { rc = RDNA3_OK; break; }
+                if (!timeout_ms) break;
+                if (!c->hal.delay_ms) { rc = RDNA3_E_UNSUPP; break; }
+                c->hal.delay_ms(c->hal.ctx, 1);
+                --timeout_ms;
+            }
         }
-        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+        rdna3_dma_unpin(c, slot);
+        return rc;
     }
-
-    vcn->mapper.unmap(vcn->mapper.ctx, gpu, npages);
-    return RDNA3_E_TIMEDOUT;
+    return RDNA3_E_NOENT;
 }
 
 /* ---- Helpers ---- */
@@ -719,8 +692,15 @@ int rdna3_vcn_set_clock_gating(rdna3_core_t* c, rdna3_vcn_t* vcn, uint8_t enable
         rc = rdna3_vcn_reg_write(c, vcn, RDNA3_VCN_REG_VCPU_ENGINE_CLOCK_GATING, 0);
     }
 
-    vcn->clock_gating_enabled = enable;
-    return rc;
+    if (rc) {
+        /* Best effort restore of the last confirmed VCPU setting. */
+        uint32_t previous = vcn->clock_gating_enabled ?
+            (VCN_CLOCK_GATING_DYN | VCN_CLOCK_GATING_STATIC | VCN_CLOCK_GATING_CGC) : 0;
+        (void)rdna3_vcn_reg_write(c, vcn, RDNA3_VCN_REG_VCPU_CLOCK_GATING, previous);
+        return rc;
+    }
+    vcn->clock_gating_enabled = !!enable;
+    return RDNA3_OK;
 }
 
 int rdna3_vcn_get_status(rdna3_core_t* c, rdna3_vcn_t* vcn, uint32_t* status)
@@ -728,9 +708,10 @@ int rdna3_vcn_get_status(rdna3_core_t* c, rdna3_vcn_t* vcn, uint32_t* status)
     if (!c || !vcn || !status) return RDNA3_E_INVAL;
 
     uint32_t dec_status = 0, enc_status = 0, jpeg_status = 0;
-    rdna3_vcn_reg_read(c, vcn, RDNA3_VCN_REG_STATUS_DEC_0, &dec_status);
-    rdna3_vcn_reg_read(c, vcn, RDNA3_VCN_REG_STATUS_ENC_0, &enc_status);
-    rdna3_vcn_reg_read(c, vcn, RDNA3_VCN_REG_STATUS_JPEG, &jpeg_status);
+    if (rdna3_vcn_reg_read(c, vcn, RDNA3_VCN_REG_STATUS_DEC_0, &dec_status) ||
+        rdna3_vcn_reg_read(c, vcn, RDNA3_VCN_REG_STATUS_ENC_0, &enc_status) ||
+        rdna3_vcn_reg_read(c, vcn, RDNA3_VCN_REG_STATUS_JPEG, &jpeg_status))
+        return RDNA3_E_IO;
 
     *status = (dec_status | (enc_status << 8) | (jpeg_status << 16));
     return RDNA3_OK;

@@ -12,6 +12,8 @@
 #include "RDNA3UserClient.h"
 #include "RDNA3Framebuffer.h"
 #include "RDNA3Shared.h"
+#include "rdna3_discovery.h"
+#include "RDNA3Accelerator.h"
 
 /* Mock PCI device. Simulates Navi 31/32/33 for WSL2 kext tests. */
 class MockNavi3PCIDevice : public IOPCIDevice {
@@ -19,7 +21,7 @@ public:
     explicit MockNavi3PCIDevice(uint16_t dev = 0x744C) { /* Navi 31 by default */
         vendor = 0x1002; device = dev; revision = 0xC8;
         // BARs used by driver probe/bar classification.
-        addBar(kIOPCIConfigBaseAddress0, 256*1024*1024); // BAR0/1 VRAM aperture (mock)
+        addBar(kIOPCIConfigBaseAddress0, 16*1024*1024); // minimum classified VRAM aperture
         addBar(kIOPCIConfigBaseAddress2, 2*1024*1024);   // BAR2 doorbell
         addBar(0x24, 512*1024);                          // BAR5 MMIO regs window
         // Config space IDs
@@ -48,8 +50,17 @@ static void test_lifecycle_no_bringup() {
     RDNA3Driver* drv = new RDNA3Driver();
     bool ok = drv->init(nullptr);
     assert(ok);
-    // start may fail gracefully in mock (hw not fully modeled), but must not crash.
     bool started = drv->start(&pci);
+    assert(started && !pci.isOpen() && !pci.busMaster && !pci.memoryEnable);
+    assert(!pci.cfg16.count(kIOPCIConfigCommand));
+    assert(!drv->getProperty("MetalPluginName") && !drv->getProperty("RDNA3AcceleratorReady"));
+    IOUserClient* handler = nullptr;
+    assert(drv->newUserClient(nullptr, nullptr, 0, nullptr, &handler) == kIOReturnNotReady);
+    drv->setPowerState(0, &pci);
+    drv->setPowerState(3, &pci);
+    RDNA3Accelerator* accel = new RDNA3Accelerator();
+    assert(accel->init(nullptr) && !accel->start(drv));
+    accel->release();
     drv->stop(&pci);
     drv->free();
     printf("test_lifecycle_no_bringup: started=%d mmio_bar5_nonzero=%zu\n", (int)started, bar_nonzero_bytes(pci, 0x24));
@@ -64,7 +75,7 @@ static void test_bringup_gate_false() {
     RDNA3Driver* drv = new RDNA3Driver();
     assert(drv->init(nullptr));
     bool started = drv->start(&pci);
-    (void)started;
+    assert(started && !pci.isOpen() && !pci.memoryEnable && !pci.busMaster);
     drv->stop(&pci);
     drv->free();
     printf("test_bringup_gate_false: mmio_bar5_nonzero=%zu\n", bar_nonzero_bytes(pci, 0x24));
@@ -76,21 +87,57 @@ static void test_bringup_true_attempts_hw_path() {
     pci.setBringup(true);
     RDNA3Driver* drv = new RDNA3Driver();
     assert(drv->init(nullptr));
-    // BringupRequested() reads property on the driver.
+    drv->setProperty("RDNA3SafeProbe", kOSBooleanFalse);
     drv->setProperty("RDNA3Bringup", kOSBooleanTrue);
+    pci.bars[0x24].mem[RDNA3_REG_MP0_C2PMSG_33 + 3] = 0x80;
     bool started = drv->start(&pci);
-    // In mock environment full HW bring-up may still fail later, but start() must
-    // take the bring-up path (not the read-only safety gate). We assert no crash and
-    // that lifecycle completes.
+    // Missing discovery data must block firmware and release the provider.
+    assert(!started && !pci.busMaster && !pci.memoryEnable && !pci.isOpen());
+    assert(!drv->BringupRequested());
     size_t mmio_nonzero = bar_nonzero_bytes(pci, 0x24);
     size_t doorbell_nonzero = bar_nonzero_bytes(pci, kIOPCIConfigBaseAddress2);
     printf("test_bringup_true: started=%d bar5_nonzero=%zu bar2_nonzero=%zu\n",
            (int)started, mmio_nonzero, doorbell_nonzero);
-    // Bring-up enabled: path was attempted (may fail in mock due to missing HW state).
-    // The key safety property is proven by the false/absent cases above.
-    (void)mmio_nonzero; (void)doorbell_nonzero;
+    assert(doorbell_nonzero == 0);
     drv->stop(&pci);
     drv->free();
+}
+
+static void test_probe_modes() {
+    MockNavi3PCIDevice pci;
+    for (int mode = 0; mode < 4; ++mode) {
+        RDNA3Driver* drv = new RDNA3Driver();
+        assert(drv->init(nullptr));
+        if (mode < 2) {
+            if (mode == 0) drv->setProperty("RDNA3SafeProbe", kOSBooleanTrue);
+            else drv->setProperty("RDNA3SafeProbe", "false");
+            drv->setProperty("RDNA3Bringup", kOSBooleanTrue);
+            drv->setProperty("RDNA3EnablePM", kOSBooleanTrue);
+            drv->setProperty("RDNA3EnableAccelerator", kOSBooleanTrue);
+            assert(drv->start(&pci) && !drv->BringupRequested());
+            assert(!pci.isOpen() && !pci.busMaster && !pci.memoryEnable);
+            assert(!drv->getProperty("IOAcceleratorFamily"));
+        } else {
+            drv->setProperty("RDNA3SafeProbe", kOSBooleanFalse);
+            if (mode == 2) {
+                assert(pci.open(&pci));
+                assert(!drv->start(&pci) && pci.isOpen(&pci));
+                pci.close(&pci);
+            } else {
+                pci.bars[0x24].mem[RDNA3_REG_MP0_C2PMSG_33 + 3] = 0x80;
+                assert(drv->start(&pci) && pci.isOpen(drv) && pci.memoryEnable);
+                assert(!pci.busMaster && !drv->BringupRequested());
+                RDNA3Info info = {};
+                assert(drv->GetInfo(&info) == kIOReturnSuccess && info.deviceID == 0x744C);
+                uint32_t slot = 0;
+                uint64_t iova = 0;
+                assert(drv->AllocDMA(4096, &slot, &iova) == kIOReturnNotReady);
+            }
+        }
+        drv->stop(&pci);
+        assert(!pci.isOpen() && !pci.memoryEnable && !pci.busMaster);
+        drv->free();
+    }
 }
 
 static int g_vbl_count = 0;
@@ -148,6 +195,7 @@ static void test_userclient_abi_dispatch_basic() {
 
 int main() {
     test_lifecycle_no_bringup();
+    test_probe_modes();
     test_bringup_gate_false();
     test_bringup_true_attempts_hw_path();
     test_framebuffer_mode_scanout_vblank();

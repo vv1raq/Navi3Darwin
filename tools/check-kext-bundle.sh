@@ -99,11 +99,19 @@ need(drv, "IOProviderClass", str)
 match = need(drv, "IOPCIMatch", str).lower().split()
 if f"0x{dev}1002" not in match:
     fail(f"IOPCIMatch does not claim 0x{dev}1002")
-for key in ("RDNA3Bringup", "RDNA3PSPLoad", "RDNA3PSPLoadAll", "RDNA3DMUBLoad"):
+for key in ("RDNA3SafeProbe", "RDNA3EnablePM", "RDNA3EnableAccelerator",
+            "RDNA3Bringup", "RDNA3PSPLoad", "RDNA3PSPLoadAll", "RDNA3DMUBLoad"):
     if key not in drv:
         fail(f"missing bring-up key IOKitPersonalities.RDNA3Driver.{key}")
     if not isinstance(drv[key], bool):
         fail(f"{key} must be a boolean")
+if any(k in drv for k in ("MetalPluginName", "MetalPluginClassName", "IOAcceleratorFamily", "RDNA3AcceleratorReady")):
+    fail("driver personality must not publish the accelerator before initialization")
+accel = need(pers, "RDNA3Accelerator", dict)
+if need(accel, "IOPropertyMatch", dict).get("RDNA3AcceleratorReady") is not True:
+    fail("accelerator personality is missing the readiness gate")
+print("  Mode:", "PCI-only" if drv["RDNA3SafeProbe"] else
+      ("hardware bring-up" if drv["RDNA3Bringup"] else "MMIO discovery"))
 libs = need(p, "OSBundleLibraries", dict)
 for lib in ("com.apple.iokit.IOPCIFamily", "com.apple.kpi.iokit",
             "com.apple.kpi.libkern", "com.apple.kpi.mach"):
@@ -114,7 +122,7 @@ PY
 else
   command -v plutil >/dev/null 2>&1 || die "python3 or plutil is required to inspect Info.plist"
   plutil -lint "$PLIST" >/dev/null
-  for key in CFBundleIdentifier CFBundleExecutable CFBundlePackageType IOKitPersonalities OSBundleLibraries; do
+  for key in CFBundleIdentifier CFBundleExecutable CFBundlePackageType IOKitPersonalities OSBundleLibraries RDNA3SafeProbe RDNA3EnablePM RDNA3EnableAccelerator RDNA3AcceleratorReady; do
     grep -q "<key>$key</key>" "$PLIST" || die "Info.plist missing $key"
   done
   ok "plutil lint + key presence"
@@ -190,7 +198,7 @@ if [[ -d "$SRC_RES" ]]; then
   missing=0
   while IFS= read -r -d '' src; do
     base="$(basename "$src")"
-    [[ -f "$RES/$base" ]] || { echo "ERROR: bundle missing source resource $base" >&2; missing=1; }
+    cmp -s "$src" "$RES/$base" || { echo "ERROR: missing or mismatched resource $base" >&2; missing=1; }
   done < <(find "$SRC_RES" -maxdepth 1 -type f -print0)
   [[ "$missing" -eq 0 ]] || exit 1
   ok "all resources from driver/kext/Resources are bundled"

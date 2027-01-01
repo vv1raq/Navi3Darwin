@@ -291,6 +291,8 @@ void navi3_cmd_dispatch(void *cmdbuf, uint32_t groups_x, uint32_t groups_y, uint
 void navi3_cmd_draw_indirect(void *cmdbuf, void *buffer, uint64_t offset, uint32_t draw_count, uint32_t stride);
 void navi3_cmd_draw_indexed_indirect(void *cmdbuf, void *buffer, uint64_t offset, uint32_t draw_count, uint32_t stride,
                                      void *index_buffer, uint32_t index_type);
+void navi3_cmd_compute_barrier(void *cmdbuf);
+void navi3_cmd_dispatch_indirect_local(void *cmdbuf, void *buffer, uint64_t offset, uint32_t x, uint32_t y, uint32_t z);
 void navi3_cmd_dispatch_indirect(void *cmdbuf, void *buffer, uint64_t offset);
 
 void navi3_cmd_begin_blit(void *cmdbuf);

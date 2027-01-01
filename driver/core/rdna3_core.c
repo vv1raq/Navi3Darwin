@@ -150,8 +150,9 @@ int rdna3_core_refresh_bars(rdna3_core_t* c)
     return rdna3_core_classify_bars(c);
 }
 
-int rdna3_core_probe(rdna3_core_t* c)
+static int probe_pci(rdna3_core_t* c, int enable)
 {
+    if (!c) return RDNA3_E_INVAL;
     const rdna3_hal_t* h = &c->hal;
     uint16_t vid = 0, did = 0, rev = 0, cmd = 0;
 
@@ -161,9 +162,11 @@ int rdna3_core_probe(rdna3_core_t* c)
     if (!rdna3_is_supported(vid, did)) return RDNA3_E_NODEV;
     c->info.vendorID = vid; c->info.deviceID = did; c->info.revision = (uint8_t)rev;
 
-    if (h->cfg_read16(h->ctx, CFG_COMMAND, &cmd)) return RDNA3_E_IO;
-    cmd |= (CMD_MEM | CMD_MASTER);
-    if (h->cfg_write16(h->ctx, CFG_COMMAND, cmd)) return RDNA3_E_IO;
+    if (enable) {
+        if (h->cfg_read16(h->ctx, CFG_COMMAND, &cmd)) return RDNA3_E_IO;
+        cmd |= (CMD_MEM | CMD_MASTER);
+        if (h->cfg_write16(h->ctx, CFG_COMMAND, cmd)) return RDNA3_E_IO;
+    }
 
     for (uint8_t i = 0; i < RDNA3_MAX_BARS; i++) {
         uint8_t idx = 0, type = 0; uint64_t size = 0;
@@ -172,6 +175,9 @@ int rdna3_core_probe(rdna3_core_t* c)
     }
     return rdna3_core_classify_bars(c);
 }
+
+int rdna3_core_probe_passive(rdna3_core_t* c) { return probe_pci(c, 0); }
+int rdna3_core_probe(rdna3_core_t* c) { return probe_pci(c, 1); }
 
 void rdna3_core_shutdown(rdna3_core_t* c)
 {

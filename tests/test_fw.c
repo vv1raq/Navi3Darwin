@@ -251,6 +251,9 @@ static void test_catalog(void)
 {
     const rdna3_fw_catalog_t* c = rdna3_fw_catalog_for(0x1002, 0x744C);
     assert(c && strcmp(c->family, "navi31") == 0);
+    assert(rdna3_fw_catalog_check(c, RDNA3_FW_SOS, 13, 0, 0) == RDNA3_OK);
+    assert(rdna3_fw_catalog_check(c, RDNA3_FW_SOS, 13, 0, 10) == RDNA3_E_DATA);
+    assert(rdna3_fw_catalog_check(c, RDNA3_FW_PFP, 11, 0, 3) == RDNA3_E_DATA);
     assert(rdna3_fw_catalog_for(0x1002, 0x9999) == NULL);
     assert(rdna3_fw_catalog_for(0x1234, 0x744C) == NULL);
 

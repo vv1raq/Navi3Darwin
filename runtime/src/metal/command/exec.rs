@@ -379,8 +379,8 @@ impl<'a> Exec<'a> {
                 Command::DrawIndexedIndirect { buffer, offset, draw_count, stride, index_buffer, index_type } => {
                     self.draw_indexed_indirect(*buffer, *offset, *draw_count, *stride, *index_buffer, *index_type)?;
                 }
-                Command::DispatchIndirect { buffer, offset } => {
-                    self.dispatch_indirect(*buffer, *offset)?;
+                Command::DispatchIndirect { buffer, offset, local } => {
+                    self.dispatch_indirect(*buffer, *offset, *local)?;
                 }
                 Command::BeginCompute => {
                     if self.render.is_some() {
@@ -389,6 +389,24 @@ impl<'a> Exec<'a> {
                     self.in_compute = true;
                     self.compute_pipeline = None;
                     self.bindings[2].clear();
+                }
+                Command::ComputeBarrier => {
+                    if !self.in_compute {
+                        return Err("memory barrier outside a compute encoder".into());
+                    }
+                    // Cover storage resources and shader-generated indirect arguments.
+                    let barrier = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+                    unsafe {
+                        self.device.device().cmd_pipeline_barrier(
+                            self.cmd,
+                            vk::PipelineStageFlags::ALL_COMMANDS,
+                            vk::PipelineStageFlags::ALL_COMMANDS,
+                            vk::DependencyFlags::empty(),
+                            &[barrier], &[], &[],
+                        );
+                    }
                 }
                 Command::EndCompute => {
                     self.in_compute = false;
@@ -1349,12 +1367,18 @@ impl<'a> Exec<'a> {
         Ok(())
     }
 
-    fn dispatch_indirect(&mut self, buffer: *mut Buffer, offset: u64) -> Result<(), String> {
+    fn dispatch_indirect(&mut self, buffer: *mut Buffer, offset: u64, local: Option<[u32; 3]>) -> Result<(), String> {
         if !self.in_compute { return Err("dispatch_indirect outside a compute encoder".into()); }
         if buffer.is_null() { return Err("indirect dispatch buffer is null".into()); }
+        let size = unsafe { (*buffer).size };
+        if offset % 4 != 0 || size.saturating_sub(offset) < 12 {
+            return Err("invalid indirect dispatch argument range".into());
+        }
         let pipeline_ptr = self.compute_pipeline.ok_or_else(|| "dispatch_indirect without a compute pipeline".to_string())?;
         let pipeline = unsafe { &*pipeline_ptr };
-        let vk_pipeline = pipeline.get_or_create_pipeline(pipeline.workgroup_size)?;
+        let local = local.unwrap_or(pipeline.workgroup_size);
+        if local.contains(&0) { return Err("invalid indirect workgroup dimensions".into()); }
+        let vk_pipeline = pipeline.get_or_create_pipeline(local)?;
         let d = self.device.device();
         unsafe {
             d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, vk_pipeline);
@@ -1390,7 +1414,10 @@ impl<'a> Exec<'a> {
         let local = if local_in == [0, 0, 0] {
             pipeline.workgroup_size
         } else {
-            [local_in[0].max(1), local_in[1].max(1), local_in[2].max(1)]
+            if local_in.contains(&0) {
+                return Err("invalid compute workgroup dimensions".into());
+            }
+            local_in
         };
         let vk_pipeline = pipeline.get_or_create_pipeline(local)?;
         let d = self.device.device();

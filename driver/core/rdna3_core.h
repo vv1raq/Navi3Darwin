@@ -119,6 +119,12 @@ typedef struct {
     uint64_t        dcn_cursor_mc[RDNA3_DCN_MAX_PIPES];
 } rdna3_core_t;
 
+int  rdna3_core_probe_passive(rdna3_core_t* c); /* PCI IDs and BAR metadata only */
+static inline int rdna3_mmio_range_valid(uint64_t length, uint32_t offset, uint32_t width)
+{
+    return (width == 4 || width == 8) && !(offset & (width - 1)) &&
+           length >= width && offset <= length - width;
+}
 int  rdna3_is_supported(uint16_t vendor, uint16_t device);
 int  rdna3_core_init(rdna3_core_t* c, const rdna3_hal_t* hal);
 int  rdna3_core_probe(rdna3_core_t* c);      /* IDs, bus master enable, BAR classification */
