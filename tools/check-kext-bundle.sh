@@ -100,6 +100,8 @@ match = need(drv, "IOPCIMatch", str).lower().split()
 if f"0x{dev}1002" not in match:
     fail(f"IOPCIMatch does not claim 0x{dev}1002")
 for key in ("RDNA3SafeProbe", "RDNA3EnablePM", "RDNA3EnableAccelerator",
+            "RDNA3EnableBACO", "RDNA3EnableVCN", "RDNA3EnableRT",
+            "RDNA3EnableAzalia", "RDNA3EnableACP",
             "RDNA3Bringup", "RDNA3PSPLoad", "RDNA3PSPLoadAll", "RDNA3DMUBLoad"):
     if key not in drv:
         fail(f"missing bring-up key IOKitPersonalities.RDNA3Driver.{key}")

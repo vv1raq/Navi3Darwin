@@ -15,6 +15,7 @@
 #include <libkern/OSAtomic.h>
 
 #include "RDNA3Driver.h"
+#include "RDNA3Power.h"
 #include "RDNA3UserClient.h"
 #include "RDNA3NativeClient.h"
 #include "rdna3_core.h"
@@ -60,7 +61,14 @@ struct RDNA3Driver::IVars {
     bool          started;                  // start() completed and service is live
     bool          stopping;                 // stop() in progress; reject new work
     bool          recovering;               // recovery/reset in progress
-    bool          suspended;                // power-managed sleep state
+    RDNA3Power    power;
+    bool          clientsExposed;
+    bool          acceleratorPublished;
+    bool          vcnFirmware;
+    bool          enginesReady;
+    bool          cleanupFailed;
+    bool          sdmaVerified;
+    uint32_t      resumeMask;
     bool          pmInitialized;             // PMinit() succeeded; PMstop() must mirror it
     bool          coreReady;                // rdna3_core_init/probe succeeded
     bool          ringsCreated;             // rdna3_ring_create_all succeeded
@@ -361,7 +369,7 @@ static kern_return_t K(int rc)
 
 static inline bool DriverReady(RDNA3Driver::IVars* iv)
 {
-    return iv && iv->coreReady && iv->started && !iv->stopping && !iv->suspended;
+    return iv && iv->coreReady && iv->started && !iv->stopping && RDNA3PowerActive(iv->power);
 }
 
 static inline bool DriverBringupReady(RDNA3Driver::IVars* iv)

@@ -621,6 +621,10 @@ IOReturn RDNA3UserClient::externalMethod(uint32_t selector, IOExternalMethodArgu
                                         const_cast<IOExternalMethodDispatch*>(&kMethods[selector]),
                                         this, nullptr);
     d->Unlock();
+    if (ret == kIOReturnSuccess &&
+        (selector == kRDNA3LoadFirmware || selector == kRDNA3LoadFirmwareVram ||
+         selector == kRDNA3LoadGCFirmware))
+        d->PublishReadyServices();
     return ret;
 }
 

@@ -1,5 +1,6 @@
 #include <stdint.h>
 #pragma once
+#define RDNA3_MOCK_IOKIT 1
 #define IOPMAckImplied 0
 #define kIOPMAckImplied 0
 #define kIOPMCapabilityOff 0

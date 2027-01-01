@@ -26,6 +26,11 @@
             <!-- Only an explicit false permits MMIO discovery. -->
             <key>RDNA3SafeProbe</key><true/>
             <key>RDNA3EnablePM</key><false/>
+            <key>RDNA3EnableBACO</key><false/>
+            <key>RDNA3EnableVCN</key><false/>
+            <key>RDNA3EnableRT</key><false/>
+            <key>RDNA3EnableAzalia</key><false/>
+            <key>RDNA3EnableACP</key><false/>
             <key>RDNA3EnableAccelerator</key><false/>
             <key>RDNA3Bringup</key><false/>
             <key>RDNA3PSPLoad</key><false/>

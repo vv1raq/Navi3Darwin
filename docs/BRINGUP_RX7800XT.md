@@ -147,8 +147,9 @@ Flags (all in `IOKitPersonalities:RDNA3Driver`):
 |---|---|
 | `RDNA3SafeProbe` | Defaults to true. Only boolean false permits discovery and user clients. |
 | `RDNA3Bringup` | Enables hardware bring-up after discovery and catalog validation. |
-| `RDNA3EnablePM` | Opt into power management only if GFX, rings, firmware, GMC and SMU are ready at startup. |
-| `RDNA3EnableAccelerator` | Opt into the experimental accelerator only if GFX, rings, firmware and GMC are ready at startup. |
+| `RDNA3EnablePM` | Opt into power management after PSP, GFX, rings, GMC and SMU are ready, including deferred bring-up. |
+| `RDNA3EnableAccelerator` | Publish the experimental accelerator once GFX passes a fence test and the rings and GMC are ready. |
+| `RDNA3EnableBACO` | Experimental cold restart under the [recovery runbook](RECOVERY_RUNBOOK.md) conditions. Off by default. |
 | `RDNA3PSPLoad` | Route PFP/ME/MEC/IMU and DMUB loads through the PSP (`LOAD_IP_FW`). |
 | `RDNA3PSPLoadAll` | With `RDNA3PSPLoad`, load the whole bundled set in `Start()` via PSP (`rdna3_psp_load_all()`). |
 | `RDNA3DMUBLoad` | Load and start `dcn_3_2_N_dmcub.bin` (restarts DMCUB; may blank boot display). |

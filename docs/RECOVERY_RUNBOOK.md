@@ -43,7 +43,22 @@ The commands using `rdna3ctl` below require a later stage with Safe Probe
 explicitly disabled. Discovery enables PCI memory access if needed and writes
 the VRAM index registers. It can fail on a busy PCI provider. Hardware bring-up
 additionally requires a complete matching firmware IP catalog. PM and accelerator
-publication are separate experimental opt-ins checked at startup.
+publication are separate experimental opt-ins. The same readiness checks run
+after a deferred firmware upload. A completed CP fence is required before
+publishing an accelerator. PM also requires PSP-loaded firmware and a valid SMU.
+
+Leave `RDNA3EnableBACO` off during initial testing. With PM enabled, sleep
+normally retains resources in GFXOFF. Cold restart is experimental and requires
+an explicit BACO opt-in, no active display, no accelerator, no user client
+exposure and a reloadable PSP firmware set. Wake rechecks the IP catalog, loads
+firmware and verifies engine readiness. A failed transition blocks submissions
+and records `RDNA3PowerError` in IORegistry. Collect logs and reboot with the
+known-working EFI before trying another transition.
+
+`RDNA3EnableVCN`, `RDNA3EnableRT`, `RDNA3EnableAzalia` and `RDNA3EnableACP`
+are independent experimental switches, all off by default. They require a
+successful IP probe. VCN also requires its firmware in the PSP load. Engine
+initialization alone does not provide a native video or ray tracing queue.
 
 ## Golden rules
 

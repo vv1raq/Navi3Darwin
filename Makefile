@@ -42,6 +42,8 @@ SRCS_hdmi := $(CORE) $(DISC) driver/gmc/rdna3_gmc.c driver/dcn/rdna3_hdmi.c driv
 SRCS_rebar_reloc := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_gmc.c driver/core/rdna3_rebar.c driver/core/rdna3_psp.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
 SRCS_hw_cam := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_gmc.c driver/core/rdna3_ih.c driver/core/rdna3_psp.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
 TESTS += dispatch
+TESTS += engines
+SRCS_engines := $(SRCS_vcn) driver/core/rdna3_rt.c driver/core/rdna3_audio.c
 SRCS_pm4 :=
 SRCS_regs :=
 
@@ -69,6 +71,8 @@ test-c: $(TESTS:%=$(BUILD)/test_%)
 
 .SECONDEXPANSION:
 $(BUILD)/test_dispatch: runtime/metal_plugin/Navi3Dispatch.h
+$(BUILD)/test_gmc $(BUILD)/test_engines: tests/mock_gmc.h
+$(BUILD)/test_kext_mock: driver/kext/RDNA3Power.h driver/kext/RDNA3Driver_Internal.h
 $(BUILD)/test_pm $(BUILD)/test_vcn: tests/mock_dma_alloc.h
 $(BUILD)/test_%: tests/test_%.c $$(SRCS_$$*) $(HDRS) | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) $(SRCS_$*) $< -o $@

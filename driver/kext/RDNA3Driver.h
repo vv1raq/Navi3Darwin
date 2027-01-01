@@ -34,7 +34,8 @@ public:
     int  EnsurePSPRing();
     void ProbeSMU();
     void InitGMC();
-    void CompleteDeferredBringup();
+    int CompleteDeferredBringup();
+    void PublishReadyServices();
     void LoadAllFirmware();
     void StartFirmware();
     void LoadDMUB();
@@ -108,6 +109,11 @@ public:
 public:
     struct IVars;
 private:
+    friend struct RDNA3PowerHardware;
+#ifdef RDNA3_MOCK_IOKIT
+    friend struct MockReadyDriver;
+#endif
+    void StopOptionalEngines();
     void ResetRuntimeState();
     void TeardownHardware();
     void RollbackBringup(bool closeProviderResources);

@@ -202,74 +202,54 @@ bool RDNA3Driver::start(IOService* provider)
         LOG("VRAM aperture probe failed; firmware can only use the system DMA slot");
     }
 
-    // Bring-up order: IP discovery -> PSP SOS -> GMC/SMU. The GMC and the SMU mailbox are not
-    // touched until the secure OS is running, because the firmware owns the GFXHUB/SMU state.
-    // If the VBIOS did not leave the SOS running, the rest is deferred until user space uploads
-    // card-specific PSP SOS blob through kRDNA3LoadFirmwareVram / kRDNA3LoadFirmware.
     if (BringupRequested()) {
+        ivars->bringupFlags = RDNA3_DCN_BRINGUP_MODESET;
+        if (PSPLoadRequested())
+            ivars->bringupFlags |= RDNA3_DCN_BRINGUP_DCCG | RDNA3_DCN_BRINGUP_LINK;
+        if (getProperty("RDNA3DMUBLoad") == kOSBooleanTrue)
+            ivars->bringupFlags |= RDNA3_DCN_BRINGUP_DMUB | RDNA3_DCN_BRINGUP_ALL;
         if (InitPSP()) {
-            InitGMC();
-            if (!ivars->gmc.ready) {
-                LOG("GMC bring-up failed; rolling back partial initialization");
-                RollbackBringup(true);
-                return false;
-            }
-            LoadAllFirmware();
-            if (ivars->pspOwnsFirmware && !ivars->pspFwLoaded) {
-                LOG("PSP firmware load failed; rolling back partial initialization");
-                RollbackBringup(true);
-                return false;
-            }
-            ProbeSMU();
-            LoadDMUB();
-            // Rings (GFX, SDMA, IH) and the doorbell BAR (BAR2) mapping need the GMC.
-            InitRings();
-            if (!ivars->ringsCreated) {
-                LOG("Ring bring-up failed; rolling back partial initialization");
-                RollbackBringup(true);
-                return false;
-            }
-            StartFirmware();
-            if (ivars->pspFwLoaded && !ivars->gfx.gfx_enabled) {
-                LOG("GFX/engine start failed after PSP firmware load; rolling back partial initialization");
+            if (CompleteDeferredBringup()) {
                 RollbackBringup(true);
                 return false;
             }
         } else {
-            LOG("PSP SOS is not running; upload card-specific PSP SOS blob with kRDNA3LoadFirmwareVram / "
-                "kRDNA3LoadFirmware; GMC/SMU/ring/FW bring-up deferred");
+            LOG("PSP SOS not running; deferring engines until firmware upload");
         }
     } else {
         LOG("PSP, SMU and GMC skipped (discovery mode)");
     }
 
-    // Firmware and queue initialization are driven by user-space uploads (kRDNA3LoadFirmware /
-    // kRDNA3LoadFirmwareVram / kRDNA3LoadGCFirmware) once bring-up mode is enabled.
+    ivars->started = true;
+    PublishReadyServices();
+    if (!ivars->acceleratorPublished) registerService();
+    return true;
+}
 
-    const bool ready = BringupRequested() && ivars->gmc.ready && ivars->ringsCreated &&
-                       ivars->pspFwLoaded && ivars->gfx.gfx_enabled;
-    if (BringupRequested()) {
-        ivars->bringupFlags = 0;
-        if (OSDynamicCast(OSBoolean, getProperty("RDNA3DMUBLoad")) == kOSBooleanTrue)
-            ivars->bringupFlags |= RDNA3_DCN_BRINGUP_DMUB;
-        if (OSDynamicCast(OSBoolean, getProperty("RDNA3PSPLoad")) == kOSBooleanTrue)
-            ivars->bringupFlags |= RDNA3_DCN_BRINGUP_DCCG | RDNA3_DCN_BRINGUP_LINK; /* implies clock control */
-        if (OSDynamicCast(OSBoolean, getProperty("RDNA3Bringup")) == kOSBooleanTrue)
-            ivars->bringupFlags |= RDNA3_DCN_BRINGUP_MODESET;
-        if (ivars->bringupFlags & RDNA3_DCN_BRINGUP_DMUB)
-            ivars->bringupFlags |= RDNA3_DCN_BRINGUP_ALL;
+// Called outside the user-client lock: PM registration and matching can call
+// back into this provider. Claim each registration once under the driver lock.
+void RDNA3Driver::PublishReadyServices()
+{
+    DriverLock(ivars);
+    if (!DriverBringupReady(ivars) || !BringupRequested() || !ivars->enginesReady ||
+        !ivars->gmc.ready || !ivars->ringsCreated || !ivars->gfx.gfx_enabled) {
+        DriverUnlock(ivars);
+        return;
     }
-    if (ready && ivars->core.smu_valid && getProperty("RDNA3EnablePM") == kOSBooleanTrue) {
+    const bool pm = !ivars->pmInitialized && ivars->core.smu_valid && ivars->pspFwLoaded &&
+                    getProperty("RDNA3EnablePM") == kOSBooleanTrue;
+    const bool accel = !ivars->acceleratorPublished &&
+                       getProperty("RDNA3EnableAccelerator") == kOSBooleanTrue;
+    if (pm) ivars->pmInitialized = true;
+    if (accel) ivars->acceleratorPublished = true;
+    IOPCIDevice* provider = ivars->pci;
+    if (pm) provider->retain();
+    DriverUnlock(ivars);
+    if (pm) {
         PMinit();
-        ivars->pmInitialized = true;
         provider->joinPMtree(this);
+        provider->release();
 
-        /* Power states:
-         * 0: Off / Sleep (BACO - Bus Active Chip Off, full dGPU power gate)
-         * 1: GFXOFF (graphics engine power gated, display/memory alive)
-         * 2: Idle (clocks gated, engines ready)
-         * 3: Performance (full clocks, all engines active)
-         */
         static IOPMPowerState kPowerStates[] = {
             { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },                                    // 0: Off/Sleep (BACO)
             { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },   // 1: GFXOFF
@@ -278,18 +258,15 @@ bool RDNA3Driver::start(IOService* provider)
         };
         registerPowerDriver(this, kPowerStates, 4);
     }
-
-    ivars->started = true;
-    if (ready && getProperty("RDNA3EnableAccelerator") == kOSBooleanTrue) {
+    if (accel) {
         setProperty("MetalPluginName", "Navi3MetalPlugin");
         setProperty("MetalPluginClassName", "Navi3MetalDevice");
         setProperty("MetalPlugin", "Navi3MetalPlugin");
         setProperty("IOAcceleratorFamily", true);
         setProperty("IOAcceleratorClassName", "RDNA3Accelerator");
         setProperty("RDNA3AcceleratorReady", kOSBooleanTrue);
+        registerService();
     }
-    registerService();
-    return true;
 }
 
 // Allocate GFX ring storage and bring up the interrupt handler.
@@ -595,7 +572,8 @@ void RDNA3Driver::rdna3_notify_event(RDNA3Driver* self, uint8_t type, uint8_t so
 void RDNA3Driver::InterruptOccurred(OSObject* owner, IOInterruptEventSource* /*src*/, int /*count*/)
 {
     auto* self = OSDynamicCast(RDNA3Driver, owner);
-    if (!self || !self->ivars || self->ivars->stopping || self->ivars->recovering || !self->ivars->ihReady) return;
+    if (!self || !self->ivars || self->ivars->stopping || self->ivars->recovering ||
+        !self->ivars->ihReady || !RDNA3PowerActive(self->ivars->power)) return;
 
     const rdna3_ih_stats_t before = self->ivars->ih.stats;
     int n = 0;
@@ -712,6 +690,7 @@ kern_return_t RDNA3Driver::LoadFirmware(uint32_t slot, uint32_t size)
     if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
 
+    if (ivars->enginesReady) return kIOReturnBusy;
     int rc = rdna3_psp_load_slot(&ivars->core, slot, size);
     if (rc) {
         LOG("PSP firmware load failed: %d (slot %u, %u bytes)", rc, slot, size);
@@ -722,8 +701,9 @@ kern_return_t RDNA3Driver::LoadFirmware(uint32_t slot, uint32_t size)
     LOG("PSP: SOS booted from 0x%llx (%u bytes), version 0x%08x",
         p.fwMcAddr, p.fwSize, p.sosVersion);
 
-    CompleteDeferredBringup();
-    return kIOReturnSuccess;
+    rc = CompleteDeferredBringup();
+    if (rc) RollbackBringup(false);
+    return K(rc);
 }
 
 // Preferred firmware path: the host fills a DMA slot with the complete .bin, the driver copies the
@@ -734,6 +714,7 @@ kern_return_t RDNA3Driver::LoadFirmwareVram(uint32_t slot, uint32_t size, uint64
     if (!DriverBringupReady(ivars)) return kIOReturnNotReady;
     if (!BringupRequested()) return kIOReturnUnsupported;
 
+    if (ivars->enginesReady) return kIOReturnBusy;
     /* Refresh the firmware-lit display surfaces before writing BAR0. These ranges
      * belong to VBIOS/GOP scanout and must not be overwritten by the PSP image.
      * Fail closed if DCN readback is unavailable: the caller cannot override it. */
@@ -770,8 +751,9 @@ kern_return_t RDNA3Driver::LoadFirmwareVram(uint32_t slot, uint32_t size, uint64
     LOG("PSP: SOS booted from VRAM 0x%llx (MC 0x%llx, %u bytes), version 0x%08x",
         vramOffset, p.fwMcAddr, p.fwSize, p.sosVersion);
 
-    CompleteDeferredBringup();
-    return kIOReturnSuccess;
+    rc = CompleteDeferredBringup();
+    if (rc) RollbackBringup(false);
+    return K(rc);
 }
 
 bool RDNA3Driver::PSPLoadRequested()
@@ -827,6 +809,8 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
     if (ivars->pspOwnsFirmware) return kIOReturnExclusiveAccess;
 
     rdna3_fw_kind_t fwKind = (rdna3_fw_kind_t)kind;
+    if (ivars->enginesReady && fwKind != RDNA3_FW_MES && fwKind != RDNA3_FW_MES_KIQ)
+        return kIOReturnBusy;
     int rc;
     if (fwKind == RDNA3_FW_MES || fwKind == RDNA3_FW_MES_KIQ) {
         const uint32_t pipe = fwKind == RDNA3_FW_MES ? RDNA3_MES_PIPE_SCH : RDNA3_MES_PIPE_KIQ;
@@ -889,8 +873,12 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
     if (!rc && fwKind == RDNA3_FW_MEC) {
         ivars->gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
         MapGfxRing(ivars);
-        (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
-        rc = rdna3_gfx_start(&ivars->core, &ivars->gfx);
+        rc = rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+        if (!rc) rc = rdna3_gfx_start(&ivars->core, &ivars->gfx);
+        if (!rc) rc = rdna3_gfx_mec_start(&ivars->core, &ivars->gfx);
+        uint64_t fence = 0;
+        if (!rc) rc = rdna3_gfx_smoke_submit(&ivars->core, &ivars->gfx, &ivars->gfx_ring, 100, &fence);
+        ivars->enginesReady = !rc;
         if (rc) {
             rdna3_gfx_status_t st = {};
             (void)rdna3_gfx_get_status(&ivars->core, &ivars->gfx, &st);
@@ -1039,44 +1027,24 @@ bool RequestKextResource(const char* name, uint8_t** data, uint32_t* len)
 }
 } // namespace
 
-// Finishes bring-up after a user-space SOS upload when Start() deferred it because the
-// VBIOS did not leave the secure OS running. Mirrors the SOS-alive sequence in Start():
-// GMC, full PSP load (if requested), SMU, DMUB, then rings and engine start.
-// Safe to call when Start() already completed these stages; each step is idempotent.
-void RDNA3Driver::CompleteDeferredBringup()
+// Shared by boot, user-space SOS upload and cold resume. Caller serializes
+// engine work and publishes services only after releasing the driver lock.
+int RDNA3Driver::CompleteDeferredBringup()
 {
-    if (!ivars || ivars->stopping) return;
-    if (!ivars->gmc.ready) {
-        InitGMC();
-        if (!ivars->gmc.ready) {
-            LOG("Deferred bring-up: GMC init failed");
-            return;
-        }
-    }
-    if (!ivars->pspOwnsFirmware) {
-        LoadAllFirmware();
-        if (ivars->pspOwnsFirmware && !ivars->pspFwLoaded) {
-            LOG("Deferred bring-up: PSP firmware load failed; rolling back partial state");
-            RollbackBringup(false);
-            return;
-        }
-    }
+    if (!ivars || ivars->stopping || !BringupRequested()) return RDNA3_E_NOTREADY;
+    if (ivars->enginesReady) return RDNA3_OK;
+    InitGMC();
+    if (!ivars->gmc.ready) return RDNA3_E_IO;
+    if (!ivars->pspOwnsFirmware) LoadAllFirmware();
+    if (PSPLoadRequested() && getProperty("RDNA3PSPLoadAll") == kOSBooleanTrue &&
+        !ivars->pspFwLoaded) return RDNA3_E_IO;
     if (!ivars->core.smu_valid) ProbeSMU();
     LoadDMUB();
-    if (!ivars->ringsCreated) {
-        InitRings();
-        if (!ivars->ringsCreated) {
-            LOG("Deferred bring-up: ring init failed; rolling back partial state");
-            RollbackBringup(false);
-            return;
-        }
-    }
+    if (!ivars->ringsCreated) InitRings();
+    if (!ivars->ringsCreated) return RDNA3_E_IO;
+    if (!ivars->pspFwLoaded) return RDNA3_OK; // direct firmware upload still pending
     StartFirmware();
-    if (ivars->pspFwLoaded && !ivars->gfx.gfx_enabled) {
-        LOG("Deferred bring-up: engine start failed; rolling back partial state");
-        RollbackBringup(false);
-        return;
-    }
+    return ivars->enginesReady ? RDNA3_OK : RDNA3_E_IO;
 }
 
 // Gated by RDNA3Bringup + RDNA3PSPLoad + RDNA3PSPLoadAll. Images come from Contents/Resources.
@@ -1150,6 +1118,7 @@ void RDNA3Driver::LoadAllFirmware()
     if (complete && rc == RDNA3_OK && infoRc == RDNA3_OK) {
         ivars->pspOwnsFirmware = true;
         ivars->pspFwLoaded = true;
+        ivars->vcnFirmware = set.vcn.len != 0;
     } else {
         /* Keep direct-load path available unless a PSP load actually succeeded. */
         ivars->pspFwLoaded = false;
@@ -1157,11 +1126,57 @@ void RDNA3Driver::LoadAllFirmware()
     }
 }
 
-// Runs after InitRings() when LoadAllFirmware() succeeded. Not fatal. SDMA0 is started by
-// InitRings(); VCN has no driver yet.
+// Optional engine state can be large. Keep it off the kernel stack and
+// expose it only after probe, allocation of DMA resources and start succeed.
+template<class T>
+static void ReleaseEngine(RDNA3Driver::IVars* iv, T*& engine, int (*fini)(rdna3_core_t*, T*))
+{
+    if (!engine) return;
+    int rc = fini(&iv->core, engine);
+    if (rc) {
+        LOG("optional engine teardown failed: %d; retaining DMA", rc);
+        iv->cleanupFailed = true;
+    }
+    IOFree(engine, sizeof(T));
+    engine = nullptr;
+}
+
+template<class T, class Init>
+static void StartEngine(RDNA3Driver::IVars* iv, const char* name, T*& engine,
+                        int (*probe)(rdna3_core_t*, T*), Init init,
+                        int (*start)(rdna3_core_t*, T*), int (*fini)(rdna3_core_t*, T*))
+{
+    if (engine || iv->cleanupFailed) return;
+    T* state = (T*)IOMallocZero(sizeof(T));
+    if (!state) { LOG("%s: out of memory", name); return; }
+    int rc = probe(&iv->core, state);
+    if (rc) {
+        LOG("%s: probe skipped (%d)", name, rc);
+        IOFree(state, sizeof(T));
+        return;
+    }
+    rc = init(state);
+    if (!rc) rc = start(&iv->core, state);
+    if (rc) {
+        LOG("%s: initialization failed (%d)", name, rc);
+        ReleaseEngine(iv, state, fini);
+        return;
+    }
+    engine = state;
+    LOG("%s: started", name);
+}
+
+void RDNA3Driver::StopOptionalEngines()
+{
+    ReleaseEngine(ivars, ivars->acp, rdna3_acp_fini);
+    ReleaseEngine(ivars, ivars->azalia, rdna3_azalia_fini);
+    ReleaseEngine(ivars, ivars->rt, rdna3_rt_fini);
+    ReleaseEngine(ivars, ivars->vcn, rdna3_vcn_fini);
+}
+
 void RDNA3Driver::StartFirmware()
 {
-    if (!ivars->pspFwLoaded) return;
+    if (!ivars->pspFwLoaded || ivars->enginesReady) return;
     const rdna3_psp_boot_info_t& b = ivars->pspBoot;
 
     int rc = rdna3_nbio_doorbell_init(&ivars->core);
@@ -1185,6 +1200,7 @@ void RDNA3Driver::StartFirmware()
     if (ivars->ringsCreated && ivars->sdma.ring[0].enabled) {
         uint64_t sdmaFence = 0;
         int sRc = rdna3_sdma_smoke_copy(&ivars->core, &ivars->sdma, 0, 100, &sdmaFence);
+        ivars->sdmaVerified = !sRc;
         if (sRc) LOG("FW: SDMA0 wrote no fence: %d", sRc);
         else LOG("FW: SDMA0 running");
     }
@@ -1222,77 +1238,25 @@ void RDNA3Driver::StartFirmware()
     }
     LOG("FW: CP running, fence %llu written by the GPU", (unsigned long long)fence);
 
-    /* Initialize VCN (Video Core Next) encode/decode if firmware was loaded */
-    if (ivars->pspFwLoaded && ivars->vcn) {
-        rdna3_vcn_config_t vcn_cfg = {
-            .dec_ring_size = 64 << 10,
-            .enc_ring_size = 64 << 10,
-            .jpeg_ring_size = 16 << 10,
-            .enable_clock_gating = 1,
-        };
-        rc = rdna3_vcn_init(&ivars->core, ivars->vcn, &ivars->gmc, &vcn_cfg);
-        if (!rc) {
-            /* Load VCN firmware via PSP (already done in psp_load_all) */
-            /* VCN firmware is loaded as part of psp_load_all() */
-            rc = rdna3_vcn_start(&ivars->core, ivars->vcn);
-            if (!rc) {
-                LOG("FW: VCN encode/decode ready (version 0x%x)", ivars->vcn->vcn_version);
-            } else {
-                LOG("FW: VCN start failed: %d", rc);
-                rdna3_vcn_fini(&ivars->core, ivars->vcn);
-            }
-        } else {
-            LOG("FW: VCN init failed: %d", rc);
-        }
-    }
-
-    /* Initialize RT (Ray Tracing / Mesh / Tile Shaders) if firmware was loaded */
-    if (ivars->pspFwLoaded && ivars->rt) {
-        rc = rdna3_rt_init(&ivars->core, ivars->rt, &ivars->gmc, 64 << 20);  /* 64 MB scratch pool */
-        if (!rc) {
-            rc = rdna3_rt_start(&ivars->core, ivars->rt);
-            if (!rc) {
-                LOG("FW: RT/Mesh/Tile ready (version 0x%x)", ivars->rt->rt_version);
-            } else {
-                LOG("FW: RT start failed: %d", rc);
-                rdna3_rt_fini(&ivars->core, ivars->rt);
-            }
-        } else {
-            LOG("FW: RT init failed: %d", rc);
-        }
-    }
-
-    /* Initialize AZALIA (HD Audio) if IP present */
-    if (ivars->azalia) {
-        rc = rdna3_azalia_init(&ivars->core, ivars->azalia, &ivars->gmc);
-        if (!rc) {
-            rc = rdna3_azalia_start(&ivars->core, ivars->azalia);
-            if (!rc) {
-                LOG("FW: AZALIA (HD Audio) ready (version %u.%u)", ivars->azalia->az_major, ivars->azalia->az_minor);
-            } else {
-                LOG("FW: AZALIA start failed: %d", rc);
-                rdna3_azalia_fini(&ivars->core, ivars->azalia);
-            }
-        } else {
-            LOG("FW: AZALIA init failed: %d", rc);
-        }
-    }
-
-    /* Initialize ACP (Audio Co-Processor) if IP present */
-    if (ivars->acp) {
-        rc = rdna3_acp_init(&ivars->core, ivars->acp, &ivars->gmc, 64 << 10, 64);
-        if (!rc) {
-            rc = rdna3_acp_start(&ivars->core, ivars->acp);
-            if (!rc) {
-                LOG("FW: ACP ready (version 0x%x)", ivars->acp->fw_version);
-            } else {
-                LOG("FW: ACP start failed: %d", rc);
-                rdna3_acp_fini(&ivars->core, ivars->acp);
-            }
-        } else {
-            LOG("FW: ACP init failed: %d", rc);
-        }
-    }
+    ivars->enginesReady = true;
+    if (ivars->vcnFirmware && getProperty("RDNA3EnableVCN") == kOSBooleanTrue)
+        StartEngine(ivars, "VCN", ivars->vcn, rdna3_vcn_probe, [this](rdna3_vcn_t* v) {
+            v->enc_fw_loaded = v->dec_fw_loaded = 1;
+            return rdna3_vcn_init(&ivars->core, v, &ivars->gmc, nullptr);
+        }, rdna3_vcn_start, rdna3_vcn_fini);
+    if (getProperty("RDNA3EnableRT") == kOSBooleanTrue)
+        StartEngine(ivars, "RT", ivars->rt, rdna3_rt_probe, [this](rdna3_rt_device_t* rt) {
+            return rdna3_rt_init(&ivars->core, rt, &ivars->gmc, 64 << 20);
+        }, rdna3_rt_start, rdna3_rt_fini);
+    if (getProperty("RDNA3EnableAzalia") == kOSBooleanTrue)
+        StartEngine(ivars, "AZALIA", ivars->azalia, rdna3_azalia_probe, [this](rdna3_azalia_t* az) {
+            return rdna3_azalia_init(&ivars->core, az, &ivars->gmc);
+        }, rdna3_azalia_start, rdna3_azalia_fini);
+    if (getProperty("RDNA3EnableACP") == kOSBooleanTrue)
+        StartEngine(ivars, "ACP", ivars->acp, rdna3_acp_probe, [this](rdna3_acp_t* acp) {
+            return rdna3_acp_init(&ivars->core, acp, &ivars->gmc, 64 << 10, 64);
+        }, rdna3_acp_start, rdna3_acp_fini);
+    if (ivars->cleanupFailed) ivars->enginesReady = false;
 }
 
 // Gated by RDNA3Bringup + RDNA3DMUBLoad. Restarting DMCUB may drop the boot display.
@@ -1363,7 +1327,9 @@ void RDNA3Driver::LoadDMUB()
 void RDNA3Driver::ResetRuntimeState()
 {
     if (!ivars) return;
-    ivars->suspended = false;
+    ivars->enginesReady = false;
+    ivars->vcnFirmware = false;
+    ivars->sdmaVerified = false;
     ivars->recovering = false;
     ivars->ringsCreated = false;
     ivars->pspOwnsFirmware = false;
@@ -1426,26 +1392,35 @@ void RDNA3Driver::TeardownHardware()
         return;
     }
 
+    StopOptionalEngines();
+    ivars->enginesReady = false;
     /* Best-effort: never leave half-stopped state behind on a failing halt. */
     if (ivars->coreReady) {
         int mesRc = rdna3_mes_stop(&ivars->core, &ivars->mes);
-        if (mesRc) LOG("MES stop failed during teardown: %d", mesRc);
+        if (mesRc) { ivars->cleanupFailed = true; LOG("MES stop failed during teardown: %d", mesRc); }
 
         int gfxRc = rdna3_gfx_stop(&ivars->core, &ivars->gfx);
-        if (gfxRc) LOG("GFX stop failed during teardown: %d", gfxRc);
+        if (gfxRc) { ivars->cleanupFailed = true; LOG("GFX stop failed during teardown: %d", gfxRc); }
 
         for (uint32_t i = 0; i < RDNA3_SDMA_MAX_INSTANCES && i < ivars->sdma.num_instances; i++) {
+            if (!ivars->sdma.ring[i].enabled) continue;
             int sRc = rdna3_sdma_stop(&ivars->core, &ivars->sdma, i);
-            if (sRc) LOG("SDMA%u stop failed during teardown: %d", i, sRc);
+            if (sRc) { ivars->cleanupFailed = true; LOG("SDMA%u stop failed during teardown: %d", i, sRc); }
         }
         /* Release SDMA DMA/queue state (idempotent; frees only slots still owned). */
-        rdna3_sdma_fini(&ivars->core, &ivars->sdma);
+        if (!ivars->cleanupFailed) rdna3_sdma_fini(&ivars->core, &ivars->sdma);
     }
 
     StopIH();
 
     /* PSP ring/TMR are GART-mapped: destroy before GMC teardown. */
-    if (ivars->coreReady) (void)rdna3_psp_ring_destroy(&ivars->core, &ivars->psp_ring);
+    if (ivars->coreReady && rdna3_psp_ring_destroy(&ivars->core, &ivars->psp_ring))
+        ivars->cleanupFailed = true;
+    if (ivars->cleanupFailed || ivars->ihMemoryLeaked) {
+        LOG("teardown incomplete; keeping GPU mappings and blocking restart");
+        ivars->coreReady = ivars->hardwareEnabled = false;
+        return;
+    }
     /* Clear PSP ring ownership state even if destroy was a no-op. */
     memset(&ivars->psp_ring, 0, sizeof(ivars->psp_ring));
 
@@ -1457,33 +1432,14 @@ void RDNA3Driver::TeardownHardware()
         int gmcRc = RDNA3_OK;
         if (ivars->gmc.ready) {
             gmcRc = rdna3_gmc_fini(&ivars->core, &ivars->gmc);
-            if (gmcRc) LOG("GMC teardown failed: %d (keeping DMA memory)", gmcRc);
+            if (gmcRc) { ivars->cleanupFailed = true; LOG("GMC teardown failed: %d (keeping DMA memory)", gmcRc); }
         }
         ivars->core.gart_aperture_valid = 0;
         ivars->core.gart_start = 0;
         ivars->core.gart_end = 0;
 
-        if (ivars->ihMemoryLeaked || gmcRc != RDNA3_OK) {
-            /* Hardware may still DMA into IH/GMC-owned memory. Keep DMA allocations. */
-            if (ivars->ihMemoryLeaked)
-                LOG("IH memory was kept after failed disable; leaking IH DMA slots during teardown");
-            if (gmcRc != RDNA3_OK)
-                LOG("GMC memory was kept after failed teardown; leaking DMA allocations");
-            rdna3_ring_destroy_all(&ivars->core);
-            for (uint32_t i = 0; i < RDNA3_MAX_DMA; i++) {
-                if (!ivars->core.dma[i].used) continue;
-                if (ivars->ihMemoryLeaked &&
-                    (i == ivars->ih.ring_slot || i == ivars->ih.dummy_slot || i == ivars->ih.ring1_slot))
-                    continue;
-                /* On GMC fini failure we cannot identify GMC-owned slots here; leak all
-                 * remaining DMA to avoid freeing memory the GPU may still access. */
-                if (gmcRc != RDNA3_OK) continue;
-                ivars->core.dma[i].pins = 0;
-                (void)rdna3_dma_free(&ivars->core, i);
-            }
-        } else {
-            rdna3_core_shutdown(&ivars->core);
-        }
+        // Failed shutdown can leave any DMA page reachable by the device.
+        if (!ivars->cleanupFailed) rdna3_core_shutdown(&ivars->core);
         ivars->coreReady = false;
     }
 
@@ -1529,134 +1485,113 @@ void RDNA3Driver::RollbackBringup(bool closeProviderResources)
     }
 }
 
-IOReturn RDNA3Driver::setPowerState(unsigned long powerStateOrdinal, IOService* /*whatDevice*/)
+struct RDNA3PowerHardware {
+    RDNA3Driver* driver;
+    RDNA3Driver::IVars* iv;
+
+    uint32_t runningEngines() const {
+        return (iv->ihReady ? 1u : 0u) | (iv->mes.running ? 2u : 0u) |
+               (iv->sdmaVerified ? 4u : 0u) | (iv->vcn ? 8u : 0u) |
+               (iv->rt ? 16u : 0u) | (iv->azalia ? 32u : 0u) | (iv->acp ? 64u : 0u);
+    }
+
+    bool canPowerOff() const {
+        // Cold resume reconstructs every DMA object. Do not invalidate client
+        // handles or take down a display for which we cannot restore scanout.
+        if (driver->getProperty("RDNA3EnableBACO") != kOSBooleanTrue ||
+            iv->clientsExposed || iv->acceleratorPublished || iv->dmub.ready ||
+            iv->ihMemoryLeaked || iv->cleanupFailed || !iv->pspOwnsFirmware ||
+            !driver->PSPLoadRequested() || driver->getProperty("RDNA3PSPLoadAll") != kOSBooleanTrue)
+            return false;
+        rdna3_dcn_info_t dcn = {};
+        if (rdna3_dcn_probe(&iv->core, &dcn) || !dcn.npipes || dcn.npipes > 4) return false;
+        for (uint32_t i = 0; i < dcn.npipes; ++i)
+            if (dcn.pipe[i].hubp_active) return false;
+        return true;
+    }
+
+    int enterGfxOff() {
+        int rc = rdna3_gfx_enter_gfxoff(&iv->core, &iv->gfx);
+        if (!rc && iv->dmub.ready)
+            rc = rdna3_dcn_clocks_gate(&iv->core,
+                RDNA3_DCN_PM_DISPCLK_GATE | RDNA3_DCN_PM_DPPCLK_GATE, 1);
+        return rc;
+    }
+
+    int exitGfxOff() {
+        int rc = rdna3_gfx_exit_gfxoff(&iv->core, &iv->gfx);
+        if (!rc && iv->dmub.ready)
+            rc = rdna3_dcn_clocks_gate(&iv->core, RDNA3_DCN_PM_ALL, 0);
+        uint64_t fence = 0;
+        if (!rc) rc = rdna3_gfx_smoke_submit(&iv->core, &iv->gfx, &iv->gfx_ring, 100, &fence);
+        return rc;
+    }
+
+    int clocks(bool performance) {
+        if (!iv->dmub.ready) return RDNA3_OK;
+        if (!performance) return rdna3_dcn_clocks_gate(&iv->core, RDNA3_DCN_PM_ALL, 0);
+        return rdna3_dcn_clocks_set_min(&iv->core, 800000, 800000, 200000, iv->bringupFlags);
+    }
+
+    int powerOff() {
+        iv->resumeMask = runningEngines();
+        // Stop engines and release mappings while registers are accessible.
+        driver->TeardownHardware();
+        if (iv->cleanupFailed || iv->ihMemoryLeaked) return RDNA3_E_IO;
+        driver->ResetRuntimeState();
+        int rc = rdna3_smu_enter_gfxoff(&iv->core);
+        if (!rc) rc = rdna3_smu_baco_enter(&iv->core);
+        return rc;
+    }
+
+    int coldWake() {
+        uint16_t command = iv->pci->configRead16(kIOPCIConfigCommand);
+        if (command == 0xffff) return RDNA3_E_NODEV;
+        if (!(command & 2)) iv->pci->setMemoryEnable(true);
+        int rc = rdna3_smu_baco_exit(&iv->core);
+        if (!rc) rc = rdna3_smu_exit_gfxoff(&iv->core);
+        if (rc) return rc;
+        const rdna3_hal_t hal = iv->core.hal;
+        const uint16_t device = iv->core.info.deviceID;
+        rc = rdna3_core_init(&iv->core, &hal);
+        if (!rc) rc = rdna3_core_probe_passive(&iv->core);
+        if (rc || iv->core.info.deviceID != device) return RDNA3_E_NODEV;
+        iv->coreReady = true;
+        driver->DiscoverIPs();
+        if (!MatchesFirmwareCatalog(&iv->core)) return RDNA3_E_DATA;
+        if (!(command & 4)) iv->pci->setBusMasterEnable(true);
+        iv->hardwareEnabled = true;
+        rc = rdna3_gmc_probe_aperture(&iv->core);
+        if (rc || !driver->InitPSP()) return RDNA3_E_NOTREADY;
+        rc = driver->CompleteDeferredBringup();
+        if (rc) return rc;
+        if (!iv->enginesReady || !iv->core.smu_valid ||
+            (runningEngines() & iv->resumeMask) != iv->resumeMask) return RDNA3_E_NOTREADY;
+        return RDNA3_OK;
+    }
+};
+
+IOReturn RDNA3Driver::setPowerState(unsigned long ordinal, IOService* /*whatDevice*/)
 {
-    if (!ivars) return IOPMAckImplied;
-
-    uint32_t bringup_flags = ivars->bringupFlags;
-
+    if (!ivars || ordinal > 3) return IOPMAckImplied;
     DriverLock(ivars);
-
-    if (!ivars->pmInitialized || !ivars->hardwareEnabled || !ivars->coreReady ||
-        !ivars->started || ivars->stopping || ivars->recovering || !ivars->gmc.ready ||
-        !ivars->ringsCreated || !ivars->pspFwLoaded || !ivars->core.smu_valid) {
-        DriverUnlock(ivars);
-        return IOPMAckImplied;
+    const bool awake = ivars->hardwareEnabled && ivars->coreReady && ivars->gmc.ready &&
+                       ivars->ringsCreated && ivars->enginesReady && ivars->core.smu_valid;
+    if (ivars->pmInitialized && ivars->started && !ivars->stopping && !ivars->recovering &&
+        (awake || ivars->power == RDNA3Power::Baco) && ivars->power != RDNA3Power::Failed) {
+        RDNA3PowerHardware hw = { this, ivars };
+        const auto previous = ivars->power;
+        int rc = RDNA3Transition(ivars->power, ordinal, hw);
+        if (rc) {
+            LOG("PM: state %u -> ordinal %lu failed (%d); blocking submissions",
+                (unsigned)previous, ordinal, rc);
+            removeProperty("RDNA3AcceleratorReady");
+            setProperty("RDNA3PowerError", (uint64_t)(uint32_t)rc, 32);
+        }
     }
-    switch (powerStateOrdinal) {
-    case 0:  /* Off / Sleep -> BACO (full dGPU power gate) */
-        if (ivars->started && !ivars->stopping && !ivars->suspended) {
-            ivars->suspended = true;
-            LOG("PM: entering sleep (BACO)");
-
-            /* 1. Prepare GFX for sleep (halt CP/ME/MEC, stop RLC) */
-            if (ivars->gfx.gfx_enabled) {
-                (void)rdna3_gfx_prepare_sleep(&ivars->core, &ivars->gfx);
-            }
-
-            /* 2. Prepare DCN for sleep (gate clocks, disable pipes, gate PHYs) */
-            if (ivars->dmub.ready) {
-                (void)rdna3_dcn_prepare_sleep(&ivars->core, bringup_flags);
-            }
-
-            /* 3. Stop MES */
-            if (ivars->mes.running || ivars->mes.booted || ivars->mes.kiq_booted) {
-                (void)rdna3_mes_stop(&ivars->core, &ivars->mes);
-                ivars->mes.running = 0; ivars->mes.booted = 0; ivars->mes.kiq_booted = 0;
-            }
-
-            /* 4. Stop SDMA */
-            if (ivars->sdma.num_instances > 0 && ivars->sdma.ring[0].enabled) {
-                (void)rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
-            }
-
-            /* 5. Stop IH */
-            StopIH();
-
-            /* 6. Request BACO entry via SMU (full dGPU power off) */
-            if (ivars->core.smu_valid) {
-                (void)rdna3_smu_baco_enter(&ivars->core);
-            }
-
-            ivars->dmub.ready = 0;
-            LOG("PM: suspended (BACO entered; full reload required on wake)");
-        }
-        break;
-
-    case 1:  /* GFXOFF (graphics engine power gated, display/memory alive) */
-        if (ivars->started && !ivars->stopping) {
-            if (!ivars->suspended) {
-                /* Transition from Performance/Idle -> GFXOFF */
-                LOG("PM: entering GFXOFF");
-
-                if (ivars->coreReady && ivars->core.smu_valid) {
-                    (void)rdna3_gfx_enter_gfxoff(&ivars->core, &ivars->gfx);
-                }
-
-                /* Keep display alive but reduce clocks */
-                if (ivars->dmub.ready) {
-                    (void)rdna3_dcn_clocks_gate(&ivars->core, RDNA3_DCN_PM_DISPCLK_GATE | RDNA3_DCN_PM_DPPCLK_GATE, 1);
-                }
-
-                ivars->suspended = true;  /* reuse suspended flag for GFXOFF state */
-            } else if (ivars->suspended) {
-                /* Transition from BACO (0) -> GFXOFF (1): exit BACO, enter GFXOFF */
-                LOG("PM: exiting BACO, entering GFXOFF");
-
-                if (ivars->core.smu_valid) {
-                    (void)rdna3_smu_baco_exit(&ivars->core);
-                }
-
-                if (ivars->coreReady && ivars->core.smu_valid) {
-                    (void)rdna3_gfx_enter_gfxoff(&ivars->core, &ivars->gfx);
-                }
-
-                ivars->suspended = true;
-            }
-        }
-        break;
-
-    case 2:  /* Idle (clocks gated, engines ready) */
-        if (ivars->started && !ivars->stopping) {
-            if (ivars->suspended) {
-                /* Transition from GFXOFF/BACO -> Idle */
-                LOG("PM: exiting GFXOFF/BACO to Idle");
-
-                if (ivars->coreReady && ivars->core.smu_valid) {
-                    (void)rdna3_gfx_exit_gfxoff(&ivars->core, &ivars->gfx);
-                }
-
-                /* Restore display clocks to minimum */
-                if (ivars->dmub.ready) {
-                    (void)rdna3_dcn_clocks_gate(&ivars->core, RDNA3_DCN_PM_ALL, 0);
-                }
-
-                ivars->suspended = false;
-            }
-        }
-        break;
-
-    case 3:  /* Performance (full clocks, all engines active) */
-        if (ivars->started && !ivars->stopping) {
-            if (ivars->suspended) {
-                /* Transition from Idle/GFXOFF -> Performance */
-                LOG("PM: entering Performance state");
-
-                /* Ensure display clocks are at performance levels */
-                if (ivars->dmub.ready) {
-                    (void)rdna3_dcn_clocks_set_min(&ivars->core, 800000, 800000, 200000, bringup_flags);
-                }
-
-                ivars->suspended = false;
-            }
-        }
-        break;
-
-    default:
-        break;
-    }
-
     DriverUnlock(ivars);
+    // IOKit acknowledgement signals completion of the callback. Hardware
+    // failures are reported in IORegistry and DriverReady remains false.
     return IOPMAckImplied;
 }
 
@@ -1671,10 +1606,18 @@ void RDNA3Driver::stop(IOService* provider)
         return;
     }
 
+    DriverLock(ivars);
     ivars->stopping = true;
     ivars->started = false;
     removeProperty("RDNA3AcceleratorReady");
-    DriverLock(ivars);
+    if (ivars->power == RDNA3Power::Baco) {
+        int rc = rdna3_smu_baco_exit(&ivars->core);
+        if (!rc) rc = rdna3_smu_exit_gfxoff(&ivars->core);
+        if (rc) LOG("PM: exit from BACO during unload failed (%d)", rc);
+    } else if (ivars->power == RDNA3Power::Sleep || ivars->power == RDNA3Power::GfxOff) {
+        RDNA3PowerHardware hw = {this, ivars};
+        if (hw.exitGfxOff()) ivars->cleanupFailed = true;
+    }
 
     TeardownHardware();
     ResetRuntimeState();

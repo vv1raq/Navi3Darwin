@@ -599,6 +599,13 @@ int rdna3_gfx_enter_gfxoff(rdna3_core_t* c, rdna3_gfx_t* gfx)
     rc = rdna3_rlc_enable_pg(c, gfx, 1);
     if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
 
+    /* Stop fetch before requesting power gating. Never touch CP after it. */
+    rc = halt_cp_gfx(c, gfx);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+    gfx->gfx_enabled = 0;
+    rc = halt_mec_rs64(c, gfx);
+    if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
+
     /* 4. Notify SMU to enter GFXOFF */
     rc = rdna3_smu_notify_gfxoff_state(c, 1);
     if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
@@ -606,11 +613,6 @@ int rdna3_gfx_enter_gfxoff(rdna3_core_t* c, rdna3_gfx_t* gfx)
     rc = rdna3_smu_enter_gfxoff(c);
     if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_NONE, rc);
 
-    /* 5. Halt CP/ME/MEC to ensure they don't fetch while powered down */
-    (void)halt_cp_gfx(c, gfx);
-    (void)halt_mec_rs64(c, gfx);
-
-    gfx->gfx_enabled = 0;
     return RDNA3_OK;
 }
 
@@ -672,7 +674,7 @@ int rdna3_gfx_rlc_enable_cgcg(rdna3_core_t* c, rdna3_gfx_t* gfx, uint8_t enable)
 }
 
 /* Sleep preparation: quiesce all engines, halt CP/ME/MEC, stop RLC.
- * Called from KEXT setPowerState(0). Does NOT enter GFXOFF/BACO;
+ * This helper does not enter GFXOFF/BACO;
  * that requires explicit SMU coordination. */
 int rdna3_gfx_prepare_sleep(rdna3_core_t* c, rdna3_gfx_t* gfx)
 {
@@ -703,7 +705,7 @@ int rdna3_gfx_prepare_sleep(rdna3_core_t* c, rdna3_gfx_t* gfx)
 }
 
 /* Wake resume: restart RLC, CP, MEC.
- * Called from KEXT setPowerState(1). Does NOT automatically reload firmware;
+ * This retained-state helper does not reload firmware;
  * if firmware was lost (BACO), caller must reload before calling this. */
 int rdna3_gfx_resume_wake(rdna3_core_t* c, rdna3_gfx_t* gfx)
 {
@@ -716,8 +718,17 @@ int rdna3_gfx_resume_wake(rdna3_core_t* c, rdna3_gfx_t* gfx)
 
     /* 1. Start RLC (already loaded) */
     if (!gfx->rlc_running) {
-        rc = rdna3_gfx_load_ucode(c, gfx, RDNA3_FW_RLC, gfx->rs64[0].slot, 0);  /* re-load RLC if needed */
+        /* Retained sleep preserves RLC microcode. RS64 slot 0 holds PFP,
+         * never an RLC image. A cold boot must reload through PSP instead. */
+        uint32_t reg = gc_reg1(gfx, GC_RLC_CNTL);
+        uint32_t value = 0;
+        rc = gfx_read_reg(c, reg, &value);
+        if (!rc && value == UINT32_MAX) rc = RDNA3_E_NODEV;
+        if (!rc) rc = gfx_write_reg(c, reg, value | RLC_CNTL_ENABLE_F32);
+        if (!rc) rc = gfx_read_reg(c, reg, &value);
+        if (!rc && (value == UINT32_MAX || !(value & RLC_CNTL_ENABLE_F32))) rc = RDNA3_E_IO;
         if (rc) return gfx_fail(c, gfx, RDNA3_GFX_STAGE_RLC, rc);
+        gfx->rlc_running = 1;
     }
 
     /* 2. Restart CP (ME/PFP) */

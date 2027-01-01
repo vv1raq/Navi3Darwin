@@ -14,6 +14,71 @@
 #include "RDNA3Shared.h"
 #include "rdna3_discovery.h"
 #include "RDNA3Accelerator.h"
+#include "RDNA3Power.h"
+#include "RDNA3Driver_Internal.h"
+
+struct MockReadyDriver : RDNA3Driver {
+    int publications = 0, registrations = 0;
+    void registerService() override { ++publications; }
+    void PMinit() override { ++registrations; }
+
+    void testDeferredPublication(IOPCIDevice& pci) {
+        assert(init(nullptr));
+        setProperty("RDNA3EnablePM", kOSBooleanTrue);
+        setProperty("RDNA3EnableAccelerator", kOSBooleanTrue);
+        setProperty("RDNA3Bringup", kOSBooleanTrue);
+        ivars->pci = &pci;
+        ivars->coreReady = ivars->started = ivars->hardwareEnabled = true;
+        ivars->pspFwLoaded = ivars->ringsCreated = true;
+        ivars->core.smu_valid = ivars->gmc.ready = ivars->gfx.gfx_enabled = 1;
+        PublishReadyServices();
+        assert(!publications && !registrations);
+        ivars->enginesReady = true; // CP fence completed after deferred upload
+        PublishReadyServices();
+        PublishReadyServices();
+        assert(publications == 1 && registrations == 1);
+        assert(getProperty("RDNA3AcceleratorReady") == kOSBooleanTrue);
+        assert(!CompleteDeferredBringup()); // no second initialization
+        ivars->pci = nullptr;
+        PMstop();
+        free();
+    }
+};
+
+struct FakePower {
+    bool cold = false;
+    int enters = 0, exits = 0, sleeps = 0, wakes = 0, speeds = 0;
+    int error = 0;
+    bool canPowerOff() { return cold; }
+    int enterGfxOff() { ++enters; return error; }
+    int exitGfxOff() { ++exits; return error; }
+    int powerOff() { ++sleeps; return error; }
+    int coldWake() { ++wakes; return error; }
+    int clocks(bool) { ++speeds; return error; }
+};
+
+static void test_power_transitions() {
+    using P = RDNA3Power;
+    FakePower hw;
+    P state = P::Performance;
+    for (unsigned i : {1u, 1u, 0u, 0u, 1u, 3u, 3u})
+        assert(!RDNA3Transition(state, i, hw));
+    assert(hw.enters == 1 && hw.exits == 1 && hw.speeds == 1 && !hw.sleeps);
+    hw.cold = true;
+    for (unsigned target : {1u, 2u, 3u}) {
+        assert(!RDNA3Transition(state, 0, hw) && state == P::Baco);
+        assert(!RDNA3Transition(state, 0, hw));
+        assert(!RDNA3Transition(state, target, hw));
+        assert(state == (target == 1 ? P::GfxOff : target == 2 ? P::Idle : P::Performance));
+    }
+    assert(hw.wakes == 3 && hw.sleeps == 3);
+    hw.error = -7;
+    for (P initial : {P::Baco, P::GfxOff, P::Sleep, P::Idle}) {
+        state = initial;
+        assert(RDNA3Transition(state, 3, hw) == -7 && state == P::Failed);
+        assert(!RDNA3PowerActive(state) && RDNA3Transition(state, 2, hw) != 0);
+    }
+}
 
 /* Mock PCI device. Simulates Navi 31/32/33 for WSL2 kext tests. */
 class MockNavi3PCIDevice : public IOPCIDevice {
@@ -194,6 +259,10 @@ static void test_userclient_abi_dispatch_basic() {
 }
 
 int main() {
+    IOPCIDevice provider;
+    auto* deferred = new MockReadyDriver();
+    deferred->testDeferredPublication(provider);
+    test_power_transitions();
     test_lifecycle_no_bringup();
     test_probe_modes();
     test_bringup_gate_false();

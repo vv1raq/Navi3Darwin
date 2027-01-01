@@ -205,6 +205,7 @@ int rdna3_rt_probe(rdna3_core_t* c, rdna3_rt_device_t* rt) {
     const RDNA3IPEntry* ip = NULL;
     if (!c || !rt) return RDNA3_E_INVAL;
     memset(rt, 0, sizeof(*rt));
+    rt->rt_ring_slot = rt->scratch_pool_slot = UINT32_MAX;
 
     int rc = rdna3_ip_find(c, RDNA3_HWID_RT, 0, &ip);
     if (rc) return rc;
@@ -243,12 +244,11 @@ int rdna3_rt_init(rdna3_core_t* c, rdna3_rt_device_t* rt, rdna3_gmc_t* gmc, uint
     /* Map ring through GART */
     uint64_t gpu = 0;
     uint32_t npages = ring_size >> 12;
-    uint64_t* pages = (uint64_t*)c->vram_layout;  /* temp */
-    for (uint32_t i = 0; i < npages; i++) pages[i] = iova + i * RDNA3_GPU_PAGE_SIZE;
-    rc = rdna3_gart_map(c, gmc, pages, npages, &gpu);
+    rc = rdna3_gart_map_contiguous(c, gmc, iova, npages, &gpu);
     if (rc) { rdna3_dma_unpin(c, slot); rdna3_dma_free(c, slot); return rc; }
 
     rt->rt_ring_slot = slot;
+    rt->gmc = gmc;
     rt->rt_ring_iova = iova;
     rt->rt_ring_gpu = gpu;
     rt->rt_ring_size = ring_size;
@@ -265,7 +265,6 @@ int rdna3_rt_init(rdna3_core_t* c, rdna3_rt_device_t* rt, rdna3_gmc_t* gmc, uint
     rt->scratch_pool_size = scratch_size;
     rt->scratch_pool_mc = scratch_iova;  /* Will be GART mapped when needed */
 
-    rt->gmc = gmc;
     rt->next_as_handle = 1;
     rt->next_rt_pipeline = 1;
     rt->next_mesh_pipeline = 1;
@@ -275,15 +274,19 @@ int rdna3_rt_init(rdna3_core_t* c, rdna3_rt_device_t* rt, rdna3_gmc_t* gmc, uint
 
 fail:
     if (rt->rt_ring_slot < RDNA3_MAX_DMA) {
+        int unmap = rdna3_gart_unmap(c, gmc, gpu, npages);
+        if (unmap) return unmap;
         rdna3_dma_unpin(c, rt->rt_ring_slot);
         rdna3_dma_free(c, rt->rt_ring_slot);
+        rt->rt_ring_slot = UINT32_MAX;
+        rt->gmc = NULL;
     }
     return rc;
 }
 
 int rdna3_rt_start(rdna3_core_t* c, rdna3_rt_device_t* rt) {
     if (!c || !rt) return RDNA3_E_INVAL;
-    if (!rt->rt_ring_slot || rt->rt_ring_slot >= RDNA3_MAX_DMA) return RDNA3_E_NOTREADY;
+    if (!rt->gmc || rt->rt_ring_slot >= RDNA3_MAX_DMA) return RDNA3_E_NOTREADY;
 
     int rc;
 
@@ -305,16 +308,16 @@ int rdna3_rt_start(rdna3_core_t* c, rdna3_rt_device_t* rt) {
 int rdna3_rt_stop(rdna3_core_t* c, rdna3_rt_device_t* rt) {
     if (!c || !rt) return RDNA3_E_INVAL;
 
-    rdna3_rt_reg_write(c, rt, RDNA3_RT_REG_VCPU_CLOCK_GATING, 0);
-    rdna3_rt_reg_write(c, rt, RDNA3_RT_REG_VCPU_ENGINE_CLOCK_GATING, 0);
-
-    return RDNA3_OK;
+    int rc = rdna3_rt_reg_write(c, rt, RDNA3_RT_REG_VCPU_CLOCK_GATING, 0);
+    return rc ? rc : rdna3_rt_reg_write(c, rt, RDNA3_RT_REG_VCPU_ENGINE_CLOCK_GATING, 0);
 }
 
 int rdna3_rt_fini(rdna3_core_t* c, rdna3_rt_device_t* rt) {
     if (!c || !rt) return RDNA3_E_INVAL;
 
-    rdna3_rt_stop(c, rt);
+    if (!rt->gmc) return RDNA3_OK;
+    int rc = rdna3_rt_stop(c, rt);
+    if (rc) return rc;
 
     /* Destroy all AS handles */
     for (uint32_t i = 0; i < 4096; i++) {
@@ -331,6 +334,8 @@ int rdna3_rt_fini(rdna3_core_t* c, rdna3_rt_device_t* rt) {
 
     /* Free rings */
     if (rt->rt_ring_slot < RDNA3_MAX_DMA) {
+        rc = rdna3_gart_unmap(c, rt->gmc, rt->rt_ring_gpu, rt->rt_ring_size >> 12);
+        if (rc) return rc;
         rdna3_dma_unpin(c, rt->rt_ring_slot);
         rdna3_dma_free(c, rt->rt_ring_slot);
     }
@@ -822,9 +827,7 @@ int rdna3_rt_sbt_create(rdna3_core_t* c, rdna3_rt_device_t* rt,
     /* Map through GART */
     uint64_t gpu = 0;
     uint32_t npages = (total_size + 4095) >> 12;
-    uint64_t* pages = (uint64_t*)c->vram_layout;
-    for (uint32_t i = 0; i < npages; i++) pages[i] = iova + i * RDNA3_GPU_PAGE_SIZE;
-    rc = rdna3_gart_map(c, rt->gmc, pages, npages, &gpu);
+    rc = rdna3_gart_map_contiguous(c, rt->gmc, iova, npages, &gpu);
     if (rc) { rdna3_dma_unpin(c, slot); rdna3_dma_free(c, slot); return rc; }
 
     /* Build SBT records */

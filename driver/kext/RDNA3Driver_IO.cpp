@@ -5,7 +5,13 @@ IOReturn RDNA3Driver::newUserClient(task_t owningTask, void* securityID, UInt32 
 {
     if (!handler) return kIOReturnBadArgument;
     *handler = nullptr;
-    if (!DriverReady(ivars)) return kIOReturnNotReady;
+    // A cold restart invalidates all client DMA handles. Never allow one
+    // after exposing a client, even if it later detaches.
+    Lock();
+    const bool ready = DriverReady(ivars);
+    if (ready) ivars->clientsExposed = true;
+    Unlock();
+    if (!ready) return kIOReturnNotReady;
     if (type == N48N_UC_TYPE && !BringupRequested()) return kIOReturnNotReady;
 
     IOUserClient* client = nullptr;
@@ -74,28 +80,7 @@ kern_return_t RDNA3Driver::OpenNative(void* server)
         sdma.emit = rdna3_sdma_ring_emit;
         (void)rdna3_n48n_set_queue((rdna3_n48n_t*)server, N48N_HW_IP_SDMA, 0, 0, &sdma);
     }
-    /* Bind VCN driver if available and initialized */
-    if (ivars->vcn && ivars->vcn->rings_created) {
-        rdna3_n48n_ring_t vcn_ring = {};
-        /* VCN uses its own emit path; for now we bind the queue to allow submission */
-        (void)rdna3_n48n_set_queue((rdna3_n48n_t*)server, N48N_HW_IP_VCN_DEC, 0, 0, &vcn_ring);
-        (void)rdna3_n48n_set_queue((rdna3_n48n_t*)server, N48N_HW_IP_VCN_ENC, 0, 0, &vcn_ring);
-        (void)rdna3_n48n_set_queue((rdna3_n48n_t*)server, N48N_HW_IP_VCN_JPEG, 0, 0, &vcn_ring);
-        /* Enable VCN capability */
-        rdna3_n48n_t* n48n = (rdna3_n48n_t*)server;
-        n48n->caps |= RDNA3_N48N_CAP_VCN;
-    }
-    /* Bind RT driver if available and initialized */
-    if (ivars->rt && ivars->rt->rt_ring_slot < RDNA3_MAX_DMA) {
-        rdna3_n48n_ring_t rt_ring = {};
-        /* RT uses its own emit path; for now we bind the queue to allow submission */
-        (void)rdna3_n48n_set_queue((rdna3_n48n_t*)server, N48N_HW_IP_RT, 0, 0, &rt_ring);
-        (void)rdna3_n48n_set_queue((rdna3_n48n_t*)server, N48N_HW_IP_MESH, 0, 0, &rt_ring);
-        (void)rdna3_n48n_set_queue((rdna3_n48n_t*)server, N48N_HW_IP_TILE, 0, 0, &rt_ring);
-        /* Enable RT/Mesh/Tile capabilities */
-        rdna3_n48n_t* n48n = (rdna3_n48n_t*)server;
-        n48n->caps |= RDNA3_N48N_CAP_RT | RDNA3_N48N_CAP_MESH | RDNA3_N48N_CAP_TILE;
-    }
+    // Do not advertise a native queue until its submission callback exists.
     return K(RDNA3_OK);
 }
 

@@ -611,12 +611,16 @@ int rdna3_gmc_fini(rdna3_core_t* c, rdna3_gmc_t* g)
 
 static int gart_busy(const rdna3_gmc_t* g, uint32_t p) { return (g->gart_used[p / 32] >> (p % 32)) & 1u; }
 
-int rdna3_gart_map(rdna3_core_t* c, rdna3_gmc_t* g, const uint64_t* pages, uint32_t npages,
-                   uint64_t* gpu_addr)
+static int map_pages(rdna3_core_t* c, rdna3_gmc_t* g, const uint64_t* pages,
+                     uint64_t base, uint32_t npages, uint64_t* gpu_addr)
 {
-    if (!c || !g || !g->ready || !pages || !npages || !gpu_addr) return RDNA3_E_INVAL;
+    if (!c || !g || !g->ready || !g->gart.cpu || !npages || !gpu_addr) return RDNA3_E_INVAL;
+    if (npages > g->gart_pages) return RDNA3_E_NOSPC;
+    if (!pages && base > UINT64_MAX - (uint64_t)(npages - 1) * RDNA3_GPU_PAGE_SIZE)
+        return RDNA3_E_INVAL;
     for (uint32_t i = 0; i < npages; i++)
-        if (pages[i] & ~RDNA3_PTE_ADDR_MASK) return RDNA3_E_INVAL;
+        if ((pages ? pages[i] : base + (uint64_t)i * RDNA3_GPU_PAGE_SIZE) & ~RDNA3_PTE_ADDR_MASK)
+            return RDNA3_E_INVAL;
 
     uint32_t run = 0, first = 0;            /* first fit */
     for (uint32_t p = 0; p < g->gart_pages && run < npages; p++) {
@@ -630,7 +634,7 @@ int rdna3_gart_map(rdna3_core_t* c, rdna3_gmc_t* g, const uint64_t* pages, uint3
                           RDNA3_PTE_MTYPE(RDNA3_MTYPE_UC);
     for (uint32_t i = 0; i < npages; i++) {
         uint32_t p = first + i;
-        g->gart.cpu[p] = pages[i] | bits;
+        g->gart.cpu[p] = (pages ? pages[i] : base + (uint64_t)i * RDNA3_GPU_PAGE_SIZE) | bits;
         g->gart_used[p / 32] |= 1u << (p % 32);
     }
     /* Publish GART PTE writes before TLB invalidation. */
@@ -639,6 +643,18 @@ int rdna3_gart_map(rdna3_core_t* c, rdna3_gmc_t* g, const uint64_t* pages, uint3
     if (rc) { (void)rdna3_gart_unmap(c, g, g->info.gartStart + first * RDNA3_GPU_PAGE_SIZE, npages); return rc; }
     *gpu_addr = g->info.gartStart + first * RDNA3_GPU_PAGE_SIZE;
     return RDNA3_OK;
+}
+
+int rdna3_gart_map(rdna3_core_t* c, rdna3_gmc_t* g, const uint64_t* pages,
+                   uint32_t npages, uint64_t* gpu_addr)
+{
+    return pages ? map_pages(c, g, pages, 0, npages, gpu_addr) : RDNA3_E_INVAL;
+}
+
+int rdna3_gart_map_contiguous(rdna3_core_t* c, rdna3_gmc_t* g, uint64_t iova,
+                              uint32_t npages, uint64_t* gpu_addr)
+{
+    return map_pages(c, g, NULL, iova, npages, gpu_addr);
 }
 
 int rdna3_gart_unmap(rdna3_core_t* c, rdna3_gmc_t* g, uint64_t gpu_addr, uint32_t npages)

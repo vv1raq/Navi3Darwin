@@ -176,6 +176,7 @@ int rdna3_vcn_load_firmware(rdna3_core_t* c, rdna3_vcn_t* vcn, rdna3_vcn_fw_type
 
 static int vcn_create_ring(rdna3_core_t* c, rdna3_vcn_t* vcn, rdna3_vcn_ring_id_t ring_id, uint32_t size)
 {
+    if (size < 48 || size % 4) return RDNA3_E_INVAL;
     uint32_t slot = 0;
     uint64_t iova = 0;
     int rc = rdna3_dma_alloc(c, size, &slot, &iova);
@@ -193,10 +194,12 @@ static int vcn_create_ring(rdna3_core_t* c, rdna3_vcn_t* vcn, rdna3_vcn_ring_id_
     /* Map through GART */
     uint64_t gpu = 0;
     uint32_t npages = (size + 4095) >> 12;
-    uint64_t* pages = (uint64_t*)c->vram_layout;  /* placeholder, need proper alloc */
-    (void)npages; (void)pages;
-    /* For now use direct mapping if no GART */
-    gpu = iova;
+    rc = rdna3_gart_map_contiguous(c, vcn->gmc, iova, npages, &gpu);
+    if (rc) {
+        rdna3_dma_unpin(c, slot);
+        rdna3_dma_free(c, slot);
+        return rc;
+    }
 
     vcn->ring_slots[ring_id] = slot;
     vcn->ring_iovas[ring_id] = iova;
@@ -224,24 +227,20 @@ int rdna3_vcn_init(rdna3_core_t* c, rdna3_vcn_t* vcn, rdna3_gmc_t* gmc, const rd
 
     int rc;
 
-    /* Create decode rings (8) */
-    for (uint32_t i = 0; i < 8; i++) {
-        rc = vcn_create_ring(c, vcn, RDNA3_VCN_RING_DEC_0 + i, dec_size);
-        if (rc) goto fail;
-    }
-
-    /* Create encode rings (8) */
-    for (uint32_t i = 0; i < 8; i++) {
-        rc = vcn_create_ring(c, vcn, RDNA3_VCN_RING_ENC_0 + i, enc_size);
-        if (rc) goto fail;
-    }
+    if (vcn->rings_created) return RDNA3_E_BUSY;
+    vcn->gmc = gmc;
+    /* Only these rings are selected by vcn_session_to_ring. Slot zero is valid. */
+    memset(vcn->ring_slots, 0xff, sizeof(vcn->ring_slots));
+    rc = vcn_create_ring(c, vcn, RDNA3_VCN_RING_DEC_0, dec_size);
+    if (rc) goto fail;
+    rc = vcn_create_ring(c, vcn, RDNA3_VCN_RING_ENC_0, enc_size);
+    if (rc) goto fail;
 
     /* Create JPEG ring (1) */
     rc = vcn_create_ring(c, vcn, RDNA3_VCN_RING_JPEG, jpeg_size);
     if (rc) goto fail;
 
     vcn->rings_created = 1;
-    vcn->gmc = gmc;
     vcn->next_session_handle = 1;
 
     /* Allocate VMID for VCN sessions */
@@ -277,7 +276,10 @@ int rdna3_vcn_start(rdna3_core_t* c, rdna3_vcn_t* vcn)
         if (doorbell == 0xFFFFFFFFu) continue;
 
         /* Program doorbell for this ring */
-        rc = rdna3_vcn_reg_write(c, vcn, RDNA3_VCN_REG_CMD_DEC_0 + i, doorbell);
+        uint32_t reg = i == RDNA3_VCN_RING_JPEG ? RDNA3_VCN_REG_CMD_JPEG_0 :
+                       i >= RDNA3_VCN_RING_ENC_0 ? RDNA3_VCN_REG_CMD_ENC_0 + i - RDNA3_VCN_RING_ENC_0 :
+                       RDNA3_VCN_REG_CMD_DEC_0 + i;
+        rc = rdna3_vcn_reg_write(c, vcn, reg, doorbell);
         if (rc) return rc;
     }
 
@@ -296,7 +298,8 @@ int rdna3_vcn_fini(rdna3_core_t* c, rdna3_vcn_t* vcn)
 {
     if (!c || !vcn) return RDNA3_E_INVAL;
 
-    rdna3_vcn_stop(c, vcn);
+    int rc = rdna3_vcn_stop(c, vcn);
+    if (rc) return rc;
 
     /* Destroy all sessions */
     uint32_t total = RDNA3_VCN_MAX_DEC_SESSIONS + RDNA3_VCN_MAX_ENC_SESSIONS + RDNA3_VCN_MAX_JPEG_SESSIONS;
@@ -313,7 +316,9 @@ int rdna3_vcn_fini(rdna3_core_t* c, rdna3_vcn_t* vcn)
 
     /* Free rings */
     for (uint32_t i = 0; i < RDNA3_VCN_RING_COUNT; i++) {
-        if (vcn->ring_slots[i] != 0xFFFFFFFFu) {
+        if (vcn->ring_sizes[i] && vcn->ring_slots[i] < RDNA3_MAX_DMA) {
+            rc = rdna3_gart_unmap(c, vcn->gmc, vcn->ring_gpus[i], (vcn->ring_sizes[i] + 4095) >> 12);
+            if (rc) return rc;
             rdna3_dma_unpin(c, vcn->ring_slots[i]);
             rdna3_dma_free(c, vcn->ring_slots[i]);
             vcn->ring_slots[i] = 0xFFFFFFFFu;
@@ -322,7 +327,8 @@ int rdna3_vcn_fini(rdna3_core_t* c, rdna3_vcn_t* vcn)
 
     /* Destroy VMID */
     if (vcn->vmid && vcn->gmc) {
-        rdna3_vm_destroy(c, vcn->gmc, vcn->vmid);
+        rc = rdna3_vm_destroy(c, vcn->gmc, vcn->vmid);
+        if (rc) return rc;
         vcn->vmid = 0;
     }
 

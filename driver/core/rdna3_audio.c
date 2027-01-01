@@ -14,6 +14,8 @@ int rdna3_azalia_probe(rdna3_core_t* c, rdna3_azalia_t* az)
     if (!c || !az) return RDNA3_E_INVAL;
     memset(az, 0, sizeof(*az));
     az->core = c;
+    az->corb_dma_slot = az->rirb_dma_slot = az->dmapos_dma_slot = UINT32_MAX;
+    for (unsigned i = 0; i < RDNA3_AZ_MAX_STREAMS; ++i) az->streams[i].dma_slot = UINT32_MAX;
 
     int rc = rdna3_ip_find(c, 13 /* RDNA3_HWID_AUDIO_AZ */, 0, &ip);
     if (rc) return rc;
@@ -161,17 +163,17 @@ int rdna3_azalia_stop(rdna3_core_t* c, rdna3_azalia_t* az)
     }
 
     /* Disable controller */
-    rdna3_azalia_reg_write(c, az, RDNA3_AZ_REG_GCTL, 0);
-    rdna3_azalia_reg_write(c, az, RDNA3_AZ_REG_INTCTL, 0);
-
-    return RDNA3_OK;
+    int rc = rdna3_azalia_reg_write(c, az, RDNA3_AZ_REG_GCTL, 0);
+    return rc ? rc : rdna3_azalia_reg_write(c, az, RDNA3_AZ_REG_INTCTL, 0);
 }
 
 int rdna3_azalia_fini(rdna3_core_t* c, rdna3_azalia_t* az)
 {
     if (!c || !az) return RDNA3_E_INVAL;
 
-    rdna3_azalia_stop(c, az);
+    if (!az->core) return RDNA3_OK;
+    int rc = rdna3_azalia_stop(c, az);
+    if (rc) return rc;
 
     /* Free CORB */
     if (az->corb_dma_slot < RDNA3_MAX_DMA) {
@@ -323,6 +325,7 @@ int rdna3_azalia_stream_close(rdna3_core_t* c, rdna3_azalia_t* az,
         s->dma_cpu = NULL;
     }
     memset(s, 0, sizeof(*s));
+    s->dma_slot = UINT32_MAX;
     if (az->stream_count > 0) az->stream_count--;
     return RDNA3_OK;
 }
@@ -458,6 +461,7 @@ int rdna3_acp_probe(rdna3_core_t* c, rdna3_acp_t* acp)
     if (!c || !acp) return RDNA3_E_INVAL;
     memset(acp, 0, sizeof(*acp));
     acp->core = c;
+    acp->shmem_dma_slot = acp->dma_desc_dma_slot = UINT32_MAX;
 
     int rc = rdna3_ip_find(c, 14 /* RDNA3_HWID_ACP */, 0, &ip);
     if (rc) return rc;
@@ -598,7 +602,9 @@ int rdna3_acp_fini(rdna3_core_t* c, rdna3_acp_t* acp)
 {
     if (!c || !acp) return RDNA3_E_INVAL;
 
-    rdna3_acp_stop(c, acp);
+    if (!acp->core) return RDNA3_OK;
+    int rc = rdna3_acp_stop(c, acp);
+    if (rc) return rc;
 
     /* Free shared memory */
     if (acp->shmem_dma_slot < RDNA3_MAX_DMA) {
