@@ -22,7 +22,8 @@ Apple's native AMD stack ends at RDNA 2 (Navi 2x); RDNA 3 devices are not initia
 | PSP / SMU / GMC-GPUVM / interrupts | Implemented (partial) | Bring-up gated; not hardware-validated |
 | GFX / MES / SDMA / rings | Implemented (partial) | Bring-up gated; not hardware-validated |
 | DCN 3.2 display | Partial | Scanout/modeset/HPD/EDID/link paths implemented in code; cold bring-up not hardware-validated |
-| Vulkan/Metal runtime + MSL compiler | Partial | Software/mock-tested; no end-to-end RDNA 3 hardware validation |
+| Shader compiler | Partial | [`msl2spirv`](#shader-compiler) translates supported MSL, AIR and LLVM IR to SPIR-V 1.3 and reads Apple metallib archives |
+| Vulkan/Metal runtime | Partial | Host and mock tests cover the bridge. End-to-end RDNA 3 hardware validation is pending |
 | KEXT build/packaging | Working on macOS | Xcode build, bundle check, package script, release artifacts |
 
 **Validated on host (macOS):** `make test` (C mock tests + remu ISA oracle + Rust tests + optional software Vulkan test), `make test-kext`, `make test-metal-plugin`, `make metal-plugin-bundle`, `make kext` / Xcode KEXT build.  
@@ -41,7 +42,7 @@ Apple's native AMD stack ends at RDNA 2 (Navi 2x); RDNA 3 devices are not initia
 
 ### User-space runtime
 - Rust runtime/CLI (`rdna3ctl`) in `runtime/` for KEXT ABI and PM4 command buffers.
-- `accel` feature: MSL/AIR-to-SPIR-V path and Vulkan/RADV bridge.
+- The `accel` feature enables the Vulkan/RADV bridge and the `msl2spirv` CLI. The CLI and Metal library loader share the AIR and LLVM input path.
 - Objective-C Metal plugin (`runtime/metal_plugin/`) exposes a Metal-shaped API on top of the bridge (experimental, not hardware-validated).
 
 ## Build
@@ -64,6 +65,35 @@ Useful targets:
 - `make test-kext` — C++ KEXT mock/lifecycle/ABI tests.
 - `make test-metal-plugin` — syntax-check Objective-C Metal plugin against macOS SDK.
 - `make check-kext` — verify a built `RDNA3Driver.kext` bundle/firmware.
+
+### Shader compiler
+
+You can compile shaders and inspect libraries without loading the KEXT or installing an RDNA 3 GPU. Run these commands from the repository root with Rust and Cargo installed.
+
+```bash
+cd runtime
+cargo build --features accel --bin msl2spirv
+target/debug/msl2spirv --help
+```
+
+| Input | What the compiler accepts |
+|---|---|
+| `.metal`, `.msl` | Metal source, including compute, vertex and fragment shaders within the supported MSL subset |
+| `.metallib` | Apple MTLB archives with embedded AIR. Use `--list` to inspect the function directory before choosing an entry |
+| `.air`, `.bc` | Raw or wrapped LLVM bitcode. Disassembly uses `llvm-dis` or a compatible Clang if `llvm-dis` is missing |
+| `.ll` | Textual LLVM IR. Without AIR metadata, the entry must have signature `void ()` and defaults to the kernel stage |
+
+From `runtime/`, substitute your file and function names below. Use `--entry` to select one function for output. The optional `--validate` flag runs `spirv-val` from SPIRV-Tools against Vulkan 1.1 before writing the file.
+
+```bash
+target/debug/msl2spirv shader.metal --entry twice -o twice.spv
+target/debug/msl2spirv library.metallib --list
+target/debug/msl2spirv library.metallib --entry add_one --validate -o add.spv
+target/debug/msl2spirv compute.air --validate -o compute.spv
+target/debug/msl2spirv shader.ll --stage kernel --entry main -o main.spv
+```
+
+Listing a metallib directory does not compile its functions. AIR translation supports kernel buffers and scalar thread IDs. Graphics stage inputs and outputs or unsupported intrinsics can prevent translation even when a function appears in the list. See the [compiler guide](runtime/MSL.md) for a sample shader, validation tests and known limitations.
 
 ### macOS KEXT (Xcode)
 
@@ -112,7 +142,7 @@ Please open an issue with:
 - No confirmed 3D/compute acceleration, Metal output, or display output on hardware.
 - Vulkan/Metal bridge is implemented but not end-to-end hardware-verified.
 - CAMetalLayer/IOSurface/standalone presenter path exists but is not hardware-verified.
-- MSL compiler supports a practical subset, not full Metal.
+- MSL and AIR support is partial. SPIR-V validation checks the generated module without executing it on a GPU.
 - DCN cold bring-up/power management/HDMI/full DML path is incomplete.
 - KEXT is unsigned; no installer is shipped.
 - User clients do not enforce privilege checks yet.
