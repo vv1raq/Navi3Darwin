@@ -64,6 +64,10 @@ pub struct ShaderLibrary {
 impl ShaderLibrary {
     pub fn compile(source: &str) -> Result<Box<Self>, String> {
         let compiled = msl::compile_source(source)?;
+        Self::from_entries(compiled)
+    }
+
+    pub fn from_entries(compiled: Vec<CompiledMsl>) -> Result<Box<Self>, String> {
         let mut functions = Vec::with_capacity(compiled.len());
         let mut by_name = HashMap::new();
         for c in compiled {

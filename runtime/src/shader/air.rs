@@ -8,21 +8,7 @@ pub struct ParsedAir {
     pub kernel_args: Vec<KernelArg>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stage {
-    Vertex,
-    Fragment,
-    Kernel,
-    Object,
-    Mesh,
-    Tile,
-    RayGeneration,
-    Intersection,
-    AnyHit,
-    ClosestHit,
-    Miss,
-    Callable,
-}
+pub use super::msl::Stage;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelArg {

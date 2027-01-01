@@ -888,6 +888,19 @@ attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn memor
 "#;
 
 #[test]
+fn nested_air_metadata_preserves_buffer_bindings() {
+    let text = REAL_AIR_KERNEL.replace("nocapture", "captures(none)").replace(
+        "!air.kernel = !{ptr @add_one, !0, !1, !2}",
+        "!air.kernel = !{!7}\n!7 = !{ptr @add_one, !8, !9}\n!8 = !{}\n!9 = !{!0, !1, !2}",
+    );
+    let entries = rdna3::shader::input::compile(text.as_bytes(), None, Some("add_one")).unwrap();
+    let entry = &entries[0];
+    assert_eq!(entry.bindings.iter().map(|b| b.binding).collect::<Vec<_>>(), [0, 1]);
+    let original = rdna3::shader::air::parse(REAL_AIR_KERNEL, "kernel").unwrap();
+    assert_eq!(entry.spirv, rdna3::shader::emit::emit(&original).unwrap());
+}
+
+#[test]
 fn lowers_real_air_kernel_buffer_args_and_thread_id() {
     let parsed = rdna3::shader::air::parse(REAL_AIR_KERNEL, "kernel").unwrap();
     assert_eq!(parsed.entry_point, "add_one");

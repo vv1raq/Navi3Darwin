@@ -10,6 +10,7 @@ pub mod air;
 pub mod emit;
 pub mod gfx11_isa;
 pub mod ir;
+pub mod input;
 pub mod llvm;
 pub mod msl;
 pub mod validate;

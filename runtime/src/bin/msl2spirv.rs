@@ -1,7 +1,7 @@
-use rdna3::shader::{msl, validate};
+use rdna3::shader::{input as shader_input, msl, validate};
 use std::{env, fs, process::ExitCode};
 
-const USAGE: &str = "msl2spirv INPUT.metal [-o OUTPUT.spv] [--entry NAME] [--list] [--validate]";
+const USAGE: &str = "msl2spirv INPUT.{metal,msl,metallib,air,bc,ll} [-o OUTPUT.spv] [--entry NAME] [--stage STAGE] [--list] [--validate]";
 
 fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
@@ -11,18 +11,61 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     let (mut output, mut name) = (None, None);
+    let mut stage = None;
     let (mut list, mut check) = (false, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-o" => output = Some(args.next().ok_or(USAGE)?),
             "--entry" => name = Some(args.next().ok_or(USAGE)?),
+            "--stage" => stage = Some(args.next().ok_or(USAGE)?),
             "--list" => list = true,
             "--validate" => check = true,
             _ => return Err(format!("unknown argument {arg}\n{USAGE}")),
         }
     }
-    let src = fs::read_to_string(&input).map_err(|e| format!("{input}: {e}"))?;
-    let mut entries = msl::compile_source(&src)?;
+    let bytes = fs::read(&input).map_err(|e| format!("{input}: {e}"))?;
+    let ext = std::path::Path::new(&input)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut entries = if shader_input::recognizes(&bytes)
+        || matches!(ext.as_str(), "ll" | "air" | "bc" | "metallib")
+    {
+        if ext == "metallib" && !bytes.starts_with(b"MTLB") {
+            return Err("expected an MTLB metallib container".into());
+        }
+        if list && !check && output.is_none() && stage.is_none() && bytes.starts_with(b"MTLB") {
+            let records = shader_input::directory(&bytes)?;
+            if !records.is_empty() {
+                let mut found = false;
+                for (symbol, kind, _) in records {
+                    if name.as_deref().is_some_and(|n| n != symbol) {
+                        continue;
+                    }
+                    let label = match kind {
+                        0 => "Vertex",
+                        1 => "Fragment",
+                        2 => "Kernel",
+                        _ => "Other",
+                    };
+                    println!("{label} {symbol}");
+                    found = true;
+                }
+                return if found {
+                    Ok(())
+                } else {
+                    Err("no matching metallib entry".into())
+                };
+            }
+        }
+        shader_input::compile(&bytes, stage.as_deref(), name.as_deref())?
+    } else {
+        if stage.is_some() {
+            return Err("--stage is for AIR and LLVM IR inputs".into());
+        }
+        msl::compile_source(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)?
+    };
     if let Some(name) = name {
         entries.retain(|entry| entry.entry_point == name);
         if entries.is_empty() {

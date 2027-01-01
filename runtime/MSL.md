@@ -1,4 +1,4 @@
-# MSL to SPIR-V
+# MSL, metallib, AIR and LLVM IR to SPIR-V
 
 Run these commands from the runtime directory. The optional validation step
 requires Khronos SPIRV-Tools on PATH.
@@ -9,6 +9,33 @@ target/debug/msl2spirv shader.metal --list
 target/debug/msl2spirv shader.metal --entry twice -o twice.spv --validate
 RDNA3_VALIDATE_MSL=1 cargo test --features accel --test msl_smoke --test msl_templates_overloads
 ```
+
+## Binary and LLVM inputs
+
+```sh
+target/debug/msl2spirv library.metallib --list
+target/debug/msl2spirv library.metallib --entry add_one --validate -o add.spv
+target/debug/msl2spirv compute.air --validate -o compute.spv
+target/debug/msl2spirv compute.ll --stage kernel --entry main --validate -o main.spv
+```
+
+Listing an MTLB function directory reads names and stages without compiling.
+Translation requires embedded AIR bitcode and a compatible llvm-dis on PATH.
+When llvm-dis is missing, the compiler tries Clang. Raw LLVM bitcode (.bc)
+and LLVM wrappers are recognized by signature. Textual .ll needs no disassembler.
+For plain LLVM IR without AIR metadata, the default stage is kernel and the
+entry must be a void function without parameters. Select it with --entry
+when the module contains several functions.
+
+The AIR translator supports a subset of LLVM IR, including kernel buffers
+and scalar thread_position_in_grid. Listing a function does not guarantee
+translation. Graphics stage inputs and outputs, unsupported intrinsics and
+libraries without AIR payloads can prevent compilation. The Metal binary
+loader validates all translated entries with spirv-val before returning them.
+See [MetalLibraryArchive](https://github.com/YuAo/MetalLibraryArchive)
+for the MTLB section and tag layout.
+
+## MSL source
 
 For example, save this as shader.metal.
 

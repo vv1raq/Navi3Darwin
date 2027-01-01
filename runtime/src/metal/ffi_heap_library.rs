@@ -224,23 +224,11 @@ fn scan_embedded_bitcode(data: &[u8]) -> Vec<&[u8]> {
 }
 
 fn try_compile_bitcode_blob(blob: &[u8]) -> Result<Box<ShaderLibrary>, String> {
-    let scratch = std::env::temp_dir().join(format!("navi3_metallib_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&scratch);
-    let mut last_err = String::new();
-    for stage in ["kernel", "vertex", "fragment"] {
-        match crate::shader::compile(blob, stage, &scratch) {
-            Ok(spv) => {
-                let name = "main0".to_string();
-                let stage_code = match stage { "vertex" => 0u32, "fragment" => 1u32, _ => 2u32 };
-                let func = ShaderFunction::from_spirv(name.clone(), stage_code, spv)?;
-                let mut by_name = std::collections::HashMap::new();
-                by_name.insert(name, 0usize);
-                return Ok(Box::new(ShaderLibrary { functions: vec![Box::new(func)], by_name }));
-            }
-            Err(e) => { last_err = format!("stage={stage}: {e:?}"); }
-        }
+    let entries = crate::shader::input::compile(blob, None, None)?;
+    for entry in &entries {
+        crate::shader::validate::run_vulkan(&entry.spirv)?;
     }
-    Err(format!("embedded LLVM bitcode/AIR could not be compiled by Navi3 shader translator ({last_err})"))
+    ShaderLibrary::from_entries(entries)
 }
 
 fn fat_macho_slices(data: &[u8]) -> Vec<&[u8]> {
@@ -363,6 +351,18 @@ pub unsafe extern "C" fn navi3_library_load_binary(
         };
     }
 
+    if crate::shader::input::recognizes(bytes) {
+        return match try_compile_bitcode_blob(bytes) {
+            Ok(lib) => { clear_error(); Box::into_raw(lib) as *mut c_void }
+            Err(e) => {
+                let msg = format!("metallib/AIR: {e}");
+                set_error(&msg);
+                write_errbuf(errbuf, errcap, &msg);
+                ptr::null_mut()
+            }
+        };
+    }
+
     if let Ok(text) = std::str::from_utf8(bytes) {
         let looks_like_msl = text.contains("vertex ") || text.contains("fragment ") || text.contains("kernel ") || text.contains("#include") || text.contains("using namespace metal");
         if looks_like_msl {
@@ -373,16 +373,6 @@ pub unsafe extern "C" fn navi3_library_load_binary(
         }
     }
 
-    let is_bc = bytes.len() >= 4 && bytes[0] == 0x42 && bytes[1] == 0x43 && bytes[2] == 0xC0 && bytes[3] == 0xDE;
-    let is_wrap = bytes.len() >= 4 && bytes[0] == 0xDE && bytes[1] == 0xC0 && bytes[2] == 0x17 && bytes[3] == 0x0B;
-    if is_bc || is_wrap {
-        return match try_compile_bitcode_blob(bytes) {
-            Ok(lib) => { clear_error(); Box::into_raw(lib) as *mut c_void }
-            Err(e) => { set_error(&e); write_errbuf(errbuf, errcap, &e); ptr::null_mut() }
-        };
-    }
-
-    let is_mtlb = bytes.len() >= 4 && &bytes[0..4] == b"MTLB";
     let is_macho = bytes.len() >= 4 && (
         u32::from_le_bytes([bytes[0],bytes[1],bytes[2],bytes[3]]) == 0xFEEDFACF ||
         u32::from_le_bytes([bytes[0],bytes[1],bytes[2],bytes[3]]) == 0xFEEDFACE ||
@@ -391,7 +381,7 @@ pub unsafe extern "C" fn navi3_library_load_binary(
         u32::from_le_bytes([bytes[0],bytes[1],bytes[2],bytes[3]]) == 0xCAFEBABE ||
         u32::from_be_bytes([bytes[0],bytes[1],bytes[2],bytes[3]]) == 0xCAFEBABE
     );
-    if is_mtlb || is_macho {
+    if is_macho {
         return match try_load_apple_metallib(bytes) {
             Ok(lib) => { clear_error(); Box::into_raw(lib) as *mut c_void }
             Err(e) => { set_error(&e); write_errbuf(errbuf, errcap, &e); ptr::null_mut() }

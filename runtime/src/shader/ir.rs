@@ -383,6 +383,7 @@ fn strip_param_attrs<'a>(mut s: &'a str, header: &str) -> Result<&'a str, String
         let mut matched = false;
         for attr in [
             "nocapture",
+            "captures(none)",
             "noundef",
             "readonly",
             "readnone",

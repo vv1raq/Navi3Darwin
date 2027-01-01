@@ -1,7 +1,7 @@
 //! Disassemble AIR bitcode to textual LLVM IR via `llvm-dis`.
 //! Metal emits AIR as bitcode; the emitter works on textual IR. Bitcode input
 //! is written to uniquely named temporary files under `scratch`, and
-//! `llvm-dis` must be on PATH.
+//! `llvm-dis` or a compatible Clang must be on PATH.
 
 use std::path::Path;
 use std::process::Command;
@@ -16,7 +16,7 @@ pub fn is_bitcode(input: &[u8]) -> bool {
 }
 
 /// Return textual IR for `input`. Textual input is returned unchanged;
-/// bitcode is disassembled with `llvm-dis`, which must be on PATH.
+/// bitcode uses `llvm-dis` or Clang if llvm-dis is unavailable.
 pub fn to_textual(input: &[u8], scratch: &Path) -> Result<String, String> {
     if !is_bitcode(input) {
         return std::str::from_utf8(input)
@@ -36,13 +36,23 @@ pub fn to_textual(input: &[u8], scratch: &Path) -> Result<String, String> {
         .arg(&out_path)
         .arg(&in_path)
         .output()
-        .map_err(|e| format!("llvm-dis spawn failed: {e}"))
+        .or_else(|e| {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e);
+            }
+            Command::new("clang")
+                .args(["-S", "-emit-llvm", "-x", "ir", "-o"])
+                .arg(&out_path)
+                .arg(&in_path)
+                .output()
+        })
+        .map_err(|e| format!("cannot disassemble bitcode (need llvm-dis or clang): {e}"))
         .and_then(|out| {
             if out.status.success() {
                 std::fs::read_to_string(&out_path)
                     .map_err(|e| format!("read disassembled IR failed: {e}"))
             } else {
-                Err(format!("llvm-dis failed: {}", String::from_utf8_lossy(&out.stderr)))
+                Err(format!("bitcode disassembly failed: {}", String::from_utf8_lossy(&out.stderr)))
             }
         });
 
