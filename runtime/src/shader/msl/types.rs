@@ -77,6 +77,7 @@ pub enum BindingKind {
     StorageBuffer,
     SampledImage,
     Sampler,
+    StorageImage,
 }
 
 #[derive(Clone, Debug)]

@@ -113,7 +113,7 @@ pub fn emit(parsed: &ParsedAir) -> Result<Vec<u8>, String> {
                     };
                     let elem_ty = infer_buffer_elem_type(entry_fn, &pname)?;
                     let var_id = e.add_runtime_array_buffer_global(&pname, &elem_ty, sc, *location_index)?;
-                    interface.push(var_id);
+                    // SPIR-V 1.3 entry interfaces only list Input and Output variables.
                     kernel_bindings.insert(
                         pname,
                         KernelParamBinding::Buffer { var_id, elem_ty, sc },

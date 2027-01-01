@@ -80,81 +80,34 @@ impl Compiler {
         for _ in cases {
             case_blocks.push(self.new_block(ctx));
         }
-        let mut default_label = merge_label;
-        for (i, case) in cases.iter().enumerate() {
-            if case.values.is_empty() { default_label = ctx.blocks[case_blocks[i]].label; break; }
-        }
-
-        // Try constant-folded OpSwitch first.
-        let mut const_values: Vec<Vec<i64>> = Vec::with_capacity(cases.len());
-        let mut all_const = true;
-        for case in cases {
-            let mut vs = Vec::new();
-            for vexpr in &case.values {
-                match self.const_case_i64(vexpr) {
-                    Ok(v) => vs.push(v),
-                    Err(_) => { all_const = false; break; }
-                }
+        let Ty::Int(width, _) = selector_ty else {
+            return Err("switch selector must be an integer".into());
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut default = None;
+        let mut ops = vec![sel_id, merge_label];
+        for (case, block) in cases.iter().zip(&case_blocks) {
+            let label = ctx.blocks[*block].label;
+            if case.values.is_empty() && default.replace(label).is_some() {
+                return Err("duplicate default label".into());
             }
-            const_values.push(vs);
-            if !all_const { break; }
-        }
-
-        if all_const {
-            self.emit(ctx, 247, &[merge_label, 0]); // OpSelectionMerge
-            let mut ops: Vec<u32> = vec![sel_id, default_label];
-            for (i, case) in cases.iter().enumerate() {
-                let label = ctx.blocks[case_blocks[i]].label;
-                for lit in &const_values[i] {
-                    ops.push(*lit as u32);
-                    ops.push(label);
+            for expr in &case.values {
+                let value = self.const_case_i64(expr)?;
+                let key = (value as u64) & (u64::MAX >> (64 - *width));
+                if !seen.insert(key) {
+                    return Err(format!("duplicate switch case {value}"));
                 }
-                let _ = case;
-            }
-            self.emit(ctx, 248, &ops); // OpSwitch
-        } else {
-            // Non-literal case expressions: lower to if-else chain.
-            // cur is already the current block.
-            for (i, case) in cases.iter().enumerate() {
-                if case.values.is_empty() {
-                    self.emit_branch(ctx, ctx.blocks[case_blocks[i]].label);
-                    break;
+                ops.push(value as u32);
+                if *width == 64 {
+                    ops.push((value >> 32) as u32);
                 }
-                let mut cond_id: Option<u32> = None;
-                for vexpr in &case.values {
-                    let v = self.eval(ctx, vexpr)?;
-                    let (vid, vty) = self.as_rvalue(ctx, v)?;
-                    let vcoerced = self.coerce(ctx, vid, &vty, selector_ty)?;
-                    let eq_ty = self.ty_id(&Ty::Bool)?;
-                    let eq_id = self.id();
-                    self.emit(ctx, 170, &[eq_ty, eq_id, sel_id, vcoerced]); // OpIEqual
-                    cond_id = Some(match cond_id {
-                        None => eq_id,
-                        Some(prev) => {
-                            let or_id = self.id();
-                            let bool_ty = self.ty_id(&Ty::Bool)?;
-                            self.emit(ctx, 167, &[bool_ty, or_id, prev, eq_id]); // OpLogicalOr
-                            or_id
-                        }
-                    });
-                }
-                let cond = cond_id.ok_or_else(|| "switch case missing condition".to_string())?;
-                let next_check = self.new_block(ctx);
-                let next_label = ctx.blocks[next_check].label;
-                self.emit(ctx, 247, &[merge_label, 0]); // OpSelectionMerge
-                self.emit(ctx, 250, &[cond, ctx.blocks[case_blocks[i]].label, next_label]); // OpBranchConditional
-                ctx.blocks[ctx.cur].terminated = true;
-                ctx.cur = next_check;
-                // if last non-default case falls through checks, go to default
-                let is_last = i + 1 == cases.len() || cases[i + 1..].iter().all(|c| c.values.is_empty());
-                if is_last {
-                    // emit default jump after loop
-                }
-            }
-            if !ctx.terminated() {
-                self.emit_branch(ctx, default_label);
+                ops.push(label);
             }
         }
+        ops[1] = default.unwrap_or(merge_label);
+        self.emit(ctx, 247, &[merge_label, 0]);
+        self.emit(ctx, 251, &ops);
+        ctx.blocks[ctx.cur].terminated = true;
 
         for (i, case) in cases.iter().enumerate() {
             self.switch_block(ctx, case_blocks[i]);
@@ -434,7 +387,7 @@ impl Compiler {
         let tid = self.ty_id_ptr(ty, sc)?;
         let id = self.id();
         self.globals_code.extend([hdr(59, 4), tid, id, sc]);
-        self.interface.push(id);
+        // SPIR-V 1.3 lists only Input and Output variables in OpEntryPoint.
         self.decorate(id, DEC_DESCRIPTOR_SET, &[set]);
         self.decorate(id, DEC_BINDING, &[binding]);
         Ok(id)
@@ -444,7 +397,9 @@ impl Compiler {
         let tid = self.ty_id_ptr(ty, sc)?;
         let id = self.id();
         self.globals_code.extend([hdr(59, 4), tid, id, sc]);
-        self.interface.push(id);
+        if matches!(sc, SC_INPUT | SC_OUTPUT) {
+            self.interface.push(id);
+        }
         Ok(id)
     }
 
@@ -647,7 +602,11 @@ impl Compiler {
             set,
             binding: 64 + n,
             msl_index: n,
-            kind: BindingKind::SampledImage,
+            kind: if img.sampled_flag == 2 {
+                BindingKind::StorageImage
+            } else {
+                BindingKind::SampledImage
+            },
             stage: self.stage,
         });
         ctx.names.insert(
@@ -820,6 +779,19 @@ impl Compiler {
         ))
     }
 
+    fn builtin_input(&mut self, ty: &Ty, bi: u32) -> Result<u32, String> {
+        if let Some(&id) = self.builtin_inputs.get(&bi) {
+            return Ok(id);
+        }
+        let id = self.add_io_var(ty, SC_INPUT)?;
+        self.decorate(id, DEC_BUILTIN, &[bi]);
+        if matches!(bi, BI_SAMPLE_ID | BI_PRIMITIVE_ID) {
+            self.decorate(id, DEC_FLAT, &[]);
+        }
+        self.builtin_inputs.insert(bi, id);
+        Ok(id)
+    }
+
     fn setup_builtin_param(
         &mut self,
         ctx: &mut FnCtx,
@@ -847,8 +819,7 @@ impl Compiler {
             if !matches!(self.stage, Stage::Kernel | Stage::Tile | Stage::Object | Stage::Mesh) {
                 return Err("`threads_per_grid` is only valid in compute-like stages".into());
             }
-            let var_id = self.add_io_var(&vec3u, SC_INPUT)?;
-            self.decorate(var_id, DEC_BUILTIN, &[BI_NUM_WORKGROUPS]);
+            let var_id = self.builtin_input(&vec3u, BI_NUM_WORKGROUPS)?;
             let nwg = self.load(ctx, var_id, &vec3u)?;
             let x = self.const_u32(self.workgroup_size[0])?;
             let y = self.const_u32(self.workgroup_size[1])?;
@@ -913,8 +884,7 @@ impl Compiler {
             | "simdgroups_per_threadgroup" => self.capability(61), // GroupNonUniform
             _ => {}
         }
-        let var_id = self.add_io_var(&ty, SC_INPUT)?;
-        self.decorate(var_id, DEC_BUILTIN, &[bi]);
+        let var_id = self.builtin_input(&ty, bi)?;
         let raw = self.load(ctx, var_id, &ty)?;
         let val = if matches!(ty, Ty::Vector(_, 3)) {
             self.slice_vec3_builtin(ctx, raw, &ty, &p.ty, name)?
@@ -1066,8 +1036,7 @@ impl Compiler {
                 if let Some(cap) = cap {
                     self.capability(cap);
                 }
-                let id = self.add_io_var(&want_ty, SC_INPUT)?;
-                self.decorate(id, DEC_BUILTIN, &[bi]);
+                let id = self.builtin_input(&want_ty, bi)?;
                 self.load(ctx, id, &want_ty)?
             } else {
                 let n = next_loc;
@@ -1193,6 +1162,7 @@ impl Compiler {
                             }
                             let id = self.add_io_var(&Ty::Float(32), SC_OUTPUT)?;
                             self.decorate(id, DEC_BUILTIN, &[BI_FRAG_DEPTH]);
+                            self.writes_depth = true;
                             ctx.outputs.push(OutputVar {
                                 var_id: id,
                                 ty: Ty::Float(32),

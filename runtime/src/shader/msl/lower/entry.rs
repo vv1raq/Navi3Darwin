@@ -47,6 +47,9 @@ fn compile_module(module: Module, idx: usize) -> Result<CompiledMsl, String> {
     match stage {
         Stage::Fragment => {
             modes.extend_from_slice(&[hdr(16, 3), fid, 7]); // OriginUpperLeft
+            if c.writes_depth {
+                modes.extend_from_slice(&[hdr(16, 3), fid, 12]); // DepthReplacing
+            }
         }
         Stage::Kernel | Stage::Tile => {
             modes.extend_from_slice(&[

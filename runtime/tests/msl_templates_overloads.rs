@@ -1,6 +1,8 @@
 ﻿#![cfg(feature = "accel")]
 
-use rdna3::shader::msl::{compile_source, Stage};
+mod common;
+use common::compile_source;
+use rdna3::shader::msl::Stage;
 
 #[test]
 fn overload_resolution_by_type() {

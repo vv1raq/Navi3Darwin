@@ -1,6 +1,30 @@
 #![cfg(feature = "accel")]
 
-use rdna3::shader::msl::{compile_source, Stage};
+mod common;
+use common::compile_source;
+use rdna3::shader::msl::Stage;
+
+#[test]
+fn scalar_conditions_branch_before_side_effects() {
+    let src = r#"
+kernel void guarded(device uint *a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    bool ok = i < 10u && (i == 0u || a[i] > 0u);
+    a[0] = ok ? a[i] : 0u;
+}"#;
+    let modules = compile_source(src).unwrap();
+    let w = spirv_words(&modules[0]);
+    assert!(has_opcode(&w, 245)); // OpPhi
+    assert!(has_opcode(&w, 250)); // OpBranchConditional
+    assert!(!has_opcode(&w, 169)); // eager OpSelect
+}
+
+#[test]
+fn reject_duplicate_switch_cases() {
+    let src = "kernel void f(uint i [[thread_position_in_grid]]) {
+        switch (i) { case 2: break; case 1+1: break; }
+    }";
+    assert!(compile_source(src).unwrap_err().contains("duplicate switch case"));
+}
 
 #[test]
 fn smoke_global_threadgroup_and_array_texture() {
@@ -475,7 +499,7 @@ fragment float4 main0(depth2d<float> d [[texture(0)]],
     float4 gc1 = d.gather_compare(s, uv, 0.3);
     float4 gc2 = d.gather_compare(s, uv, 0.3, int2(1, 0));
     float4 grad = t.sample(s, uv, gradient2d(float2(0.1, 0.0), float2(0.0, 0.1)));
-    float4 stv = st.read(uint2(0, 0), 1u);
+    float4 stv = st.read(uint2(0, 0)) + t.read(uint2(0, 0), 1u);
     st.write(float4(1.0), uint2(0, 0));
     float4 msv = sms.read(uint2(0, 0), 0u);
     sms.write(float4(2.0), uint2(0, 0), 0u);
@@ -489,8 +513,12 @@ fragment float4 main0(depth2d<float> d [[texture(0)]],
 }
 "#;
     let r = compile_source(src).expect("compile extended texture test");
+    use rdna3::shader::msl::BindingKind;
+    assert!(r[0].bindings.iter().any(|b| b.msl_index == 2 && b.kind == BindingKind::StorageImage));
+    let bad = src.replace("st.read(uint2(0, 0))", "st.read(uint2(0, 0), 1u)");
+    assert!(compile_source(&bad).unwrap_err().contains("storage image reads"));
     let w = spirv_words(&r[0]);
-    for op in [89u32, 90, 96, 97, 98, 99, 103, 104, 106, 107] {
+    for op in [89u32, 90, 95, 96, 97, 98, 99, 103, 104, 106, 107] {
         assert!(has_opcode(&w, op), "expected texture SPIR-V opcode {op}");
     }
     assert!(has_capability(&w, 25)); // ImageGatherExtended

@@ -874,7 +874,7 @@ impl<'a> Exec<'a> {
                         info: InfoRef::Buffer(idx),
                     });
                 }
-                BindingKind::SampledImage => {
+                BindingKind::SampledImage | BindingKind::StorageImage => {
                     let bound = stage_bound
                         .get(&meta.msl_index)
                         .ok_or_else(|| format!("missing texture binding {}", meta.binding))?;
@@ -885,12 +885,17 @@ impl<'a> Exec<'a> {
                         return Err(format!("binding {} has a null texture", meta.binding));
                     }
                     let tex = unsafe { &*ptr };
-                    transition_texture(self.device, self.cmd, tex, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+                    let layout = if meta.kind == BindingKind::StorageImage {
+                        vk::ImageLayout::GENERAL
+                    } else {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    };
+                    transition_texture(self.device, self.cmd, tex, layout)?;
                     let idx = image_infos.len();
                     image_infos.push(vk::DescriptorImageInfo {
                         sampler: vk::Sampler::null(),
                         image_view: tex.view,
-                        image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        image_layout: layout,
                     });
                     writes.push(WriteRef {
                         binding: meta.binding,

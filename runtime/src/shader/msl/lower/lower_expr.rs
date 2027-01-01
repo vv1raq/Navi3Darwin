@@ -862,15 +862,19 @@ impl Compiler {
             1 | 2 => 0x2,    // consume / acquire
             3 => 0x4,        // release
             4 => 0x8,        // acq_rel
-            _ => 0x10,       // seq_cst
+            _ => 0x8,        // Vulkan has no SequentiallyConsistent operand
         }
+    }
+
+    fn memory_bits(bits: u32, class: u32) -> u32 {
+        if bits == 0 { 0 } else { bits | class }
     }
 
     fn atomic_scope_and_class(sc: u32) -> (u32, u32) {
         if sc == SC_WORKGROUP {
             (2, 0x100) // Workgroup scope, WorkgroupMemory
         } else {
-            (1, 0x200) // Device scope, CrossWorkgroupMemory
+            (1, 0x40) // Device scope, UniformMemory includes StorageBuffer
         }
     }
 
@@ -896,7 +900,7 @@ impl Compiler {
         if name == "atomic_thread_fence" {
             Self::arity(name, args, 1)?;
             let order = self.atomic_order_arg(args, 0, name)?;
-            let sem = Self::atomic_order_semantics(order) | 0x200;
+            let sem = Self::atomic_order_semantics(order) | 0x140;
             let scope = self.const_u32(1)?; // Device
             let sem_id = self.const_u32(sem)?;
             self.emit(ctx, 225, &[scope, sem_id]); // OpMemoryBarrier
@@ -931,7 +935,7 @@ impl Compiler {
                 }
                 let (scope, class) = Self::atomic_scope_and_class(sc);
                 let scope_id = self.const_u32(scope)?;
-                let sem_id = self.const_u32(Self::atomic_order_semantics(order) | class)?;
+                let sem_id = self.const_u32(if order == 0 { 0 } else { class | 2 })?;
                 let tid = self.ty_id(&pointee)?;
                 let out = self.id();
                 self.emit(ctx, 227, &[tid, out, ptr, scope_id, sem_id]);
@@ -955,7 +959,7 @@ impl Compiler {
                 }
                 let (scope, class) = Self::atomic_scope_and_class(sc);
                 let scope_id = self.const_u32(scope)?;
-                let sem_id = self.const_u32(Self::atomic_order_semantics(order) | class)?;
+                let sem_id = self.const_u32(if order == 0 { 0 } else { class | 4 })?;
                 self.emit(ctx, 228, &[ptr, scope_id, sem_id, value]);
                 Ok(Val::Void)
             }
@@ -972,7 +976,7 @@ impl Compiler {
                 };
                 let (scope, class) = Self::atomic_scope_and_class(sc);
                 let scope_id = self.const_u32(scope)?;
-                let sem_id = self.const_u32(Self::atomic_order_semantics(order) | class)?;
+                let sem_id = self.const_u32(Self::memory_bits(Self::atomic_order_semantics(order), class))?;
                 let tid = self.ty_id(&pointee)?;
                 let out = self.id();
                 self.emit(
@@ -1018,7 +1022,7 @@ impl Compiler {
                 let mut failure_bits = match failure_order {
                     0 => 0,
                     1 | 2 | 3 | 4 => 0x2,
-                    _ => 0x10,
+                    _ => 0x2,
                 };
                 // Failure semantics must not contain Release/AcquireRelease and
                 // must not be stronger than the success semantics.
@@ -1031,8 +1035,8 @@ impl Compiler {
                 }
                 let (scope, class) = Self::atomic_scope_and_class(sc);
                 let scope_id = self.const_u32(scope)?;
-                let equal_sem = self.const_u32(success_bits | class)?;
-                let unequal_sem = self.const_u32(failure_bits | class)?;
+                let equal_sem = self.const_u32(Self::memory_bits(success_bits, class))?;
+                let unequal_sem = self.const_u32(Self::memory_bits(failure_bits, class))?;
                 let tid = self.ty_id(&pointee)?;
                 let out = self.id();
                 self.emit(
@@ -1056,7 +1060,9 @@ impl Compiler {
                 self.store(ctx, exp_ptr, out);
                 self.emit_branch(ctx, merge_label);
                 self.switch_block(ctx, merge);
-                Ok(Val::R(out, pointee))
+                let success = self.id();
+                self.emit(ctx, 168, &[bool_tid, success, neq]);
+                Ok(Val::R(success, Ty::Bool))
             }
             "atomic_fetch_add" | "atomic_fetch_sub" | "atomic_fetch_and"
             | "atomic_fetch_or" | "atomic_fetch_xor" | "atomic_fetch_min"
@@ -1083,7 +1089,7 @@ impl Compiler {
                 };
                 let (scope, class) = Self::atomic_scope_and_class(sc);
                 let scope_id = self.const_u32(scope)?;
-                let sem_id = self.const_u32(Self::atomic_order_semantics(order) | class)?;
+                let sem_id = self.const_u32(Self::memory_bits(Self::atomic_order_semantics(order), class))?;
                 let tid = self.ty_id(&pointee)?;
                 let out = self.id();
                 self.emit(
@@ -1278,10 +1284,9 @@ impl Compiler {
                 let opcode = Self::simd_group_operand_opcode(&elem, kind)?;
                 self.capability(63); // GroupNonUniformArithmetic
                 let scope = self.simd_scope()?;
-                let op_id = self.const_u32(group_op)?;
                 let tid = self.ty_id(&ty)?;
                 let out = self.id();
-                self.emit(ctx, opcode, &[tid, out, scope, op_id, id]);
+                self.emit(ctx, opcode, &[tid, out, scope, group_op, id]);
                 Ok(Val::R(out, ty))
             }
             _ => Err(format!("unsupported SIMD-group intrinsic `{name}`")),
@@ -1341,12 +1346,8 @@ impl Compiler {
                     if flags & 0x1 != 0 {
                         semantics |= 0x100; // WorkgroupMemory
                     }
-                    if flags & 0xE != 0 {
-                        semantics |= 0x200; // CrossWorkgroupMemory
-                    }
-                    if is_simd {
-                        semantics |= 0x80; // SubgroupMemory
-                    }
+                    if flags & 2 != 0 { semantics |= 0x40; } // UniformMemory
+                    if flags & 12 != 0 { semantics |= 0x800; } // ImageMemory
                 }
                 let exec = self.const_u32(exec_scope)?;
                 let mem_scope_id = self.const_u32(mem_scope)?;
@@ -1758,7 +1759,7 @@ impl Compiler {
                 }
                 let tid = self.ty_id(&ty)?;
                 let id = self.id();
-                self.emit(ctx, 192, &[tid, id, ids[0]]); // OpBitCount
+                self.emit(ctx, 205, &[tid, id, ids[0]]); // OpBitCount
                 Ok(Val::R(id, ty))
             }
             "reverse_bits" => {
@@ -2043,11 +2044,7 @@ impl Compiler {
                 let target = sample_coord_ty(&img)?;
                 let coord = self.coerce(ctx, coord, &cty, &target)?;
                 let sampled = self.make_sampled_image(ctx, id, &img, is_ptr, sampler)?;
-                let res_ty = if img.depth == 1 {
-                    Ty::Float(32)
-                } else {
-                    Ty::Vector(img.sampled.clone(), 4)
-                };
+                let res_ty = Ty::Vector(img.sampled.clone(), 4);
                 let rtid = self.ty_id(&res_ty)?;
                 let out = self.id();
                 let mut ops = vec![rtid, out, sampled, coord];
@@ -2059,7 +2056,18 @@ impl Compiler {
                     }
                     ops.extend_from_slice(&sopts);
                 }
+                if opcode == 87 && self.stage != Stage::Fragment {
+                    if args.len() > 2 {
+                        return Err("implicit sampling options require a fragment shader".into());
+                    }
+                    opcode = 88;
+                    ops.extend_from_slice(&[2, self.const_f32(0.0)?]);
+                }
                 self.emit(ctx, opcode, &ops);
+                if img.depth == 1 {
+                    let depth = self.composite_extract(ctx, out, &img.sampled, &[0])?;
+                    return Ok(Val::R(depth, (*img.sampled).clone()));
+                }
                 Ok(Val::R(out, res_ty))
             }
             "sample_compare" => {
@@ -2096,6 +2104,13 @@ impl Compiler {
                         opcode = 90; // OpImageSampleDrefExplicitLod
                     }
                     ops.extend_from_slice(&sopts);
+                }
+                if opcode == 89 && self.stage != Stage::Fragment {
+                    if args.len() > 3 {
+                        return Err("implicit sampling options require a fragment shader".into());
+                    }
+                    opcode = 90;
+                    ops.extend_from_slice(&[2, self.const_f32(0.0)?]);
                 }
                 self.emit(ctx, opcode, &ops);
                 Ok(Val::R(out, res_ty))
@@ -2193,11 +2208,11 @@ impl Compiler {
                 Ok(Val::R(out, res_ty))
             }
             "read" => {
-                if img.sampled_flag != 2 {
-                    return Err(
-                        "`read` requires a texture declared with access::read or access::read_write"
-                            .into(),
-                    );
+                if img.ms && args.len() != 2 {
+                    return Err("multisample read requires a sample index".into());
+                }
+                if img.sampled_flag == 2 && !img.ms && args.len() == 2 {
+                    return Err("storage image reads cannot select a mip level".into());
                 }
                 if args.is_empty() || args.len() > 2 {
                     return Err(format!(
@@ -2228,7 +2243,10 @@ impl Compiler {
                     ops.push(if img.ms { 0x40 } else { 0x2 });
                     ops.push(l);
                 }
-                self.emit(ctx, 98, &ops);
+                if img.sampled_flag == 1 && args.len() == 1 {
+                    ops.extend_from_slice(&[2, self.const_u32(0)?]);
+                }
+                self.emit(ctx, if img.sampled_flag == 1 { 95 } else { 98 }, &ops);
                 Ok(Val::R(out, res_ty))
             }
             "get_width" | "get_height" | "get_depth" => {

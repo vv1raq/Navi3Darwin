@@ -434,6 +434,35 @@ impl Compiler {
                 Err(format!("unknown identifier `{name}`"))
             }
             Expr::Unary(op, inner) => self.eval_unary(ctx, *op, inner),
+            Expr::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
+                let left = self.eval(ctx, a)?;
+                let (cond, ty) = self.as_rvalue(ctx, left)?;
+                if ty != Ty::Bool {
+                    return Err("logical operators require bool operands".into());
+                }
+                let origin = ctx.blocks[ctx.cur].label;
+                let rhs = self.new_block(ctx);
+                let merge = self.new_block(ctx);
+                let r = ctx.blocks[rhs].label;
+                let end = ctx.blocks[merge].label;
+                let (yes, no) = if matches!(op, BinOp::And) { (r, end) } else { (end, r) };
+                self.emit(ctx, 247, &[end, 0]);
+                self.emit(ctx, 250, &[cond, yes, no]);
+                ctx.blocks[ctx.cur].terminated = true;
+                self.switch_block(ctx, rhs);
+                let right = self.eval(ctx, b)?;
+                let (value, ty) = self.as_rvalue(ctx, right)?;
+                if ty != Ty::Bool {
+                    return Err("logical operators require bool operands".into());
+                }
+                let from = ctx.blocks[ctx.cur].label;
+                self.emit_branch(ctx, end);
+                self.switch_block(ctx, merge);
+                let tid = self.ty_id(&ty)?;
+                let result = self.id();
+                self.emit(ctx, 245, &[tid, result, cond, origin, value, from]); // OpPhi
+                Ok(Val::R(result, ty))
+            }
             Expr::Binary(op, a, b) => {
                 let l = self.eval(ctx, a)?;
                 let r = self.eval(ctx, b)?;
@@ -473,42 +502,54 @@ impl Compiler {
             Expr::Ternary(c, a, b) => {
                 let cv = self.eval(ctx, c)?;
                 let (cid, cty) = self.as_rvalue(ctx, cv)?;
-                let cond_ty = match cty {
-                    Ty::Bool => Ty::Bool,
-                    Ty::Vector(ref e, n) if matches!(**e, Ty::Bool) => {
-                        Ty::Vector(e.clone(), n)
-                    }
-                    _ => return Err("ternary condition must be bool or bool vector".into()),
+                if cty == Ty::Bool {
+                    let yes = self.new_block(ctx);
+                    let no = self.new_block(ctx);
+                    let merge = self.new_block(ctx);
+                    let end = ctx.blocks[merge].label;
+                    let labels = [cid, ctx.blocks[yes].label, ctx.blocks[no].label];
+                    self.emit(ctx, 247, &[end, 0]);
+                    self.emit(ctx, 250, &labels);
+                    ctx.blocks[ctx.cur].terminated = true;
+                    self.switch_block(ctx, yes);
+                    let av = self.eval(ctx, a)?;
+                    let (aid, aty) = self.as_rvalue(ctx, av)?;
+                    let a_end = ctx.cur;
+                    self.switch_block(ctx, no);
+                    let bv = self.eval(ctx, b)?;
+                    let (bid, bty) = self.as_rvalue(ctx, bv)?;
+                    let b_end = ctx.cur;
+                    let ct = if aty == bty { aty.clone() } else { self.common_type(&aty, &bty)? };
+                    // Conversions must dominate the corresponding incoming edge.
+                    let b2 = self.coerce_arith(ctx, bid, &bty, &ct)?;
+                    self.emit_branch(ctx, end);
+                    self.switch_block(ctx, a_end);
+                    let a2 = self.coerce_arith(ctx, aid, &aty, &ct)?;
+                    self.emit_branch(ctx, end);
+                    self.switch_block(ctx, merge);
+                    let tid = self.ty_id(&ct)?;
+                    let id = self.id();
+                    let incoming = [tid, id, a2, ctx.blocks[a_end].label, b2, ctx.blocks[b_end].label];
+                    self.emit(ctx, 245, &incoming); // OpPhi
+                    return Ok(Val::R(id, ct));
+                }
+                let Ty::Vector(elem, n) = cty else {
+                    return Err("ternary condition must be bool or bool vector".into());
                 };
                 let av = self.eval(ctx, a)?;
-                let bv = self.eval(ctx, b)?;
                 let (aid, aty) = self.as_rvalue(ctx, av)?;
+                let bv = self.eval(ctx, b)?;
                 let (bid, bty) = self.as_rvalue(ctx, bv)?;
                 let ct = self.common_type(&aty, &bty)?;
+                if *elem != Ty::Bool || !matches!(&ct, Ty::Vector(_, m) | Ty::PackedVector(_, m) if *m == n) {
+                    return Err("bool-vector ternary requires vector operands of the same width".into());
+                }
                 let a2 = self.coerce_arith(ctx, aid, &aty, &ct)?;
                 let b2 = self.coerce_arith(ctx, bid, &bty, &ct)?;
-                match &cond_ty {
-                    Ty::Bool => {
-                        let tid = self.ty_id(&ct)?;
-                        let id = self.id();
-                        self.emit(ctx, 169, &[tid, id, cid, a2, b2]);
-                        Ok(Val::R(id, ct))
-                    }
-                    Ty::Vector(_, n) => {
-                        let matches_shape = matches!(&ct, Ty::Vector(_, m) | Ty::PackedVector(_, m) if *m == *n);
-                        if !matches_shape {
-                            return Err(
-                                "bool-vector ternary requires vector operands of the same width"
-                                    .into(),
-                            );
-                        }
-                        let tid = self.ty_id(&ct)?;
-                        let id = self.id();
-                        self.emit(ctx, 169, &[tid, id, cid, a2, b2]);
-                        Ok(Val::R(id, ct))
-                    }
-                    _ => unreachable!(),
-                }
+                let tid = self.ty_id(&ct)?;
+                let id = self.id();
+                self.emit(ctx, 169, &[tid, id, cid, a2, b2]);
+                Ok(Val::R(id, ct))
             }
             Expr::Call(callee, args) => self.eval_call(ctx, callee, args),
             Expr::Construct(ty, args) => self.construct(ctx, ty, args),

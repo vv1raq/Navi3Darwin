@@ -33,6 +33,8 @@ struct Compiler {
     layout_cache: HashMap<(u32, Layout), u32>,
     decorated_arrays: HashSet<u32>,
 
+    builtin_inputs: HashMap<u32, u32>,
+    writes_depth: bool,
     interface: Vec<u32>,
     bindings: Vec<BindingInfo>,
     vertex_inputs: Vec<VertexInputInfo>,
@@ -70,6 +72,8 @@ impl Compiler {
             wrapper_cache: HashMap::new(),
             layout_cache: HashMap::new(),
             decorated_arrays: HashSet::new(),
+            builtin_inputs: HashMap::new(),
+            writes_depth: false,
             interface: Vec::new(),
             bindings: Vec::new(),
             vertex_inputs: Vec::new(),
