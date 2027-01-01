@@ -141,7 +141,7 @@ impl Compiler {
                     Ok(Val::R(id, target.clone()))
                 }
                 Ty::Array(elem, n) | Ty::BufArray(elem, n, _) => {
-                    if items.len() != *n as usize {
+                    if items.len() > *n as usize {
                         return Err(format!(
                             "array initializer has {} elements, expected {n}",
                             items.len()
@@ -152,6 +152,11 @@ impl Compiler {
                         let v = self.eval_init(ctx, it, Some(elem))?;
                         let (id, _) = self.as_rvalue(ctx, v)?;
                         ids.push(id);
+                    }
+                    // C++ zero-initializes the elements left out.
+                    if ids.len() < *n as usize {
+                        let zero = self.const_null(elem)?;
+                        ids.resize(*n as usize, zero);
                     }
                     let id = self.composite_construct(ctx, target, &ids)?;
                     Ok(Val::R(id, target.clone()))
@@ -350,6 +355,9 @@ impl Compiler {
                 if let Some(result) = self.try_call_template_user(ctx, norm, args)? {
                     return Ok(result);
                 }
+                if let Some(result) = self.library_call(ctx, norm, args)? {
+                    return Ok(result);
+                }
                 self.intrinsic(ctx, norm, args)
             }
             Expr::Member(base, name, _) => {
@@ -390,6 +398,13 @@ impl Compiler {
                     let id = self.const_u32(n)?;
                     return Ok(Val::R(id, Ty::Int(32, false)));
                 }
+                if let Some(method) = self.method_of(ctx, base, name)? {
+                    let mut all = vec![(**base).clone()];
+                    all.extend_from_slice(args);
+                    return self
+                        .try_call_user(ctx, &method, &all)?
+                        .ok_or_else(|| format!("no matching overload for method `{name}`"));
+                }
                 self.texture_call(ctx, base, name, args)
             }
             _ => Err("unsupported call target".into()),
@@ -402,6 +417,13 @@ impl Compiler {
         name: &str,
         args: &[Expr],
     ) -> Result<Option<Val>, String> {
+        if !name.contains("::") {
+            if let Some(method) = self.sibling_method(ctx, name) {
+                let mut all = vec![Expr::Ident("this".into())];
+                all.extend_from_slice(args);
+                return self.try_call_user(ctx, &method, &all);
+            }
+        }
         let mut candidates: Vec<usize> = self
             .funcs
             .iter()
@@ -447,7 +469,15 @@ impl Compiler {
             let f = &self.funcs[idx];
             let mut total = 0u32;
             let mut ok = true;
-            for (at, p) in arg_types.iter().zip(f.params.iter()) {
+            let params = f.params.clone();
+            for ((at, val), p) in arg_types.iter().zip(arg_vals.iter()).zip(params.iter()) {
+                if let Some(matches) = self.indirect_arg_matches(val, p)? {
+                    if matches {
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                }
                 // Reference params: require addressable lvalue-compatible type.
                 if let Ty::Ptr(inner, _sc) = &p.ty {
                     if p.is_ref {
@@ -477,7 +507,7 @@ impl Compiler {
             if candidates.len() == 1 {
                 // Fall through to existing coercion path for better error.
                 let idx = candidates[0];
-                return Ok(Some(self.call_user_with_vals(ctx, idx, arg_vals)?));
+                return Ok(Some(self.call_user_with_vals(ctx, idx, arg_vals, args)?));
             }
             return Err(format!(
                 "no matching overload for `{name}` with argument types ({})",
@@ -500,7 +530,7 @@ impl Compiler {
             ));
         }
         let idx = scored[0].0;
-        Ok(Some(self.call_user_with_vals(ctx, idx, arg_vals)?))
+        Ok(Some(self.call_user_with_vals(ctx, idx, arg_vals, args)?))
     }
 
     fn val_type(&self, v: &Val) -> Result<Ty, String> {
@@ -524,7 +554,7 @@ impl Compiler {
         for a in args {
             arg_vals.push(self.eval(ctx, a)?);
         }
-        self.call_user_with_vals(ctx, idx, arg_vals)
+        self.call_user_with_vals(ctx, idx, arg_vals, args)
     }
 
     fn try_call_template_user(
@@ -633,7 +663,7 @@ impl Compiler {
         self.funcs.push(func);
         self.func_ids.push(self.next_id);
         self.next_id += 1;
-        Ok(Some(self.call_user_with_vals(ctx, idx, arg_vals)?))
+        Ok(Some(self.call_user_with_vals(ctx, idx, arg_vals, args)?))
     }
 
     fn call_user_with_vals(
@@ -641,6 +671,7 @@ impl Compiler {
         ctx: &mut FnCtx,
         idx: usize,
         arg_vals: Vec<Val>,
+        args: &[Expr],
     ) -> Result<Val, String> {
         let f = self.funcs[idx].clone();
         if arg_vals.len() != f.params.len() {
@@ -653,7 +684,13 @@ impl Compiler {
         }
         self.compile_function(idx)?;
         let mut ids = Vec::new();
-        for (v, p) in arg_vals.into_iter().zip(f.params.iter()) {
+        let mut copy_back = Vec::new();
+        let const_method = f.attrs.iter().any(|a| a.name == "const_method");
+        for (i, (v, p)) in arg_vals.into_iter().zip(f.params.iter()).enumerate() {
+            if let Some(id) = self.pass_indirect(ctx, p, &v, &args[i], const_method && i == 0, &mut copy_back)? {
+                ids.push(id);
+                continue;
+            }
             match (&p.ty, &v) {
                 (Ty::Image(img), Val::Tex { id, img: ai, is_ptr }) => {
                     if ai != &**img {
@@ -704,6 +741,10 @@ impl Compiler {
         ops.push(self.func_ids[idx]);
         ops.extend_from_slice(&ids);
         self.emit(ctx, 57, &ops);
+        for (place, tmp, ty) in copy_back {
+            let value = self.load(ctx, tmp, &ty)?;
+            self.store_place(ctx, &place, value, &ty)?;
+        }
         if ret == Ty::Void {
             Ok(Val::Void)
         } else {

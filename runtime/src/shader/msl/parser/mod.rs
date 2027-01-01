@@ -278,21 +278,9 @@ enum Stmt {
 
 fn parse_module(source: &str) -> Result<Module, String> {
     let (clean, defs) = preprocess(source)?;
-    let toks = lex(&clean, &defs, 0)?;
-    let mut p = Parser {
-        toks,
-        pos: 0,
-        structs: Vec::new(),
-        struct_names: HashMap::new(),
-        funcs: Vec::new(),
-        globals: Vec::new(),
-        type_aliases: HashMap::new(),
-        enum_values: HashMap::new(),
-        template_params: HashSet::new(),
-        template_param_map: HashMap::new(),
-        template_funcs: Vec::new(),
-        template_structs: Vec::new(),
-    };
+    let mut toks = lex(&clean, &defs, 0)?;
+    flatten_namespaces(&mut toks);
+    let mut p = Parser::new(toks);
     p.parse_items()?;
     Ok(Module {
         structs: p.structs,
@@ -302,6 +290,55 @@ fn parse_module(source: &str) -> Result<Module, String> {
         template_funcs: p.template_funcs,
         template_structs: p.template_structs,
     })
+}
+
+/// Drop user `namespace X { ... }` wrappers and `X::` qualifiers. Names that
+/// collide across namespaces are then reported as duplicate definitions.
+fn flatten_namespaces(toks: &mut Vec<(Tok, Span)>) {
+    let ident = |t: &Tok| match t {
+        Tok::Ident(s) => Some(s.clone()),
+        _ => None,
+    };
+    let mut names = HashSet::new();
+    let mut drop = vec![false; toks.len()];
+    let mut braces: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        if ident(&toks[i].0).as_deref() == Some("namespace")
+            && i + 2 < toks.len()
+            && matches!(toks[i + 2].0, Tok::Op("{"))
+            && (i == 0 || ident(&toks[i - 1].0).as_deref() != Some("using"))
+        {
+            if let Some(n) = ident(&toks[i + 1].0) {
+                names.insert(n);
+                drop[i..i + 3].fill(true);
+                braces.push(true);
+                i += 3;
+                continue;
+            }
+        }
+        match toks[i].0 {
+            Tok::Op("{") => braces.push(false),
+            Tok::Op("}") => drop[i] = braces.pop() == Some(true),
+            _ => {}
+        }
+        i += 1;
+    }
+    for i in 0..toks.len().saturating_sub(1) {
+        if matches!(toks[i + 1].0, Tok::Op("::")) && ident(&toks[i].0).is_some_and(|n| names.contains(&n)) {
+            drop[i] = true;
+            drop[i + 1] = true;
+        }
+    }
+    let mut it = drop.into_iter();
+    toks.retain(|_| !it.next().unwrap_or(false));
+}
+
+/// Parse a built-in expression used to expand a library function.
+fn parse_snippet(src: &str) -> Result<Expr, String> {
+    let (clean, defs) = preprocess(src)?;
+    let mut p = Parser::new(lex(&clean, &defs, 0)?);
+    p.parse_expr()
 }
 
 struct Parser {
@@ -317,6 +354,25 @@ struct Parser {
     template_param_map: HashMap<String, Ty>,
     template_funcs: Vec<TemplateFuncDef>,
     template_structs: Vec<TemplateStructDef>,
+}
+
+impl Parser {
+    fn new(toks: Vec<(Tok, Span)>) -> Self {
+        Parser {
+            toks,
+            pos: 0,
+            structs: Vec::new(),
+            struct_names: HashMap::new(),
+            funcs: Vec::new(),
+            globals: Vec::new(),
+            type_aliases: HashMap::new(),
+            enum_values: HashMap::new(),
+            template_params: HashSet::new(),
+            template_param_map: HashMap::new(),
+            template_funcs: Vec::new(),
+            template_structs: Vec::new(),
+        }
+    }
 }
 
 const STORAGE_UNIFORM: u32 = 2;

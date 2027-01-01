@@ -185,13 +185,52 @@ fn software_vulkan_runs_compiled_msl_compute_shader() {
 }
 
 unsafe fn run_compute(dev_ptr: *mut c_void) {
-    let src = r#"
+    run_kernel(dev_ptr, SIMPLE);
+    // Same result, computed through pointer, reference, method and loop paths.
+    run_kernel(dev_ptr, FEATURES);
+}
+
+const FEATURES: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+namespace math { constant uint K = 3; }
+class Acc {
+    uint v; uint w;
+public:
+    void clear() { v = 0; this->w = 0; }
+    void add(uint a) { v += a; }
+    uint get() const { return v + w; }
+};
+void bump(thread uint& x) { x += 1; }
+uint read_at(device const uint* p, uint i) { return *(p + i); }
+void put(device uint& dst, uint value) { dst = value; }
+void put_ptr(device uint* p, uint i, uint value) { p[i] = value; }
+kernel void main0(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    Acc acc;
+    acc.clear();
+    uint table[4] = {1};
+    for (uint k = 0; k < 8 && acc.get() < gid * math::K; k++) {
+        uint left = gid * math::K - acc.get();
+        acc.add(left > gid ? gid : left);
+    }
+    uint n = 3;
+    while (n && table[0]) { n--; }
+    uint r = acc.get() + n + table[2];
+    bump(r);
+    put_ptr(out, gid, r);
+    put(out[gid], read_at(out, gid));
+}
+"#;
+
+const SIMPLE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 kernel void main0(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
     out[gid] = gid * 3 + 1;
 }
 "#;
+
+unsafe fn run_kernel(dev_ptr: *mut c_void, src: &str) {
     let mut err = [0i8; 1024];
     let lib = metal::navi3_library_compile(
         src.as_ptr() as *const _,

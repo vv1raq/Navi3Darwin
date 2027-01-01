@@ -234,6 +234,18 @@ impl Compiler {
     }
 
     fn coerce(&mut self, ctx: &mut FnCtx, id: u32, from: &Ty, to: &Ty) -> Result<u32, String> {
+        if let (Ty::Struct(a), Ty::Struct(b)) = (from, to) {
+            if a != b && self.struct_base_name(*a) == self.struct_base_name(*b) {
+                let source = self.structs[*a as usize].fields.clone();
+                let target = self.structs[*b as usize].fields.clone();
+                let mut parts = Vec::with_capacity(source.len());
+                for (i, (f, t)) in source.iter().zip(target.iter()).enumerate() {
+                    let part = self.composite_extract(ctx, id, &f.ty, &[i as u32])?;
+                    parts.push(self.coerce(ctx, part, &f.ty, &t.ty)?);
+                }
+                return self.composite_construct(ctx, to, &parts);
+            }
+        }
         if from == to {
             return Ok(id);
         }
@@ -427,6 +439,9 @@ impl Compiler {
                     self.compiling.remove(&usize::MAX);
                     return r;
                 }
+                if let Some(v) = self.function_constant(name)? {
+                    return Ok(v);
+                }
                 if let Some(v) = math_constant(name) {
                     let id = self.const_f32(v)?;
                     return Ok(Val::R(id, Ty::Float(32)));
@@ -437,9 +452,7 @@ impl Compiler {
             Expr::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
                 let left = self.eval(ctx, a)?;
                 let (cond, ty) = self.as_rvalue(ctx, left)?;
-                if ty != Ty::Bool {
-                    return Err("logical operators require bool operands".into());
-                }
+                let cond = self.to_bool(ctx, cond, &ty)?;
                 let origin = ctx.blocks[ctx.cur].label;
                 let rhs = self.new_block(ctx);
                 let merge = self.new_block(ctx);
@@ -452,9 +465,7 @@ impl Compiler {
                 self.switch_block(ctx, rhs);
                 let right = self.eval(ctx, b)?;
                 let (value, ty) = self.as_rvalue(ctx, right)?;
-                if ty != Ty::Bool {
-                    return Err("logical operators require bool operands".into());
-                }
+                let value = self.to_bool(ctx, value, &ty)?;
                 let from = ctx.blocks[ctx.cur].label;
                 self.emit_branch(ctx, end);
                 self.switch_block(ctx, merge);
@@ -591,7 +602,18 @@ impl Compiler {
                 }
             }
             Expr::Index(base, idx) => {
-                if Self::is_place_expr(base) {
+                let constant = matches!(&**base, Expr::Ident(n)
+                    if self.lookup_local(ctx, n).is_none() && self.global_const_map.contains_key(n));
+                if constant {
+                    // Copy to a variable so the index may be computed at run time.
+                    let v = self.eval(ctx, base)?;
+                    let (id, ty) = self.as_rvalue(ctx, v)?;
+                    let ptr = self.add_anon_local(ctx, &ty)?;
+                    self.store(ctx, ptr, id);
+                    let i = self.eval_index(ctx, idx)?;
+                    let ip = self.index_place(ctx, Place::Ptr { ptr, ty, sc: SC_FUNCTION }, i)?;
+                    self.load_place(ctx, &ip)
+                } else if Self::is_place_expr(base) {
                     let p = self.eval_place(ctx, base)?;
                     let i = self.eval_index(ctx, idx)?;
                     let ip = self.index_place(ctx, p, i)?;
@@ -614,7 +636,7 @@ impl Compiler {
                     return Ok(Place::Ptr {
                         ptr: l.ptr,
                         ty: l.ty,
-                        sc: SC_FUNCTION,
+                        sc: l.sc,
                     });
                 }
                 if let Some(v) = ctx.names.get(name) {
@@ -671,6 +693,10 @@ impl Compiler {
                     }
                 }
             }
+            Expr::Binary(BinOp::Add | BinOp::Sub, _, _) => match self.eval(ctx, e)? {
+                Val::Buf(br) => Ok(Place::Buf(br)),
+                _ => Err("expression is not an lvalue".into()),
+            },
             _ => Err("expression is not an lvalue".into()),
         }
     }
@@ -750,7 +776,15 @@ impl Compiler {
                     sc: br.sc,
                 })
             }
-            Place::Swizzle { .. } => Err(format!("cannot access member `{name}` of a swizzle")),
+            Place::Swizzle { base, comps, ty } => {
+                let (elem, len) = match ty.as_vector() {
+                    Some((e, n, _)) => (e.clone(), n),
+                    None => return Err(format!("cannot access member `{name}` of a scalar")),
+                };
+                let comps: Vec<u32> = swizzle_comps(name, len)?.iter().map(|&c| comps[c as usize]).collect();
+                let ty = if comps.len() == 1 { elem } else { Ty::Vector(Box::new(elem), comps.len() as u32) };
+                Ok(Place::Swizzle { base, comps, ty })
+            }
         }
     }
 
@@ -931,9 +965,7 @@ impl Compiler {
             UnOp::Not => {
                 let v = self.eval(ctx, inner)?;
                 let (id, ty) = self.as_rvalue(ctx, v)?;
-                if ty != Ty::Bool {
-                    return Err("logical not requires a bool operand".into());
-                }
+                let id = self.to_bool(ctx, id, &ty)?;
                 let tid = self.ty_id(&Ty::Bool)?;
                 let out = self.id();
                 self.emit(ctx, 168, &[tid, out, id]);
@@ -951,7 +983,7 @@ impl Compiler {
                 Ok(Val::R(out, ty))
             }
             UnOp::Deref => {
-                let p = self.eval_place(ctx, inner)?;
+                let p = self.eval_place(ctx, &Expr::Unary(UnOp::Deref, Box::new(inner.clone())))?;
                 self.load_place(ctx, &p)
             }
             UnOp::AddrOf => {
@@ -1137,6 +1169,13 @@ impl Compiler {
     }
 
     fn binary(&mut self, ctx: &mut FnCtx, op: BinOp, l: Val, r: Val) -> Result<Val, String> {
+        if matches!(op, BinOp::Add | BinOp::Sub) {
+            if let Val::Buf(br) = &l {
+                if br.is_array {
+                    return self.offset_pointer(ctx, br.clone(), op, r);
+                }
+            }
+        }
         let (li, lt) = self.as_rvalue(ctx, l)?;
         let (ri, rt) = self.as_rvalue(ctx, r)?;
         match op {

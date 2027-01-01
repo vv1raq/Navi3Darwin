@@ -710,3 +710,85 @@ kernel void main0(device float* out [[buffer(0)]], uint gid [[thread_position_in
     // Should include line:col style location from parser diagnostics.
     assert!(err.contains(":" ) && err.to_lowercase().contains("unknown"), "{err}");
 }
+
+/// Language features used by real shaders. Run with spirv-val when it is installed.
+#[test]
+fn smoke_language_features() {
+    let cases: &[(&str, &str)] = &[
+        ("struct_fn", r#"#include <metal_stdlib>
+using namespace metal;
+struct S{float a; float3 b;}; static float f(S s){return s.a+s.b.x;} kernel void m(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]){S s; s.a=1; s.b=float3(2); o[i]=f(s);}
+"#),
+        ("class", r#"#include <metal_stdlib>
+using namespace metal;
+class C{public: float v; float get() const {return v;}}; kernel void m(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]){C c; c.v=2; o[i]=c.get();}
+"#),
+        ("ns", r#"#include <metal_stdlib>
+using namespace metal;
+namespace q{constant float k=2;} kernel void m(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]){o[i]=q::k;}
+"#),
+        ("reference", r#"#include <metal_stdlib>
+using namespace metal;
+void inc(thread float &x){x+=1;} kernel void m(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]){float v=o[i]; inc(v); o[i]=v;}
+"#),
+        ("pointer", r#"#include <metal_stdlib>
+using namespace metal;
+float rd(device const float* p, uint k){return p[k];} kernel void m(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]){o[i]=rd(o,i)+*(o+1);}
+"#),
+        ("fconst", r#"#include <metal_stdlib>
+using namespace metal;
+constant bool F [[function_constant(0)]]; kernel void m(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]){o[i]=F?1:0;}
+"#),
+        ("mathfn", r#"#include <metal_stdlib>
+using namespace metal;
+kernel void m(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]){float x=o[i]; o[i]=fract(x)+saturate(x)+mix(x,1.0,0.5)+smoothstep(0.,1.,x)+rsqrt(x)+atan2(x,1.)+fmod(x,2.)+step(0.5,x)+sign(x)+pow(x,2.)+exp2(x)+log10(x)+sinpi(x);}
+"#),
+        ("ternary_swz", r#"#include <metal_stdlib>
+using namespace metal;
+kernel void m(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]){float4 v=float4(1,2,3,4); v.xy=v.zw; o[i]= v.x>0? v.wzyx.x : 0;}
+"#),
+        ("whiledo", r#"#include <metal_stdlib>
+using namespace metal;
+kernel void m(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]){uint k=0; do{k++;}while(k<4); while(k){k--; if(k==2) continue;} o[i]=k;}
+"#),
+        ("array", r#"#include <metal_stdlib>
+using namespace metal;
+constant float T[3]={1,2,3}; kernel void m(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]){float a[4]={0}; for(uint k=0;k<3;k++) a[k]=T[k]; o[i]=a[i%4];}
+"#),
+        ("devref", r#"#include <metal_stdlib>
+using namespace metal;
+struct P{float x; float3 v; float a[3];}; void up(device P& p, device float& y){p.x+=p.a[1]; p.v.y=2; y=p.x;} kernel void m(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]){ }
+"#),
+        ("devref2", r#"#include <metal_stdlib>
+using namespace metal;
+struct P{float x; float3 v;}; void up(device P& p, device P* q){p.x+=1; p.v.y=2; q[1].x=p.x; (q+1)->v = float3(0);} kernel void m(device P* p [[buffer(0)]], uint i [[thread_position_in_grid]]){ up(p[i], p); up(*p, p+i); P t=p[i]; p[i+1]=t;}
+"#),
+        ("const", r#"#include <metal_stdlib>
+using namespace metal;
+struct U{float s; float4 c;}; float f(constant U& u){return u.s+u.c.x;} kernel void m(constant U& u [[buffer(1)]], device float* o [[buffer(0)]]){o[0]=f(u);}
+"#),
+        ("for", r#"#include <metal_stdlib>
+using namespace metal;
+bool lt(uint a){return a<4;} kernel void m(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]){ for(uint k=0; lt(k) && k<3; k++){ if(k) continue; o[k]=1;} uint n=3; while(n && o[0]>0){n--;} do{n++;}while(n<2 || n==0);}
+"#),
+        ("meth", r#"#include <metal_stdlib>
+using namespace metal;
+class C{ float v; float w; public: void set(float a){v=a; this->w=2;} float get() const {return v*w;} float twice() const {return get()*2;}}; kernel void m(device C* c [[buffer(0)]], device float* o [[buffer(1)]]){C l; l.set(3); o[0]=l.twice()+c[0].get(); c[1].set(1);}
+"#),
+        ("mth", r#"#include <metal_stdlib>
+using namespace metal;
+kernel void m(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]){float3 v=float3(o[i]); v=copysign(v,-v)+fdim(v,v*2)+max3(v,v,v)+median3(v,v,v)+sinpi(v)+log10(v); o[i]=length_squared(v)+distance_squared(v,v)+powr(o[i],2.0);}
+"#),
+    ];
+    for (name, source) in cases {
+        let entries = rdna3::shader::msl::compile_source(source).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for entry in entries {
+            let path = std::env::temp_dir().join(format!("msl-feature-{}-{name}.spv", std::process::id()));
+            std::fs::write(&path, &entry.spirv).unwrap();
+            if let Ok(out) = std::process::Command::new("spirv-val").args(["--target-env", "vulkan1.1"]).arg(&path).output() {
+                assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}

@@ -33,6 +33,8 @@ struct Compiler {
     layout_cache: HashMap<(u32, Layout), u32>,
     decorated_arrays: HashSet<u32>,
 
+    spec_constants: HashMap<String, u32>,
+
     builtin_inputs: HashMap<u32, u32>,
     writes_depth: bool,
     interface: Vec<u32>,
@@ -72,6 +74,7 @@ impl Compiler {
             wrapper_cache: HashMap::new(),
             layout_cache: HashMap::new(),
             decorated_arrays: HashSet::new(),
+            spec_constants: HashMap::new(),
             builtin_inputs: HashMap::new(),
             writes_depth: false,
             interface: Vec::new(),
@@ -82,6 +85,9 @@ impl Compiler {
         };
         c.capability(1); // Shader
         for (i, g) in c.globals.iter().enumerate() {
+            if g.attrs.iter().any(|a| a.name == "function_constant") {
+                continue;
+            }
             if g.is_const {
                 if c.global_const_map.insert(g.name.clone(), i).is_some() {
                     return Err(format!("duplicate global constant `{}`", g.name));
@@ -535,6 +541,7 @@ impl Compiler {
 struct Local {
     ptr: u32,
     ty: Ty,
+    sc: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -543,6 +550,8 @@ struct BufferRef {
     elem: Ty,
     is_array: bool,
     sc: u32,
+    /// `ptr` is already an element pointer (variable pointer), not a Block wrapper.
+    raw: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -590,6 +599,7 @@ struct BlockData {
 }
 
 struct FnCtx {
+    order: Vec<usize>,
     ret_ty: Ty,
     blocks: Vec<BlockData>,
     cur: usize,
@@ -605,6 +615,7 @@ struct FnCtx {
 impl FnCtx {
     fn new(ret_ty: Ty) -> Self {
         FnCtx {
+            order: Vec::new(),
             ret_ty,
             blocks: Vec::new(),
             cur: 0,
@@ -635,6 +646,7 @@ impl Compiler {
 
     fn switch_block(&mut self, ctx: &mut FnCtx, idx: usize) {
         ctx.cur = idx;
+        ctx.order.push(idx);
     }
 
     fn emit(&mut self, ctx: &mut FnCtx, op: u32, ops: &[u32]) {
@@ -679,7 +691,7 @@ impl Compiler {
         ctx.scopes
             .last_mut()
             .expect("scope stack")
-            .insert(name.to_string(), Local { ptr: id, ty: ty.clone() });
+            .insert(name.to_string(), Local { ptr: id, ty: ty.clone(), sc: SC_FUNCTION });
         Ok(id)
     }
 
@@ -783,6 +795,17 @@ impl Compiler {
         extra: &[u32],
         target: &Ty,
     ) -> Result<u32, String> {
+        if br.raw {
+            if extra.is_empty() {
+                return Ok(br.ptr);
+            }
+            let ptr_ty = self.ty_id_ptr(target, br.sc)?;
+            let out = self.id();
+            let mut ops = vec![ptr_ty, out, br.ptr];
+            ops.extend_from_slice(extra);
+            self.emit(ctx, 67, &ops); // OpPtrAccessChain
+            return Ok(out);
+        }
         let mut indices = Vec::with_capacity(2 + extra.len());
         indices.push(self.const_u32(0)?);
         if br.is_array && extra.is_empty() {
@@ -919,5 +942,6 @@ include!("expr_helpers.rs");
 include!("lower_expr.rs");
 include!("sample_helpers.rs");
 include!("lower_stmt.rs");
+include!("calls.rs");
 include!("entry_helpers.rs");
 include!("entry.rs");

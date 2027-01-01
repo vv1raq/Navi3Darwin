@@ -166,9 +166,7 @@ impl Compiler {
             Stmt::If(cond, then, els) => {
                 let cv = self.eval(ctx, cond)?;
                 let (cid, cty) = self.as_rvalue(ctx, cv)?;
-                if cty != Ty::Bool {
-                    return Err("if condition must be a scalar bool".into());
-                }
+                let cid = self.to_bool(ctx, cid, &cty)?;
                 let then_b = self.new_block(ctx);
                 let else_b = self.new_block(ctx);
                 let merge_b = self.new_block(ctx);
@@ -198,6 +196,8 @@ impl Compiler {
                     self.emit_stmt(ctx, init)?;
                 }
                 let header = self.new_block(ctx);
+                let test = self.new_block(ctx);
+                let test_label = ctx.blocks[test].label;
                 let body_b = self.new_block(ctx);
                 let cont = self.new_block(ctx);
                 let merge = self.new_block(ctx);
@@ -208,12 +208,12 @@ impl Compiler {
                 self.emit_branch(ctx, header_label);
                 self.switch_block(ctx, header);
                 self.emit(ctx, 246, &[merge_label, cont_label, 0]); // OpLoopMerge
+                self.emit_branch(ctx, test_label);
+                self.switch_block(ctx, test);
                 if let Some(c) = cond {
                     let cv = self.eval(ctx, c)?;
                     let (cid, cty) = self.as_rvalue(ctx, cv)?;
-                    if cty != Ty::Bool {
-                        return Err("for-loop condition must be a scalar bool".into());
-                    }
+                    let cid = self.to_bool(ctx, cid, &cty)?;
                     self.emit_branch_cond(ctx, cid, body_label, merge_label);
                 } else {
                     self.emit_branch(ctx, body_label);
@@ -238,6 +238,8 @@ impl Compiler {
             }
             Stmt::While(cond, body) => {
                 let header = self.new_block(ctx);
+                let test = self.new_block(ctx);
+                let test_label = ctx.blocks[test].label;
                 let body_b = self.new_block(ctx);
                 let cont = self.new_block(ctx);
                 let merge = self.new_block(ctx);
@@ -248,11 +250,11 @@ impl Compiler {
                 self.emit_branch(ctx, header_label);
                 self.switch_block(ctx, header);
                 self.emit(ctx, 246, &[merge_label, cont_label, 0]);
+                self.emit_branch(ctx, test_label);
+                self.switch_block(ctx, test);
                 let cv = self.eval(ctx, cond)?;
                 let (cid, cty) = self.as_rvalue(ctx, cv)?;
-                if cty != Ty::Bool {
-                    return Err("while-loop condition must be a scalar bool".into());
-                }
+                let cid = self.to_bool(ctx, cid, &cty)?;
                 self.emit_branch_cond(ctx, cid, body_label, merge_label);
                 self.switch_block(ctx, body_b);
                 ctx.scopes.push(HashMap::new());
@@ -293,10 +295,8 @@ impl Compiler {
                 self.switch_block(ctx, cont);
                 let cv = self.eval(ctx, cond)?;
                 let (cid, cty) = self.as_rvalue(ctx, cv)?;
-                if cty != Ty::Bool {
-                    return Err("do-while condition must be a scalar bool".into());
-                }
-                self.emit_branch_cond(ctx, cid, body_label, merge_label);
+                let cid = self.to_bool(ctx, cid, &cty)?;
+                self.emit_branch_cond(ctx, cid, header_label, merge_label);
                 self.switch_block(ctx, merge);
                 Ok(())
             }
@@ -446,6 +446,9 @@ impl Compiler {
     fn setup_globals(&mut self, set: u32) -> Result<(), String> {
         let globals = self.globals.clone();
         for g in &globals {
+            if g.attrs.iter().any(|a| a.name == "function_constant") {
+                continue;
+            }
             if g.is_const {
                 continue;
             }
@@ -467,7 +470,7 @@ impl Compiler {
                     // OpVariable ptr_ty_id var_id Workgroup
                     self.globals_code.extend([hdr(59, 4), ptr_ty_id, var_id, SC_WORKGROUP]);
                     // Workgroup vars must not be in interface for Vulkan? They are private to workgroup; but SPIR-V allows; better not add to interface.
-                    self.global_plain_vars.insert(g.name.clone(), Local { ptr: var_id, ty: g.ty.clone() });
+                    self.global_plain_vars.insert(g.name.clone(), Local { ptr: var_id, ty: g.ty.clone(), sc: SC_WORKGROUP });
                 }
                 SC_STORAGE_BUFFER | SC_UNIFORM => {
                     let binding = attr_num(&g.attrs, "buffer").ok_or_else(|| {
@@ -483,7 +486,7 @@ impl Compiler {
                     let var_id = self.add_global_var(&wrapper, sc, set, binding)?;
                     let kind = if sc == SC_UNIFORM { BindingKind::UniformBuffer } else { BindingKind::StorageBuffer };
                     self.bindings.push(BindingInfo { set, binding, msl_index: binding, kind, stage: self.stage });
-                    self.global_var_map.insert(g.name.clone(), Val::Buf(BufferRef { ptr: var_id, elem: laid, is_array: is_ptr, sc }));
+                    self.global_var_map.insert(g.name.clone(), Val::Buf(BufferRef { ptr: var_id, elem: laid, is_array: is_ptr, sc, raw: false }));
                 }
                 _ => return Err(format!("unsupported address space for global `{}`", g.name)),
             }
@@ -522,9 +525,9 @@ impl Compiler {
         let var_id = self.id();
         self.globals_code.extend([hdr(59, 4), ptr_ty_id, var_id, SC_WORKGROUP]);
         if is_ptr {
-            ctx.names.insert(p.name.clone(), Val::Buf(BufferRef { ptr: var_id, elem: var_ty, is_array: true, sc: SC_WORKGROUP }));
+            ctx.names.insert(p.name.clone(), Val::Buf(BufferRef { ptr: var_id, elem: var_ty, is_array: true, sc: SC_WORKGROUP, raw: false }));
         } else {
-            ctx.names.insert(p.name.clone(), Val::Buf(BufferRef { ptr: var_id, elem: var_ty, is_array: false, sc: SC_WORKGROUP }));
+            ctx.names.insert(p.name.clone(), Val::Buf(BufferRef { ptr: var_id, elem: var_ty, is_array: false, sc: SC_WORKGROUP, raw: false }));
         }
         Ok(())
     }
@@ -575,6 +578,7 @@ impl Compiler {
                 elem: laid,
                 is_array: is_ptr,
                 sc,
+                raw: false,
             }),
         );
         Ok(())
@@ -1296,7 +1300,11 @@ impl Compiler {
         let param_tys: Vec<Ty> = if is_entry {
             Vec::new()
         } else {
-            f.params.iter().map(|p| p.ty.clone()).collect()
+            let mut tys = Vec::new();
+            for p in &f.params {
+                tys.push(self.param_abi(p)?);
+            }
+            tys
         };
         let fn_ty = Ty::Function(Box::new(ret_ty.clone()), param_tys.clone());
         let fn_ty_id = self.ty_id(&fn_ty)?;
@@ -1310,6 +1318,9 @@ impl Compiler {
                 let ptid = self.ty_id(pty)?;
                 let pid = self.id();
                 words.extend([hdr(55, 3), ptid, pid]);
+                if self.bind_indirect_param(&mut ctx, p, pty, pid)? {
+                    continue;
+                }
                 match pty {
                     Ty::Image(img) => {
                         ctx.names.insert(
@@ -1342,8 +1353,17 @@ impl Compiler {
         } else {
             self.setup_entry(&mut ctx, idx)?;
         }
+        if !is_entry {
+            self.bind_fields(&mut ctx, &f)?;
+        }
         self.emit_stmt(&mut ctx, &body)?;
-        for bi in 0..ctx.blocks.len() {
+        let mut order = vec![entry_block];
+        for bi in ctx.order.iter().copied().chain(0..ctx.blocks.len()) {
+            if !order.contains(&bi) {
+                order.push(bi);
+            }
+        }
+        for bi in order {
             words.push(hdr(248, 2));
             words.push(ctx.blocks[bi].label);
             if bi == 0 {

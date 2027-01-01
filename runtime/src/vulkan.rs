@@ -225,6 +225,16 @@ impl VulkanDevice {
             features.mesh_shader = true;
         }
 
+        // Variable pointers (core 1.1) let MSL helpers take `device`/`threadgroup` pointers.
+        let mut pointer_feat = vk::PhysicalDeviceVariablePointersFeatures::default();
+        {
+            let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut pointer_feat);
+            unsafe { instance.get_physical_device_features2(physical, &mut query) };
+        }
+        let mut enabled_pointers = vk::PhysicalDeviceVariablePointersFeatures::default()
+            .variable_pointers_storage_buffer(pointer_feat.variable_pointers_storage_buffer == vk::TRUE)
+            .variable_pointers(pointer_feat.variable_pointers == vk::TRUE);
+
         let enabled_ext_ptrs: Vec<*const i8> = enabled_ext_names.iter().map(|n| n.as_ptr() as *const i8).collect();
         let mut device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_info)
@@ -246,6 +256,7 @@ impl VulkanDevice {
         // shaderInt64 may be needed for some RT flows; enable opportunistically.
         if supported.shader_int64 == vk::TRUE { enabled.shader_int64 = vk::TRUE; }
         device_info = device_info.enabled_features(&enabled);
+        device_info = device_info.push_next(&mut enabled_pointers);
         if features.ray_tracing_pipeline {
             device_info = device_info.push_next(&mut enabled_bda).push_next(&mut enabled_accel).push_next(&mut enabled_rt);
         } else if features.buffer_device_address {

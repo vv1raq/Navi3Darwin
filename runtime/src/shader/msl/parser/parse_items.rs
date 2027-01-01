@@ -171,7 +171,7 @@ impl Parser {
                 self.parse_enum()?;
                 continue;
             }
-            if self.at_ident("struct") {
+            if self.at_ident("struct") || self.at_ident("class") {
                 self.parse_struct()?;
                 continue;
             }
@@ -407,8 +407,16 @@ impl Parser {
             return self.err(format!("duplicate struct `{name}`"));
         }
         self.expect_op("{")?;
+        // Registered up front so member functions can name their own type.
+        let id = self.structs.len() as u32;
+        self.structs.push(StructDef { name: name.clone(), fields: Vec::new() });
+        self.struct_names.insert(name.clone(), id);
         let mut fields = Vec::new();
         while !self.at_op("}") {
+            if self.eat_ident_kw("public") || self.eat_ident_kw("private") || self.eat_ident_kw("protected") {
+                self.expect_op(":")?;
+                continue;
+            }
             if matches!(self.peek(), Tok::Eof) {
                 return self.err(format!("unterminated struct `{name}` (missing `}}`)"));
             }
@@ -417,10 +425,24 @@ impl Parser {
                 return self.err("stage qualifier is not valid on a struct field");
             }
             let pty = self.parse_type(q.space)?;
+            let fname = self.expect_ident()?;
+            if self.at_op("(") {
+                self.parse_function(q, pty, format!("{name}::{fname}"))?;
+                if let Some(f) = self.funcs.last_mut() {
+                    f.params.insert(0, Param {
+                        name: "this".into(),
+                        ty: Ty::Ptr(Box::new(Ty::Struct(id)), STORAGE_FUNCTION),
+                        is_ref: true,
+                        space: Some(STORAGE_FUNCTION),
+                        attrs: Vec::new(),
+                    });
+                }
+                let _ = self.eat_op(";");
+                continue;
+            }
             if pty.ty == Ty::Void {
                 return self.err(format!("struct `{name}` field cannot have type void"));
             }
-            let fname = self.expect_ident()?;
             let mut ty = pty.ty;
             let dims = self.parse_array_dims()?;
             for d in dims.into_iter().rev() {
@@ -436,9 +458,7 @@ impl Parser {
         }
         self.expect_op("}")?;
         let _ = self.eat_op(";");
-        let id = self.structs.len() as u32;
-        self.structs.push(StructDef { name: name.clone(), fields });
-        self.struct_names.insert(name, id);
+        self.structs[id as usize].fields = fields;
         Ok(())
     }
 
@@ -482,7 +502,11 @@ impl Parser {
             }
         }
         self.expect_op(")")?;
-        let attrs = self.parse_attrs()?;
+        let const_method = self.eat_ident_kw("const");
+        let mut attrs = self.parse_attrs()?;
+        if const_method {
+            attrs.push(Attr { name: "const_method".into(), args: Vec::new() });
+        }
         let body = if self.eat_op("{") {
             self.pos -= 1;
             Some(self.parse_block()?)

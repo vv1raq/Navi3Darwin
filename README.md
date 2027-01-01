@@ -126,6 +126,18 @@ make metal-plugin-bundle
 
 Output: `build/Navi3MetalPlugin.metalplugin`.
 
+### MSL language coverage
+
+Also supported: user functions taking `thread`, `device` and `threadgroup` references, `device` pointers and `constant T&`; pointer offsets; `struct`/`class` member functions; `namespace` (flattened); `[[function_constant(n)]]` as specialization constant `n`.
+
+Known gaps:
+
+- Inline `constexpr sampler` declarations and argument buffers are rejected.
+- Indexing a `[[threadgroup(n)]]` pointer parameter produces invalid SPIR-V.
+- The Metal runtime does not pass function constant values yet, so they read as zero/false.
+- Device pointer parameters need the Vulkan `variablePointersStorageBuffer` feature.
+- This is a subset of MSL, not the whole language or standard library.
+
 ## What Is Needed
 
 **Testers with RX 7000 series cards** (RX 7600 / 7700 XT / 7800 XT / 7900 XTX / etc.) willing to test bring-up in a controlled macOS/Hackintosh environment.
