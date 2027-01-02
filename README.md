@@ -4,7 +4,8 @@ Experimental macOS driver for AMD RDNA 3 (Navi 3x) GPUs.
 
 **Main target:** AMD RX 7800 XT (Navi 32, `0x747E`)  
 **Status:** pre-alpha / experimental (no hardware-validated acceleration, Metal, or display output yet)  
-**Current version:** 0.0.1f
+**Current version:** 0.0.1f  
+**Pre-built releases:** [Navi3Darwin](https://github.com/vv1raq/Navi3Darwin/releases) (KEXT, `.pkg`, runtime, plugin, docs) · [naviprobe](https://github.com/vv1raq/naviprobe/releases) (GUI installers for macOS + Windows)
 
 ## Overview
 
@@ -187,35 +188,41 @@ Options:
 
 A cross-platform GUI installer is maintained in a separate repository:
 
-🔗 **[vv1raq/naviprobe](https://github.com/vv1raq/naviprobe)** — "Installer Navi3Darwin Driver"
+🔗 **[vv1raq/naviprobe](https://github.com/vv1raq/naviprobe)** — "Installer Navi3Darwin Driver"  
+📦 **Pre-built assets:** [Navi3Darwin Releases](https://github.com/vv1raq/Navi3Darwin/releases) (`.tar.gz` + `.pkg`) · [naviprobe Releases](https://github.com/vv1raq/naviprobe/releases) (`naviprobe.exe`, `Navi3Darwin-Installer.zip`)
 
 | Platform | App | Tech | Features |
 |----------|-----|------|----------|
 | **macOS** | `Navi3Darwin Installer.app` | SwiftUI (universal `arm64` + `x86_64`) | Self-contained `.app` with bundled payload (KEXT, Metal plugin, `rdna3ctl`). System target (`/Library/Extensions`, `/Library/Metal`, `/usr/local/bin`) and OpenCore EFI target. Runs `check-kext-bundle.sh` before install. No SIP/policy changes, no auto-load. |
 | **Windows** | `NaviProbe` | Rust + `eframe`/`egui` | Detects RDNA 3 GPUs via SetupAPI. Downloads OpenCore, standard kexts (Lilu, VirtualSMC, WhateverGreen), AMD_Vanilla patches, macOS Recovery. Generates `config.plist` (MacPro7,1 SMBIOS). Builds bootable USB (GPT + FAT32 EFI + Recovery) or installs OpenCore to internal disk ESP. Validates payload (SHA-256). Legacy OpenCore EFI tab copies KEXT with backup/report. |
 
-**macOS build (from `naviprobe` repo):**
+**Pre-built downloads (recommended):**
+- **macOS installer app:** `Navi3Darwin-<version>-Installer.zip` from [naviprobe releases](https://github.com/vv1raq/naviprobe/releases) — contains `Navi3Darwin Installer.app` with embedded payload
+- **Windows installer:** `naviprobe.exe` or `naviprobe-<version>-windows-x86_64.zip` from [naviprobe releases](https://github.com/vv1raq/naviprobe/releases)
+- **Driver artifacts (KEXT, plugin, runtime):** `Navi3Darwin-<version>-macos.tar.gz` from [Navi3Darwin releases](https://github.com/vv1raq/Navi3Darwin/releases)
+- **System .pkg installer:** `Navi3Darwin-<version>.pkg` from [Navi3Darwin releases](https://github.com/vv1raq/Navi3Darwin/releases)
+
+**Build from source (if needed):**
 ```bash
-# Build driver artifacts first (in sibling Navi3Darwin checkout)
+# macOS installer app (from naviprobe repo, requires built driver artifacts)
 cd ../Navi3Darwin
 make kext
 cd runtime && cargo build --release --features accel
 cd ../.. && make metal-plugin-bundle
 
-# Build the installer app
 cd naviprobe
 ./macos/build.sh --version 0.0.1f --zip
 # Output: build/Navi3Darwin Installer.app, dist/Navi3Darwin-<version>-Installer.zip
 ```
 
-**Windows build:**
 ```bash
+# Windows installer (from naviprobe repo)
 cd naviprobe
 cargo build --manifest-path windows/Cargo.toml --release
 # Output: build/windows/release/naviprobe.exe
 ```
 
-Both installers are **unsigned / not notarized** (ad-hoc signed on macOS). The KEXT is unsigned. Loading requires appropriate macOS kext consent / policy. Pre-alpha — may hang or panic.
+All installers and KEXTs are **unsigned / not notarized** (ad-hoc signed on macOS). Loading requires appropriate macOS kext consent / policy. Pre-alpha — may hang or panic.
 
 ### Metal plugin bundle (macOS)
 
@@ -257,7 +264,7 @@ Please open an issue with:
 - CAMetalLayer/IOSurface/standalone presenter path exists but is not hardware-verified.
 - MSL and AIR support is partial. SPIR-V validation checks the generated module without executing it on a GPU.
 - DCN cold bring-up/power management/HDMI/full DML path is incomplete.
-- KEXT is unsigned; installer scripts are provided (`tools/make-installer-pkg.sh`, `tools/install-macos.sh`) but no pre-built packages are distributed.
+- KEXT is unsigned; pre-built artifacts are published on the [Releases page](https://github.com/vv1raq/Navi3Darwin/releases) (`.tar.gz` with KEXT, Metal plugin, `rdna3ctl`, docs, tools; `.pkg` installer).
 - User clients do not enforce privilege checks yet.
 - Experimental software: may hang or panic.
 
