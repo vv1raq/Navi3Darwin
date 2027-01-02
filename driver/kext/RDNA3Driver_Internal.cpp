@@ -230,6 +230,11 @@ bool RDNA3Driver::start(IOService* provider)
     }
 
     if (bringup) {
+        const bool sosAlive = InitPSP();
+        if (!ivars->core.psp_valid) {
+            RollbackBringup(true);
+            return false;
+        }
         ivars->enabledMaster = !(command & 4);
         if (ivars->enabledMaster) ivars->pci->setBusMasterEnable(true);
         if (!PciCommandReady(ivars->pci, true)) {
@@ -244,7 +249,7 @@ bool RDNA3Driver::start(IOService* provider)
             ivars->bringupFlags |= RDNA3_DCN_BRINGUP_DCCG | RDNA3_DCN_BRINGUP_LINK;
         if (getProperty("RDNA3DMUBLoad") == kOSBooleanTrue)
             ivars->bringupFlags |= RDNA3_DCN_BRINGUP_DMUB | RDNA3_DCN_BRINGUP_ALL;
-        if (InitPSP()) {
+        if (sosAlive) {
             if (CompleteDeferredBringup()) {
                 RollbackBringup(true);
                 return false;
@@ -1623,11 +1628,12 @@ struct RDNA3PowerHardware {
         rc = driver->DiscoverIPs();
         if (rc) return rc;
         if (!MatchesFirmwareCatalog(&iv->core)) return RDNA3_E_DATA;
+        rc = rdna3_gmc_probe_aperture(&iv->core);
+        if (rc) return rc;
+        if (!driver->InitPSP()) return RDNA3_E_NOTREADY;
         if (!(command & 4)) iv->pci->setBusMasterEnable(true);
         if (!PciCommandReady(iv->pci, true)) return RDNA3_E_NODEV;
         iv->hardwareEnabled = true;
-        rc = rdna3_gmc_probe_aperture(&iv->core);
-        if (rc || !driver->InitPSP()) return RDNA3_E_NOTREADY;
         rc = driver->CompleteDeferredBringup();
         if (rc) return rc;
         if (!iv->enginesReady || !iv->core.smu_valid ||

@@ -184,6 +184,8 @@ void rdna3_core_shutdown(rdna3_core_t* c)
     if (!c) return;
     rdna3_ring_destroy_all(c);
     for (uint32_t i = 0; i < RDNA3_MAX_DMA; i++) {
+        /* An unacknowledged bootloader command can still read this slot. */
+        if (c->sos_pending == i + 1u) continue;
         if (c->dma[i].used) c->dma[i].pins = 0; /* final device teardown boundary */
         (void)rdna3_dma_free(c, i);
     }

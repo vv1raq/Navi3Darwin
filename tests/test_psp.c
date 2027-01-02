@@ -28,6 +28,8 @@ typedef struct {
     uint32_t delay_ms;
     int      cmd_seen;
     int      all_ones;
+    uint32_t fail_read;
+    uint32_t lose_sos_at;
 } mock_t;
 
 static uint8_t  g_dma[DMA_SIZE];
@@ -47,10 +49,12 @@ static int mock_read32(void* ctx, uint8_t bar, uint32_t off, uint32_t* v)
     }
 
     if (m->all_ones) { *v = 0xFFFFFFFFu; return 0; }
+    if (m->fail_read && off == m->fail_read) return -1;
     if (off / 4 >= MOCK_NREGS) { *v = 0xFFFFFFFFu; return 0; }
 
     if (off == MP0_REG(RDNA3_MP0_SMN_C2PMSG_81)) {
         m->reads81++;
+        if (m->lose_sos_at == m->reads81) { *v = 0; return 0; }
         *v = (m->cmd_seen && m->reads81 >= 2) ? m->status_after : m->status_at_start;
         return 0;
     }
@@ -281,8 +285,37 @@ static void test_device_gone(void)
     init_core(&c, &m);
 
     m.all_ones = 1;
+    assert(rdna3_psp_probe(&c) == RDNA3_E_NODEV && !c.psp_valid);
     assert(rdna3_psp_load_sos(&c, 0x100000ull, 0x1000) == RDNA3_E_NODEV);
     assert(m.writes == 0);
+}
+
+static void test_incomplete_psp_snapshot(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    m.status_at_start = 1;
+    m.bootloader = 0x80000000u;
+    const uint32_t regs[] = { MP0_REG(RDNA3_MP0_SMN_C2PMSG_81),
+        MP0_REG(RDNA3_MP0_SMN_C2PMSG_58), MP0_REG(RDNA3_MP0_SMN_C2PMSG_35) };
+    for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); ++i) {
+        m.fail_read = 0;
+        assert(!rdna3_psp_probe(&c) && c.psp_valid);
+        m.fail_read = regs[i];
+        assert(rdna3_psp_probe(&c) == RDNA3_E_IO);
+        assert(!c.psp_valid && !c.psp_info.flags);
+    }
+    m.fail_read = 0;
+    m.version = 0xffffffffu;
+    assert(rdna3_psp_probe(&c) == RDNA3_E_NODEV && !c.psp_valid);
+    m.version = 1;
+    m.bootloader = 0xffffffffu;
+    assert(rdna3_psp_probe(&c) == RDNA3_E_NODEV && !c.psp_valid);
+    m.bootloader = 0x80000000u;
+    m.lose_sos_at = m.reads81 + 2;
+    assert(rdna3_psp_load_sos(&c, 0x100000ull, 0x1000) == RDNA3_E_NOTREADY);
+    assert(!(c.psp_info.flags & kRDNA3PSPFlagSosAlive) && !m.writes);
 }
 
 static void test_arguments(void)
@@ -365,6 +398,38 @@ static void test_slot_load(void)
     uint8_t* dst = g_dma + (0x200000u - 0x1F0000u);
     for (uint32_t i = 0; i < sos_size; i++) assert(dst[i] == (uint8_t)(0x30 + i));
     for (uint32_t i = sos_size; i < 4096; i++) assert(dst[i] == 0);
+}
+
+static void test_slot_boot_timeout(void)
+{
+    rdna3_core_t c; mock_t m;
+    memset(&m, 0, sizeof(m));
+    init_core(&c, &m);
+    uint32_t slot;
+    uint64_t iova;
+    assert(!rdna3_dma_alloc(&c, DMA_SIZE, &slot, &iova));
+    build_sos(g_dma, 4096, 256, 128);
+    assert(!rdna3_dma_pin(&c, slot));
+    assert(rdna3_psp_load_slot(&c, slot, 4096) == RDNA3_E_BUSY);
+    assert(!rdna3_dma_unpin(&c, slot));
+    assert(rdna3_psp_load_slot(&c, slot, 4096) == RDNA3_E_TIMEDOUT);
+    assert(!m.cmd_seen && !c.sos_pending && !c.dma[slot].pins);
+    m.bootloader = 0x80000000u;
+    assert(rdna3_psp_load_slot(&c, slot, 4096) == RDNA3_E_TIMEDOUT);
+    assert(m.cmd_seen && c.sos_pending == slot + 1 && c.dma[slot].pins == 1);
+    assert(rdna3_dma_free(&c, slot) == RDNA3_E_REJECT);
+    assert(rdna3_psp_load_slot(&c, slot, 4096) == RDNA3_E_BUSY);
+    assert(!rdna3_psp_probe(&c) && c.sos_pending);
+    const uint32_t writes = m.writes;
+    m.status_after = 1;
+    assert(!rdna3_psp_load_slot(&c, slot, 4096) && !c.sos_pending);
+    assert(m.writes == writes && !c.dma[slot].pins);
+    assert(c.psp_info.fwSize == 128 && (c.psp_info.flags & kRDNA3PSPFlagFwLoaded));
+    m.status_after = 0;
+    build_sos(g_dma, 4096, 256, 128);
+    assert(rdna3_psp_load_slot(&c, slot, 4096) == RDNA3_E_TIMEDOUT);
+    rdna3_core_shutdown(&c);
+    assert(g_dma_used && c.dma[slot].pins == 1);
 }
 
 static void test_slot_errors(void)
@@ -787,11 +852,13 @@ int main(void)
     test_bootloader_timeout();
     test_sos_timeout();
     test_device_gone();
+    test_incomplete_psp_snapshot();
     test_arguments();
     test_probe_no_discovery();
     test_probe_not_alive();
     test_probe_wrong_mp0_version();
     test_slot_load();
+    test_slot_boot_timeout();
     test_slot_errors();
     test_slot_needs_cpu_mapping();
     test_vram_load();

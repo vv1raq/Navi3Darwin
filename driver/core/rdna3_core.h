@@ -93,7 +93,8 @@ typedef struct {
     uint8_t          smu_valid;     /* set once the SMU v13 probe has succeeded */
     uint8_t          smu_busy;      /* mailbox in-flight guard (single-threaded bring-up) */
     RDNA3SMUInfo     smu_info;
-    uint8_t          psp_valid;     /* set once MP0 has been resolved through discovery */
+    uint8_t          psp_valid;     /* complete PSP register snapshot */
+    uint32_t         sos_pending;   /* DMA slot + 1 until SOS boot is confirmed */
     RDNA3PSPInfo     psp_info;
     uint8_t          vram_aperture_valid;  /* rdna3_gmc_probe_aperture() succeeded */
     uint64_t         vram_fb_start;        /* MC address of VRAM offset 0 (fb_start) */

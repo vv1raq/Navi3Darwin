@@ -29,10 +29,11 @@ static void psp_delay(rdna3_core_t* c, uint32_t ms)
 
 /* Read C2PMSG_81/C2PMSG_35/C2PMSG_58 into c->psp_info. `fw_addr`/`fw_size`
  * describe a load performed by this driver, or are zero for a plain probe. */
-static void psp_capture(rdna3_core_t* c, uint32_t base, uint64_t fw_addr, uint32_t fw_size)
+static int psp_capture(rdna3_core_t* c, uint32_t base, uint64_t fw_addr, uint32_t fw_size)
 {
     RDNA3PSPInfo info;
-    uint32_t v = 0;
+    c->psp_valid = 0;
+    memset(&c->psp_info, 0, sizeof(c->psp_info));
 
     memset(&info, 0, sizeof(info));
     info.mp0Base = base;
@@ -40,21 +41,23 @@ static void psp_capture(rdna3_core_t* c, uint32_t base, uint64_t fw_addr, uint32
     info.fwSize = fw_size;
     info.flags = kRDNA3PSPFlagValid;
 
-    if (!rdna3_reg_read(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_81), &v)) {
-        info.status = v;
-        if (v) {
-            info.flags |= kRDNA3PSPFlagSosAlive;
-            if (rdna3_reg_read(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_58), &v))
-                info.sosVersion = 0;
-            else
-                info.sosVersion = v;
-        }
+    int rc = rdna3_reg_read(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_81), &info.status);
+    if (rc) return rc;
+    if (info.status == 0xffffffffu) return RDNA3_E_NODEV;
+    if (info.status) {
+        rc = rdna3_reg_read(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_58), &info.sosVersion);
+        if (rc) return rc;
+        if (info.sosVersion == 0xffffffffu) return RDNA3_E_NODEV;
+        info.flags |= kRDNA3PSPFlagSosAlive;
     }
-    (void)rdna3_reg_read(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_35), &info.bootloader);
-    if (fw_addr) info.flags |= kRDNA3PSPFlagFwLoaded;
+    rc = rdna3_reg_read(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_35), &info.bootloader);
+    if (rc) return rc;
+    if (info.bootloader == 0xffffffffu) return RDNA3_E_NODEV;
+    if (fw_addr && info.status) info.flags |= kRDNA3PSPFlagFwLoaded;
 
     c->psp_info = info;
     c->psp_valid = 1;
+    return RDNA3_OK;
 }
 
 int rdna3_psp_probe(rdna3_core_t* c)
@@ -63,12 +66,18 @@ int rdna3_psp_probe(rdna3_core_t* c)
     int rc;
 
     if (!c) return RDNA3_E_INVAL;
+    const uint64_t addr = c->sos_pending ? c->psp_info.fwMcAddr : 0;
+    const uint32_t size = c->sos_pending ? c->psp_info.fwSize : 0;
     c->psp_valid = 0;
     memset(&c->psp_info, 0, sizeof(c->psp_info));
     if ((rc = psp_resolve(c, &base))) return rc;
 
-    psp_capture(c, base, 0, 0);
-    return RDNA3_OK;
+    rc = psp_capture(c, base, addr, size);
+    if (!rc && c->sos_pending && (c->psp_info.flags & kRDNA3PSPFlagSosAlive)) {
+        rc = rdna3_dma_unpin(c, c->sos_pending - 1u);
+        if (!rc) c->sos_pending = 0;
+    }
+    return rc;
 }
 
 /* psp_v13_0_wait_for_bootloader(): C2PMSG_35 must have bit 31 set. The low
@@ -98,21 +107,25 @@ static int psp_wait_sos_change(rdna3_core_t* c, uint32_t base, uint32_t old)
         int rc = rdna3_reg_read(c, reg, &v);
         if (rc) return rc;
         if (v == 0xFFFFFFFFu) return RDNA3_E_NODEV;
-        if (v != old) return RDNA3_OK;
+        if (v && v != old) return RDNA3_OK;
         psp_delay(c, 1);
     }
     return RDNA3_E_TIMEDOUT;
 }
 
-int rdna3_psp_load_sos(rdna3_core_t* c, uint64_t fw_mc_addr, uint32_t fw_size)
+static int psp_boot_sos(rdna3_core_t* c, uint64_t fw_mc_addr, uint32_t fw_size,
+                        uint32_t slot_plus_one)
 {
     uint32_t base = 0, v81 = 0;
     int rc;
 
     if (!c) return RDNA3_E_INVAL;
+    if (c->sos_pending) return RDNA3_E_BUSY;
     if (fw_size == 0 || fw_size > RDNA3_FW_MAX_SIZE) return RDNA3_E_INVAL;
     if (fw_mc_addr == 0 || (fw_mc_addr & (RDNA3_PSP_FW_ALIGN - 1u))) return RDNA3_E_INVAL;
     if ((fw_mc_addr >> 20) > 0xFFFFFFFFull) return RDNA3_E_INVAL;
+    c->psp_valid = 0;
+    memset(&c->psp_info, 0, sizeof(c->psp_info));
 
     if ((rc = psp_resolve(c, &base))) return rc;
 
@@ -120,8 +133,9 @@ int rdna3_psp_load_sos(rdna3_core_t* c, uint64_t fw_mc_addr, uint32_t fw_size)
     if ((rc = rdna3_reg_read(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_81), &v81))) return rc;
     if (v81 == 0xFFFFFFFFu) return RDNA3_E_NODEV;
     if (v81) {
-        psp_capture(c, base, 0, 0);
-        return RDNA3_OK;
+        rc = psp_capture(c, base, 0, 0);
+        if (rc) return rc;
+        return c->psp_info.status ? RDNA3_OK : RDNA3_E_NOTREADY;
     }
 
     rc = psp_wait_bootloader(c, base);
@@ -131,7 +145,7 @@ int rdna3_psp_load_sos(rdna3_core_t* c, uint64_t fw_mc_addr, uint32_t fw_size)
         rc = psp_wait_bootloader(c, base);
     }
     if (rc) {
-        psp_capture(c, base, 0, 0);
+        if (rc == RDNA3_E_TIMEDOUT) (void)psp_capture(c, base, 0, 0);
         return rc;
     }
 
@@ -139,6 +153,7 @@ int rdna3_psp_load_sos(rdna3_core_t* c, uint64_t fw_mc_addr, uint32_t fw_size)
      * aligned and only the high part is programmed. */
     if ((rc = rdna3_reg_write(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_36),
                               (uint32_t)(fw_mc_addr >> 20)))) return rc;
+    c->sos_pending = slot_plus_one;
     if ((rc = rdna3_reg_write(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_35),
                               RDNA3_PSP_BL__LOAD_SOSDRV))) return rc;
 
@@ -149,21 +164,21 @@ int rdna3_psp_load_sos(rdna3_core_t* c, uint64_t fw_mc_addr, uint32_t fw_size)
     /* Take the reference value after the command, then wait for a change --
      * exactly what psp_wait_for(..., RREG32(C2PMSG_81), 0, CHANGED) does. */
     if ((rc = rdna3_reg_read(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_81), &v81))) return rc;
-    if (v81 == 0xFFFFFFFFu) { psp_capture(c, base, fw_mc_addr, fw_size); return RDNA3_E_NODEV; }
+    if (v81 == 0xFFFFFFFFu) return RDNA3_E_NODEV;
 
-    if ((rc = psp_wait_sos_change(c, base, v81))) {
-        /* One recovery attempt: re-read status; if SOS came up late, treat as success. */
-        uint32_t cur = 0;
-        if (!rdna3_reg_read(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_81), &cur) && cur && cur != 0xFFFFFFFFu) {
-            psp_capture(c, base, fw_mc_addr, fw_size);
-            return RDNA3_OK;
-        }
-        psp_capture(c, base, fw_mc_addr, fw_size);
-        return rc;
-    }
-
-    psp_capture(c, base, fw_mc_addr, fw_size);
+    rc = psp_wait_sos_change(c, base, v81);
+    if (rc && rc != RDNA3_E_TIMEDOUT) return rc;
+    /* A late SOS is acceptable only after a complete, valid snapshot. */
+    int capture = psp_capture(c, base, fw_mc_addr, fw_size);
+    if (capture) return capture;
+    if (!c->psp_info.status) return rc ? rc : RDNA3_E_NOTREADY;
+    c->sos_pending = 0;
     return RDNA3_OK;
+}
+
+int rdna3_psp_load_sos(rdna3_core_t* c, uint64_t fw_mc_addr, uint32_t fw_size)
+{
+    return psp_boot_sos(c, fw_mc_addr, fw_size, 0);
 }
 
 int rdna3_psp_load_slot(rdna3_core_t* c, uint32_t slot, uint32_t blob_size)
@@ -174,6 +189,15 @@ int rdna3_psp_load_slot(rdna3_core_t* c, uint32_t slot, uint32_t blob_size)
     if (!c || slot >= RDNA3_MAX_DMA) return RDNA3_E_INVAL;
     if (!c->dma[slot].used || c->dma[slot].size == 0) return RDNA3_E_NOENT;
     if (blob_size == 0 || blob_size > c->dma[slot].size) return RDNA3_E_INVAL;
+    if (c->sos_pending) {
+        /* The first attempt already compacted the image in place. Poll the
+         * outstanding command instead of parsing or uploading the slot again. */
+        if (c->sos_pending != slot + 1u) return RDNA3_E_BUSY;
+        rc = rdna3_psp_probe(c);
+        if (rc) return rc;
+        return c->sos_pending ? RDNA3_E_BUSY : RDNA3_OK;
+    }
+    if (c->dma[slot].pins) return RDNA3_E_BUSY;
     if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
 
     if ((rc = rdna3_dma_get(c, slot, &opaque))) return rc;
@@ -190,10 +214,13 @@ int rdna3_psp_load_slot(rdna3_core_t* c, uint32_t slot, uint32_t blob_size)
 
     /* The PSP wants the SOS payload at the start of the 1 MB window, not the
      * whole .bin file (amdgpu psp_copy_fw() copies only sos.start_addr/size). */
+    if ((rc = rdna3_dma_pin(c, slot))) return rc;
     memmove(base + off, base + fw.sos_offset, fw.sos_size);
     memset(base + off + fw.sos_size, 0, RDNA3_FW_MAX_SIZE - fw.sos_size);
 
-    return rdna3_psp_load_sos(c, aligned, fw.sos_size);
+    rc = psp_boot_sos(c, aligned, fw.sos_size, slot + 1u);
+    if (!c->sos_pending) (void)rdna3_dma_unpin(c, slot);
+    return rc;
 }
 
 /* Collect up to RDNA3_VRAM_MAX_REGIONS reserved regions from the layout that
@@ -448,6 +475,7 @@ int rdna3_psp_load_vram(rdna3_core_t* c, uint32_t slot, uint32_t blob_size,
     int rc;
 
     if (!c || slot >= RDNA3_MAX_DMA) return RDNA3_E_INVAL;
+    if (c->sos_pending) return RDNA3_E_BUSY;
     if (!c->dma[slot].used || c->dma[slot].size == 0) return RDNA3_E_NOENT;
     if (blob_size == 0 || blob_size > c->dma[slot].size) return RDNA3_E_INVAL;
     if (!c->hal.dma_cpu || !c->hal.mmio_write32) return RDNA3_E_UNSUPP;
@@ -1155,7 +1183,8 @@ static int psp_wait_bootload(rdna3_core_t* c, const RDNA3IPEntry* gc)
         if (rdna3_reg_read(c, psp_reg(gc->base[0], 0x0f40u), &stat) ||
             rdna3_reg_read(c, psp_reg(gc->base[1], 0x4e82u), &boot))
             return RDNA3_E_IO;
-        if (stat == 0 && boot != 0xFFFFFFFFu && (boot & 0x80000000u)) return RDNA3_OK;
+        if (stat == 0xffffffffu || boot == 0xffffffffu) return RDNA3_E_NODEV;
+        if (stat == 0 && (boot & 0x80000000u)) return RDNA3_OK;
         psp_delay(c, 1);
     }
     return RDNA3_E_TIMEDOUT;
