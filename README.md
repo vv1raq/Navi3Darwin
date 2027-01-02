@@ -4,7 +4,7 @@ Experimental macOS driver for AMD RDNA 3 (Navi 3x) GPUs.
 
 **Main target:** AMD RX 7800 XT (Navi 32, `0x747E`)  
 **Status:** pre-alpha / experimental (no hardware-validated acceleration, Metal, or display output yet)  
-**Current version:** 0.0.1f  
+**Current version:** 0.0.2
 **Pre-built releases:** [Navi3Darwin](https://github.com/vv1raq/Navi3Darwin/releases) (KEXT, `.pkg`, runtime, plugin, docs) · [naviprobe](https://github.com/vv1raq/naviprobe/releases) (GUI installers for macOS + Windows)
 
 ## Overview
@@ -129,11 +129,11 @@ Builds a standard macOS installer package that installs the KEXT to `/Library/Ex
 make kext
 
 # Create the installer package
-./tools/make-installer-pkg.sh --kext build/DerivedData/Build/Products/Release/RDNA3Driver.kext --version 0.0.1e
-# Output: dist/Navi3Darwin-0.0.1e.pkg
+./tools/make-installer-pkg.sh --kext build/DerivedData/Build/Products/Release/RDNA3Driver.kext --version 0.0.2
+# Output: dist/Navi3Darwin-0.0.2.pkg
 
 # Install (requires root; SIP/kext consent must be configured)
-sudo installer -pkg dist/Navi3Darwin-0.0.1e.pkg -target /
+sudo installer -pkg dist/Navi3Darwin-0.0.2.pkg -target /
 ```
 
 The `.pkg` only installs the KEXT. It does **not** disable SIP, modify OpenCore, or load the kext automatically.
@@ -247,7 +247,7 @@ cd runtime && cargo build --release --features accel
 cd ../.. && make metal-plugin-bundle
 
 cd naviprobe
-./macos/build.sh --version 0.0.1f --zip
+./macos/build.sh --version 0.0.2 --zip
 # Output: build/Navi3Darwin Installer.app, dist/Navi3Darwin-<version>-Installer.zip
 ```
 

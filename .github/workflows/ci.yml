@@ -19,7 +19,10 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang pkg-config
+          sudo apt-get install -y build-essential clang pkg-config spirv-tools
+
+      - name: Check release versions and KEXT defaults
+        run: python3 tools/check-release.py
 
       - name: C mock tests (gcc)
         run: make test-c
@@ -41,7 +44,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Rust tests
-        run: make test-rust
+        run: RDNA3_VALIDATE_MSL=1 make test-rust
 
       - name: Rust tests (accel feature only, no vulkan-soft dep required)
         run: cd runtime && cargo test --features accel --no-run
@@ -81,7 +84,7 @@ jobs:
         run: ./tools/package-macos.sh --dry-run
 
       - name: Strict release package preflight
-        run: ./tools/release-preflight.sh
+        run: bash tools/release-preflight.sh
 
       - uses: actions/upload-artifact@v4
         with:
