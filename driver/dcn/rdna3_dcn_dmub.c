@@ -194,7 +194,7 @@ static int phy_transmitter(rdna3_core_t* c, uint32_t base, rdna3_dcn_dmub_t* d,
     return dmub_vbios(c, base, d, VB_TRANSMITTER, p, sizeof(p));
 }
 
-static int dp_set_pattern(rdna3_core_t* c, uint32_t base, uint32_t dig, uint32_t tps)
+static int __attribute__((unused)) dp_set_pattern(rdna3_core_t* c, uint32_t base, uint32_t dig, uint32_t tps)
 {
     int rc;
     TRY(wr(c, base, RDNA3_DCN_DP_DPHY_TRAINING_PATTERN_SEL(dig), tps - 1u));
@@ -202,7 +202,7 @@ static int dp_set_pattern(rdna3_core_t* c, uint32_t base, uint32_t dig, uint32_t
 }
 
 /* One training phase: repeat until every lane reports `need`, applying sink-requested levels. */
-static int dp_train_phase(rdna3_core_t* c, uint32_t base, rdna3_dcn_dmub_t* d,
+static int __attribute__((unused)) dp_train_phase(rdna3_core_t* c, uint32_t base, rdna3_dcn_dmub_t* d,
                           const rdna3_dcn_dp_config_t* k, uint8_t dpcd_tps, uint8_t need, uint32_t flags)
 {
     uint8_t set[4] = {0}, st[2], adj[2];
@@ -230,9 +230,31 @@ static int dp_train_phase(rdna3_core_t* c, uint32_t base, rdna3_dcn_dmub_t* d,
     return RDNA3_E_TIMEDOUT;
 }
 
-int rdna3_dcn_dp_enable(rdna3_core_t* c, rdna3_dcn_dmub_t* d, const rdna3_dcn_dp_config_t* k,
-                        uint32_t bringup_flags)
+int rdna3_dcn_dp_enable(rdna3_core_t* c __attribute__((unused)), rdna3_dcn_dmub_t* d __attribute__((unused)),
+                        const rdna3_dcn_dp_config_t* k, uint32_t bringup_flags)
 {
+    /* INCOMPLETE: DP cold bring-up via DMUB lacks:
+     * - UNIPHY/PHY programming (phy_transmitter stubs are incomplete, register offsets UNVERIFIED)
+     * - DP DTO pixel clock programming depends on board-specific reference clocks
+     * - VBIOS command sequence via DMUB is untested on hardware
+     * - Link training PHY configuration (voltage swing/pre-emphasis) is stubbed
+     * Returns RDNA3_E_UNSUPP until PHY programming is implemented and validated on hardware. */
+    if ((bringup_flags & (RDNA3_DCN_BRINGUP_DMUB | RDNA3_DCN_BRINGUP_LINK | RDNA3_DCN_BRINGUP_MODESET)) == 0)
+        return RDNA3_E_INVAL;
+    if (!k) return RDNA3_E_INVAL;
+    if (k->otg >= RDNA3_DCN_MAX_PIPES || k->opp >= RDNA3_DCN_MAX_PIPES || k->dpp >= RDNA3_DCN_MAX_PIPES ||
+        k->dig > 4 || k->phy > 4 || k->aux_inst >= RDNA3_DCN_MAX_AUX || k->hpd_inst >= RDNA3_DCN_MAX_HPD ||
+        k->bpc != 8 || !k->pixclk_100hz || k->pixclk_100hz > 40000000u ||
+        !k->dprefclk_khz || k->dprefclk_khz > 4000000u ||
+        (k->lane_count != 1 && k->lane_count != 2 && k->lane_count != 4) ||
+        (k->link_rate != 0x06 && k->link_rate != 0x0A && k->link_rate != 0x14 && k->link_rate != 0x1E))
+        return RDNA3_E_INVAL;
+    /* Payload bandwidth check: 24 bpp over 8b/10b lanes. */
+    if ((uint64_t)k->pixclk_100hz * 100u * 24u > (uint64_t)k->link_rate * 270000000u * k->lane_count * 8u / 10u)
+        return RDNA3_E_INVAL;
+    return RDNA3_E_UNSUPP;
+
+#if 0  /* Full implementation disabled until PHY/DP link training is complete and validated */
     dcn_loc_t l;
     int rc;
     TRY(check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_DMUB | RDNA3_DCN_BRINGUP_LINK |
@@ -301,13 +323,21 @@ int rdna3_dcn_dp_enable(rdna3_core_t* c, rdna3_dcn_dmub_t* d, const rdna3_dcn_dp
 fail:
     (void)phy_transmitter(c, l.base, d, k, TX_DISABLE, 0);
     return rc;
+#endif
 }
 
 /* ---- DCCG / HUBBUB / DPP / OPP ---- */
 
-int rdna3_dcn_dccg_set_dppclk(rdna3_core_t* c, uint32_t dpp, uint32_t dppclk_khz, uint32_t ref_dppclk_khz,
+int rdna3_dcn_dccg_set_dppclk(rdna3_core_t* c __attribute__((unused)), uint32_t dpp __attribute__((unused)),
+                              uint32_t dppclk_khz __attribute__((unused)), uint32_t ref_dppclk_khz __attribute__((unused)),
                               uint32_t bringup_flags)
 {
+    /* INCOMPLETE: Returns RDNA3_E_UNSUPP. DPPCLK DTO programming without SMU clock programming.
+     * DML does not calculate required DPPCLK; values supplied by caller may be incorrect. */
+    if ((bringup_flags & RDNA3_DCN_BRINGUP_DCCG) == 0) return RDNA3_E_INVAL;
+    return RDNA3_E_UNSUPP;
+
+#if 0  /* Full implementation disabled until SMU clock programming and DML are complete */
     uint32_t base;
     int rc;
     TRY(check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_DCCG));
@@ -317,17 +347,25 @@ int rdna3_dcn_dccg_set_dppclk(rdna3_core_t* c, uint32_t dpp, uint32_t dppclk_khz
     uint32_t phase = (uint32_t)((255ull * dppclk_khz + ref_dppclk_khz - 1u) / ref_dppclk_khz);
     TRY(wr(c, base, RDNA3_DCN_DPPCLK_DTO_PARAM(dpp), phase | (255u << 16)));
     return rmw(c, base, RDNA3_DCN_DPPCLK_DTO_CTRL, 0, 1u << (dpp * 4u));
+#endif
 }
 
-static uint32_t wm_cycles(uint32_t ns, uint32_t refclk_mhz, uint32_t max)
+static uint32_t __attribute__((unused)) wm_cycles(uint32_t ns, uint32_t refclk_mhz, uint32_t max)
 {
     uint64_t v = (uint64_t)ns * refclk_mhz / 1000u;
     return v > max ? max : (uint32_t)v;
 }
 
-int rdna3_dcn_hubbub_set_watermarks(rdna3_core_t* c, const rdna3_dcn_watermarks_t* w, uint32_t refclk_mhz,
-                                    uint32_t bringup_flags)
+int rdna3_dcn_hubbub_set_watermarks(rdna3_core_t* c __attribute__((unused)),
+                                    const rdna3_dcn_watermarks_t* w __attribute__((unused)),
+                                    uint32_t refclk_mhz __attribute__((unused)), uint32_t bringup_flags)
 {
+    /* INCOMPLETE: Returns RDNA3_E_UNSUPP. Watermark values must come from DML (not ported).
+     * Caller-supplied values may be incorrect and cause display underruns. */
+    if ((bringup_flags & RDNA3_DCN_BRINGUP_MODESET) == 0) return RDNA3_E_INVAL;
+    return RDNA3_E_UNSUPP;
+
+#if 0  /* Full implementation disabled until DML is ported */
     dcn_loc_t l;
     int rc;
     TRY(check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_MODESET));
@@ -346,10 +384,19 @@ int rdna3_dcn_hubbub_set_watermarks(rdna3_core_t* c, const rdna3_dcn_watermarks_
         TRY(wr(c, l.base, RDNA3_DCN_DCHUBBUB_ARB_FRAC_URG_BW_FLIP(s), w->frac_urg_bw_flip));
     }
     return RDNA3_OK;
+#endif
 }
 
-int rdna3_dcn_dpp_setup(rdna3_core_t* c, uint32_t dpp, uint32_t width, uint32_t height, uint32_t bringup_flags)
+int rdna3_dcn_dpp_setup(rdna3_core_t* c __attribute__((unused)), uint32_t dpp __attribute__((unused)),
+                        uint32_t width __attribute__((unused)), uint32_t height __attribute__((unused)),
+                        uint32_t bringup_flags)
 {
+    /* INCOMPLETE: Returns RDNA3_E_UNSUPP. DPP setup is a stub (1:1 ARGB8888, scaler/CM bypass).
+     * Real hardware needs proper CSC, gamma, scaler, LUT programming per mode. */
+    if ((bringup_flags & RDNA3_DCN_BRINGUP_MODESET) == 0) return RDNA3_E_INVAL;
+    return RDNA3_E_UNSUPP;
+
+#if 0  /* Full implementation disabled until complete DPP programming is implemented */
     dcn_loc_t l;
     int rc;
     TRY(check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_MODESET));
@@ -365,10 +412,18 @@ int rdna3_dcn_dpp_setup(rdna3_core_t* c, uint32_t dpp, uint32_t width, uint32_t 
     TRY(wr(c, l.base, RDNA3_DCN_RECOUT_START(dpp), 0));
     TRY(wr(c, l.base, RDNA3_DCN_RECOUT_SIZE(dpp), width | (height << 16)));
     return wr(c, l.base, RDNA3_DCN_MPC_SIZE(dpp), width | (height << 16));
+#endif
 }
 
-int rdna3_dcn_opp_setup(rdna3_core_t* c, uint32_t opp, uint32_t width, uint32_t bringup_flags)
+int rdna3_dcn_opp_setup(rdna3_core_t* c __attribute__((unused)), uint32_t opp __attribute__((unused)),
+                        uint32_t width __attribute__((unused)), uint32_t bringup_flags)
 {
+    /* INCOMPLETE: Returns RDNA3_E_UNSUPP. OPP/OPTC setup is a stub (RGB 8bpc, no ODM combine).
+     * Real hardware needs proper bit-depth, dithering, FMT, and ODM programming per mode. */
+    if ((bringup_flags & RDNA3_DCN_BRINGUP_MODESET) == 0) return RDNA3_E_INVAL;
+    return RDNA3_E_UNSUPP;
+
+#if 0  /* Full implementation disabled until complete OPP/OPTC programming is implemented */
     dcn_loc_t l;
     int rc;
     TRY(check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_MODESET));
@@ -380,6 +435,7 @@ int rdna3_dcn_opp_setup(rdna3_core_t* c, uint32_t opp, uint32_t width, uint32_t 
     TRY(rmw(c, l.base, RDNA3_DCN_OPPBUF_CONTROL(opp), 0x0FF73FFFu, width));
     /* OPTC instance matches the OPP in this one-to-one pipe mapping. */
     return rmw(c, l.base, RDNA3_DCN_OPTC_WIDTH_CONTROL(opp), 0x1FFFu, width);
+#endif
 }
 
 /* ---- DMUB firmware + VBIOS staging ---- */

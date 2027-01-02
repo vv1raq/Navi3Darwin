@@ -1,8 +1,23 @@
-/* RDNA 3 HDMI / USB-C DP Alt Mode Implementation */
+/* RDNA 3 HDMI / USB-C DP Alt Mode Implementation
+ *
+ * WARNING: HDMI PHY and DP Alt Mode register programming is UNVERIFIED on real hardware.
+ * All hardware write paths are gated behind RDNA3_DCN_BRINGUP_HDMI_PHY (not enabled by default).
+ * Without the flag, functions return RDNA3_E_UNSUPP to prevent dangerous incomplete writes.
+ */
 #include "rdna3_hdmi.h"
 #include "rdna3_dcn.h"
 #include "rdna3_dcn_regs.h"
 #include <string.h>
+
+/* Bring-up flag for HDMI PHY / USB-C DP Alt Mode programming.
+ * This is separate from RDNA3_DCN_BRINGUP_MODESET/LINK because HDMI PHY
+ * register offsets and sequences are completely unverified and board-specific. */
+#define RDNA3_DCN_BRINGUP_HDMI_PHY  (1u << 4)
+
+static inline int check_hdmi_bringup(uint32_t flags)
+{
+    return (flags & RDNA3_DCN_BRINGUP_HDMI_PHY) ? RDNA3_OK : RDNA3_E_UNSUPP;
+}
 
 /* ============================================================================
  * HDMI InfoFrame Construction
@@ -145,11 +160,14 @@ static void build_drm_infoframe(const rdna3_hdmi_hdr_metadata_t* hdr, uint8_t* o
  * ============================================================================ */
 
 int rdna3_hdmi_phy_init(rdna3_core_t* c, uint32_t phy_base,
-                        const rdna3_hdmi_phy_config_t* config)
+                        const rdna3_hdmi_phy_config_t* config,
+                        uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !config) return RDNA3_E_INVAL;
 
-    int rc = RDNA3_OK;
+    rc = RDNA3_OK;
 
     /* Reset PHY */
     rc = rdna3_hdmi_phy_reg_write(c, phy_base, RDNA3_HDMI_PHY_REG_TX_CTRL, 0x1);  /* Soft reset */
@@ -160,11 +178,11 @@ int rdna3_hdmi_phy_init(rdna3_core_t* c, uint32_t phy_base,
 
     if (config->frl_rate > 0) {
         /* FRL mode (HDMI 2.1) */
-        rc = rdna3_hdmi_phy_config_frl(c, phy_base, config->frl_rate, config->lanes);
+        rc = rdna3_hdmi_phy_config_frl(c, phy_base, config->frl_rate, config->lanes, bringup_flags);
     } else {
         /* TMDS mode */
         rc = rdna3_hdmi_phy_config_tmds(c, phy_base, config->pixel_clock_khz,
-                                        config->bpc, config->tmds_ratio);
+                                        config->bpc, config->tmds_ratio, bringup_flags);
     }
     if (rc) return rc;
 
@@ -191,12 +209,15 @@ int rdna3_hdmi_phy_init(rdna3_core_t* c, uint32_t phy_base,
 
 int rdna3_hdmi_phy_config_tmds(rdna3_core_t* c, uint32_t phy_base,
                                uint32_t pixel_clock_khz, uint8_t bpc,
-                               rdna3_hdmi_tmds_clock_ratio_t ratio)
+                               rdna3_hdmi_tmds_clock_ratio_t ratio,
+                               uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c) return RDNA3_E_INVAL;
     (void)pixel_clock_khz; (void)bpc;
 
-    int rc = RDNA3_OK;
+    rc = RDNA3_OK;
 
     /* Set TMDS clock ratio */
     rc = rdna3_hdmi_phy_reg_write(c, phy_base,
@@ -217,11 +238,14 @@ int rdna3_hdmi_phy_config_tmds(rdna3_core_t* c, uint32_t phy_base,
 }
 
 int rdna3_hdmi_phy_config_frl(rdna3_core_t* c, uint32_t phy_base,
-                              rdna3_hdmi_frl_rate_t frl_rate, uint8_t lanes)
+                              rdna3_hdmi_frl_rate_t frl_rate, uint8_t lanes,
+                              uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c) return RDNA3_E_INVAL;
 
-    int rc = RDNA3_OK;
+    rc = RDNA3_OK;
 
     /* Configure FRL rate */
     uint32_t frl_config = 0;
@@ -258,8 +282,11 @@ int rdna3_hdmi_phy_config_frl(rdna3_core_t* c, uint32_t phy_base,
     return RDNA3_OK;
 }
 
-int rdna3_hdmi_phy_enable(rdna3_core_t* c, uint32_t phy_base, uint8_t enable)
+int rdna3_hdmi_phy_enable(rdna3_core_t* c, uint32_t phy_base, uint8_t enable,
+                          uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c) return RDNA3_E_INVAL;
 
     uint32_t ctrl = 0;
@@ -279,8 +306,11 @@ int rdna3_hdmi_phy_enable(rdna3_core_t* c, uint32_t phy_base, uint8_t enable)
  * ============================================================================ */
 
 int rdna3_hdmi_program_avi_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
-                                     const rdna3_hdmi_avi_infoframe_t* avi)
+                                     const rdna3_hdmi_avi_infoframe_t* avi,
+                                     uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !avi) return RDNA3_E_INVAL;
 
     uint8_t packet[16];
@@ -290,7 +320,7 @@ int rdna3_hdmi_program_avi_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
     for (uint32_t i = 0; i < 4; i++) {
         uint32_t reg_val = packet[i*4] | (packet[i*4+1] << 8) |
                            (packet[i*4+2] << 16) | (packet[i*4+3] << 24);
-        int rc = rdna3_reg_write(c, (hdmi_base + 0x100 + i) * 4, reg_val);
+        rc = rdna3_reg_write(c, (hdmi_base + 0x100 + i) * 4, reg_val);
         if (rc) return rc;
     }
 
@@ -298,8 +328,11 @@ int rdna3_hdmi_program_avi_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
 }
 
 int rdna3_hdmi_program_audio_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
-                                       const rdna3_hdmi_audio_infoframe_t* audio)
+                                       const rdna3_hdmi_audio_infoframe_t* audio,
+                                       uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !audio) return RDNA3_E_INVAL;
 
     uint8_t packet[16];
@@ -308,7 +341,7 @@ int rdna3_hdmi_program_audio_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
     for (uint32_t i = 0; i < 4; i++) {
         uint32_t reg_val = packet[i*4] | (packet[i*4+1] << 8) |
                            (packet[i*4+2] << 16) | (packet[i*4+3] << 24);
-        int rc = rdna3_reg_write(c, (hdmi_base + 0x110 + i) * 4, reg_val);
+        rc = rdna3_reg_write(c, (hdmi_base + 0x110 + i) * 4, reg_val);
         if (rc) return rc;
     }
 
@@ -316,8 +349,11 @@ int rdna3_hdmi_program_audio_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
 }
 
 int rdna3_hdmi_program_vendor_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
-                                        const rdna3_hdmi_vendor_infoframe_t* vendor)
+                                        const rdna3_hdmi_vendor_infoframe_t* vendor,
+                                        uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !vendor) return RDNA3_E_INVAL;
 
     uint8_t packet[32];
@@ -326,7 +362,7 @@ int rdna3_hdmi_program_vendor_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
     for (uint32_t i = 0; i < 8; i++) {
         uint32_t reg_val = packet[i*4] | (packet[i*4+1] << 8) |
                            (packet[i*4+2] << 16) | (packet[i*4+3] << 24);
-        int rc = rdna3_reg_write(c, (hdmi_base + 0x120 + i) * 4, reg_val);
+        rc = rdna3_reg_write(c, (hdmi_base + 0x120 + i) * 4, reg_val);
         if (rc) return rc;
     }
 
@@ -334,8 +370,11 @@ int rdna3_hdmi_program_vendor_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
 }
 
 int rdna3_hdmi_program_drm_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
-                                     const rdna3_hdmi_hdr_metadata_t* hdr)
+                                     const rdna3_hdmi_hdr_metadata_t* hdr,
+                                     uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !hdr) return RDNA3_E_INVAL;
 
     uint8_t packet[32];
@@ -344,7 +383,7 @@ int rdna3_hdmi_program_drm_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
     for (uint32_t i = 0; i < 8; i++) {
         uint32_t reg_val = packet[i*4] | (packet[i*4+1] << 8) |
                            (packet[i*4+2] << 16) | (packet[i*4+3] << 24);
-        int rc = rdna3_reg_write(c, (hdmi_base + 0x130 + i) * 4, reg_val);
+        rc = rdna3_reg_write(c, (hdmi_base + 0x130 + i) * 4, reg_val);
         if (rc) return rc;
     }
 
@@ -356,8 +395,11 @@ int rdna3_hdmi_program_drm_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
  * ============================================================================ */
 
 int rdna3_hdcp_init(rdna3_core_t* c, uint32_t hdcp_base,
-                    rdna3_hdcp_version_t version, rdna3_hdcp_state_t* state)
+                    rdna3_hdcp_version_t version, rdna3_hdcp_state_t* state,
+                    uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !state) return RDNA3_E_INVAL;
     if (version == RDNA3_HDCP_VERSION_NONE) return RDNA3_E_INVAL;
 
@@ -378,8 +420,11 @@ int rdna3_hdcp_init(rdna3_core_t* c, uint32_t hdcp_base,
 }
 
 int rdna3_hdcp_authenticate(rdna3_core_t* c, uint32_t hdcp_base,
-                            rdna3_hdcp_state_t* state)
+                            rdna3_hdcp_state_t* state,
+                            uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !state) return RDNA3_E_INVAL;
     if (state->version < RDNA3_HDCP_VERSION_2_2) return RDNA3_E_UNSUPP;
 
@@ -433,8 +478,11 @@ int rdna3_hdcp_authenticate(rdna3_core_t* c, uint32_t hdcp_base,
 }
 
 int rdna3_hdcp14_authenticate(rdna3_core_t* c, uint32_t hdcp_base,
-                              rdna3_hdcp_state_t* state)
+                              rdna3_hdcp_state_t* state,
+                              uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     (void)c; (void)hdcp_base;
     if (!c || !state) return RDNA3_E_INVAL;
     if (state->version != RDNA3_HDCP_VERSION_1_4) return RDNA3_E_INVAL;
@@ -453,8 +501,11 @@ int rdna3_hdcp14_authenticate(rdna3_core_t* c, uint32_t hdcp_base,
     return RDNA3_OK;
 }
 
-int rdna3_hdcp_set_encryption(rdna3_core_t* c, uint32_t hdcp_base, uint8_t enable)
+int rdna3_hdcp_set_encryption(rdna3_core_t* c, uint32_t hdcp_base, uint8_t enable,
+                              uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c) return RDNA3_E_INVAL;
 
     uint32_t ctrl = 0;
@@ -466,8 +517,11 @@ int rdna3_hdcp_set_encryption(rdna3_core_t* c, uint32_t hdcp_base, uint8_t enabl
     return rdna3_reg_write(c, (hdcp_base + 0x00) * 4, ctrl);
 }
 
-int rdna3_hdcp_get_status(rdna3_core_t* c, uint32_t hdcp_base, rdna3_hdcp_state_t* state)
+int rdna3_hdcp_get_status(rdna3_core_t* c, uint32_t hdcp_base, rdna3_hdcp_state_t* state,
+                          uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !state) return RDNA3_E_INVAL;
 
     uint32_t status = 0;
@@ -481,8 +535,11 @@ int rdna3_hdcp_get_status(rdna3_core_t* c, uint32_t hdcp_base, rdna3_hdcp_state_
 
 int rdna3_hdcp_repeater_auth(rdna3_core_t* c, uint32_t hdcp_base,
                              rdna3_hdcp_state_t* state,
-                             uint8_t* ksv_list, uint16_t device_count)
+                             uint8_t* ksv_list, uint16_t device_count,
+                             uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !state || !ksv_list) return RDNA3_E_INVAL;
     if (device_count > 127) return RDNA3_E_INVAL;
 
@@ -519,8 +576,11 @@ int rdna3_hdcp_repeater_auth(rdna3_core_t* c, uint32_t hdcp_base,
  * ============================================================================ */
 
 int rdna3_usbc_dp_alt_mode_detect(rdna3_core_t* c, uint32_t usbc_base,
-                                  rdna3_usbc_dp_alt_mode_config_t* config)
+                                  rdna3_usbc_dp_alt_mode_config_t* config,
+                                  uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !config) return RDNA3_E_INVAL;
     (void)usbc_base;
 
@@ -558,8 +618,11 @@ int rdna3_usbc_dp_alt_mode_detect(rdna3_core_t* c, uint32_t usbc_base,
 }
 
 int rdna3_usbc_dp_alt_mode_configure(rdna3_core_t* c, uint32_t usbc_base,
-                                     rdna3_usbc_dp_alt_mode_config_t* config)
+                                     rdna3_usbc_dp_alt_mode_config_t* config,
+                                     uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !config) return RDNA3_E_INVAL;
 
     /* Configure USB-C PHY for DP Alt Mode */
@@ -585,8 +648,11 @@ int rdna3_usbc_dp_alt_mode_configure(rdna3_core_t* c, uint32_t usbc_base,
 }
 
 int rdna3_usbc_cable_event(rdna3_core_t* c, uint32_t usbc_base,
-                           uint8_t connected, rdna3_usbc_cable_info_t* cable)
+                           uint8_t connected, rdna3_usbc_cable_info_t* cable,
+                           uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c) return RDNA3_E_INVAL;
 
     if (connected) {
@@ -608,8 +674,11 @@ int rdna3_usbc_cable_event(rdna3_core_t* c, uint32_t usbc_base,
 }
 
 int rdna3_usbc_query_partner(rdna3_core_t* c, uint32_t usbc_base,
-                             rdna3_usbc_partner_caps_t* caps)
+                             rdna3_usbc_partner_caps_t* caps,
+                             uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !caps) return RDNA3_E_INVAL;
 
     /* Read partner capabilities from PD negotiation */
@@ -627,8 +696,11 @@ int rdna3_usbc_query_partner(rdna3_core_t* c, uint32_t usbc_base,
 }
 
 int rdna3_usbc_pd_negotiate(rdna3_core_t* c, uint32_t usbc_base,
-                            uint32_t required_power_watts)
+                            uint32_t required_power_watts,
+                            uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c) return RDNA3_E_INVAL;
 
     /* Trigger PD negotiation for required power */
@@ -646,8 +718,11 @@ int rdna3_usbc_pd_negotiate(rdna3_core_t* c, uint32_t usbc_base,
  * MST Implementation
  * ============================================================================ */
 
-int rdna3_mst_init(rdna3_core_t* c, uint32_t mst_base, rdna3_mst_state_t* state)
+int rdna3_mst_init(rdna3_core_t* c, uint32_t mst_base, rdna3_mst_state_t* state,
+                   uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !state) return RDNA3_E_INVAL;
 
     memset(state, 0, sizeof(*state));
@@ -670,8 +745,11 @@ int rdna3_mst_init(rdna3_core_t* c, uint32_t mst_base, rdna3_mst_state_t* state)
 }
 
 int rdna3_mst_add_stream(rdna3_core_t* c, uint32_t mst_base,
-                         rdna3_mst_state_t* state, rdna3_mst_stream_t* stream)
+                         rdna3_mst_state_t* state, rdna3_mst_stream_t* stream,
+                         uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !state || !stream) return RDNA3_E_INVAL;
     if (state->num_streams >= RDNA3_MST_MAX_STREAMS) return RDNA3_E_NOSPC;
     if (!state->mst_capable) return RDNA3_E_UNSUPP;
@@ -699,14 +777,17 @@ int rdna3_mst_add_stream(rdna3_core_t* c, uint32_t mst_base,
     state->total_pbn += stream->pbn;
 
     /* Configure VCPI in hardware */
-    rdna3_mst_allocate_vcpi(c, mst_base, state, stream->stream_id, vcpi, stream->pbn);
+    rdna3_mst_allocate_vcpi(c, mst_base, state, stream->stream_id, vcpi, stream->pbn, bringup_flags);
 
     return RDNA3_OK;
 }
 
 int rdna3_mst_remove_stream(rdna3_core_t* c, uint32_t mst_base,
-                            rdna3_mst_state_t* state, uint8_t stream_id)
+                            rdna3_mst_state_t* state, uint8_t stream_id,
+                            uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !state) return RDNA3_E_INVAL;
     if (stream_id >= state->num_streams) return RDNA3_E_NOENT;
 
@@ -724,8 +805,11 @@ int rdna3_mst_remove_stream(rdna3_core_t* c, uint32_t mst_base,
 
 int rdna3_mst_update_stream(rdna3_core_t* c, uint32_t mst_base,
                             rdna3_mst_state_t* state, uint8_t stream_id,
-                            uint32_t new_pbn)
+                            uint32_t new_pbn,
+                            uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !state || stream_id >= state->num_streams) return RDNA3_E_INVAL;
 
     if (state->total_pbn - state->streams[stream_id].pbn + new_pbn > state->available_pbn)
@@ -739,8 +823,11 @@ int rdna3_mst_update_stream(rdna3_core_t* c, uint32_t mst_base,
 
 int rdna3_mst_allocate_vcpi(rdna3_core_t* c, uint32_t mst_base,
                             rdna3_mst_state_t* state,
-                            uint8_t stream_id, uint16_t vcpi, uint32_t pbn)
+                            uint8_t stream_id, uint16_t vcpi, uint32_t pbn,
+                            uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !state || stream_id >= state->num_streams) return RDNA3_E_INVAL;
 
     /* Program VCPI allocation in MST hardware */
@@ -751,8 +838,11 @@ int rdna3_mst_allocate_vcpi(rdna3_core_t* c, uint32_t mst_base,
 }
 
 int rdna3_mst_send_sideband(rdna3_core_t* c, uint32_t mst_base,
-                            uint8_t* msg, uint32_t len)
+                            uint8_t* msg, uint32_t len,
+                            uint32_t bringup_flags)
 {
+    int rc = check_hdmi_bringup(bringup_flags);
+    if (rc != RDNA3_OK) return rc;
     if (!c || !msg || len == 0) return RDNA3_E_INVAL;
 
     /* Send MST sideband message via AUX */
@@ -768,19 +858,21 @@ int rdna3_mst_send_sideband(rdna3_core_t* c, uint32_t mst_base,
 int rdna3_hdmi_cold_bringup(rdna3_core_t* c, uint32_t hdmi_base,
                             uint32_t phy_base, uint32_t hdcp_base,
                             const rdna3_dcn_timing_t* timing,
-                            const rdna3_hdmi_phy_config_t* phy_config)
+                            const rdna3_hdmi_phy_config_t* phy_config,
+                            uint32_t bringup_flags)
 {
     if (!c || !timing || !phy_config) return RDNA3_E_INVAL;
 
     int rc = RDNA3_OK;
+    uint32_t hdmi_bringup = bringup_flags | RDNA3_DCN_BRINGUP_HDMI_PHY;
 
     /* 1. Initialize HDMI PHY */
-    rc = rdna3_hdmi_phy_init(c, phy_base, phy_config);
+    rc = rdna3_hdmi_phy_init(c, phy_base, phy_config, hdmi_bringup);
     if (rc) return rc;
 
     /* 2. Program display timing (via DCN) */
     uint64_t mc_addr = 0;  /* Would be framebuffer address */
-    rc = rdna3_dcn_set_mode(c, 0, timing, RDNA3_DCN_BRINGUP_MODESET, NULL);
+    rc = rdna3_dcn_set_mode(c, 0, timing, mc_addr, bringup_flags | RDNA3_DCN_BRINGUP_MODESET, NULL);
     if (rc) return rc;
 
     /* 3. Program HDMI InfoFrames */
@@ -791,7 +883,7 @@ int rdna3_hdmi_cold_bringup(rdna3_core_t* c, uint32_t hdmi_base,
     avi.video_code = 0x63;  /* 1080p60 - would be calculated from timing */
     avi.picture_aspect = 0x8;  /* 16:9 */
     avi.active_aspect = 0x8;
-    rc = rdna3_hdmi_program_avi_infoframe(c, hdmi_base, &avi);
+    rc = rdna3_hdmi_program_avi_infoframe(c, hdmi_base, &avi, hdmi_bringup);
     if (rc) return rc;
 
     /* Audio InfoFrame */
@@ -801,20 +893,20 @@ int rdna3_hdmi_cold_bringup(rdna3_core_t* c, uint32_t hdmi_base,
     audio.sample_size = 2;  /* 16-bit */
     audio.sample_rate = 3;  /* 48 kHz */
     audio.bit_depth = 16;
-    rdna3_hdmi_program_audio_infoframe(c, hdmi_base, &audio);
+    rdna3_hdmi_program_audio_infoframe(c, hdmi_base, &audio, hdmi_bringup);
 
     /* 4. Initialize HDCP if requested */
     if (hdcp_base) {
         rdna3_hdcp_state_t hdcp_state = {0};
-        rc = rdna3_hdcp_init(c, hdcp_base, RDNA3_HDCP_VERSION_2_2, &hdcp_state);
+        rc = rdna3_hdcp_init(c, hdcp_base, RDNA3_HDCP_VERSION_2_2, &hdcp_state, hdmi_bringup);
         if (!rc) {
-            rc = rdna3_hdcp_authenticate(c, hdcp_base, &hdcp_state);
+            rc = rdna3_hdcp_authenticate(c, hdcp_base, &hdcp_state, hdmi_bringup);
             if (rc) return rc;
         }
     }
 
     /* 5. Enable HDMI PHY */
-    rc = rdna3_hdmi_phy_enable(c, phy_base, 1);
+    rc = rdna3_hdmi_phy_enable(c, phy_base, 1, hdmi_bringup);
     if (rc) return rc;
 
     return RDNA3_OK;
@@ -822,34 +914,36 @@ int rdna3_hdmi_cold_bringup(rdna3_core_t* c, uint32_t hdmi_base,
 
 int rdna3_usbc_dp_cold_bringup(rdna3_core_t* c, uint32_t usbc_base,
                                uint32_t dp_base, uint32_t mst_base,
-                               const rdna3_dcn_timing_t* timing)
+                               const rdna3_dcn_timing_t* timing,
+                               uint32_t bringup_flags)
 {
     if (!c || !timing) return RDNA3_E_INVAL;
 
     int rc = RDNA3_OK;
+    uint32_t hdmi_bringup = bringup_flags | RDNA3_DCN_BRINGUP_HDMI_PHY;
 
     /* 1. Detect and configure USB-C DP Alt Mode */
     rdna3_usbc_dp_alt_mode_config_t usbc_config = {0};
-    rc = rdna3_usbc_dp_alt_mode_detect(c, usbc_base, &usbc_config);
+    rc = rdna3_usbc_dp_alt_mode_detect(c, usbc_base, &usbc_config, hdmi_bringup);
     if (rc) return rc;
 
-    rc = rdna3_usbc_dp_alt_mode_configure(c, usbc_base, &usbc_config);
+    rc = rdna3_usbc_dp_alt_mode_configure(c, usbc_base, &usbc_config, hdmi_bringup);
     if (rc) return rc;
 
     /* 2. Initialize MST if needed */
     rdna3_mst_state_t mst_state = {0};
     if (mst_base) {
-        rc = rdna3_mst_init(c, mst_base, &mst_state);
+        rc = rdna3_mst_init(c, mst_base, &mst_state, hdmi_bringup);
         if (rc) return rc;
     }
 
     /* 3. Program DP timing (via DCN) */
-    rc = rdna3_dcn_set_mode(c, 0, timing, RDNA3_DCN_BRINGUP_MODESET, NULL);
+    rc = rdna3_dcn_set_mode(c, 0, timing, 0, bringup_flags | RDNA3_DCN_BRINGUP_MODESET, NULL);
     if (rc) return rc;
 
     /* 4. DP link training (already in DCN) */
     rc = rdna3_dcn_link_train_dp(c, 0, usbc_config.num_lanes, usbc_config.dp_signaling,
-                                 RDNA3_DCN_BRINGUP_LINK);
+                                 bringup_flags | RDNA3_DCN_BRINGUP_LINK);
     if (rc) return rc;
 
     return RDNA3_OK;

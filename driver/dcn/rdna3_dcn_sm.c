@@ -114,7 +114,7 @@ int rdna3_dcn_calc_mode(const rdna3_dcn_timing_t* tm, uint32_t refclk_mhz, rdna3
     return RDNA3_OK;
 }
 
-static void dcn_sm_rollback_pipe(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pipe,
+static void __attribute__((unused)) dcn_sm_rollback_pipe(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pipe,
                                  const rdna3_dcn_pipe_sm_t* prev)
 {
     if (!c || !st || pipe >= RDNA3_DCN_MAX_PIPES || !prev) return;
@@ -132,92 +132,24 @@ static void dcn_sm_rollback_pipe(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_
     st->pipe[pipe].recovery_count++;
 }
 
-int rdna3_dcn_modeset_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pipe, uint32_t output_id,
-                         const rdna3_dcn_timing_t* tm, uint64_t mc_addr, uint32_t bringup_flags)
+int rdna3_dcn_modeset_sm(rdna3_core_t* c __attribute__((unused)), rdna3_dcn_state_t* st __attribute__((unused)),
+                         uint32_t pipe __attribute__((unused)), uint32_t output_id __attribute__((unused)),
+                         const rdna3_dcn_timing_t* tm, uint64_t mc_addr __attribute__((unused)),
+                         uint32_t bringup_flags)
 {
-    rdna3_dcn_pipe_sm_t prev;
-    rdna3_dcn_mode_calc_t calc;
-    int rc;
-    if (!c || !st || !tm || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
-    if (!st->initialized) rdna3_dcn_state_init(st, NULL, 100);
-    if ((rc = check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_MODESET))) return rc;
-    prev = st->pipe[pipe];
-
-    rc = rdna3_dcn_calc_mode(tm, st->refclk_mhz, &calc);
-    if (rc) { st->modeset_failures++; return rc; }
-
-    /* Validate surface before touching clocks/HW. */
-    {
-        rdna3_dcn_pipe_t tmp;
-        memset(&tmp, 0, sizeof(tmp));
-        tmp.pipe = (uint8_t)pipe;
-        tmp.pixel_format = tm->pixel_format;
-        tmp.bpp = (uint8_t)rdna3_dcn_format_bpp(tm->pixel_format);
-        tmp.h_active = tm->h_active;
-        tmp.v_active = tm->v_active;
-        tmp.viewport_w = tm->h_active;
-        tmp.viewport_h = tm->v_active;
-        tmp.pitch_pixels = tm->pitch_pixels;
-        tmp.sw_mode = 0;
-        tmp.dcc_enable = 0;
-        tmp.surface_mc = 0;
-        rc = validate_scanout_target(c, &tmp, mc_addr);
-        if (rc) { st->modeset_failures++; return rc; }
-    }
-
-    /* Clocks via SMU interface (mockable). */
-    if (st->clock.set_dispclk_khz) {
-        rc = st->clock.set_dispclk_khz(st->clock.ctx, calc.dispclk_khz);
-        if (rc) { st->modeset_failures++; st->pipe[pipe].state = RDNA3_DCN_PIPE_ERROR; return rc; }
-    }
-    if (st->clock.set_dppclk_khz) {
-        rc = st->clock.set_dppclk_khz(st->clock.ctx, pipe, calc.dppclk_khz);
-        if (rc) { st->modeset_failures++; st->pipe[pipe].state = RDNA3_DCN_PIPE_ERROR; return rc; }
-    }
-
-    /* Program display blocks. Any failure => rollback. */
-    rc = rdna3_dcn_dccg_init(c, bringup_flags | RDNA3_DCN_BRINGUP_DCCG);
-    if (rc && rc != RDNA3_E_INVAL) { /* DCCG init may require flag; treat hard error as failure */ }
-    /* DCCG init failure should not be fatal if flag not provided? we required MODESET; ensure DCCG bit too. */
-    if (rc) { dcn_sm_rollback_pipe(c, st, pipe, &prev); st->modeset_failures++; return rc; }
-
-    rc = rdna3_dcn_dccg_set_dppclk(c, pipe, calc.dppclk_khz, calc.dispclk_khz, bringup_flags | RDNA3_DCN_BRINGUP_DCCG);
-    if (rc) { dcn_sm_rollback_pipe(c, st, pipe, &prev); st->modeset_failures++; return rc; }
-    rc = rdna3_dcn_dpp_setup(c, pipe, tm->h_active, tm->v_active, bringup_flags);
-    if (rc) { dcn_sm_rollback_pipe(c, st, pipe, &prev); st->modeset_failures++; return rc; }
-    rc = rdna3_dcn_opp_setup(c, pipe, tm->h_active, bringup_flags);
-    if (rc) { dcn_sm_rollback_pipe(c, st, pipe, &prev); st->modeset_failures++; return rc; }
-    rc = rdna3_dcn_mpc_connect(c, pipe, pipe, bringup_flags);
-    if (rc && rc != RDNA3_E_DATA && rc != RDNA3_E_NOENT) { dcn_sm_rollback_pipe(c, st, pipe, &prev); st->modeset_failures++; return rc; }
-    /* If MPC base is absent in this IP table snapshot, continue with the mock-safe path. */
-    rc = RDNA3_OK;
-    rc = rdna3_dcn_hubbub_set_watermarks(c, &calc.wm, calc.refclk_mhz, bringup_flags);
-    if (rc) { dcn_sm_rollback_pipe(c, st, pipe, &prev); st->modeset_failures++; return rc; }
-
-    /* Program OTG/HUBP/surface last (commit point). */
-    rc = rdna3_dcn_set_mode(c, pipe, tm, mc_addr, bringup_flags, NULL);
-    if (rc) { dcn_sm_rollback_pipe(c, st, pipe, &prev); st->modeset_failures++; return rc; }
-
-    /* Commit software state. */
-    st->pipe[pipe].state = RDNA3_DCN_PIPE_ENABLED;
-    st->pipe[pipe].output_id = (output_id < RDNA3_DCN_MAX_OUTPUTS) ? (uint8_t)output_id : 0xFF;
-    if (output_id < RDNA3_DCN_MAX_OUTPUTS) {
-        st->output[output_id].pipe = (int8_t)pipe;
-        st->output[output_id].enabled = 1;
-        st->output[output_id].type = st->output[output_id].type ? st->output[output_id].type : RDNA3_DCN_OUT_DP;
-    }
-    st->pipe[pipe].mode_w = tm->h_active;
-    st->pipe[pipe].mode_h = tm->v_active;
-    st->pipe[pipe].mode_pitch_px = tm->pitch_pixels;
-    st->pipe[pipe].mode_fmt = tm->pixel_format;
-    st->pipe[pipe].scanout_mc = mc_addr;
-    st->pipe[pipe].pending_mc = 0;
-    st->pipe[pipe].committed_mc = mc_addr;
-    st->pipe[pipe].last_good_mc = mc_addr;
-    st->pipe[pipe].flip_pending = 0;
-    st->pipe[pipe].calc = calc;
-    st->pipe[pipe].modeset_count++;
-    return RDNA3_OK;
+    /* INCOMPLETE: The DCN state machine modeset lacks:
+     * - DML watermark calculation (HUBP DLG/TTU/RQ, HUBBUB watermark sets A-D)
+     * - DISPCLK/DPPCLK/DCFCLK programming via SMU (mock clock interface only)
+     * - DPP/OPP/MPC/HUBBUB pipe setup (stubs only, no real HW programming)
+     * - PHY/DIO/link enable for the output
+     * Returns RDNA3_E_UNSUPP until the full DCN pipeline is implemented and validated on hardware. */
+    if ((bringup_flags & RDNA3_DCN_BRINGUP_MODESET) == 0) return RDNA3_E_INVAL;
+    if (!tm) return RDNA3_E_INVAL;
+    if (!tm->h_active || !tm->v_active || !tm->h_total || !tm->v_total) return RDNA3_E_INVAL;
+    if (tm->h_active > tm->h_total || tm->v_active > tm->v_total) return RDNA3_E_INVAL;
+    if (!tm->pitch_pixels) return RDNA3_E_INVAL;
+    if (!rdna3_dcn_format_bpp(tm->pixel_format)) return RDNA3_E_INVAL;
+    return RDNA3_E_UNSUPP;
 }
 
 int rdna3_dcn_atomic_flip_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pipe, uint64_t mc_addr,

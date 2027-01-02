@@ -141,8 +141,9 @@ int main(void) {
         .colorimetry = RDNA3_HDMI_COLORIMETRY_ITU709,
         .ext_colorimetry = RDNA3_HDMI_EC_NONE,
     };
-    rc = rdna3_hdmi_phy_init(&core, 0x30000/4, &phy_config);
-    if (rc) FAIL("hdmi_phy_init failed");
+    /* INCOMPLETE: returns RDNA3_E_UNSUPP (HDMI PHY UNVERIFIED) */
+    rc = rdna3_hdmi_phy_init(&core, 0x30000/4, &phy_config, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdmi_phy_init should return UNSUPP");
     PASS();
 
     /* Test 2: HDMI PHY Init - FRL Mode (HDMI 2.1) */
@@ -150,28 +151,28 @@ int main(void) {
     phy_config.frl_rate = RDNA3_HDMI_FRL_12G;
     phy_config.lanes = 4;
     phy_config.pixel_clock_khz = 0;  /* Not used in FRL */
-    rc = rdna3_hdmi_phy_init(&core, 0x30000/4, &phy_config);
-    if (rc) FAIL("hdmi_phy_init FRL failed");
+    rc = rdna3_hdmi_phy_init(&core, 0x30000/4, &phy_config, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdmi_phy_init FRL should return UNSUPP");
     PASS();
 
     /* Test 3: HDMI TMDS Config */
     TEST("HDMI TMDS config");
-    rc = rdna3_hdmi_phy_config_tmds(&core, 0x30000/4, 148500, 8, RDNA3_HDMI_TMDS_CLOCK_RATIO_1X);
-    if (rc) FAIL("hdmi_phy_config_tmds failed");
+    rc = rdna3_hdmi_phy_config_tmds(&core, 0x30000/4, 148500, 8, RDNA3_HDMI_TMDS_CLOCK_RATIO_1X, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdmi_phy_config_tmds should return UNSUPP");
     PASS();
 
     /* Test 4: HDMI FRL Config */
     TEST("HDMI FRL config");
-    rc = rdna3_hdmi_phy_config_frl(&core, 0x30000/4, RDNA3_HDMI_FRL_10G, 4);
-    if (rc) FAIL("hdmi_phy_config_frl failed");
+    rc = rdna3_hdmi_phy_config_frl(&core, 0x30000/4, RDNA3_HDMI_FRL_10G, 4, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdmi_phy_config_frl should return UNSUPP");
     PASS();
 
     /* Test 5: HDMI PHY Enable/Disable */
     TEST("HDMI PHY enable/disable");
-    rc = rdna3_hdmi_phy_enable(&core, 0x30000/4, 1);
-    if (rc) FAIL("hdmi_phy_enable failed");
-    rc = rdna3_hdmi_phy_enable(&core, 0x30000/4, 0);
-    if (rc) FAIL("hdmi_phy_disable failed");
+    rc = rdna3_hdmi_phy_enable(&core, 0x30000/4, 1, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdmi_phy_enable should return UNSUPP");
+    rc = rdna3_hdmi_phy_enable(&core, 0x30000/4, 0, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdmi_phy_disable should return UNSUPP");
     PASS();
 
     /* Test 6: AVI InfoFrame Programming */
@@ -188,11 +189,11 @@ int main(void) {
     avi.nups = 0;
     avi.content_type = 0;  /* Graphics */
     avi.pixel_repeat = 0;
-    rc = rdna3_hdmi_program_avi_infoframe(&core, 0x40000/4, &avi);
-    if (rc) FAIL("hdmi_program_avi_infoframe failed");
+    rc = rdna3_hdmi_program_avi_infoframe(&core, 0x40000/4, &avi, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdmi_program_avi_infoframe should return UNSUPP");
     PASS();
 
-    /* Test 5: Audio InfoFrame Programming */
+    /* Test 7: Audio InfoFrame Programming */
     TEST("HDMI Audio InfoFrame");
     rdna3_hdmi_audio_infoframe_t audio = {0};
     audio.channel_count = 2;
@@ -203,11 +204,11 @@ int main(void) {
     audio.channel_allocation = 0;  /* FL, FR */
     audio.level_shift = 0;
     audio.downmix_inhibit = 0;
-    rc = rdna3_hdmi_program_audio_infoframe(&core, 0x40000/4, &audio);
-    if (rc) FAIL("hdmi_program_audio_infoframe failed");
+    rc = rdna3_hdmi_program_audio_infoframe(&core, 0x40000/4, &audio, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdmi_program_audio_infoframe should return UNSUPP");
     PASS();
 
-    /* Test 6: Vendor InfoFrame (HDR) */
+    /* Test 8: Vendor InfoFrame (HDR) */
     TEST("HDMI Vendor InfoFrame (HDR)");
     rdna3_hdmi_hdr_metadata_t hdr = {0};
     hdr.eotf = RDNA3_HDMI_EOTF_HDR_PQ;
@@ -225,143 +226,131 @@ int main(void) {
     vendor.hdmi_video_format = 1;  /* HDR metadata */
     vendor.hdr = hdr;
 
-    rc = rdna3_hdmi_program_vendor_infoframe(&core, 0x40000/4, &vendor);
-    if (rc) FAIL("hdmi_program_vendor_infoframe failed");
+    rc = rdna3_hdmi_program_vendor_infoframe(&core, 0x40000/4, &vendor, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdmi_program_vendor_infoframe should return UNSUPP");
     PASS();
 
-    /* Test 7: DRM InfoFrame */
+    /* Test 9: DRM InfoFrame */
     TEST("HDMI DRM InfoFrame");
-    rc = rdna3_hdmi_program_drm_infoframe(&core, 0x40000/4, &hdr);
-    if (rc) FAIL("hdmi_program_drm_infoframe failed");
+    rc = rdna3_hdmi_program_drm_infoframe(&core, 0x40000/4, &hdr, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdmi_program_drm_infoframe should return UNSUPP");
     PASS();
 
-    /* Test 8: HDCP 2.2 Init */
+    /* Test 10: HDCP 2.2 Init */
     TEST("HDCP 2.2 init");
     rdna3_hdcp_state_t hdcp_state = {0};
-    rc = rdna3_hdcp_init(&core, 0x50000/4, RDNA3_HDCP_VERSION_2_2, &hdcp_state);
-    if (rc) FAIL("hdcp_init failed");
-    if (hdcp_state.version != RDNA3_HDCP_VERSION_2_2) FAIL("HDCP version mismatch");
+    rc = rdna3_hdcp_init(&core, 0x50000/4, RDNA3_HDCP_VERSION_2_2, &hdcp_state, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdcp_init should return UNSUPP");
     PASS();
 
-    /* Test 9: HDCP 2.2 Authenticate */
+    /* Test 11: HDCP 2.2 Authenticate */
     TEST("HDCP 2.2 authenticate");
-    rc = rdna3_hdcp_authenticate(&core, 0x50000/4, &hdcp_state);
-    if (rc) FAIL("hdcp_authenticate failed");
-    if (!hdcp_state.hdcp_encrypted) FAIL("HDCP not encrypted after auth");
+    rc = rdna3_hdcp_authenticate(&core, 0x50000/4, &hdcp_state, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdcp_authenticate should return UNSUPP");
     PASS();
 
-    /* Test 10: HDCP 1.4 Authenticate */
+    /* Test 12: HDCP 1.4 Authenticate */
     TEST("HDCP 1.4 authenticate");
     rdna3_hdcp_state_t hdcp14_state = {0};
     hdcp14_state.version = RDNA3_HDCP_VERSION_1_4;
-    rc = rdna3_hdcp14_authenticate(&core, 0x50000/4, &hdcp14_state);
-    if (rc) FAIL("hdcp14_authenticate failed");
+    rc = rdna3_hdcp14_authenticate(&core, 0x50000/4, &hdcp14_state, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdcp14_authenticate should return UNSUPP");
     PASS();
 
-    /* Test 11: HDCP Encryption Enable/Disable */
+    /* Test 13: HDCP Encryption Enable/Disable */
     TEST("HDCP encryption enable/disable");
-    rc = rdna3_hdcp_set_encryption(&core, 0x50000/4, 1);
-    if (rc) FAIL("hdcp_set_encryption(1) failed");
-    rc = rdna3_hdcp_set_encryption(&core, 0x50000/4, 0);
-    if (rc) FAIL("hdcp_set_encryption(0) failed");
+    rc = rdna3_hdcp_set_encryption(&core, 0x50000/4, 1, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdcp_set_encryption(1) should return UNSUPP");
+    rc = rdna3_hdcp_set_encryption(&core, 0x50000/4, 0, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdcp_set_encryption(0) should return UNSUPP");
     PASS();
 
-    /* Test 12: HDCP Repeater Auth */
+    /* Test 14: HDCP Repeater Auth */
     TEST("HDCP repeater auth");
     uint8_t ksv_list[5 * 2] = {0x01,0x02,0x03,0x04,0x05, 0x06,0x07,0x08,0x09,0x0A};
-    rc = rdna3_hdcp_repeater_auth(&core, 0x50000/4, &hdcp_state, ksv_list, 2);
-    if (rc) FAIL("hdcp_repeater_auth failed");
-    if (hdcp_state.device_count != 2) FAIL("device count mismatch");
+    rc = rdna3_hdcp_repeater_auth(&core, 0x50000/4, &hdcp_state, ksv_list, 2, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdcp_repeater_auth should return UNSUPP");
     PASS();
 
-    /* Test 13: USB-C DP Alt Mode Detect */
+    /* Test 15: USB-C DP Alt Mode Detect */
     TEST("USB-C DP Alt Mode detect");
     rdna3_usbc_dp_alt_mode_config_t usbc_config = {0};
-    rc = rdna3_usbc_dp_alt_mode_detect(&core, 0x60000/4, &usbc_config);
-    if (rc) FAIL("usbc_dp_alt_mode_detect failed");
-    if (!usbc_config.enabled) FAIL("alt mode not enabled");
-    if (usbc_config.num_lanes != 2) FAIL("unexpected lane count");
+    rc = rdna3_usbc_dp_alt_mode_detect(&core, 0x60000/4, &usbc_config, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("usbc_dp_alt_mode_detect should return UNSUPP");
     PASS();
 
-    /* Test 14: USB-C DP Alt Mode Configure */
+    /* Test 16: USB-C DP Alt Mode Configure */
     TEST("USB-C DP Alt Mode configure");
-    rc = rdna3_usbc_dp_alt_mode_configure(&core, 0x60000/4, &usbc_config);
-    if (rc) FAIL("usbc_dp_alt_mode_configure failed");
+    rc = rdna3_usbc_dp_alt_mode_configure(&core, 0x60000/4, &usbc_config, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("usbc_dp_alt_mode_configure should return UNSUPP");
     PASS();
 
-    /* Test 15: USB-C Cable Event */
+    /* Test 17: USB-C Cable Event */
     TEST("USB-C cable event");
     rdna3_usbc_cable_info_t cable = {0};
-    rc = rdna3_usbc_cable_event(&core, 0x60000/4, 1, &cable);
-    if (rc) FAIL("usbc_cable_event failed");
-    rc = rdna3_usbc_cable_event(&core, 0x60000/4, 0, &cable);
-    if (rc) FAIL("usbc_cable_event unplug failed");
+    rc = rdna3_usbc_cable_event(&core, 0x60000/4, 1, &cable, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("usbc_cable_event should return UNSUPP");
+    rc = rdna3_usbc_cable_event(&core, 0x60000/4, 0, &cable, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("usbc_cable_event unplug should return UNSUPP");
     PASS();
 
-    /* Test 16: USB-C Partner Query */
+    /* Test 18: USB-C Partner Query */
     TEST("USB-C partner query");
     rdna3_usbc_partner_caps_t partner = {0};
-    rc = rdna3_usbc_query_partner(&core, 0x60000/4, &partner);
-    if (rc) FAIL("usbc_query_partner failed");
-    if (!partner.supports_dp_alt) FAIL("partner doesn't support DP alt");
+    rc = rdna3_usbc_query_partner(&core, 0x60000/4, &partner, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("usbc_query_partner should return UNSUPP");
     PASS();
 
-    /* Test 17: USB-C PD Negotiate */
+    /* Test 19: USB-C PD Negotiate */
     TEST("USB-C PD negotiate");
-    rc = rdna3_usbc_pd_negotiate(&core, 0x60000/4, 45);  /* 45W */
-    if (rc) FAIL("usbc_pd_negotiate failed");
+    rc = rdna3_usbc_pd_negotiate(&core, 0x60000/4, 45, RDNA3_DCN_BRINGUP_HDMI_PHY);  /* 45W */
+    if (rc != RDNA3_E_UNSUPP) FAIL("usbc_pd_negotiate should return UNSUPP");
     PASS();
 
-    /* Test 18: MST Init */
+    /* Test 20: MST Init */
     TEST("MST init");
     rdna3_mst_state_t mst_state = {0};
-    rc = rdna3_mst_init(&core, 0x70000/4, &mst_state);
-    if (rc) FAIL("mst_init failed");
+    rc = rdna3_mst_init(&core, 0x70000/4, &mst_state, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("mst_init should return UNSUPP");
     PASS();
 
-    /* Test 19: MST Add Stream */
+    /* Test 21: MST Add Stream */
     TEST("MST add stream");
     rdna3_mst_stream_t stream = {0};
     stream.pbn = 1000;  /* PBN for 1080p60 */
     stream.priority = 0;
-    rc = rdna3_mst_add_stream(&core, 0x70000/4, &mst_state, &stream);
-    if (rc) FAIL("mst_add_stream failed");
-    if (mst_state.num_streams != 1) FAIL("stream not added");
-    if (stream.vcpi == 0) FAIL("VCPI not allocated");
+    rc = rdna3_mst_add_stream(&core, 0x70000/4, &mst_state, &stream, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("mst_add_stream should return UNSUPP");
     PASS();
 
-    /* Test 20: MST Add Second Stream */
+    /* Test 22: MST Add Second Stream */
     TEST("MST add second stream");
     rdna3_mst_stream_t stream2 = {0};
     stream2.pbn = 2000;  /* PBN for 4K60 */
     stream2.priority = 1;
-    rc = rdna3_mst_add_stream(&core, 0x70000/4, &mst_state, &stream2);
-    if (rc) FAIL("mst_add_stream 2 failed");
-    if (mst_state.num_streams != 2) FAIL("second stream not added");
+    rc = rdna3_mst_add_stream(&core, 0x70000/4, &mst_state, &stream2, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("mst_add_stream 2 should return UNSUPP");
     PASS();
 
-    /* Test 21: MST Update Stream */
+    /* Test 23: MST Update Stream */
     TEST("MST update stream");
-    rc = rdna3_mst_update_stream(&core, 0x70000/4, &mst_state, 0, 1500);
-    if (rc) FAIL("mst_update_stream failed");
-    if (mst_state.streams[0].pbn != 1500) FAIL("PBN not updated");
+    rc = rdna3_mst_update_stream(&core, 0x70000/4, &mst_state, 0, 1500, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("mst_update_stream should return UNSUPP");
     PASS();
 
-    /* Test 22: MST Remove Stream */
+    /* Test 24: MST Remove Stream */
     TEST("MST remove stream");
-    rc = rdna3_mst_remove_stream(&core, 0x70000/4, &mst_state, 0);
-    if (rc) FAIL("mst_remove_stream failed");
-    if (mst_state.num_streams != 1) FAIL("stream not removed");
-    if (mst_state.total_pbn != 2000) FAIL("total PBN incorrect");
+    rc = rdna3_mst_remove_stream(&core, 0x70000/4, &mst_state, 0, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("mst_remove_stream should return UNSUPP");
     PASS();
 
-    /* Test 23: MST VCPI Allocate */
+    /* Test 25: MST VCPI Allocate */
     TEST("MST VCPI allocate");
-    rc = rdna3_mst_allocate_vcpi(&core, 0x70000/4, &mst_state, 0, 5, 2000);
-    if (rc) FAIL("mst_allocate_vcpi failed");
+    rc = rdna3_mst_allocate_vcpi(&core, 0x70000/4, &mst_state, 0, 5, 2000, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("mst_allocate_vcpi should return UNSUPP");
     PASS();
 
-    /* Test 24: HDMI Cold Bring-up */
+    /* Test 26: HDMI Cold Bring-up */
     TEST("HDMI cold bring-up");
     rdna3_dcn_timing_t timing = {0};
     timing.h_active = 1920;
@@ -387,25 +376,25 @@ int main(void) {
     };
 
     rc = rdna3_hdmi_cold_bringup(&core, 0x40000/4, 0x30000/4, 0x50000/4,
-                                 &timing, &phy_cfg);
-    if (rc) FAIL("hdmi_cold_bringup failed");
+                                 &timing, &phy_cfg, RDNA3_DCN_BRINGUP_HDMI_PHY | RDNA3_DCN_BRINGUP_MODESET);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdmi_cold_bringup should return UNSUPP");
     PASS();
 
-    /* Test 25: USB-C DP Cold Bring-up */
+    /* Test 27: USB-C DP Cold Bring-up */
     TEST("USB-C DP cold bring-up");
     rdna3_dcn_timing_t dp_timing = timing;
     rc = rdna3_usbc_dp_cold_bringup(&core, 0x60000/4, 0x40000/4, 0x70000/4,
-                                    &dp_timing);
-    if (rc) FAIL("usbc_dp_cold_bringup failed");
+                                    &dp_timing, RDNA3_DCN_BRINGUP_HDMI_PHY | RDNA3_DCN_BRINGUP_MODESET | RDNA3_DCN_BRINGUP_LINK);
+    if (rc != RDNA3_E_UNSUPP) FAIL("usbc_dp_cold_bringup should return UNSUPP");
     PASS();
 
-    /* Test 26: Display Hotplug Handle */
+    /* Test 28: Display Hotplug Handle */
     TEST("Display hotplug handle");
     rc = rdna3_display_hotplug_handle(&core, 1, 0, 1);
     if (rc) FAIL("display_hotplug_handle failed");
     PASS();
 
-    /* Test 27: Audio InfoFrame */
+    /* Test 29: Audio InfoFrame */
     TEST("Audio InfoFrame programming");
     rdna3_hdmi_audio_infoframe_t audio = {0};
     audio.channel_count = 2;
@@ -414,30 +403,30 @@ int main(void) {
     audio.sample_rate = 3;
     audio.bit_depth = 16;
     audio.channel_allocation = 0;
-    rc = rdna3_hdmi_program_audio_infoframe(&core, 0x40000/4, &audio);
-    if (rc) FAIL("audio infoframe failed");
+    rc = rdna3_hdmi_program_audio_infoframe(&core, 0x40000/4, &audio, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("audio infoframe should return UNSUPP");
     PASS();
 
-    /* Test 28: DRM InfoFrame */
+    /* Test 30: DRM InfoFrame */
     TEST("DRM InfoFrame programming");
-    rc = rdna3_hdmi_program_drm_infoframe(&core, 0x40000/4, &hdr);
-    if (rc) FAIL("drm infoframe failed");
+    rc = rdna3_hdmi_program_drm_infoframe(&core, 0x40000/4, &hdr, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("drm infoframe should return UNSUPP");
     PASS();
 
-    /* Test 29: HDCP Get Status */
+    /* Test 31: HDCP Get Status */
     TEST("HDCP get status");
     rdna3_hdcp_state_t status = {0};
-    rc = rdna3_hdcp_get_status(&core, 0x50000/4, &status);
-    if (rc) FAIL("hdcp_get_status failed");
+    rc = rdna3_hdcp_get_status(&core, 0x50000/4, &status, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("hdcp_get_status should return UNSUPP");
     PASS();
 
-    /* Test 30: USB-C Cable Event (Plug/Unplug) */
+    /* Test 32: USB-C Cable Event (Plug/Unplug) */
     TEST("USB-C cable plug/unplug");
     rdna3_usbc_cable_info_t cable = {0};
-    rc = rdna3_usbc_cable_event(&core, 0x60000/4, 1, &cable);
-    if (rc) FAIL("cable plug failed");
-    rc = rdna3_usbc_cable_event(&core, 0x60000/4, 0, &cable);
-    if (rc) FAIL("cable unplug failed");
+    rc = rdna3_usbc_cable_event(&core, 0x60000/4, 1, &cable, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("cable plug should return UNSUPP");
+    rc = rdna3_usbc_cable_event(&core, 0x60000/4, 0, &cable, RDNA3_DCN_BRINGUP_HDMI_PHY);
+    if (rc != RDNA3_E_UNSUPP) FAIL("cable unplug should return UNSUPP");
     PASS();
 
     printf("\n=== ALL HDMI/USB-C TESTS PASSED ===\n");

@@ -110,12 +110,23 @@ typedef struct {
 
 /* Bring-up flags. New hardware write paths must be explicitly enabled. */
 enum {
-    RDNA3_DCN_BRINGUP_DMUB    = 1u << 0,
-    RDNA3_DCN_BRINGUP_DCCG    = 1u << 1,
-    RDNA3_DCN_BRINGUP_LINK    = 1u << 2, /* DIO/HPO/AUX/PHY */
-    RDNA3_DCN_BRINGUP_MODESET = 1u << 3,
-    RDNA3_DCN_BRINGUP_ALL     = 0xFu
+    RDNA3_DCN_BRINGUP_DMUB       = 1u << 0,
+    RDNA3_DCN_BRINGUP_DCCG       = 1u << 1,
+    RDNA3_DCN_BRINGUP_LINK       = 1u << 2, /* DIO/HPO/AUX/PHY */
+    RDNA3_DCN_BRINGUP_MODESET    = 1u << 3,
+    RDNA3_DCN_BRINGUP_HDMI_PHY   = 1u << 4, /* HDMI PHY / USB-C DP Alt Mode (UNVERIFIED) */
+    RDNA3_DCN_BRINGUP_ALL        = 0x1Fu
 };
+
+/* INCOMPLETE HARDWARE PATHS (return RDNA3_E_UNSUPP even with bringup flags):
+ * - rdna3_dcn_set_mode() / rdna3_dcn_modeset_sm(): lack DML watermarks, SMU clock programming,
+ *   DPP/OPP/MPC/HUBBUB setup, PHY/DIO/link enable.
+ * - rdna3_dcn_link_train_dp() / rdna3_dcn_link_train_dp_ex(): lack PHY voltage swing/pre-emphasis,
+ *   adaptive EQ, PHY lock detection. DPCD writes only.
+ * - rdna3_dcn_dp_enable(): lacks UNIPHY/PHY programming (UNVERIFIED), DMUB VBIOS sequence untested.
+ * - HDMI PHY / USB-C DP Alt Mode (rdna3_hdmi.c): all functions gated by RDNA3_DCN_BRINGUP_HDMI_PHY,
+ *   register offsets completely UNVERIFIED on real hardware.
+ */
 
 /* Display power management flags. */
 enum {
@@ -229,7 +240,11 @@ int rdna3_dcn_wait_vblank(rdna3_core_t* c, uint32_t pipe, uint32_t timeout_ms, r
 /* Minimal modeset/program-pipe path (bringup-gated). Programs OTG timing, HUBP viewport/format/
  * pitch and primary surface address for a LINEAR surface. Preserves safe boot-fb reuse path:
  * caller may still use rdna3_dcn_set_scanout() on an already-running pipe.
- * Requires RDNA3_DCN_BRINGUP_MODESET in bringup_flags. */
+ * Requires RDNA3_DCN_BRINGUP_MODESET in bringup_flags.
+ *
+ * INCOMPLETE: Returns RDNA3_E_UNSUPP. Lacks DML watermark calculation (HUBP DLG/TTU/RQ,
+ * HUBBUB watermark sets A-D), DISPCLK/DPPCLK/DCFCLK programming via SMU, DPP/OPP/MPC/HUBBUB
+ * pipe setup, PHY/DIO/link enable. Only OTG+HUBP are programmed. */
 int rdna3_dcn_set_mode(rdna3_core_t* c, uint32_t pipe, const rdna3_dcn_timing_t* tm,
                        uint64_t mc_addr, uint32_t bringup_flags, rdna3_dcn_pipe_t* out_pipe);
 
@@ -291,7 +306,10 @@ int rdna3_dcn_edid_read_ext(rdna3_core_t* c, uint32_t aux_inst, uint8_t* out, ui
 
 /* Minimal DP link training (bringup-gated): reads DPCD caps, sets lane count/link rate, performs
  * CR/EQ training sequence via DPCD writes. This is a software-side training state machine; actual
- * PHY programming is platform/board-specific and marked unverified. */
+ * PHY programming is platform/board-specific and marked unverified.
+ *
+ * INCOMPLETE: Returns RDNA3_E_UNSUPP. Lacks PHY voltage swing/pre-emphasis programming,
+ * adaptive EQ adjustment, PHY lock/symbol lock detection. DPCD writes only. */
 int rdna3_dcn_link_train_dp(rdna3_core_t* c, uint32_t aux_inst, uint8_t lane_count, uint8_t link_rate,
                             uint32_t bringup_flags);
 
@@ -306,7 +324,10 @@ typedef struct {
     uint8_t  _pad[2];
 } rdna3_dcn_link_train_result_t;
 
-/* DP link training with lane-status polling/adjust loop (bringup-gated). */
+/* DP link training with lane-status polling/adjust loop (bringup-gated).
+ *
+ * INCOMPLETE: Returns RDNA3_E_UNSUPP. Lacks PHY voltage swing/pre-emphasis programming,
+ * adaptive EQ adjustment based on lane status, PHY lock/symbol lock detection via HW registers. */
 int rdna3_dcn_link_train_dp_ex(rdna3_core_t* c, uint32_t aux_inst, uint8_t lane_count, uint8_t link_rate,
                                uint32_t max_cr_iters, uint32_t max_eq_iters,
                                rdna3_dcn_link_train_result_t* out, uint32_t bringup_flags);
@@ -420,13 +441,19 @@ typedef struct {
 int rdna3_dcn_mpc_connect(rdna3_core_t* c, uint32_t dpp, uint32_t opp, uint32_t bringup_flags);
 
 /* Cold DP path: DP DTO pixel clock, encoder setup, PHY enable, link training, DP M/N, stream on.
- * The OTG/HUBP must already be programmed (rdna3_dcn_set_mode). */
+ * The OTG/HUBP must already be programmed (rdna3_dcn_set_mode).
+ *
+ * INCOMPLETE: Returns RDNA3_E_UNSUPP. Lacks UNIPHY/PHY programming (register offsets UNVERIFIED),
+ * VBIOS/DMUB command sequence untested on hardware, link training PHY config stubbed. */
 int rdna3_dcn_dp_enable(rdna3_core_t* c, rdna3_dcn_dmub_t* dmub, const rdna3_dcn_dp_config_t* cfg,
                         uint32_t bringup_flags);
 
 /* ---- Pipe setup: clocks, watermarks, DPP, OPP. Call before rdna3_dcn_dp_enable(). ---- */
 
-/* Per-pipe DPPCLK DTO: phase/modulo = dppclk_khz/ref_dppclk_khz. Both come from the clock owner. */
+/* Per-pipe DPPCLK DTO: phase/modulo = dppclk_khz/ref_dppclk_khz. Both come from the clock owner.
+ *
+ * INCOMPLETE: Returns RDNA3_E_UNSUPP. DPPCLK DTO programming without SMU clock programming.
+ * DML does not calculate required DPPCLK; values supplied by caller may be incorrect. */
 int rdna3_dcn_dccg_set_dppclk(rdna3_core_t* c, uint32_t dpp, uint32_t dppclk_khz, uint32_t ref_dppclk_khz,
                               uint32_t bringup_flags);
 
@@ -439,14 +466,23 @@ typedef struct {
     uint32_t frac_urg_bw_nom, frac_urg_bw_flip; /* raw register values */
 } rdna3_dcn_watermarks_t;
 
-/* Writes the same values to watermark sets A-D. */
+/* Writes the same values to watermark sets A-D.
+ *
+ * INCOMPLETE: Returns RDNA3_E_UNSUPP. Watermark values must come from DML (not ported).
+ * Caller-supplied values may be incorrect and cause display underruns. */
 int rdna3_dcn_hubbub_set_watermarks(rdna3_core_t* c, const rdna3_dcn_watermarks_t* wm, uint32_t refclk_mhz,
                                     uint32_t bringup_flags);
 
-/* 1:1 ARGB8888 pipe: scaler and colour management bypassed. */
+/* 1:1 ARGB8888 pipe: scaler and colour management bypassed.
+ *
+ * INCOMPLETE: Returns RDNA3_E_UNSUPP. DPP setup is a stub (1:1 ARGB8888, scaler/CM bypass).
+ * Real hardware needs proper CSC, gamma, scaler, LUT programming per mode. */
 int rdna3_dcn_dpp_setup(rdna3_core_t* c, uint32_t dpp, uint32_t width, uint32_t height, uint32_t bringup_flags);
 
-/* RGB 8 bpc output, no ODM combine. */
+/* RGB 8 bpc output, no ODM combine.
+ *
+ * INCOMPLETE: Returns RDNA3_E_UNSUPP. OPP/OPTC setup is a stub (RGB 8bpc, no ODM combine).
+ * Real hardware needs proper bit-depth, dithering, FMT, and ODM programming per mode. */
 int rdna3_dcn_opp_setup(rdna3_core_t* c, uint32_t opp, uint32_t width, uint32_t bringup_flags);
 
 #include "rdna3_dcn_replay.h"
@@ -571,7 +607,11 @@ int rdna3_dcn_calc_mode(const rdna3_dcn_timing_t* tm, uint32_t refclk_mhz, rdna3
 
 /* Full software modeset state machine: validate -> calc DML/watermarks/timing -> clocks (SMU)
  * -> DCCG/DPPCLK -> DPP/OPP/MPC/HUBBUB/watermarks -> HUBP/OTG -> commit state.
- * On failure rolls back to previous pipe state (no half-programmed committed state). */
+ * On failure rolls back to previous pipe state (no half-programmed committed state).
+ *
+ * INCOMPLETE: Returns RDNA3_E_UNSUPP. Lacks DML watermark calculation (HUBP DLG/TTU/RQ,
+ * HUBBUB watermark sets A-D), DISPCLK/DPPCLK/DCFCLK programming via SMU (mock clock only),
+ * DPP/OPP/MPC/HUBBUB pipe setup (stubs only), PHY/DIO/link enable. */
 int rdna3_dcn_modeset_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pipe, uint32_t output_id,
                          const rdna3_dcn_timing_t* tm, uint64_t mc_addr, uint32_t bringup_flags);
 
@@ -584,6 +624,8 @@ int rdna3_dcn_atomic_flip_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pi
 /* DP/HDMI cold bring-up wrappers with error handling and state updates. */
 int rdna3_dcn_dp_cold_bringup_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, rdna3_dcn_dmub_t* dmub,
                                  const rdna3_dcn_dp_config_t* cfg, uint32_t bringup_flags);
+/* HDMI cold bring-up: calls rdna3_dcn_modeset_sm() (returns RDNA3_E_UNSUPP) and marks
+ * link_trained=1 in software state. No real HDMI PHY programming. */
 int rdna3_dcn_hdmi_cold_bringup_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t output_id,
                                    const rdna3_dcn_timing_t* tm, uint64_t mc_addr, uint32_t bringup_flags);
 

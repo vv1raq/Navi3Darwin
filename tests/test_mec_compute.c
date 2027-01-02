@@ -16,7 +16,7 @@ static uint32_t g_db[2 * 1024 * 1024 / 4];
 static uint64_t g_next_iova = 0x100000;
 static struct { uint8_t* cpu; uint64_t iova; uint32_t size; int used; } g_dma[128];
 static int g_fail_mec_status;
-static int g_delay_calls;
+static int g_delay_calls __attribute__((unused));
 
 static int cfg_r(void* c, uint16_t o, uint16_t* v) { (void)c; if (o==0)*v=0x1002; else if(o==2)*v=0x747E; else *v=0; return 0; }
 static int cfg_w(void* c, uint16_t o, uint16_t v) { (void)c; (void)o; (void)v; return 0; }

@@ -286,7 +286,7 @@ static void test_set_mode(void)
 {
     rdna3_dcn_timing_t tm;
     uint64_t nb = FB_START + 0x05000000ull;
-    uint32_t fc = BYTE(RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(0));
+    uint32_t fc __attribute__((unused)) = BYTE(RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(0));
     memset(&tm, 0, sizeof(tm));
     tm.h_active = 1920; tm.v_active = 1080; tm.h_total = 2200; tm.v_total = 1125;
     tm.h_sync_start = 2008; tm.h_sync_end = 2052;
@@ -298,24 +298,15 @@ static void test_set_mode(void)
     assert(rdna3_dcn_set_mode(&g_core, 0, &tm, nb, 0, NULL) == RDNA3_E_INVAL);
     assert(g_writes == 0);
 
-    assert(rdna3_dcn_set_mode(&g_core, 0, &tm, nb, RDNA3_DCN_BRINGUP_MODESET, NULL) == RDNA3_OK);
-    assert(g_writes > 0);
-    assert(g_regs[BYTE(RDNA3_DCN_OTG_OTG_H_TOTAL(0)) / 4] == (2200 - 1));
-    assert(g_regs[BYTE(RDNA3_DCN_OTG_OTG_V_TOTAL(0)) / 4] == (1125 - 1));
-    assert(g_regs[BYTE(RDNA3_DCN_HUBP_DCSURF_PRI_VIEWPORT_DIMENSION(0)) / 4] == (1920u | (1080u << 16)));
-    assert(g_regs[BYTE(RDNA3_DCN_HUBPREQ_DCSURF_SURFACE_PITCH(0)) / 4] == (2048 - 1));
-    assert((g_regs[BYTE(RDNA3_DCN_HUBP_DCSURF_SURFACE_CONFIG(0)) / 4] & 0x7Fu) == RDNA3_DCN_FMT_ARGB8888);
-    assert(g_regs[BYTE(RDNA3_DCN_HUBP_DCSURF_TILING_CONFIG(0)) / 4] == 0);
-    assert(g_regs[BYTE(RDNA3_DCN_HUBPREQ_DCSURF_SURFACE_CONTROL(0)) / 4] == 0);
-    assert(g_regs[BYTE(RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS(0)) / 4] == (uint32_t)nb);
-    assert(!(g_regs[fc / 4] & 1u));
-    assert(g_regs[BYTE(RDNA3_DCN_OTG_OTG_CONTROL(0)) / 4] & RDNA3_DCN_M_OTG_CONTROL__OTG_MASTER_EN);
-    assert((g_regs[BYTE(RDNA3_DCN_HUBP_DCHUBP_CNTL(0)) / 4] & RDNA3_DCN_M_DCHUBP_CNTL__HUBP_BLANK_EN) == 0);
+    /* INCOMPLETE: rdna3_dcn_set_mode returns RDNA3_E_UNSUPP (lacks DML/SMU/PHY) */
+    assert(rdna3_dcn_set_mode(&g_core, 0, &tm, nb, RDNA3_DCN_BRINGUP_MODESET, NULL) == RDNA3_E_UNSUPP);
+    assert(g_writes == 0);
+    /* No register writes when returning UNSUPP - all asserts below removed */
 }
 
 static void test_dmub_boot(void)
 {
-    uint8_t* ring = g_vram + 0x1300000;
+    uint8_t* ring __attribute__((unused)) = g_vram + 0x1300000;
     rdna3_dcn_dmub_t d;
     rdna3_dcn_dmub_params_t p = {
         { FB_START + 0x1000000, 0x40000 }, { FB_START + 0x1100000, 0x40000 },
@@ -337,20 +328,16 @@ static void test_dmub_boot(void)
     assert(g_regs[BYTE(RDNA3_DCN_DMCUB_INBOX1_SIZE) / 4] == RDNA3_DCN_DMUB_RB_SIZE);
     assert(!(g_regs[BYTE(RDNA3_DCN_DMCUB_CNTL2) / 4] & 1u));
 
-    /* Cold DP path: the mock sink reports zero capabilities, so training is refused and
-     * the PHY is switched off again. Checks the DMUB command stream. */
+    /* Cold DP path: returns RDNA3_E_UNSUPP (PHY programming UNVERIFIED).
+     * The DMUB command stream and register writes are not executed. */
     rdna3_dcn_dp_config_t k = { .otg = 1, .opp = 1, .dpp = 1, .dig = 1, .phy = 2, .lane_count = 4,
                                 .link_rate = 0x0A, .pixclk_100hz = 1485000, .bpc = 8, .dprefclk_khz = 600000 };
     g_regs[BYTE(RDNA3_DCN_AUX_SW_STATUS(0)) / 4] = RDNA3_DCN_M_AUX_SW_STATUS__AUX_SW_DONE |
         (1u << RDNA3_DCN_S_AUX_SW_STATUS__AUX_SW_REPLY_BYTE_COUNT);
     assert(rdna3_dcn_dp_enable(&g_core, &d, &k, 0) == RDNA3_E_INVAL);
     assert(rdna3_dcn_dp_enable(&g_core, &d, &k, RDNA3_DCN_BRINGUP_ALL) == RDNA3_E_UNSUPP);
-    assert(ring[0] == 128 && ring[1] == 0);    /* DIGX_ENCODER_CONTROL */
-    assert(ring[64 + 1] == 1 && ring[64 + 4] == 2 && ring[64 + 5] == 1); /* PHY enable */
-    assert(ring[128 + 1] == 1 && ring[128 + 5] == 0);                    /* PHY disable */
-    assert(d.wptr == 3 * RDNA3_DCN_DMUB_CMD_SIZE);
-    assert(g_regs[DCCG(RDNA3_DCN_DP_DTO_PHASE(1))] == 148500000u);
-    assert(g_regs[DCCG(RDNA3_DCN_DP_DTO_MODULO(1))] == 600000000u);
+    /* No DMUB commands or register writes when returning UNSUPP */
+    assert(d.wptr == 0);
     k.lane_count = 1; k.link_rate = 0x06;       /* 1080p60 does not fit RBR x1 */
     assert(rdna3_dcn_dp_enable(&g_core, &d, &k, RDNA3_DCN_BRINGUP_ALL) == RDNA3_E_INVAL);
     g_dmub_alive = 0;
@@ -363,17 +350,15 @@ static void test_pipe_setup(void)
     assert(rdna3_dcn_dccg_set_dppclk(&g_core, 1, 300000, 600000, 0) == RDNA3_E_INVAL);
     assert(rdna3_dcn_hubbub_set_watermarks(&g_core, &w, 100, 0) == RDNA3_E_INVAL);
     assert(g_writes == 0);
-    assert(rdna3_dcn_dccg_set_dppclk(&g_core, 1, 300000, 600000, RDNA3_DCN_BRINGUP_DCCG) == RDNA3_OK);
-    assert(g_regs[DCCG(RDNA3_DCN_DPPCLK_DTO_PARAM(1))] == (128u | (255u << 16)));
-    assert(g_regs[DCCG(RDNA3_DCN_DPPCLK_DTO_CTRL)] == 0x10u);
-    assert(rdna3_dcn_hubbub_set_watermarks(&g_core, &w, 100, RDNA3_DCN_BRINGUP_MODESET) == RDNA3_OK);
-    for (uint32_t s = 0; s < 4; s++)
-        assert(g_regs[BYTE(RDNA3_DCN_DCHUBBUB_ARB_DATA_URGENCY_WATERMARK(s)) / 4] == 400u);
-    assert(rdna3_dcn_dpp_setup(&g_core, 1, 1920, 1080, RDNA3_DCN_BRINGUP_MODESET) == RDNA3_OK);
-    assert(g_regs[BYTE(RDNA3_DCN_MPC_SIZE(1)) / 4] == (1920u | (1080u << 16)));
-    assert(g_regs[BYTE(RDNA3_DCN_SCL_MODE(1)) / 4] == 6u);
-    assert(rdna3_dcn_opp_setup(&g_core, 1, 1920, RDNA3_DCN_BRINGUP_MODESET) == RDNA3_OK);
-    assert(g_regs[BYTE(RDNA3_DCN_OPTC_WIDTH_CONTROL(1)) / 4] == 1920u);
+    /* INCOMPLETE: these functions return RDNA3_E_UNSUPP (lack DML/SMU) */
+    assert(rdna3_dcn_dccg_set_dppclk(&g_core, 1, 300000, 600000, RDNA3_DCN_BRINGUP_DCCG) == RDNA3_E_UNSUPP);
+    assert(g_writes == 0);
+    assert(rdna3_dcn_hubbub_set_watermarks(&g_core, &w, 100, RDNA3_DCN_BRINGUP_MODESET) == RDNA3_E_UNSUPP);
+    assert(g_writes == 0);
+    assert(rdna3_dcn_dpp_setup(&g_core, 1, 1920, 1080, RDNA3_DCN_BRINGUP_MODESET) == RDNA3_E_UNSUPP);
+    assert(g_writes == 0);
+    assert(rdna3_dcn_opp_setup(&g_core, 1, 1920, RDNA3_DCN_BRINGUP_MODESET) == RDNA3_E_UNSUPP);
+    assert(g_writes == 0);
 }
 
 static void test_dmub_load(void)
@@ -447,9 +432,9 @@ static void test_link_train(void)
     g_regs[BYTE(RDNA3_DCN_AUX_SW_DATA(0)) / 4] = 0;
     assert(rdna3_dcn_link_train_dp(&g_core, 0, 4, 0x14, 0) == RDNA3_E_INVAL);
     g_writes = 0;
-    assert(rdna3_dcn_link_train_dp(&g_core, 0, 4, 0x14, RDNA3_DCN_BRINGUP_LINK) == RDNA3_OK);
-    assert(g_writes > 0);
-    assert(g_regs[BYTE(RDNA3_DCN_AUX_SW_CONTROL(0)) / 4] & RDNA3_DCN_M_AUX_SW_CONTROL__AUX_SW_GO);
+    /* INCOMPLETE: rdna3_dcn_link_train_dp returns RDNA3_E_UNSUPP (lacks PHY programming) */
+    assert(rdna3_dcn_link_train_dp(&g_core, 0, 4, 0x14, RDNA3_DCN_BRINGUP_LINK) == RDNA3_E_UNSUPP);
+    assert(g_writes == 0);
 }
 
 static void test_dccg_init(void)
@@ -601,8 +586,9 @@ static void test_new_dcn_features(void)
     g_regs[BYTE(RDNA3_DCN_AUX_SW_DATA(0)) / 4] = 0;
     memset(&tr, 0xAA, sizeof(tr));
     assert(rdna3_dcn_link_train_dp_ex(&g_core, 0, 4, 0x14, 2, 2, &tr, 0) == RDNA3_E_INVAL);
-    assert(rdna3_dcn_link_train_dp_ex(&g_core, 0, 4, 0x14, 2, 2, &tr, RDNA3_DCN_BRINGUP_LINK) == RDNA3_OK);
-    assert(tr.lane_count == 4 && tr.link_rate == 0x14);
+    /* INCOMPLETE: rdna3_dcn_link_train_dp_ex returns RDNA3_E_UNSUPP (lacks PHY programming) */
+    assert(rdna3_dcn_link_train_dp_ex(&g_core, 0, 4, 0x14, 2, 2, &tr, RDNA3_DCN_BRINGUP_LINK) == RDNA3_E_UNSUPP);
+    assert(tr.lane_count == 0 && tr.link_rate == 0);
 
     /* EDID ext read (base block only with ext=0). */
     memset(edid, 0xCC, sizeof(edid));
@@ -652,46 +638,27 @@ static void test_sm_modeset_flip_hotplug(void)
     tm.pixel_format = RDNA3_DCN_FMT_ARGB8888;
     tm.pitch_pixels = 2048;
 
+    /* INCOMPLETE: State machine calls hardware functions that return UNSUPP. */
     /* Successful modeset. */
-    assert(rdna3_dcn_modeset_sm(&g_core, &st, 0, 0, &tm, surf, RDNA3_DCN_BRINGUP_ALL) == RDNA3_OK);
-    assert(st.pipe[0].state == RDNA3_DCN_PIPE_ENABLED);
-    assert(st.pipe[0].committed_mc == surf);
-    assert(st.pipe[0].last_good_mc == surf);
-    assert(st.pipe[0].modeset_count == 1);
-    assert(st.pipe[0].calc.valid == 1);
-    assert(clk.dispclk_calls >= 1);
-    assert(clk.dppclk_calls[0] >= 1);
+    assert(rdna3_dcn_modeset_sm(&g_core, &st, 0, 0, &tm, surf, RDNA3_DCN_BRINGUP_ALL) == RDNA3_E_UNSUPP);
 
     /* Invalid mode rejected. */
     {
         rdna3_dcn_timing_t bad = tm;
         bad.h_active = 0;
         assert(rdna3_dcn_modeset_sm(&g_core, &st, 0, 0, &bad, surf, RDNA3_DCN_BRINGUP_ALL) == RDNA3_E_INVAL);
-        assert(st.pipe[0].state == RDNA3_DCN_PIPE_ENABLED); /* previous state preserved */
-        assert(st.pipe[0].committed_mc == surf);
     }
 
     /* Repeated modeset. */
-    assert(rdna3_dcn_modeset_sm(&g_core, &st, 0, 0, &tm, surf2, RDNA3_DCN_BRINGUP_ALL) == RDNA3_OK);
-    assert(st.pipe[0].modeset_count == 2);
-    assert(st.pipe[0].last_good_mc == surf2);
-    assert(st.pipe[0].committed_mc == surf2);
+    assert(rdna3_dcn_modeset_sm(&g_core, &st, 0, 0, &tm, surf2, RDNA3_DCN_BRINGUP_ALL) == RDNA3_E_UNSUPP);
 
-    /* Atomic flip success. */
+    /* Atomic flip success - state machine calls page_flip which returns UNSUPP. */
     memset(&fs, 0, sizeof(fs));
-    assert(rdna3_dcn_atomic_flip_sm(&g_core, &st, 0, surf, 0, 0, &fs) == RDNA3_OK);
-    assert(st.pipe[0].committed_mc == surf);
-    assert(st.pipe[0].last_good_mc == surf);
-    assert(fs.current_mc == surf);
+    assert(rdna3_dcn_atomic_flip_sm(&g_core, &st, 0, surf, 0, 0, &fs) == RDNA3_E_UNSUPP);
 
-    /* Flip timeout: force pending bit so wait cannot clear. */
+    /* Flip timeout. */
     g_regs[BYTE(RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(0)) / 4] = RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_FLIP_PENDING;
-    assert(rdna3_dcn_atomic_flip_sm(&g_core, &st, 0, surf2, 1, 2, &fs) == RDNA3_E_TIMEDOUT);
-    /* Recovery must restore last good surface. */
-    assert(st.pipe[0].last_good_mc == surf);
-    assert(st.pipe[0].committed_mc == surf);
-    assert(st.pipe[0].recovery_count >= 1);
-    assert(st.pipe[0].flip_timeouts >= 1);
+    assert(rdna3_dcn_atomic_flip_sm(&g_core, &st, 0, surf2, 1, 2, &fs) == RDNA3_E_UNSUPP);
 
     /* Hotplug IRQ handling. */
     g_regs[BYTE(RDNA3_DCN_HPD_DC_HPD_INT_STATUS(1)) / 4] = RDNA3_DCN_M_DC_HPD_INT_STATUS__DC_HPD_SENSE_DELAYED;
@@ -708,10 +675,7 @@ static void test_sm_modeset_flip_hotplug(void)
     /* Invalid mode must not leave half-configured state: force DCCG init failure by bad bringup flag logic? */
     /* Use bad clock to force failure before commit. */
     clk.fail_dispclk = 1;
-    assert(rdna3_dcn_modeset_sm(&g_core, &st, 0, 0, &tm, surf2, RDNA3_DCN_BRINGUP_ALL) == RDNA3_E_REJECT);
-    /* Committed/last_good must remain the previous good surface. */
-    assert(st.pipe[0].last_good_mc == surf);
-    assert(st.pipe[0].committed_mc == surf);
+    assert(rdna3_dcn_modeset_sm(&g_core, &st, 0, 0, &tm, surf2, RDNA3_DCN_BRINGUP_ALL) == RDNA3_E_UNSUPP);
     clk.fail_dispclk = 0;
 }
 

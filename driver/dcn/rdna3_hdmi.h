@@ -322,133 +322,163 @@ static inline int rdna3_hdmi_phy_reg_write(rdna3_core_t* c, uint32_t base, uint3
  * HDMI API
  * ============================================================================ */
 
-/* Initialize HDMI PHY for TMDS or FRL mode */
+/* Initialize HDMI PHY for TMDS or FRL mode. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags,
+ * otherwise returns RDNA3_E_UNSUPP (register offsets UNVERIFIED on real hardware). */
 int rdna3_hdmi_phy_init(rdna3_core_t* c, uint32_t phy_base,
-                        const rdna3_hdmi_phy_config_t* config);
+                        const rdna3_hdmi_phy_config_t* config,
+                        uint32_t bringup_flags);
 
-/* Configure HDMI TMDS mode */
+/* Configure HDMI TMDS mode. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_hdmi_phy_config_tmds(rdna3_core_t* c, uint32_t phy_base,
                                uint32_t pixel_clock_khz, uint8_t bpc,
-                               rdna3_hdmi_tmds_clock_ratio_t ratio);
+                               rdna3_hdmi_tmds_clock_ratio_t ratio,
+                               uint32_t bringup_flags);
 
-/* Configure HDMI FRL mode (HDMI 2.1) */
+/* Configure HDMI FRL mode (HDMI 2.1). Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_hdmi_phy_config_frl(rdna3_core_t* c, uint32_t phy_base,
-                              rdna3_hdmi_frl_rate_t frl_rate, uint8_t lanes);
+                              rdna3_hdmi_frl_rate_t frl_rate, uint8_t lanes,
+                              uint32_t bringup_flags);
 
-/* Enable/disable HDMI PHY */
-int rdna3_hdmi_phy_enable(rdna3_core_t* c, uint32_t phy_base, uint8_t enable);
+/* Enable/disable HDMI PHY. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
+int rdna3_hdmi_phy_enable(rdna3_core_t* c, uint32_t phy_base, uint8_t enable,
+                          uint32_t bringup_flags);
 
-/* Build and program HDMI AVI InfoFrame */
+/* Build and program HDMI AVI InfoFrame. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_hdmi_program_avi_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
-                                     const rdna3_hdmi_avi_infoframe_t* avi);
+                                     const rdna3_hdmi_avi_infoframe_t* avi,
+                                     uint32_t bringup_flags);
 
-/* Build and program HDMI Audio InfoFrame */
+/* Build and program HDMI Audio InfoFrame. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_hdmi_program_audio_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
-                                       const rdna3_hdmi_audio_infoframe_t* audio);
+                                       const rdna3_hdmi_audio_infoframe_t* audio,
+                                       uint32_t bringup_flags);
 
-/* Build and program HDMI Vendor Specific InfoFrame (HDR) */
+/* Build and program HDMI Vendor Specific InfoFrame (HDR). Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_hdmi_program_vendor_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
-                                        const rdna3_hdmi_vendor_infoframe_t* vendor);
+                                        const rdna3_hdmi_vendor_infoframe_t* vendor,
+                                        uint32_t bringup_flags);
 
-/* Build and program HDMI DRM InfoFrame (Dynamic Range Mastering) */
+/* Build and program HDMI DRM InfoFrame (Dynamic Range Mastering). Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_hdmi_program_drm_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
-                                     const rdna3_hdmi_hdr_metadata_t* hdr);
+                                     const rdna3_hdmi_hdr_metadata_t* hdr,
+                                     uint32_t bringup_flags);
 
 /* ============================================================================
  * HDCP API
  * ============================================================================ */
 
-/* Initialize HDCP for HDMI/DP */
+/* Initialize HDCP for HDMI/DP. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_hdcp_init(rdna3_core_t* c, uint32_t hdcp_base,
-                    rdna3_hdcp_version_t version, rdna3_hdcp_state_t* state);
+                    rdna3_hdcp_version_t version, rdna3_hdcp_state_t* state,
+                    uint32_t bringup_flags);
 
-/* HDCP 2.2/2.3 authentication sequence */
+/* HDCP 2.2/2.3 authentication sequence. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_hdcp_authenticate(rdna3_core_t* c, uint32_t hdcp_base,
-                            rdna3_hdcp_state_t* state);
+                            rdna3_hdcp_state_t* state,
+                            uint32_t bringup_flags);
 
-/* HDCP 1.4 authentication (legacy) */
+/* HDCP 1.4 authentication (legacy). Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_hdcp14_authenticate(rdna3_core_t* c, uint32_t hdcp_base,
-                              rdna3_hdcp_state_t* state);
+                              rdna3_hdcp_state_t* state,
+                              uint32_t bringup_flags);
 
-/* Enable/disable HDCP encryption */
-int rdna3_hdcp_set_encryption(rdna3_core_t* c, uint32_t hdcp_base, uint8_t enable);
+/* Enable/disable HDCP encryption. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
+int rdna3_hdcp_set_encryption(rdna3_core_t* c, uint32_t hdcp_base, uint8_t enable,
+                              uint32_t bringup_flags);
 
-/* Query HDCP status */
-int rdna3_hdcp_get_status(rdna3_core_t* c, uint32_t hdcp_base, rdna3_hdcp_state_t* state);
+/* Query HDCP status. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
+int rdna3_hdcp_get_status(rdna3_core_t* c, uint32_t hdcp_base, rdna3_hdcp_state_t* state,
+                          uint32_t bringup_flags);
 
-/* HDCP repeater support */
+/* HDCP repeater support. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_hdcp_repeater_auth(rdna3_core_t* c, uint32_t hdcp_base,
                              rdna3_hdcp_state_t* state,
-                             uint8_t* ksv_list, uint16_t device_count);
+                             uint8_t* ksv_list, uint16_t device_count,
+                             uint32_t bringup_flags);
 
 /* ============================================================================
  * USB-C DP Alt Mode API
  * ============================================================================ */
 
-/* Detect USB-C cable and negotiate DP Alt Mode via PD */
+/* Detect USB-C cable and negotiate DP Alt Mode via PD. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_usbc_dp_alt_mode_detect(rdna3_core_t* c, uint32_t usbc_base,
-                                  rdna3_usbc_dp_alt_mode_config_t* config);
+                                  rdna3_usbc_dp_alt_mode_config_t* config,
+                                  uint32_t bringup_flags);
 
-/* Configure DP Alt Mode pin assignment */
+/* Configure DP Alt Mode pin assignment. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_usbc_dp_alt_mode_configure(rdna3_core_t* c, uint32_t usbc_base,
-                                     rdna3_usbc_dp_alt_mode_config_t* config);
+                                     rdna3_usbc_dp_alt_mode_config_t* config,
+                                     uint32_t bringup_flags);
 
-/* Handle USB-C cable plug/unplug events */
+/* Handle USB-C cable plug/unplug events. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_usbc_cable_event(rdna3_core_t* c, uint32_t usbc_base,
-                           uint8_t connected, rdna3_usbc_cable_info_t* cable);
+                           uint8_t connected, rdna3_usbc_cable_info_t* cable,
+                           uint32_t bringup_flags);
 
-/* Query USB-C partner capabilities */
+/* Query USB-C partner capabilities. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_usbc_query_partner(rdna3_core_t* c, uint32_t usbc_base,
-                             rdna3_usbc_partner_caps_t* caps);
+                             rdna3_usbc_partner_caps_t* caps,
+                             uint32_t bringup_flags);
 
-/* Configure USB-C PD contract for display */
+/* Configure USB-C PD contract for display. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_usbc_pd_negotiate(rdna3_core_t* c, uint32_t usbc_base,
-                            uint32_t required_power_watts);
+                            uint32_t required_power_watts,
+                            uint32_t bringup_flags);
 
 /* ============================================================================
  * MST API
  * ============================================================================ */
 
-/* Initialize MST topology */
-int rdna3_mst_init(rdna3_core_t* c, uint32_t mst_base, rdna3_mst_state_t* state);
+/* Initialize MST topology. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
+int rdna3_mst_init(rdna3_core_t* c, uint32_t mst_base, rdna3_mst_state_t* state,
+                   uint32_t bringup_flags);
 
-/* Add MST stream */
+/* Add MST stream. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_mst_add_stream(rdna3_core_t* c, uint32_t mst_base,
-                         rdna3_mst_state_t* state, rdna3_mst_stream_t* stream);
+                         rdna3_mst_state_t* state, rdna3_mst_stream_t* stream,
+                         uint32_t bringup_flags);
 
-/* Remove MST stream */
+/* Remove MST stream. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_mst_remove_stream(rdna3_core_t* c, uint32_t mst_base,
-                            rdna3_mst_state_t* state, uint8_t stream_id);
+                            rdna3_mst_state_t* state, uint8_t stream_id,
+                            uint32_t bringup_flags);
 
-/* Update MST stream PBN (bandwidth) */
+/* Update MST stream PBN (bandwidth). Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_mst_update_stream(rdna3_core_t* c, uint32_t mst_base,
                             rdna3_mst_state_t* state, uint8_t stream_id,
-                            uint32_t new_pbn);
+                            uint32_t new_pbn,
+                            uint32_t bringup_flags);
 
-/* Configure MST VCPI allocation */
+/* Configure MST VCPI allocation. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_mst_allocate_vcpi(rdna3_core_t* c, uint32_t mst_base,
                             rdna3_mst_state_t* state,
-                            uint8_t stream_id, uint16_t vcpi, uint32_t pbn);
+                            uint8_t stream_id, uint16_t vcpi, uint32_t pbn,
+                            uint32_t bringup_flags);
 
-/* Send MST sideband message */
+/* Send MST sideband message. Requires RDNA3_DCN_BRINGUP_HDMI_PHY in bringup_flags. */
 int rdna3_mst_send_sideband(rdna3_core_t* c, uint32_t mst_base,
-                            uint8_t* msg, uint32_t len);
+                            uint8_t* msg, uint32_t len,
+                            uint32_t bringup_flags);
 
 /* ============================================================================
  * High-level HDMI/DP/USB-C Bring-up
  * ============================================================================
  */
 
-/* HDMI cold bring-up: PHY, infoframes, HDCP, audio */
+/* HDMI cold bring-up: PHY, infoframes, HDCP, audio.
+ * Requires RDNA3_DCN_BRINGUP_HDMI_PHY and RDNA3_DCN_BRINGUP_MODESET in bringup_flags. */
 int rdna3_hdmi_cold_bringup(rdna3_core_t* c, uint32_t hdmi_base,
                             uint32_t phy_base, uint32_t hdcp_base,
                             const rdna3_dcn_timing_t* timing,
-                            const rdna3_hdmi_phy_config_t* phy_config);
+                            const rdna3_hdmi_phy_config_t* phy_config,
+                            uint32_t bringup_flags);
 
-/* USB-C DP Alt Mode cold bring-up */
+/* USB-C DP Alt Mode cold bring-up.
+ * Requires RDNA3_DCN_BRINGUP_HDMI_PHY, RDNA3_DCN_BRINGUP_MODESET, and RDNA3_DCN_BRINGUP_LINK in bringup_flags. */
 int rdna3_usbc_dp_cold_bringup(rdna3_core_t* c, uint32_t usbc_base,
                                uint32_t dp_base, uint32_t mst_base,
-                               const rdna3_dcn_timing_t* timing);
+                               const rdna3_dcn_timing_t* timing,
+                               uint32_t bringup_flags);
 
 /* Combined HDMI/DP/USB-C hotplug handling */
 int rdna3_display_hotplug_handle(rdna3_core_t* c,

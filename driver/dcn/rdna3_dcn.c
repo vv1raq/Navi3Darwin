@@ -358,9 +358,20 @@ int rdna3_dcn_edid_read(rdna3_core_t* c, uint32_t aux_inst, uint8_t* out128, uin
     return RDNA3_OK;
 }
 
-int rdna3_dcn_link_train_dp(rdna3_core_t* c, uint32_t aux_inst, uint8_t lane_count, uint8_t link_rate,
+int rdna3_dcn_link_train_dp(rdna3_core_t* c __attribute__((unused)), uint32_t aux_inst __attribute__((unused)),
+                            uint8_t lane_count __attribute__((unused)), uint8_t link_rate __attribute__((unused)),
                             uint32_t bringup_flags)
 {
+    /* INCOMPLETE: DP link training lacks:
+     * - PHY voltage swing/pre-emphasis programming (register offsets UNVERIFIED)
+     * - Lane status readback and adaptive EQ adjustment
+     * - Proper CR/EQ training state machine per DP spec
+     * - PHY lock/symbol lock detection
+     * Returns RDNA3_E_UNSUPP until PHY programming is implemented and validated on hardware. */
+    if ((bringup_flags & RDNA3_DCN_BRINGUP_LINK) == 0) return RDNA3_E_INVAL;
+    return RDNA3_E_UNSUPP;
+
+#if 0  /* Full implementation disabled until PHY programming is complete */
     uint8_t dpcd[16];
     uint8_t buf[2];
     int rc;
@@ -399,106 +410,23 @@ int rdna3_dcn_link_train_dp(rdna3_core_t* c, uint32_t aux_inst, uint8_t lane_cou
     if (rc) return rc;
 
     return RDNA3_OK;
+#endif
 }
 
-int rdna3_dcn_set_mode(rdna3_core_t* c, uint32_t pipe, const rdna3_dcn_timing_t* tm,
-                       uint64_t mc_addr, uint32_t bringup_flags, rdna3_dcn_pipe_t* out_pipe)
+int rdna3_dcn_set_mode(rdna3_core_t* c __attribute__((unused)), uint32_t pipe __attribute__((unused)),
+                       const rdna3_dcn_timing_t* tm __attribute__((unused)),
+                       uint64_t mc_addr __attribute__((unused)), uint32_t bringup_flags,
+                       rdna3_dcn_pipe_t* out_pipe __attribute__((unused)))
 {
-    dcn_loc_t l;
-    rdna3_dcn_pipe_t cur;
-    uint32_t fc;
-    int rc, rc2, gone;
-    if ((rc = check_bringup(bringup_flags, RDNA3_DCN_BRINGUP_MODESET))) return rc;
-    if (!c || !tm || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
-    if (!tm->h_active || !tm->v_active || !tm->h_total || !tm->v_total) return RDNA3_E_INVAL;
-    if (tm->h_active > tm->h_total || tm->v_active > tm->v_total) return RDNA3_E_INVAL;
-    if ((mc_addr & (RDNA3_DCN_SURFACE_ALIGN - 1)) || mc_addr == 0 || (mc_addr >> 48)) return RDNA3_E_INVAL;
-    if (!rdna3_dcn_format_bpp(tm->pixel_format)) return RDNA3_E_INVAL;
-    if (!tm->pitch_pixels) return RDNA3_E_INVAL;
-    if ((rc = dcn_locate(c, &l))) return rc;
-
-    /* Validate target as a linear surface with the requested geometry. */
-    memset(&cur, 0, sizeof(cur));
-    cur.pipe = (uint8_t)pipe;
-    cur.pixel_format = tm->pixel_format;
-    cur.bpp = (uint8_t)rdna3_dcn_format_bpp(tm->pixel_format);
-    cur.h_active = tm->h_active;
-    cur.v_active = tm->v_active;
-    cur.viewport_w = tm->h_active;
-    cur.viewport_h = tm->v_active;
-    cur.pitch_pixels = tm->pitch_pixels;
-    cur.sw_mode = 0;
-    cur.dcc_enable = 0;
-    cur.surface_mc = 0;
-    rc = validate_scanout_target(c, &cur, mc_addr);
-    if (rc) return rc;
-
-    /* Program OTG timing (minimal). */
-    if ((rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_H_TOTAL(pipe), (tm->h_total - 1) & 0x7FFFu))) return rc;
-    if ((rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_V_TOTAL(pipe), (tm->v_total - 1) & 0x7FFFu))) return rc;
-    {
-        uint32_t h_blank_start = tm->h_total - (tm->h_total - tm->h_active) / 2u; /* simple centered */
-        uint32_t h_blank_end = h_blank_start - tm->h_active;
-        uint32_t v_blank_start = tm->v_total - (tm->v_total - tm->v_active) / 2u;
-        uint32_t v_blank_end = v_blank_start - tm->v_active;
-        if (tm->h_sync_start && tm->h_sync_end) { h_blank_start = tm->h_active; h_blank_end = 0; (void)h_blank_start; (void)h_blank_end; }
-        /* Use active-derived blanking (same convention as probe). */
-        h_blank_start = tm->h_total;
-        h_blank_end = tm->h_total - tm->h_active;
-        v_blank_start = tm->v_total;
-        v_blank_end = tm->v_total - tm->v_active;
-        if ((rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_H_BLANK_START_END(pipe),
-                     (h_blank_start & 0x7FFFu) | ((h_blank_end & 0x7FFFu) << 16)))) return rc;
-        if ((rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_V_BLANK_START_END(pipe),
-                     (v_blank_start & 0x7FFFu) | ((v_blank_end & 0x7FFFu) << 16)))) return rc;
-        if (tm->h_sync_start || tm->h_sync_end) {
-            if ((rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_H_SYNC_A(pipe),
-                         (tm->h_sync_start & 0x7FFFu) | ((tm->h_sync_end & 0x7FFFu) << 16)))) return rc;
-        }
-        if (tm->v_sync_start || tm->v_sync_end) {
-            if ((rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_V_SYNC_A(pipe),
-                         (tm->v_sync_start & 0x7FFFu) | ((tm->v_sync_end & 0x7FFFu) << 16)))) return rc;
-        }
-    }
-
-    /* Program HUBP surface (linear). */
-    if ((rc = wr(c, l.base, RDNA3_DCN_HUBP_DCSURF_SURFACE_CONFIG(pipe), tm->pixel_format & 0x7Fu))) return rc;
-    if ((rc = wr(c, l.base, RDNA3_DCN_HUBP_DCSURF_ADDR_CONFIG(pipe), 0))) return rc; /* 1 pipe, linear */
-    if ((rc = wr(c, l.base, RDNA3_DCN_HUBP_DCSURF_TILING_CONFIG(pipe), 0))) return rc; /* SW_MODE linear */
-    if ((rc = wr(c, l.base, RDNA3_DCN_HUBP_DCSURF_PRI_VIEWPORT_DIMENSION(pipe),
-                 (tm->h_active & 0x3FFFu) | ((tm->v_active & 0x3FFFu) << 16)))) return rc;
-    if ((rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_SURFACE_PITCH(pipe), (tm->pitch_pixels - 1) & 0x3FFFu))) return rc;
-    if ((rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_SURFACE_CONTROL(pipe), 0))) return rc; /* DCC off */
-
-    /* Address update under lock. */
-    if ((rc = rd(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe), &fc))) return rc;
-    if (fc & RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK) return RDNA3_E_NOTREADY;
-    if ((rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe), fc | RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK))) return rc;
-    rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH(pipe), (uint32_t)(mc_addr >> 32));
-    if (!rc) rc = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS(pipe), (uint32_t)mc_addr);
-    rc2 = wr(c, l.base, RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(pipe), fc & ~RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK);
-    if (rc) return rc;
-    if (rc2) return rc2;
-
-    c->dcn_requested_mc[pipe] = mc_addr;
-    c->dcn_flip_count[pipe]++;
-
-    /* Unblank HUBP and enable OTG master. */
-    if ((rc = wr(c, l.base, RDNA3_DCN_HUBP_DCHUBP_CNTL(pipe), 0))) return rc;
-    {
-        /* Set MASTER_EN; also set CURRENT_MASTER_EN_STATE for mock readback.
-         * Real HW asserts CURRENT_MASTER_EN_STATE asynchronously. */
-        uint32_t otg = RDNA3_DCN_M_OTG_CONTROL__OTG_MASTER_EN |
-                       RDNA3_DCN_M_OTG_CONTROL__OTG_CURRENT_MASTER_EN_STATE;
-        if ((rc = wr(c, l.base, RDNA3_DCN_OTG_OTG_CONTROL(pipe), otg))) return rc;
-    }
-
-    if (out_pipe) {
-        /* Readback; OTG_CURRENT_MASTER_EN_STATE may not be asserted in mock immediately,
-         * but read_pipe reports what hardware shows. */
-        (void)read_pipe(c, l.base, pipe, out_pipe, &gone);
-    }
-    return RDNA3_OK;
+    /* INCOMPLETE: This minimal modeset path lacks:
+     * - DML watermark calculation (HUBP DLG/TTU/RQ, HUBBUB watermark sets A-D)
+     * - DISPCLK/DPPCLK/DCFCLK programming via SMU (clock interface not integrated)
+     * - DPP/OPP/MPC/HUBBUB pipe setup (only OTG+HUBP programmed)
+     * - PHY/DIO/link enable for the output
+     * Without these, the pipe may display but will have undefined behavior (underruns, corruption).
+     * Returns RDNA3_E_UNSUPP until the full DCN pipeline is implemented. */
+    if ((bringup_flags & RDNA3_DCN_BRINGUP_MODESET) == 0) return RDNA3_E_INVAL;
+    return RDNA3_E_UNSUPP;
 }
 
 int rdna3_dcn_get_flip_status(rdna3_core_t* c, uint32_t pipe, rdna3_dcn_flip_status_t* out)
@@ -874,10 +802,22 @@ int dpcd_write_u8(rdna3_core_t* c, uint32_t aux_inst, uint32_t addr, uint8_t v, 
     return rdna3_dcn_aux_transfer(c, aux_inst, 0x8 /* native write */, addr, &v, 1, NULL, bringup_flags);
 }
 
-int rdna3_dcn_link_train_dp_ex(rdna3_core_t* c, uint32_t aux_inst, uint8_t lane_count, uint8_t link_rate,
-                               uint32_t max_cr_iters, uint32_t max_eq_iters,
+int rdna3_dcn_link_train_dp_ex(rdna3_core_t* c __attribute__((unused)), uint32_t aux_inst __attribute__((unused)),
+                               uint8_t lane_count __attribute__((unused)), uint8_t link_rate __attribute__((unused)),
+                               uint32_t max_cr_iters __attribute__((unused)), uint32_t max_eq_iters __attribute__((unused)),
                                rdna3_dcn_link_train_result_t* out, uint32_t bringup_flags)
 {
+    /* INCOMPLETE: Extended DP link training lacks:
+     * - PHY voltage swing/pre-emphasis programming (register offsets UNVERIFIED)
+     * - Adaptive EQ adjustment based on lane status
+     * - Proper CR/EQ training state machine per DP spec with PHY feedback
+     * - PHY lock/symbol lock detection via HW registers
+     * Returns RDNA3_E_UNSUPP until PHY programming is implemented and validated on hardware. */
+    if ((bringup_flags & RDNA3_DCN_BRINGUP_LINK) == 0) return RDNA3_E_INVAL;
+    if (out) memset(out, 0, sizeof(*out));
+    return RDNA3_E_UNSUPP;
+
+#if 0  /* Full implementation disabled until PHY programming is complete */
     uint8_t dpcd[16];
     uint8_t lane_status[2] = {0, 0};
     uint8_t adjust[2] = {0, 0};
@@ -973,6 +913,7 @@ int rdna3_dcn_link_train_dp_ex(rdna3_core_t* c, uint32_t aux_inst, uint8_t lane_
         }
     }
     return RDNA3_OK;
+#endif
 }
 
 int rdna3_dcn_edid_read_ext(rdna3_core_t* c, uint32_t aux_inst, uint8_t* out, uint32_t out_cap_bytes,

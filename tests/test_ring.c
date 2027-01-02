@@ -12,7 +12,7 @@ static uint16_t g_cmd;
 static int g_doorbell_n;
 static uint32_t g_doorbell_val[16];
 static int g_fence_writes;
-static int g_delay_calls;
+static int g_delay_calls __attribute__((unused));
 
 static int cfg_r(void* c, uint16_t o, uint16_t* v) {
     (void)c;
