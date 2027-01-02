@@ -512,6 +512,20 @@ int rdna3_sdma_stop(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance)
     if (!r) return RDNA3_E_NOENT;
     int rc = sdma_enable(c, sdma, instance, 0);
     if (rc) return rc;
+    /* A successful posted write alone does not confirm the queue stopped. */
+    uint32_t rb, ib, f32;
+    rc = sdma_read_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_RB_CNTL), &rb);
+    if (rc) return rc;
+    rc = sdma_read_reg(c, sdma_reg_off(sdma, instance, SDMA0_QUEUE0_IB_CNTL), &ib);
+    if (rc) return rc;
+    rc = sdma_read_reg(c, sdma_reg_off(sdma, instance, SDMA0_F32_CNTL), &f32);
+    if (rc) return rc;
+    if (rb == 0xffffffffu || ib == 0xffffffffu || f32 == 0xffffffffu)
+        return RDNA3_E_NODEV;
+    if ((rb & (1u << SDMA_RB_CNTL_RB_ENABLE_SHIFT)) ||
+        (ib & (1u << SDMA_IB_CNTL_IB_ENABLE_SHIFT)) ||
+        !(f32 & (1u << SDMA_F32_CNTL_HALT_SHIFT)))
+        return RDNA3_E_IO;
     r->enabled = 0;
     r->state = RDNA3_SDMA_Q_IDLE;
     sdma_sync_queue0(sdma, instance);

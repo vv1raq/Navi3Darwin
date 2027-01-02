@@ -22,6 +22,27 @@ struct MockReadyDriver : RDNA3Driver {
     void registerService() override { ++publications; }
     void PMinit() override { ++registrations; }
 
+    void testInterruptCleanup() {
+        assert(init(nullptr));
+        auto* loop = ivars->workLoop = IOWorkLoop::workLoop();
+        ivars->irqSource = IOInterruptEventSource::interruptEventSource(this, nullptr, nullptr);
+        StopIH();
+        assert(!ivars->irqSource && !loop->removals);
+        ivars->irqSource = IOInterruptEventSource::interruptEventSource(this, nullptr, nullptr);
+        assert(loop->addEventSource(ivars->irqSource) == kIOReturnSuccess);
+        ivars->irqAttached = true;
+        ivars->ih.valid = 1;
+        ivars->ih.ring_gpu = 0x1000;
+        ivars->ih.ring_size = RDNA3_IH_RING_SIZE;
+        ivars->gmc.ready = 1; // no GART pages available to unmap
+        StopIH();
+        assert(loop->removals == 1 && !ivars->irqSource && !ivars->irqAttached);
+        assert(ivars->ihMemoryLeaked && ivars->ih.valid && ivars->ih.ring_gpu == 0x1000);
+        assert(!InitIH());
+        OSSafeReleaseNULL(ivars->workLoop);
+        free();
+    }
+
     void testDeferredPublication(IOPCIDevice& pci) {
         assert(init(nullptr));
         setProperty("RDNA3EnablePM", kOSBooleanTrue);
@@ -321,6 +342,8 @@ int main() {
     test_navi31_pci_failure();
     test_dma_lifetime();
     IOPCIDevice provider;
+    auto* interrupts = new MockReadyDriver();
+    interrupts->testInterruptCleanup();
     auto* deferred = new MockReadyDriver();
     deferred->testDeferredPublication(provider);
     test_power_transitions();

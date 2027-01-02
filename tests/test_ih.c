@@ -23,6 +23,7 @@ static uint32_t g_regs[0x20000];    /* 512 KB BAR5 */
 static uint16_t g_cmd;
 static int g_live_dma;
 static int g_fail_writes;           /* every register write fails */
+static int g_ignore_control;
 
 #define CNTL_LOG_MAX 256
 static uint32_t g_cntl_log[CNTL_LOG_MAX];
@@ -55,6 +56,7 @@ static int mw(void* c, uint8_t b, uint32_t o, uint32_t v) {
     (void)c;
     if (b != 5) return 0;                       /* doorbell BAR */
     if (g_fail_writes) return -1;
+    if (g_ignore_control && (o >> 2) == R(0x80)) return 0;
     assert((o >> 2) < sizeof(g_regs) / sizeof(g_regs[0]));
     if ((o >> 2) == R(0x80)) { assert(g_cntl_n < CNTL_LOG_MAX); g_cntl_log[g_cntl_n++] = v; }
     g_regs[o >> 2] = v;
@@ -428,6 +430,10 @@ int main(void)
         assert(rdna3_ih_init(&core, &r1, 4096, 0) == RDNA3_OK);
         assert(rdna3_ih_init_ring1(&core, &r1, 4096, 0) == RDNA3_OK);
         assert(r1.ring1_valid && r1.ring1_size == 4096);
+        r1.ring_gpu = 0x00007E0000100000ull;
+        assert(rdna3_ih_enable(&core, &r1) == RDNA3_E_INVAL);
+        assert(!r1.programmed && !r1.ring1_programmed);
+        r1.ring_gpu = 0;
         assert(rdna3_ih_enable(&core, &r1) == RDNA3_OK);
         assert(r1.enabled && r1.ring1_enabled);
         g_seen_n = 0;
@@ -671,6 +677,15 @@ int main(void)
 
     assert(rdna3_ih_enable(&core, &ih) == RDNA3_OK);
     int dma_before = g_live_dma;
+    g_ignore_control = 1;
+    assert(rdna3_ih_stop(&core, &ih) == RDNA3_E_IO);
+    assert(g_live_dma == dma_before && ih.enabled && ih.programmed);
+    g_ignore_control = 0;
+    uint32_t saved_control = g_regs[R(0x80)];
+    g_regs[R(0x80)] = 0xffffffffu;
+    assert(rdna3_ih_stop(&core, &ih) == RDNA3_E_IO);
+    assert(g_regs[R(0x80)] == 0xffffffffu && g_live_dma == dma_before);
+    g_regs[R(0x80)] = saved_control;
     g_fail_writes = 1;                                    /* the IH cannot be switched off */
     assert(rdna3_ih_stop(&core, &ih) == RDNA3_E_IO);
     assert(g_live_dma == dma_before && ih.valid);         /* memory kept, GPU may still write */

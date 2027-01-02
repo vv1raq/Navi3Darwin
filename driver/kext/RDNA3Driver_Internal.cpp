@@ -349,8 +349,12 @@ void RDNA3Driver::InitRings()
                 int brc = rdna3_sdma_boot(&ivars->core, &ivars->sdma, 0, nullptr, 0);
                 if (brc) {
                     LOG("SDMA0 boot/start skipped/failed: %d (firmware/hw bring-up may be required)", brc);
-                    /* sdma_boot leaves ERROR state on start/verify failure; keep DMA/ring state
-                     * for later PSP-driven start, but do not report started. */
+                    // Boot may have programmed the queue before verification failed.
+                    if (rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0)) {
+                        LOG("SDMA0: cannot confirm halt after boot failure; retaining DMA");
+                        ivars->cleanupFailed = true;
+                        return;
+                    }
                 } else {
                     LOG("SDMA0 ring started (status verified)");
                     sdmaStarted = true;
@@ -366,6 +370,10 @@ void RDNA3Driver::InitRings()
 
     /* IH is optional: without it rings stay polled. */
     (void)InitIH();
+    if (ivars->ihMemoryLeaked) {
+        LOG("IH: unsafe shutdown; refusing to start engines");
+        return;
+    }
     (void)rdna3_mes_probe(&ivars->core, &ivars->mes);
 
     if (rdna3_ring_create_all(&ivars->core, RDNA3_RING_DEFAULT_SLOTS) != RDNA3_OK) {
@@ -373,15 +381,20 @@ void RDNA3Driver::InitRings()
         rdna3_ring_destroy_all(&ivars->core);
         StopIH();
         if (sdmaReady) {
-            if (sdmaStarted)
-                (void)rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
+            if (sdmaStarted && rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0)) {
+                ivars->cleanupFailed = true;
+                return;
+            }
             UnmapSdmaRing(ivars);
             rdna3_sdma_fini(&ivars->core, &ivars->sdma);
             rdna3_sdma_emit_fini(&ivars->sdma_emit);
             ResetSdmaState(&ivars->sdma);
         }
         if (gfxReady) {
-            (void)rdna3_gfx_stop(&ivars->core, &ivars->gfx);
+            if (rdna3_gfx_stop(&ivars->core, &ivars->gfx)) {
+                ivars->cleanupFailed = true;
+                return;
+            }
             UnmapGfxRing(ivars);
             rdna3_gfx_ring_fini(&ivars->gfx_ring);
             ResetGfxState(&ivars->gfx);
@@ -403,11 +416,12 @@ void RDNA3Driver::InitRings()
 // without it the driver still works, rings are just not interrupt driven. Runs on the workloop.
 bool RDNA3Driver::InitIH()
 {
-    if (!ivars || !ivars->workLoop) return false;
+    if (!ivars || !ivars->workLoop || ivars->ihMemoryLeaked) return false;
     if (ivars->ihReady) return true;
     if (ivars->ih.valid || ivars->irqSource) {
         /* Clean up a stale partial state before reinitializing. */
         StopIH();
+        if (ivars->ihMemoryLeaked) return false;
     }
 
     // 1. Find an interrupt vector. Try indices 0..N and pick the first that can be attached.
@@ -486,9 +500,15 @@ bool RDNA3Driver::InitIH()
                 for (uint32_t i = 0; i < np1; i++)
                     pages[i] = ivars->ih.ring1_iova + (uint64_t)i * RDNA3_GPU_PAGE_SIZE;
                 rc = rdna3_gart_map(&ivars->core, &ivars->gmc, pages, np1, &gpu1);
-                if (rc == RDNA3_OK) ivars->ih.ring1_gpu = gpu1;
-                else LOG("IH: ring1 GART mapping failed: %d (ring1 disabled)", rc);
+            } else {
+                rc = RDNA3_E_NOSPC;
             }
+            if (rc || !gpu1) {
+                LOG("IH: ring1 GART mapping unavailable (%d); using polling", rc);
+                StopIH();
+                return false;
+            }
+            ivars->ih.ring1_gpu = gpu1;
         }
     }
 
@@ -498,6 +518,7 @@ bool RDNA3Driver::InitIH()
         StopIH();
         return false;
     }
+    ivars->irqAttached = true;
     ivars->irqSource->enable();
 
     // 5. Enable the ring and its interrupt.
@@ -518,16 +539,22 @@ bool RDNA3Driver::InitIH()
     return true;
 }
 
-// Tear the interrupt handler down: hardware first (no more vectors, no more MSI), then the
-// interrupt source, then the GART mapping, then the memory. If the IH cannot be disabled the
-// GPU may still write to the ring, so everything it can touch is left in place.
+// Drain callbacks, halt the rings, then unmap and release their DMA memory.
 void RDNA3Driver::StopIH()
 {
     if (!ivars) return;
     rdna3_ih_ring_t* ih = &ivars->ih;
     ivars->ihReady = false;                     // InterruptOccurred() ignores what is still queued
 
-    const bool programmed = ih->valid && ih->programmed;
+    // Drain callbacks before changing registers or releasing MES log memory.
+    if (ivars->irqSource) {
+        ivars->irqSource->disable();
+        if (ivars->irqAttached && ivars->workLoop)
+            ivars->workLoop->removeEventSource(ivars->irqSource);
+        ivars->irqAttached = false;
+        OSSafeReleaseNULL(ivars->irqSource);
+    }
+    const bool programmed = ih->programmed || ih->ring1_programmed;
     bool disableFailed = false;
     if (programmed) {
         if (rdna3_ih_disable(&ivars->core, ih) != RDNA3_OK) {
@@ -539,28 +566,32 @@ void RDNA3Driver::StopIH()
         }
     }
 
-    if (ivars->irqSource) {
-        ivars->irqSource->disable();
-        if (ivars->workLoop)
-            ivars->workLoop->removeEventSource(ivars->irqSource);
-        OSSafeReleaseNULL(ivars->irqSource);
-    }
-
     /* If disable failed, do not unmap/free memory the GPU may still touch. */
     if (disableFailed) {
         ivars->ihMemoryLeaked = true;
         return;
     }
 
+    if ((ih->ring_gpu || ih->ring1_gpu) && !ivars->gmc.ready) {
+        ivars->ihMemoryLeaked = true;
+        return;
+    }
     if (ih->valid && ih->ring_gpu && ivars->gmc.ready) {
         uint32_t npages = (uint32_t)(RDNA3_IH_TOTAL_SIZE(ih->ring_size) / RDNA3_GPU_PAGE_SIZE);
-        if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ih->ring_gpu, npages))
+        if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ih->ring_gpu, npages)) {
             LOG("IH: GART unmap failed");
+            ivars->ihMemoryLeaked = true;
+            return;
+        }
+        ih->ring_gpu = 0;
     }
     if (ih->ring1_valid && ih->ring1_gpu && ivars->gmc.ready) {
         uint32_t np1 = (uint32_t)(RDNA3_IH_TOTAL_SIZE(ih->ring1_size) / RDNA3_GPU_PAGE_SIZE);
-        if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ih->ring1_gpu, np1))
+        if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ih->ring1_gpu, np1)) {
             LOG("IH: ring1 GART unmap failed");
+            ivars->ihMemoryLeaked = true;
+            return;
+        }
     }
     ih->ring_gpu = 0;
     ih->ring1_gpu = 0;
@@ -1429,6 +1460,7 @@ void RDNA3Driver::TeardownHardware()
         return;
     }
 
+    StopIH();
     StopOptionalEngines();
     ivars->enginesReady = false;
     /* Best-effort: never leave half-stopped state behind on a failing halt. */
@@ -1447,8 +1479,6 @@ void RDNA3Driver::TeardownHardware()
         /* Release SDMA DMA/queue state (idempotent; frees only slots still owned). */
         if (!ivars->cleanupFailed) rdna3_sdma_fini(&ivars->core, &ivars->sdma);
     }
-
-    StopIH();
 
     /* PSP ring/TMR are GART-mapped: destroy before GMC teardown. */
     if (ivars->coreReady && rdna3_psp_ring_destroy(&ivars->core, &ivars->psp_ring))

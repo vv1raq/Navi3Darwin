@@ -263,6 +263,7 @@ static int ih_toggle_reg(rdna3_core_t* c, rdna3_ih_ring_t* ih, const ih_ring_reg
 {
     uint32_t cntl = 0;
     TRY(ih_rd(c, ih, rr->cntl, &cntl));
+    if (cntl == 0xffffffffu) return RDNA3_E_NODEV;
     cntl = enable ? (cntl | CNTL_RB_ENABLE) : (cntl & ~CNTL_RB_ENABLE);
     if (enable) {
         cntl &= ~CNTL_WPTR_OVERFLOW_CLR;
@@ -273,6 +274,11 @@ static int ih_toggle_reg(rdna3_core_t* c, rdna3_ih_ring_t* ih, const ih_ring_reg
     }
     cntl = enable ? (cntl | CNTL_ENABLE_INTR) : (cntl & ~CNTL_ENABLE_INTR);
     TRY(ih_wr(c, ih, rr->cntl, cntl));
+    /* Flush posted writes before touching pointers or releasing DMA pages. */
+    uint32_t actual = 0;
+    TRY(ih_rd(c, ih, rr->cntl, &actual));
+    if (actual == 0xffffffffu) return RDNA3_E_NODEV;
+    if ((actual ^ cntl) & (CNTL_RB_ENABLE | CNTL_ENABLE_INTR)) return RDNA3_E_IO;
     if (!enable) {
         TRY(ih_wr(c, ih, rr->rptr, 0));
         TRY(ih_wr(c, ih, rr->wptr, 0));
@@ -387,6 +393,9 @@ static void ih_probe_doorbell(rdna3_core_t* c, rdna3_ih_ring_t* ih);
 int rdna3_ih_enable(rdna3_core_t* c, rdna3_ih_ring_t* ih)
 {
     if (!c || !ih || !ih->valid) return RDNA3_E_INVAL;
+    /* IH_CHICKEN is shared. Never switch to bus addressing for a second
+     * ring whose GART mapping failed while the first uses GPU addresses. */
+    if (ih->ring1_valid && (!ih->ring_gpu != !ih->ring1_gpu)) return RDNA3_E_INVAL;
 
     ih_probe_doorbell(c, ih);
 

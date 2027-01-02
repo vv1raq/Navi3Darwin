@@ -47,11 +47,13 @@ static int mr(void* c, uint8_t b, uint32_t o, uint32_t* v) {
     *v = g_mmio[(o >> 2) & 0x1FFFF];
     return 0;
 }
+static int ignore_rb_stop;
 static int mw(void* c, uint8_t b, uint32_t o, uint32_t v) {
     (void)c;
     if (b == 2) { g_doorbell[(o >> 2) & 0xFFF] = v; return 0; }
     uint32_t dw = (o >> 2) & 0x1FFFF;
     wr_trace(dw, v);
+    if (ignore_rb_stop && dw == 0x80 && !(v & 1u)) return 0;
     g_mmio[dw] = v;
     return 0;
 }
@@ -193,6 +195,10 @@ static void test_start_emit_smoke(void)
     assert(fence == 1);
 
     /* stop */
+    ignore_rb_stop = 1;
+    assert(rdna3_sdma_stop(&c, &s, 0) == RDNA3_E_IO);
+    assert(s.ring[0].enabled && (g_mmio[0x80] & 1u));
+    ignore_rb_stop = 0;
     assert(rdna3_sdma_stop(&c, &s, 0) == RDNA3_OK);
     assert(!s.ring[0].enabled);
     uint32_t rb_cntl_after = g_mmio[0x0000 + 0x0080];
