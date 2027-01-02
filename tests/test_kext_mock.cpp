@@ -17,7 +17,31 @@
 #include "RDNA3Power.h"
 #include "RDNA3Driver_Internal.h"
 
+static void checkBoot(IOService* driver, const char* stage, const char* state, int rc) {
+    auto* name = OSDynamicCast(OSString, driver->getProperty("RDNA3BootStage"));
+    auto* status = OSDynamicCast(OSString, driver->getProperty("RDNA3BootState"));
+    auto* seq = OSDynamicCast(OSNumber, driver->getProperty("RDNA3BootSequence"));
+    auto* error = OSDynamicCast(OSNumber, driver->getProperty("RDNA3BootError"));
+    assert(name && !strcmp(name->getCStringNoCopy(), stage));
+    assert(status && !strcmp(status->getCStringNoCopy(), state));
+    assert(seq && seq->unsigned32BitValue() > 0);
+    if (rc) assert(error && error->unsigned32BitValue() == (uint32_t)rc);
+    else assert(!error);
+}
+
 struct MockReadyDriver : RDNA3Driver {
+    void testBootFailure() {
+        assert(init(nullptr));
+        ivars->pspFwLoaded = true;
+        StartFirmware(); // no NBIF IP, must stop before accessing MES or CP
+        checkBoot(this, "doorbells", "failed", RDNA3_E_NOENT);
+        assert(!ivars->enginesReady && !ivars->mes.running);
+        ivars->cleanupFailed = true;
+        ivars->mes.mes_ring_slot = 3;
+        ResetRuntimeState();
+        assert(ivars->mes.mes_ring_slot == 3 && getProperty("RDNA3CleanupIncomplete"));
+        free();
+    }
     int publications = 0, registrations = 0;
     void registerService() override { ++publications; }
     void PMinit() override { ++registrations; }
@@ -161,6 +185,7 @@ static void test_lifecycle_no_bringup() {
     bool started = drv->start(&pci);
     assert(started && !pci.isOpen() && !pci.busMaster && !pci.memoryEnable);
     assert(!pci.cfg16.count(kIOPCIConfigCommand));
+    checkBoot(drv, "pci-only", "ready", 0);
     assert(!drv->getProperty("MetalPluginName") && !drv->getProperty("RDNA3AcceleratorReady"));
     IOUserClient* handler = nullptr;
     assert(drv->newUserClient(nullptr, nullptr, 0, nullptr, &handler) == kIOReturnNotReady);
@@ -324,6 +349,8 @@ static void test_navi31_pci_failure() {
         assert(drv->init(nullptr));
         drv->setProperty("RDNA3SafeProbe", kOSBooleanFalse);
         assert(!drv->start(&pci));
+        checkBoot(drv, fault == 0 ? "pci-memory" : fault == 1 ? "pci-open" : "ip-discovery",
+                  "failed", fault == 0 ? RDNA3_E_IO : RDNA3_E_NODEV);
         assert(!pci.isOpen());
         assert(pci.memoryEnable == (fault == 3) && pci.busMaster == (fault == 3));
         assert(!regs[RDNA3_REG_MM_INDEX + 3]);
@@ -363,6 +390,8 @@ static void test_dma_lifetime() {
 int main() {
     test_navi31_pci_failure();
     test_dma_lifetime();
+    auto* failedBoot = new MockReadyDriver();
+    failedBoot->testBootFailure();
     IOPCIDevice provider;
     auto* failedUnmap = new MockReadyDriver();
     failedUnmap->testFailedRingUnmap();

@@ -109,6 +109,9 @@ public:
 public:
     struct IVars;
 private:
+    void BootEvent(const char* stage, const char* state = "begin", int rc = 0);
+    bool FailStart(int rc);
+    int StopScheduler();
     friend struct RDNA3PowerHardware;
 #ifdef RDNA3_MOCK_IOKIT
     friend struct MockReadyDriver;

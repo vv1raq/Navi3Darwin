@@ -840,7 +840,8 @@ kern_return_t RDNA3Driver::GPURecovery()
             ivars->gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
             MapGfxRing(ivars);
             if (!ivars->gfx_ring_gart) return abortRecovery(RDNA3_E_IO);
-            (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+            int initRc = rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+            if (initRc) return abortRecovery(initRc);
         } else {
             LOG("GFX ring reinit failed during recovery");
             if (!firstErr) firstErr = RDNA3_E_IO;
@@ -855,7 +856,8 @@ kern_return_t RDNA3Driver::GPURecovery()
         if (rdna3_sdma_ring_init(&ivars->core, &ivars->sdma, 0, RDNA3_SDMA_RING_SIZE) == RDNA3_OK) {
             MapSdmaRing(ivars);
             if (!ivars->sdma_ring_gart) return abortRecovery(RDNA3_E_IO);
-            (void)rdna3_sdma_emit_init(&ivars->sdma_emit, &ivars->core, &ivars->sdma, 0);
+            int initRc = rdna3_sdma_emit_init(&ivars->sdma_emit, &ivars->core, &ivars->sdma, 0);
+            if (initRc) return abortRecovery(initRc);
             int src = rdna3_sdma_start(&ivars->core, &ivars->sdma, 0);
             if (src) {
                 if (rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0)) return abortRecovery(src);

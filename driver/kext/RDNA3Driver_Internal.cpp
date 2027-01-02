@@ -75,12 +75,46 @@ void RDNA3Driver::free()
     IOService::free();
 }
 
+void RDNA3Driver::BootEvent(const char* stage, const char* state, int rc)
+{
+    if (!ivars) return;
+    ivars->bootStage = stage;
+    const uint32_t seq = ++ivars->bootSequence;
+    const auto& c = ivars->core;
+    // Only cached state: diagnostics must also work in PCI-only mode.
+    LOG("BOOT seq=%u device=0x%04x stage=%s state=%s rc=%d ip=%u psp=%u gmc=%u smu=%u ih=%u rings=%u sdma=%u engines=%u",
+        seq, (unsigned)c.info.deviceID, stage, state, rc, !!c.ip_valid, !!c.psp_valid,
+        !!ivars->gmc.ready, !!c.smu_valid, !!ivars->ihReady, !!ivars->ringsCreated,
+        !!ivars->sdmaVerified, !!ivars->enginesReady);
+    setProperty("RDNA3BootStage", stage);
+    setProperty("RDNA3BootState", state);
+    setProperty("RDNA3BootSequence", (uint64_t)seq, 32);
+    if (rc && !strcmp(state, "failed") && !ivars->bootError) {
+        ivars->bootError = rc;
+        setProperty("RDNA3BootFailure", stage);
+        setProperty("RDNA3BootError", (uint64_t)(uint32_t)rc, 32);
+    }
+}
+
+bool RDNA3Driver::FailStart(int rc)
+{
+    if (!ivars->bootError)
+        BootEvent(ivars->bootStage ? ivars->bootStage : "start", "failed", rc);
+    RollbackBringup(true);
+    return false;
+}
+
 bool RDNA3Driver::start(IOService* provider)
 {
     if (!IOService::start(provider)) return false;
+    if (!ivars || ivars->cleanupFailed || ivars->ihMemoryLeaked || ivars->stopping) return false;
+    ivars->bootError = 0;
+    removeProperty("RDNA3BootFailure");
+    removeProperty("RDNA3BootError");
+    BootEvent("pci-probe");
 
     ivars->pci = OSDynamicCast(IOPCIDevice, provider);
-    if (!ivars->pci) return false;
+    if (!ivars->pci) return FailStart(RDNA3_E_NODEV);
     ivars->pci->retain();
 
     removeProperty("RDNA3AcceleratorReady");
@@ -108,8 +142,7 @@ bool RDNA3Driver::start(IOService* provider)
     if (!rc) rc = rdna3_core_probe_passive(&ivars->core);
     if (rc) {
         LOG("probe failed %d", rc);
-        RollbackBringup(true);
-        return false;
+        return FailStart(rc);
     }
     setProperty("RDNA3DeviceID", (unsigned long long)ivars->core.info.deviceID, 16);
     setProperty("RDNA3VRAMBarBytes", ivars->core.vram_bar_size, 64);
@@ -124,42 +157,46 @@ bool RDNA3Driver::start(IOService* provider)
     if (getProperty("RDNA3SafeProbe") != kOSBooleanFalse) {
         setProperty("RDNA3Mode", "PCI-only");
         LOG("Safe Probe: PCI metadata only; no PCI open, MMIO, DMA, PM or accelerator");
+        BootEvent("pci-only", "ready");
         registerService();
         return true; // started stays false: reject both user-client types.
     }
+    BootEvent("pci-open");
     ivars->workLoop = IOWorkLoop::workLoop();
     if (!ivars->workLoop || ivars->pci->isOpen() || !ivars->pci->open(this)) {
         LOG("cannot start discovery: unavailable workloop or PCI provider busy");
-        RollbackBringup(true);
-        return false;
+        return FailStart(ivars->workLoop ? RDNA3_E_BUSY : RDNA3_E_NOMEM);
     }
     ivars->opened = true;
     const uint16_t command = ivars->pci->configRead16(kIOPCIConfigCommand);
-    if (command == 0xffff) { RollbackBringup(true); return false; }
+    if (command == 0xffff) return FailStart(RDNA3_E_NODEV);
+    BootEvent("pci-memory");
     ivars->enabledMemory = !(command & 2);
     if (ivars->enabledMemory) ivars->pci->setMemoryEnable(true);
     if (!PciCommandReady(ivars->pci, false)) {
         LOG("PCI memory decoding unavailable; skipping MMIO");
-        RollbackBringup(true);
-        return false;
+        return FailStart(RDNA3_E_IO);
     }
     ivars->coreReady = true;
     setProperty("RDNA3Mode", "Discovery");
     LOG("Discovery: reading IP table before enabling engines");
+    BootEvent("ip-discovery");
     rc = DiscoverIPs();
     if (rc == RDNA3_E_NODEV || rc == RDNA3_E_IO || rc == RDNA3_E_NOMEM) {
-        RollbackBringup(true);
-        return false;
+        return FailStart(rc);
     }
+    const int discoveryRc = rc;
+    if (rc) BootEvent("ip-discovery", "warning", rc);
     const bool bringup = getProperty("RDNA3Bringup") == kOSBooleanTrue;
     if (bringup) {
         if (!MatchesFirmwareCatalog(&ivars->core)) {
+            BootEvent("firmware-catalog");
             LOG("bring-up refused: IP discovery does not match PCI firmware catalog");
-            RollbackBringup(true);
-            return false;
+            return FailStart(rc ? rc : RDNA3_E_DATA);
         }
     }
 
+    BootEvent("rebar");
     rdna3_rebar_t rebar;
     if (!rdna3_rebar_query(&ivars->core, &rebar))
         LOG("BAR0: %llu MB, resizable (supported size mask 0x%x)",
@@ -186,16 +223,14 @@ bool RDNA3Driver::start(IOService* provider)
                     if (rfr || ivars->core.vram_bar != 0 ||
                         ivars->core.vram_bar_size != (1ULL << (20 + best))) {
                         LOG("BAR0 mapping does not match PCI size; aborting bring-up");
-                        RollbackBringup(true);
-                        return false;
+                        return FailStart(rfr ? rfr : RDNA3_E_DATA);
                     }
                     LOG("BAR0 resize: want %llu MB code %u -> rc %d (now %llu MB, refresh rc %d, vram_bar=%u doorbell_bar=%u mmio_bar=%u)",
                         want >> 20, best, rrc, ivars->core.info.barSize[0] >> 20, rfr,
                         ivars->core.vram_bar, ivars->core.doorbell_bar, ivars->core.mmio_bar);
                 } else if (rrc == RDNA3_E_IO || rrc == RDNA3_E_NODEV) {
                     LOG("BAR0 configuration could not be verified (%d)", rrc);
-                    RollbackBringup(true);
-                    return false;
+                    return FailStart(rrc);
                 } else {
                     LOG("BAR0 resize: want %llu MB code %u -> rc %d (kept %llu MB). "
                         "Enable Above 4G Decoding/Resizable BAR in firmware or ensure platform can reassign BAR0.",
@@ -211,16 +246,15 @@ bool RDNA3Driver::start(IOService* provider)
 
     // ReBAR temporarily disables memory decoding. Confirm it was restored.
     if (!PciCommandReady(ivars->pci, false)) {
-        RollbackBringup(true);
-        return false;
+        return FailStart(RDNA3_E_IO);
     }
     // Read-only: MC base of VRAM and the BAR0-visible size. Needed to stage the SOS through
     // BAR0 before the GMC is programmed (see LoadFirmwareVram()). Runs in every mode.
+    BootEvent("mmhub");
     rc = rdna3_gmc_probe_aperture(&ivars->core);
     if (rc == RDNA3_E_NODEV || rc == RDNA3_E_IO) {
         LOG("MMHUB unavailable during aperture probe (%d); aborting before DMA", rc);
-        RollbackBringup(true);
-        return false;
+        return FailStart(rc);
     }
     if (rc == RDNA3_OK) {
         LOG("VRAM aperture: fb_start 0x%llx, %llu MB BAR0 visible",
@@ -230,17 +264,17 @@ bool RDNA3Driver::start(IOService* provider)
     }
 
     if (bringup) {
+        BootEvent("psp");
         const bool sosAlive = InitPSP();
         if (!ivars->core.psp_valid) {
-            RollbackBringup(true);
-            return false;
+            return FailStart(RDNA3_E_IO);
         }
+        BootEvent("pci-master");
         ivars->enabledMaster = !(command & 4);
         if (ivars->enabledMaster) ivars->pci->setBusMasterEnable(true);
         if (!PciCommandReady(ivars->pci, true)) {
             LOG("PCI command verification failed; skipping DMA");
-            RollbackBringup(true);
-            return false;
+            return FailStart(RDNA3_E_IO);
         }
         ivars->hardwareEnabled = true;
         setProperty("RDNA3Mode", "Bringup");
@@ -250,15 +284,15 @@ bool RDNA3Driver::start(IOService* provider)
         if (getProperty("RDNA3DMUBLoad") == kOSBooleanTrue)
             ivars->bringupFlags |= RDNA3_DCN_BRINGUP_DMUB | RDNA3_DCN_BRINGUP_ALL;
         if (sosAlive) {
-            if (CompleteDeferredBringup()) {
-                RollbackBringup(true);
-                return false;
-            }
+            rc = CompleteDeferredBringup();
+            if (rc) return FailStart(rc);
         } else {
             LOG("PSP SOS not running; deferring engines until firmware upload");
+            BootEvent("psp-sos", "waiting");
         }
     } else {
         LOG("PSP, SMU and GMC skipped (discovery mode)");
+        BootEvent("discovery", rc || discoveryRc ? "degraded" : "ready", discoveryRc ? discoveryRc : rc);
     }
 
     ivars->started = true;
@@ -329,7 +363,8 @@ void RDNA3Driver::InitRings()
                 LOG("GFX ring GART map failed");
                 (void)rdna3_gfx_stop(&ivars->core, &ivars->gfx);
             } else {
-                (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+                grc = rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+                if (grc) { BootEvent("gfx-ring", "failed", grc); return; }
                 gfxReady = true;
             }
         } else {
@@ -339,6 +374,8 @@ void RDNA3Driver::InitRings()
         LOG("GFX probe failed; GFX ring not initialized");
     }
 
+    if (!gfxReady) { BootEvent("gfx-ring", "failed", RDNA3_E_NOTREADY); return; }
+    BootEvent("sdma-ring");
     if (rdna3_sdma_probe(&ivars->core, &ivars->sdma) == RDNA3_OK) {
         int src = rdna3_sdma_ring_init(&ivars->core, &ivars->sdma, 0, RDNA3_SDMA_RING_SIZE);
         if (src == RDNA3_OK) {
@@ -347,7 +384,8 @@ void RDNA3Driver::InitRings()
                 LOG("SDMA ring GART map failed");
                 rdna3_sdma_fini(&ivars->core, &ivars->sdma);
             } else {
-                (void)rdna3_sdma_emit_init(&ivars->sdma_emit, &ivars->core, &ivars->sdma, 0);
+                src = rdna3_sdma_emit_init(&ivars->sdma_emit, &ivars->core, &ivars->sdma, 0);
+                if (src) { BootEvent("sdma-ring", "failed", src); return; }
                 /* Boot path: optional direct FW load (none here) + start + status/error checks.
                  * Firmware may be PSP-loaded later; failure is non-fatal for ring allocation,
                  * but we must not mark SDMA as started. */
@@ -373,13 +411,18 @@ void RDNA3Driver::InitRings()
         LOG("SDMA probe failed; SDMA ring not initialized");
     }
 
+    // IH can dispatch MES callbacks immediately once enabled.
+    BootEvent("mes-probe");
+    int mesRc = rdna3_mes_probe(&ivars->core, &ivars->mes);
+    if (mesRc) { BootEvent("mes-probe", "failed", mesRc); return; }
     /* IH is optional: without it rings stay polled. */
-    (void)InitIH();
+    BootEvent("interrupts");
+    if (!InitIH()) BootEvent("interrupts", "polling", RDNA3_E_NOTREADY);
     if (ivars->ihMemoryLeaked) {
         LOG("IH: unsafe shutdown; refusing to start engines");
         return;
     }
-    (void)rdna3_mes_probe(&ivars->core, &ivars->mes);
+    BootEvent("queues");
 
     if (rdna3_ring_create_all(&ivars->core, RDNA3_RING_DEFAULT_SLOTS) != RDNA3_OK) {
         LOG("ring setup failed; rolling back ring/IH/GFX/SDMA bring-up");
@@ -737,6 +780,7 @@ bool RDNA3Driver::InitPSP()
 {
     int rc = rdna3_psp_probe(&ivars->core);
     if (rc) {
+        BootEvent("psp", "failed", rc);
         LOG("PSP probe failed: %d%s", rc,
             (rc == RDNA3_E_NOENT) ? " (IP discovery did not find MP0)" : "");
         return false;
@@ -760,8 +804,10 @@ kern_return_t RDNA3Driver::LoadFirmware(uint32_t slot, uint32_t size)
     if (!BringupRequested()) return kIOReturnUnsupported;
 
     if (ivars->enginesReady) return kIOReturnBusy;
+    BootEvent("sos-dma");
     int rc = rdna3_psp_load_slot(&ivars->core, slot, size);
     if (rc) {
+        BootEvent("sos-dma", ivars->core.sos_pending ? "waiting" : "failed", rc);
         LOG("PSP firmware load failed: %d (slot %u, %u bytes)", rc, slot, size);
         return K(rc);
     }
@@ -809,8 +855,10 @@ kern_return_t RDNA3Driver::LoadFirmwareVram(uint32_t slot, uint32_t size, uint64
         ivars->core.vram_reserved[n].size = bytes;
     }
 
+    BootEvent("sos-vram");
     int rc = rdna3_psp_load_vram(&ivars->core, slot, size, vramOffset);
     if (rc) {
+        BootEvent("sos-vram", "failed", rc);
         LOG("PSP VRAM firmware load failed: %d (slot %u, %u bytes, VRAM offset 0x%llx)",
             rc, slot, size, vramOffset);
         return K(rc);
@@ -884,24 +932,26 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
         const uint32_t pipe = fwKind == RDNA3_FW_MES ? RDNA3_MES_PIPE_SCH : RDNA3_MES_PIPE_KIQ;
         /* Reloading a live scheduler: stop it first (this drops both staged images). */
         rc = 0;
-        if (ivars->mes.booted || ivars->mes.running)
-            rc = rdna3_mes_stop(&ivars->core, &ivars->mes);
+        if (ivars->mes.booted || ivars->mes.running) {
+            rc = StopScheduler();
+            if (rc) return K(rc);
+            rc = rdna3_mes_probe(&ivars->core, &ivars->mes);
+            if (rc) return K(rc);
+        }
         if (!rc) rc = rdna3_mes_load_fw(&ivars->core, &ivars->mes, pipe, slot, size);
         if (rc) {
             LOG("MES: staging pipe %u firmware failed: %d", pipe, rc);
             /* Free any staged MES resources so callers can retry cleanly. */
-            (void)rdna3_mes_stop(&ivars->core, &ivars->mes);
-            ResetMesState(&ivars->mes);
+            if (StopScheduler()) return kIOReturnIOError;
         } else if (ivars->mes.fw[0].size && ivars->mes.fw[1].size) {
             /* Both images present, in either upload order: start. */
             int db = rdna3_nbio_doorbell_init(&ivars->core);
-            if (db) LOG("MES: doorbell routing not programmed: %d", db);
+            if (db) { BootEvent("doorbells", "failed", db); return K(db); }
             rdna3_gfx_mapper_t mapper = { ivars, MapGfxFw, UnmapGfxFw };
             rc = rdna3_mes_start(&ivars->core, &ivars->mes, &mapper);
             if (rc) {
                 LOG("MES: direct start failed: %d", rc);
-                (void)rdna3_mes_stop(&ivars->core, &ivars->mes);
-                ResetMesState(&ivars->mes);
+                if (StopScheduler()) return kIOReturnIOError;
             } else {
                 LOG("MES: scheduler ready, version 0x%x", ivars->mes.sched_version);
             }
@@ -938,14 +988,17 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
         }
     }
     if (!rc && fwKind == RDNA3_FW_MEC) {
+        BootEvent("direct-gfx");
         ivars->gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
         MapGfxRing(ivars);
-        rc = rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+        rc = ivars->gfx_ring_gart ? rdna3_nbio_doorbell_init(&ivars->core) : RDNA3_E_NOTREADY;
+        if (!rc) rc = rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
         if (!rc) rc = rdna3_gfx_start(&ivars->core, &ivars->gfx);
         if (!rc) rc = rdna3_gfx_mec_start(&ivars->core, &ivars->gfx);
         uint64_t fence = 0;
         if (!rc) rc = rdna3_gfx_smoke_submit(&ivars->core, &ivars->gfx, &ivars->gfx_ring, 100, &fence);
         ivars->enginesReady = !rc;
+        BootEvent("direct-gfx", rc ? "failed" : "ready", rc);
         if (rc) {
             rdna3_gfx_status_t st = {};
             (void)rdna3_gfx_get_status(&ivars->core, &ivars->gfx, &st);
@@ -1026,6 +1079,7 @@ void RDNA3Driver::InitGMC()
     int rc = rdna3_gmc_init(&ivars->core, &ivars->gmc, nullptr);
     if (rc) {
         LOG("GMC init failed: %d", rc);
+        BootEvent("gmc", "failed", rc);
         /* Ensure partially-initialized GMC is not treated as ready. */
         ivars->gmc.ready = 0;
         ivars->core.gart_aperture_valid = 0;
@@ -1101,18 +1155,41 @@ int RDNA3Driver::CompleteDeferredBringup()
 {
     if (!ivars || ivars->stopping || !BringupRequested()) return RDNA3_E_NOTREADY;
     if (ivars->enginesReady) return RDNA3_OK;
+    if (ivars->cleanupFailed || ivars->ihMemoryLeaked) return RDNA3_E_NOTREADY;
+    ivars->bootError = 0;
+    removeProperty("RDNA3BootError");
+    removeProperty("RDNA3BootFailure");
+    BootEvent("gmc");
     InitGMC();
-    if (!ivars->gmc.ready) return RDNA3_E_IO;
+    if (!ivars->gmc.ready) return ivars->bootError ? ivars->bootError : RDNA3_E_IO;
+    BootEvent("firmware");
     if (!ivars->pspOwnsFirmware) LoadAllFirmware();
     if (PSPLoadRequested() && getProperty("RDNA3PSPLoadAll") == kOSBooleanTrue &&
-        !ivars->pspFwLoaded) return RDNA3_E_IO;
+        !ivars->pspFwLoaded) {
+        if (!ivars->bootError) BootEvent("firmware", "failed", RDNA3_E_IO);
+        return ivars->bootError;
+    }
+    BootEvent("smu");
     if (!ivars->core.smu_valid) ProbeSMU();
+    BootEvent("dmub");
     LoadDMUB();
+    BootEvent("gfx-ring");
     if (!ivars->ringsCreated) InitRings();
-    if (!ivars->ringsCreated) return RDNA3_E_IO;
-    if (!ivars->pspFwLoaded) return RDNA3_OK; // direct firmware upload still pending
+    if (!ivars->ringsCreated) {
+        if (!ivars->bootError) BootEvent(ivars->bootStage, "failed", RDNA3_E_IO);
+        return ivars->bootError;
+    }
+    if (!ivars->pspFwLoaded) {
+        BootEvent("direct-firmware", "waiting");
+        return RDNA3_OK;
+    }
     StartFirmware();
-    return ivars->enginesReady ? RDNA3_OK : RDNA3_E_IO;
+    if (!ivars->enginesReady) {
+        if (!ivars->bootError) BootEvent(ivars->bootStage, "failed", RDNA3_E_IO);
+        return ivars->bootError;
+    }
+    BootEvent("engines", "ready");
+    return RDNA3_OK;
 }
 
 // Gated by RDNA3Bringup + RDNA3PSPLoad + RDNA3PSPLoadAll. Images come from Contents/Resources.
@@ -1189,6 +1266,7 @@ void RDNA3Driver::LoadAllFirmware()
         ivars->vcnFirmware = set.vcn.len != 0;
     } else {
         /* Keep direct-load path available unless a PSP load actually succeeded. */
+        BootEvent("firmware", "failed", rc ? rc : RDNA3_E_DATA);
         ivars->pspFwLoaded = false;
         if (complete) ivars->pspOwnsFirmware = false;
     }
@@ -1242,15 +1320,31 @@ void RDNA3Driver::StopOptionalEngines()
     ReleaseEngine(ivars, ivars->vcn, rdna3_vcn_fini);
 }
 
+int RDNA3Driver::StopScheduler()
+{
+    int rc = rdna3_mes_stop(&ivars->core, &ivars->mes);
+    if (rc) {
+        ivars->cleanupFailed = true;
+        ivars->enginesReady = false;
+        removeProperty("RDNA3AcceleratorReady");
+        BootEvent("mes-stop", "failed", rc);
+        return rc;
+    }
+    ResetMesState(&ivars->mes);
+    return RDNA3_OK;
+}
+
 void RDNA3Driver::StartFirmware()
 {
     if (!ivars->pspFwLoaded || ivars->enginesReady) return;
     const rdna3_psp_boot_info_t& b = ivars->pspBoot;
 
+    BootEvent("doorbells");
     int rc = rdna3_nbio_doorbell_init(&ivars->core);
-    if (rc) LOG("FW: doorbell routing not programmed: %d", rc);
+    if (rc) { BootEvent("doorbells", "failed", rc); return; }
 
     // amdgpu brings up MES before the graphics ring.
+    BootEvent("mes");
     rc = rdna3_mes_boot_psp(&ivars->core, &ivars->mes, b.mes_start, b.mes_kiq_start);
     if (!rc) {
         rdna3_gfx_mapper_t mapper = { ivars, MapGfxFw, UnmapGfxFw };
@@ -1258,22 +1352,26 @@ void RDNA3Driver::StartFirmware()
     }
     if (rc) {
         LOG("FW: MES did not start: %d", rc);
-        (void)rdna3_mes_stop(&ivars->core, &ivars->mes);
-        ResetMesState(&ivars->mes);
+        BootEvent("mes", "failed", rc);
+        StopIH();
+        StopScheduler();
+        return;
     } else {
         LOG("FW: MES scheduler ready, version 0x%x", ivars->mes.sched_version);
     }
 
     // SDMA0 was started by InitRings(); check that its firmware executes.
     if (ivars->ringsCreated && ivars->sdma.ring[0].enabled) {
+        BootEvent("sdma-fence");
         uint64_t sdmaFence = 0;
         int sRc = rdna3_sdma_smoke_copy(&ivars->core, &ivars->sdma, 0, 100, &sdmaFence);
         ivars->sdmaVerified = !sRc;
-        if (sRc) LOG("FW: SDMA0 wrote no fence: %d", sRc);
+        if (sRc) { BootEvent("sdma-fence", "failed", sRc); return; }
         else LOG("FW: SDMA0 running");
     }
 
     if (!ivars->ringsCreated) { LOG("FW: no rings, CP not started"); return; }
+    BootEvent("gfx-start");
     rc = rdna3_gfx_adopt_psp(&ivars->core, &ivars->gfx, &b.pfp, &b.me, &b.mec);
     // gfx_v11_0_hw_init: constants (SH_MEM, golden regs) go in before the CP resume.
     if (!rc) rc = rdna3_gfx_init_constants(&ivars->core, &ivars->gfx);
@@ -1282,29 +1380,33 @@ void RDNA3Driver::StartFirmware()
     if (!rc) rc = rdna3_gfx_mec_start(&ivars->core, &ivars->gfx);
     if (rc) {
         LOG("FW: CP start failed: %d (stage %u)", rc, (unsigned)ivars->gfx.fail_stage);
+        BootEvent("gfx-start", "failed", rc);
+        StopIH();
         if (StopMappedGfx(ivars)) return;
         rdna3_gfx_ring_fini(&ivars->gfx_ring);
         ResetGfxState(&ivars->gfx);
-        (void)rdna3_mes_stop(&ivars->core, &ivars->mes);
-        ResetMesState(&ivars->mes);
+        StopScheduler();
         return;
     }
 
     // CP_RB_ACTIVE alone does not show that the CP executes: ask it to write a fence.
     uint64_t fence = 0;
+    BootEvent("gfx-fence");
     rc = rdna3_gfx_smoke_submit(&ivars->core, &ivars->gfx, &ivars->gfx_ring, 100, &fence);
     if (rc) {
         LOG("FW: CP started but wrote no fence: %d", rc);
+        BootEvent("gfx-fence", "failed", rc);
+        StopIH();
         if (StopMappedGfx(ivars)) return;
         rdna3_gfx_ring_fini(&ivars->gfx_ring);
         ResetGfxState(&ivars->gfx);
-        (void)rdna3_mes_stop(&ivars->core, &ivars->mes);
-        ResetMesState(&ivars->mes);
+        StopScheduler();
         return;
     }
     LOG("FW: CP running, fence %llu written by the GPU", (unsigned long long)fence);
 
     ivars->enginesReady = true;
+    BootEvent("optional-engines");
     if (ivars->vcnFirmware && getProperty("RDNA3EnableVCN") == kOSBooleanTrue)
         StartEngine(ivars, "VCN", ivars->vcn, rdna3_vcn_probe, [this](rdna3_vcn_t* v) {
             v->enc_fw_loaded = v->dec_fw_loaded = 1;
@@ -1398,6 +1500,11 @@ void RDNA3Driver::ResetRuntimeState()
     ivars->sdmaVerified = false;
     ivars->recovering = false;
     ivars->ringsCreated = false;
+    if (ivars->cleanupFailed || ivars->ihMemoryLeaked) {
+        LOG("BOOT cleanup=retained failed=%u ih=%u", !!ivars->cleanupFailed, !!ivars->ihMemoryLeaked);
+        setProperty("RDNA3CleanupIncomplete", kOSBooleanTrue);
+        return; // preserve ownership records for DMA that may still be in use
+    }
     ivars->pspOwnsFirmware = false;
     ivars->pspFwLoaded = false;
     ivars->dmubAttempted = false;

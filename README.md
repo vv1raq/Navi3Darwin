@@ -184,6 +184,37 @@ Options:
 | `RDNA3PSPLoadAll` | With `RDNA3PSPLoad`, load full firmware set at `Start()`. |
 | `RDNA3DMUBLoad` | Load/start DCN DMUB firmware (may blank boot display). |
 
+### Boot diagnostics for 0.0.2
+
+The kext automatically records startup milestones in the kernel log as
+`RDNA3: BOOT` events. Each record includes a sequence number, PCI device ID,
+stage, state, signed driver result and cached subsystem flags. Recording
+these events requires no extra GPU register reads. Safe Probe stays enabled
+by default. A `pci-only` ready event confirms PCI identification only.
+
+After startup or a reboot, run from the checkout on macOS:
+
+```bash
+bash tools/collect-bringup.sh --boot-only --stage rx7900xt --last 1h
+```
+
+Read `~/rdna3-bringup/rx7900xt/boot-summary.txt`. This mode works without
+`rdna3ctl` and does not open a driver client. Use a new stage name for
+each capture. Review host metadata and logs before sharing them.
+
+* `begin` with no later record identifies the last observed stage. A panic
+  can prevent log persistence. Include the macOS panic report if available.
+* `waiting` indicates pending firmware. `polling` indicates interrupt fallback.
+* `failed` records the driver error. The summary preserves the first failure
+  per observed startup sequence even if cleanup also fails.
+* `engines ready` indicates the startup checks completed, including a GFX
+  fence. It does not certify display output or Metal support.
+
+While the service exists, inspect `RDNA3BootStage`, `RDNA3BootState`,
+`RDNA3BootSequence`, `RDNA3BootFailure`, `RDNA3BootError` (signed 32-bit
+code stored as an unsigned number) and `RDNA3CleanupIncomplete` in IORegistry.
+For a saved text log, run `awk -f tools/boot-summary.awk kernel.log`.
+
 ### GUI Installer (separate repo: `naviprobe`)
 
 A cross-platform GUI installer is maintained in a separate repository:

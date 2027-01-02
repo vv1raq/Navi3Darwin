@@ -54,6 +54,9 @@ struct RDNA3Driver::IVars {
     IOWorkLoop*   workLoop;
     IOInterruptEventSource* irqSource;
     bool          irqAttached;
+    const char*   bootStage; // string literal, never a caller-owned buffer
+    uint32_t      bootSequence;
+    int           bootError;
     IOLock*       lock;                     // serializes driver state / userclient calls
     bool          opened;
     bool          hardwareEnabled;          // validated IP catalog and explicit bring-up
