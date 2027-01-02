@@ -6,7 +6,7 @@ CORE := driver/core/rdna3_core.c driver/core/rdna3_ring.c
 DISC := driver/core/rdna3_discovery.c
 HDRS := $(wildcard common/*.h driver/*/*.h include/rdna3_regs/*.h generated/gfx11_regs.h)
 
-TESTS := core discovery smu rebar vm vm_matrix vram gmc psp psp_ring fw fw_resources ring ih gfx sdma mes dcn n48n pm4 regs addrlib fuzz_negative fault_recovery imu mec_compute submit_e2e pm vcn rt audio
+TESTS := core discovery smu rebar vm vm_matrix vram gmc psp psp_ring fw fw_resources ring ih gfx sdma mes dcn hdmi n48n pm4 regs addrlib fuzz_negative fault_recovery imu mec_compute submit_e2e pm vcn rt audio
 
 SRCS_core      := $(CORE)
 SRCS_discovery := $(CORE) $(DISC)
@@ -38,7 +38,7 @@ SRCS_pm := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/core/rdna3_gfx.c driver
 SRCS_vcn := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_gmc.c driver/core/rdna3_vcn.c driver/core/rdna3_psp.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
 SRCS_rt := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_gmc.c driver/core/rdna3_rt.c driver/core/rdna3_psp.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
 SRCS_audio := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_gmc.c driver/core/rdna3_audio.c driver/core/rdna3_psp.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
-SRCS_hdmi := $(CORE) $(DISC) driver/gmc/rdna3_gmc.c driver/dcn/rdna3_hdmi.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/dcn/rdna3_dcn_replay.c driver/dcn/mode_timing.c driver/core/rdna3_psp.c driver/core/rdna3_ring.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
+SRCS_hdmi := $(CORE) $(DISC) driver/gmc/rdna3_gmc.c driver/dcn/rdna3_hdmi.c driver/dcn/rdna3_dcn.c driver/dcn/rdna3_dcn_dmub.c driver/dcn/rdna3_dcn_sm.c driver/dcn/rdna3_dcn_replay.c driver/dcn/mode_timing.c driver/core/rdna3_psp.c driver/core/rdna3_fw.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
 SRCS_rebar_reloc := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_gmc.c driver/core/rdna3_rebar.c driver/core/rdna3_psp.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
 SRCS_hw_cam := $(CORE) $(DISC) driver/core/rdna3_fw.c driver/gmc/rdna3_gmc.c driver/core/rdna3_ih.c driver/core/rdna3_psp.c driver/smu/rdna3_smu.c driver/gmc/rdna3_vm.c driver/gmc/rdna3_vram.c
 TESTS += dispatch

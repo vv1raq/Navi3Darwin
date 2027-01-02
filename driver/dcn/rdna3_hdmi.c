@@ -12,8 +12,6 @@
 /* Bring-up flag for HDMI PHY / USB-C DP Alt Mode programming.
  * This is separate from RDNA3_DCN_BRINGUP_MODESET/LINK because HDMI PHY
  * register offsets and sequences are completely unverified and board-specific. */
-#define RDNA3_DCN_BRINGUP_HDMI_PHY  (1u << 4)
-
 static inline int check_hdmi_bringup(uint32_t flags)
 {
     return (flags & RDNA3_DCN_BRINGUP_HDMI_PHY) ? RDNA3_OK : RDNA3_E_UNSUPP;
@@ -129,7 +127,7 @@ static void build_drm_infoframe(const rdna3_hdmi_hdr_metadata_t* hdr, uint8_t* o
     payload[0] = hdr->eotf;
     payload[1] = hdr->display_primaries_x[0];
     payload[2] = hdr->display_primaries_y[0];
-    payload[2] = hdr->display_primaries_x[1];
+    payload[3] = hdr->display_primaries_x[1];
     payload[4] = hdr->display_primaries_y[1];
     payload[5] = hdr->display_primaries_x[2];
     payload[6] = hdr->display_primaries_y[2];
@@ -677,6 +675,7 @@ int rdna3_usbc_query_partner(rdna3_core_t* c, uint32_t usbc_base,
                              rdna3_usbc_partner_caps_t* caps,
                              uint32_t bringup_flags)
 {
+    (void)usbc_base;
     int rc = check_hdmi_bringup(bringup_flags);
     if (rc != RDNA3_OK) return rc;
     if (!c || !caps) return RDNA3_E_INVAL;
@@ -699,6 +698,8 @@ int rdna3_usbc_pd_negotiate(rdna3_core_t* c, uint32_t usbc_base,
                             uint32_t required_power_watts,
                             uint32_t bringup_flags)
 {
+    (void)usbc_base;
+    (void)required_power_watts;
     int rc = check_hdmi_bringup(bringup_flags);
     if (rc != RDNA3_OK) return rc;
     if (!c) return RDNA3_E_INVAL;
@@ -721,6 +722,7 @@ int rdna3_usbc_pd_negotiate(rdna3_core_t* c, uint32_t usbc_base,
 int rdna3_mst_init(rdna3_core_t* c, uint32_t mst_base, rdna3_mst_state_t* state,
                    uint32_t bringup_flags)
 {
+    (void)mst_base;
     int rc = check_hdmi_bringup(bringup_flags);
     if (rc != RDNA3_OK) return rc;
     if (!c || !state) return RDNA3_E_INVAL;
@@ -786,6 +788,7 @@ int rdna3_mst_remove_stream(rdna3_core_t* c, uint32_t mst_base,
                             rdna3_mst_state_t* state, uint8_t stream_id,
                             uint32_t bringup_flags)
 {
+    (void)mst_base;
     int rc = check_hdmi_bringup(bringup_flags);
     if (rc != RDNA3_OK) return rc;
     if (!c || !state) return RDNA3_E_INVAL;
@@ -808,6 +811,7 @@ int rdna3_mst_update_stream(rdna3_core_t* c, uint32_t mst_base,
                             uint32_t new_pbn,
                             uint32_t bringup_flags)
 {
+    (void)mst_base;
     int rc = check_hdmi_bringup(bringup_flags);
     if (rc != RDNA3_OK) return rc;
     if (!c || !state || stream_id >= state->num_streams) return RDNA3_E_INVAL;
@@ -841,6 +845,7 @@ int rdna3_mst_send_sideband(rdna3_core_t* c, uint32_t mst_base,
                             uint8_t* msg, uint32_t len,
                             uint32_t bringup_flags)
 {
+    (void)mst_base;
     int rc = check_hdmi_bringup(bringup_flags);
     if (rc != RDNA3_OK) return rc;
     if (!c || !msg || len == 0) return RDNA3_E_INVAL;
@@ -864,10 +869,10 @@ int rdna3_hdmi_cold_bringup(rdna3_core_t* c, uint32_t hdmi_base,
     if (!c || !timing || !phy_config) return RDNA3_E_INVAL;
 
     int rc = RDNA3_OK;
-    uint32_t hdmi_bringup = bringup_flags | RDNA3_DCN_BRINGUP_HDMI_PHY;
+    if (check_hdmi_bringup(bringup_flags)) return RDNA3_E_UNSUPP;
 
     /* 1. Initialize HDMI PHY */
-    rc = rdna3_hdmi_phy_init(c, phy_base, phy_config, hdmi_bringup);
+    rc = rdna3_hdmi_phy_init(c, phy_base, phy_config, bringup_flags);
     if (rc) return rc;
 
     /* 2. Program display timing (via DCN) */
@@ -883,7 +888,7 @@ int rdna3_hdmi_cold_bringup(rdna3_core_t* c, uint32_t hdmi_base,
     avi.video_code = 0x63;  /* 1080p60 - would be calculated from timing */
     avi.picture_aspect = 0x8;  /* 16:9 */
     avi.active_aspect = 0x8;
-    rc = rdna3_hdmi_program_avi_infoframe(c, hdmi_base, &avi, hdmi_bringup);
+    rc = rdna3_hdmi_program_avi_infoframe(c, hdmi_base, &avi, bringup_flags);
     if (rc) return rc;
 
     /* Audio InfoFrame */
@@ -893,20 +898,20 @@ int rdna3_hdmi_cold_bringup(rdna3_core_t* c, uint32_t hdmi_base,
     audio.sample_size = 2;  /* 16-bit */
     audio.sample_rate = 3;  /* 48 kHz */
     audio.bit_depth = 16;
-    rdna3_hdmi_program_audio_infoframe(c, hdmi_base, &audio, hdmi_bringup);
+    rdna3_hdmi_program_audio_infoframe(c, hdmi_base, &audio, bringup_flags);
 
     /* 4. Initialize HDCP if requested */
     if (hdcp_base) {
         rdna3_hdcp_state_t hdcp_state = {0};
-        rc = rdna3_hdcp_init(c, hdcp_base, RDNA3_HDCP_VERSION_2_2, &hdcp_state, hdmi_bringup);
+        rc = rdna3_hdcp_init(c, hdcp_base, RDNA3_HDCP_VERSION_2_2, &hdcp_state, bringup_flags);
         if (!rc) {
-            rc = rdna3_hdcp_authenticate(c, hdcp_base, &hdcp_state, hdmi_bringup);
+            rc = rdna3_hdcp_authenticate(c, hdcp_base, &hdcp_state, bringup_flags);
             if (rc) return rc;
         }
     }
 
     /* 5. Enable HDMI PHY */
-    rc = rdna3_hdmi_phy_enable(c, phy_base, 1, hdmi_bringup);
+    rc = rdna3_hdmi_phy_enable(c, phy_base, 1, bringup_flags);
     if (rc) return rc;
 
     return RDNA3_OK;
@@ -917,23 +922,24 @@ int rdna3_usbc_dp_cold_bringup(rdna3_core_t* c, uint32_t usbc_base,
                                const rdna3_dcn_timing_t* timing,
                                uint32_t bringup_flags)
 {
+    (void)dp_base;
     if (!c || !timing) return RDNA3_E_INVAL;
 
     int rc = RDNA3_OK;
-    uint32_t hdmi_bringup = bringup_flags | RDNA3_DCN_BRINGUP_HDMI_PHY;
+    if (check_hdmi_bringup(bringup_flags)) return RDNA3_E_UNSUPP;
 
     /* 1. Detect and configure USB-C DP Alt Mode */
     rdna3_usbc_dp_alt_mode_config_t usbc_config = {0};
-    rc = rdna3_usbc_dp_alt_mode_detect(c, usbc_base, &usbc_config, hdmi_bringup);
+    rc = rdna3_usbc_dp_alt_mode_detect(c, usbc_base, &usbc_config, bringup_flags);
     if (rc) return rc;
 
-    rc = rdna3_usbc_dp_alt_mode_configure(c, usbc_base, &usbc_config, hdmi_bringup);
+    rc = rdna3_usbc_dp_alt_mode_configure(c, usbc_base, &usbc_config, bringup_flags);
     if (rc) return rc;
 
     /* 2. Initialize MST if needed */
     rdna3_mst_state_t mst_state = {0};
     if (mst_base) {
-        rc = rdna3_mst_init(c, mst_base, &mst_state, hdmi_bringup);
+        rc = rdna3_mst_init(c, mst_base, &mst_state, bringup_flags);
         if (rc) return rc;
     }
 
@@ -954,6 +960,9 @@ int rdna3_display_hotplug_handle(rdna3_core_t* c,
                                  uint8_t dp_connected,
                                  uint8_t usbc_connected)
 {
+    (void)hdmi_connected;
+    (void)dp_connected;
+    (void)usbc_connected;
     if (!c) return RDNA3_E_INVAL;
 
     /* Handle hotplug events for all display types */

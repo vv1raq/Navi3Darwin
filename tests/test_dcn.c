@@ -639,7 +639,7 @@ static void test_sm_modeset_flip_hotplug(void)
     tm.pitch_pixels = 2048;
 
     /* INCOMPLETE: State machine calls hardware functions that return UNSUPP. */
-    /* Successful modeset. */
+    /* Unsupported modeset leaves the pipe disabled. */
     assert(rdna3_dcn_modeset_sm(&g_core, &st, 0, 0, &tm, surf, RDNA3_DCN_BRINGUP_ALL) == RDNA3_E_UNSUPP);
 
     /* Invalid mode rejected. */
@@ -652,13 +652,23 @@ static void test_sm_modeset_flip_hotplug(void)
     /* Repeated modeset. */
     assert(rdna3_dcn_modeset_sm(&g_core, &st, 0, 0, &tm, surf2, RDNA3_DCN_BRINGUP_ALL) == RDNA3_E_UNSUPP);
 
-    /* Atomic flip success - state machine calls page_flip which returns UNSUPP. */
+    /* A disabled pipe rejects flips before hardware access. */
     memset(&fs, 0, sizeof(fs));
-    assert(rdna3_dcn_atomic_flip_sm(&g_core, &st, 0, surf, 0, 0, &fs) == RDNA3_E_UNSUPP);
+    assert(rdna3_dcn_atomic_flip_sm(&g_core, &st, 0, surf, 0, 0, &fs) == RDNA3_E_NOTREADY);
 
-    /* Flip timeout. */
+    /* Even a pending flip must not trigger a wait on a disabled pipe. */
     g_regs[BYTE(RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(0)) / 4] = RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_FLIP_PENDING;
-    assert(rdna3_dcn_atomic_flip_sm(&g_core, &st, 0, surf2, 1, 2, &fs) == RDNA3_E_UNSUPP);
+    assert(rdna3_dcn_atomic_flip_sm(&g_core, &st, 0, surf2, 1, 2, &fs) == RDNA3_E_NOTREADY);
+    assert(st.pipe[0].vsync_waits == 0);
+
+    /* Simulate an already enabled pipe with a stuck flip and no fallback surface. */
+    st.pipe[0].state = RDNA3_DCN_PIPE_ENABLED;
+    st.pipe[0].last_good_mc = 0;
+    assert(rdna3_dcn_atomic_flip_sm(&g_core, &st, 0, surf2, 0, 0, &fs) == RDNA3_E_BUSY);
+    assert(rdna3_dcn_atomic_flip_sm(&g_core, &st, 0, surf2, 1, 2, &fs) == RDNA3_E_TIMEDOUT);
+    assert(st.pipe[0].flip_timeouts == 1);
+    assert(st.pipe[0].state == RDNA3_DCN_PIPE_ERROR);
+    g_regs[BYTE(RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(0)) / 4] = 0;
 
     /* Hotplug IRQ handling. */
     g_regs[BYTE(RDNA3_DCN_HPD_DC_HPD_INT_STATUS(1)) / 4] = RDNA3_DCN_M_DC_HPD_INT_STATUS__DC_HPD_SENSE_DELAYED;
