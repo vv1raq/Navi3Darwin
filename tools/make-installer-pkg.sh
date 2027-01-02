@@ -7,11 +7,11 @@ set -euo pipefail
 #
 # Usage:
 #   ./tools/make-installer-pkg.sh --kext build/DerivedData/Build/Products/Release/RDNA3Driver.kext
-#   ./tools/make-installer-pkg.sh --kext path/to/RDNA3Driver.kext --version 0.0.1e
+#   ./tools/make-installer-pkg.sh --kext path/to/RDNA3Driver.kext --version 0.0.1f
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KEXT=""
-VERSION="${VERSION:-0.0.1e}"
+VERSION="${VERSION:-0.0.1f}"
 OUT_DIR="${OUT_DIR:-$ROOT/dist}"
 IDENTIFIER="com.vv1raq.navi3darwin.driver"
 DRY_RUN=0

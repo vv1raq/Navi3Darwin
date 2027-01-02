@@ -189,7 +189,7 @@ build-kext: kext
 .PHONY: pkg installer-pkg
 pkg: | $(BUILD)
 	@test "$$(uname -s)" = "Darwin" || { echo "error: pkg build requires macOS (pkgbuild)"; exit 1; }
-	./tools/make-installer-pkg.sh --kext "$(KEXT_DERIVED)/Build/Products/$(KEXT_CONFIG)/RDNA3Driver.kext" --version "$(or $(VERSION),0.0.1e)"
+	./tools/make-installer-pkg.sh --kext "$(KEXT_DERIVED)/Build/Products/$(KEXT_CONFIG)/RDNA3Driver.kext" --version "$(or $(VERSION),0.0.1f)"
 
 installer-pkg: pkg
 

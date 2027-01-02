@@ -4,7 +4,7 @@ Experimental macOS driver for AMD RDNA 3 (Navi 3x) GPUs.
 
 **Main target:** AMD RX 7800 XT (Navi 32, `0x747E`)  
 **Status:** pre-alpha / experimental (no hardware-validated acceleration, Metal, or display output yet)  
-**Current version:** 0.0.1e
+**Current version:** 0.0.1f
 
 ## Overview
 
