@@ -234,7 +234,7 @@ uint32_t submit(rdna3_n48n_t* s, const void* in, size_t size, uint64_t* seq_out)
         const rdna3_n48n_ring_t* q = find_queue(s, ib0.ip_type, ib0.ip_instance, ib0.ring);
         if (!q || !q->emit) return RDNA3_KR_NOT_READY;
 
-        uint32_t pm4[RDNA3_N48N_PM4_MAX], *p = pm4;
+        uint32_t *pm4 = s->submit_pm4, *p = pm4;
         const int gfx_pm4 = ip_uses_gfx_pm4(ib0.ip_type);
         const int is_sdma = (ib0.ip_type == N48N_HW_IP_SDMA);
         const int is_vcn = (ib0.ip_type >= N48N_HW_IP_VCN_DEC && ib0.ip_type <= N48N_HW_IP_VCN_JPEG);

@@ -433,7 +433,9 @@ int rdna3_gmc_probe_aperture(rdna3_core_t* c)
 {
     const RDNA3IPEntry* mm;
     const rdna3_regdef_t* mr;
-    rdna3_gmc_t g;
+    /* A full GMC embeds all VM page-table metadata and cannot fit on
+     * the kernel stack. This probe only needs the MMHUB registers. */
+    rdna3_hub_t hub;
     int rc;
 
     if (!c) return RDNA3_E_INVAL;
@@ -447,10 +449,10 @@ int rdna3_gmc_probe_aperture(rdna3_core_t* c)
         default: return RDNA3_E_UNSUPP;
     }
 
-    memset(&g, 0, sizeof(g));
-    if ((rc = setup_hub(c, &g.hub[RDNA3_HUB_MM], mm, mr))) return rc;
+    memset(&hub, 0, sizeof(hub));
+    if ((rc = setup_hub(c, &hub, mm, mr))) return rc;
 
-    io_t io = { c, &g.hub[RDNA3_HUB_MM], 0 };
+    io_t io = { c, &hub, 0 };
     uint32_t base = rd(&io, HR_MC_VM_FB_LOCATION_BASE, 0);
     if (io.rc) return io.rc;
     if (base == 0xFFFFFFFFu) return RDNA3_E_NODEV;

@@ -230,10 +230,10 @@ KEXT_C_OBJS := $(KEXT_C_SRCS:%.c=$(BUILD)/kext_%.o)
 
 $(BUILD)/kext_%.o: %.c $(HDRS) | $(BUILD)
 	@mkdir -p $(dir $@)
-	gcc -std=c11 -Wall -Wextra -Werror -pthread -Icommon -Idriver/core -Idriver/smu -Idriver/gmc -Idriver/dcn -Idriver/display -Idriver/compat -Idriver/native -Iinclude -I. -c $< -o $@
+	gcc -std=c11 -Wall -Wextra -Werror -Wframe-larger-than=2048 -pthread $(INC) -Idriver/display -Idriver/compat -c $< -o $@
 
 $(BUILD)/test_kext_mock: tests/test_kext_mock.cpp $(KEXT_CXX_SRCS) $(KEXT_C_OBJS) $(HDRS) | $(BUILD)
-	g++ -std=c++17 -Wall -Wextra -Werror -Wno-overloaded-virtual -Wno-unused-function -Wno-unused-variable -pthread -Imocks/xnu -Icommon -Idriver/core -Idriver/smu -Idriver/gmc -Idriver/dcn -Idriver/display -Idriver/compat -Idriver/native -Idriver/kext -Iinclude -I. $(KEXT_CXX_SRCS) $(KEXT_C_OBJS) tests/test_kext_mock.cpp -o $@
+	g++ -std=c++17 -Wall -Wextra -Werror -Wno-overloaded-virtual -Wno-unused-function -Wno-unused-variable -pthread -Imocks/xnu $(INC) -Idriver/display -Idriver/compat -Idriver/kext $(KEXT_CXX_SRCS) $(KEXT_C_OBJS) tests/test_kext_mock.cpp -o $@
 
 test-kext: $(BUILD)/test_kext_mock
 	$(BUILD)/test_kext_mock

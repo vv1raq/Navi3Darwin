@@ -258,7 +258,29 @@ static void test_userclient_abi_dispatch_basic() {
     printf("test_userclient_abi_dispatch_basic: OK\n");
 }
 
+static void test_dma_lifetime() {
+    static RDNA3Driver::IVars iv{};
+    iv.opened = iv.hardwareEnabled = true;
+    void* obj = nullptr;
+    uint64_t address = 0;
+    assert(hDmaAlloc(&iv, 0, &obj, &address) == RDNA3_E_INVAL);
+    for (bool* fault : {&IODMACommand::failPrepare, &IODMACommand::shortSegment,
+                        &IODMACommand::highAddress}) {
+        *fault = true;
+        obj = &iv;
+        address = 1;
+        assert(hDmaAlloc(&iv, 4096, &obj, &address) != 0);
+        assert(!obj && !address && !IODMACommand::active && !IODMACommand::attached);
+        *fault = false;
+    }
+    assert(!hDmaAlloc(&iv, 4096, &obj, &address));
+    assert(obj && address && IODMACommand::active == 1 && IODMACommand::attached == 1);
+    hDmaFree(&iv, obj);
+    assert(!IODMACommand::active && !IODMACommand::attached);
+}
+
 int main() {
+    test_dma_lifetime();
     IOPCIDevice provider;
     auto* deferred = new MockReadyDriver();
     deferred->testDeferredPublication(provider);

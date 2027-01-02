@@ -219,6 +219,8 @@ typedef struct {
     uint64_t          seq;            /* last emitted */
     rdna3_table_t     fence;          /* one page the CP writes the sequence into */
     uint64_t          fence_gart;
+    /* Scratch owned by this session, serialized by rdna3_n48n_call. */
+    uint32_t          submit_pm4[RDNA3_N48N_PM4_MAX];
     uint64_t          used_vram, used_gtt, used_import;
     rdna3_n48n_importer_t importer;  /* optional, for BO_IMPORT_HOST */
     rdna3_n48n_lock_t  mtx;           /* optional internal serializer */

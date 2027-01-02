@@ -273,6 +273,11 @@ static int hBarReassign(void* c, uint8_t bar, uint64_t size)
 
 static int hDmaAlloc(void* c, uint64_t size, void** opaque, uint64_t* iova)
 {
+    if (!opaque || !iova) return RDNA3_E_INVAL;
+    *opaque = nullptr;
+    *iova = 0;
+    constexpr uint64_t dmaLimit = 1ULL << 48;
+    if (!size || size >= dmaLimit) return RDNA3_E_INVAL;
     auto* iv = (RDNA3Driver::IVars*)c;
     if (!iv || !iv->opened || !iv->hardwareEnabled) return RDNA3_E_NOTREADY;
     IOBufferMemoryDescriptor* buf = IOBufferMemoryDescriptor::inTaskWithOptions(
@@ -280,15 +285,20 @@ static int hDmaAlloc(void* c, uint64_t size, void** opaque, uint64_t* iova)
         size, 4096);
     if (!buf) return RDNA3_E_NOMEM;
     buf->setLength(size);
-    memset(buf->getBytesNoCopy(), 0, (size_t)size);
+    void* cpu = buf->getBytesNoCopy();
+    if (!cpu || buf->getLength() != size) {
+        buf->release();
+        return RDNA3_E_NOMEM;
+    }
+    memset(cpu, 0, (size_t)size);
 
     IODMACommand* cmd = IODMACommand::withSpecification(
         kIODMACommandOutputHost64, 48, 0x000FFFFFFFFFF000ULL,
         IODMACommand::kMapped, 0, 1);
     if (!cmd) { buf->release(); return RDNA3_E_NOMEM; }
-    cmd->setMemoryDescriptor(buf);
-    if (cmd->prepare() != kIOReturnSuccess) {
-        cmd->clearMemoryDescriptor();
+    // Let IODMACommand pair automatic preparation with completion on clear.
+    if (cmd->setMemoryDescriptor(buf, true) != kIOReturnSuccess) {
+        cmd->clearMemoryDescriptor(false);
         cmd->release();
         buf->release();
         return RDNA3_E_NOMEM;
@@ -297,8 +307,9 @@ static int hDmaAlloc(void* c, uint64_t size, void** opaque, uint64_t* iova)
     IODMACommand::Segment64 seg = {};
     UInt64 offset = 0;
     UInt32 numSegs = 1;
-    if (cmd->gen64IOVMSegments(&offset, &seg, &numSegs) != kIOReturnSuccess || numSegs != 1) {
-        cmd->complete();
+    // The core accesses the entire allocation through a single GPU address.
+    if (cmd->gen64IOVMSegments(&offset, &seg, &numSegs) != kIOReturnSuccess ||
+        numSegs != 1 || seg.fLength != size || seg.fIOVMAddr > dmaLimit - size) {
         cmd->clearMemoryDescriptor();
         cmd->release();
         buf->release();
@@ -307,7 +318,6 @@ static int hDmaAlloc(void* c, uint64_t size, void** opaque, uint64_t* iova)
 
     DmaObj* o = (DmaObj*)IOMallocZero(sizeof(DmaObj));
     if (!o) {
-        cmd->complete();
         cmd->clearMemoryDescriptor();
         cmd->release();
         buf->release();
@@ -316,7 +326,7 @@ static int hDmaAlloc(void* c, uint64_t size, void** opaque, uint64_t* iova)
     memset(o, 0, sizeof(*o));
     o->mem = buf;
     o->cmd = cmd;
-    o->cpuAddr = (mach_vm_address_t)buf->getBytesNoCopy();
+    o->cpuAddr = (mach_vm_address_t)cpu;
     o->map = nullptr;
     *opaque = o;
     *iova = seg.fIOVMAddr;
@@ -328,7 +338,6 @@ static void hDmaFree(void*, void* opaque)
     DmaObj* o = (DmaObj*)opaque;
     if (!o) return;
     if (o->cmd) {
-        o->cmd->complete();
         o->cmd->clearMemoryDescriptor();
         o->cmd->release();
         o->cmd = nullptr;
