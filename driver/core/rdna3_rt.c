@@ -21,7 +21,6 @@
 #define RDNA3_RT_REG_CMD_DISPATCH_MESH         0x0130
 #define RDNA3_RT_REG_CMD_DISPATCH_TILE         0x0140
 
-#define RDNA3_RT_REG_STATUS_BUILD              0x1000
 #define RDNA3_RT_REG_STATUS_COPY               0x1010
 #define RDNA3_RT_REG_STATUS_DISPATCH           0x1020
 
@@ -168,33 +167,35 @@ static int rt_submit_packet(rdna3_core_t* c, rdna3_rt_device_t* rt,
 
     /* Write packet to ring */
     uint32_t* ring = (uint32_t*)ring_cpu;
-    uint32_t wptr = ring[0];  /* wptr at offset 0 */
-    uint32_t ring_dwords = rt->rt_ring_size / 4;
-    uint32_t write_pos = wptr % ring_dwords;
-
-    if (write_pos + dwords > ring_dwords) {
-        /* Wrap around - pad with NOPs */
-        uint32_t pad = ring_dwords - write_pos;
-        memset(&ring[write_pos], 0, pad * 4);
-        write_pos = 0;
-    }
-    memcpy(&ring[write_pos], packet, dwords * 4);
-    wptr += dwords;
-    ring[0] = wptr;
-
-    /* Ring doorbell */
-    rc = rdna3_bar_write64(c, rt->rt_doorbell / 4, rt->rt_doorbell % 4 * 4, wptr);
+    uint64_t off = (uint64_t)rt->rt_doorbell * 4;
+    if (c->doorbell_bar >= RDNA3_MAX_BARS || c->doorbell_bar == c->mmio_bar ||
+        c->doorbell_bar == c->vram_bar || off > UINT32_MAX || (off & 7) ||
+        off + 8 > c->doorbell_bar_size) return RDNA3_E_NOTREADY;
+    if (rt->rt_ring_size > c->dma[rt->rt_ring_slot].size ||
+        rt->rt_ring_size < 16 || rt->rt_ring_size % 4) return RDNA3_E_INVAL;
+    uint32_t capacity = rt->rt_ring_size / 4 - 2;
+    uint32_t wptr = __atomic_load_n(ring, __ATOMIC_RELAXED);
+    uint32_t rptr = __atomic_load_n(ring + 1, __ATOMIC_ACQUIRE);
+    if (wptr >= capacity || rptr >= capacity) return RDNA3_E_IO;
+    if (dwords > (rptr + capacity - wptr - 1) % capacity) return RDNA3_E_BUSY;
+    for (uint32_t i = 0; i < dwords; ++i)
+        memcpy(&ring[2 + (wptr + i) % capacity], (const uint8_t*)packet + i * 4, 4);
+    wptr = (wptr + dwords) % capacity;
+    __atomic_store_n(ring, wptr, __ATOMIC_RELEASE);
+    rc = rdna3_bar_write64(c, c->doorbell_bar, (uint32_t)off, wptr);
     if (rc) return rc;
 
     /* Wait for completion (poll status register) */
     for (uint32_t i = 0; i < 10000; i++) {
         uint32_t status = 0;
-        rdna3_rt_reg_read(c, rt, RDNA3_RT_REG_STATUS_BUILD, &status);
-        if (status & 0x1) break;  /* Done bit */
+        rc = rdna3_rt_reg_read(c, rt, RDNA3_RT_REG_STATUS_BUILD, &status);
+        if (rc) return rc;
+        if (status == UINT32_MAX) return RDNA3_E_NODEV;
+        if (status & 0x1) return RDNA3_OK;
         if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
     }
 
-    return RDNA3_OK;
+    return RDNA3_E_TIMEDOUT;
 }
 
 /* ============================================================================
@@ -319,6 +320,14 @@ int rdna3_rt_fini(rdna3_core_t* c, rdna3_rt_device_t* rt) {
     int rc = rdna3_rt_stop(c, rt);
     if (rc) return rc;
 
+    for (unsigned i = 0; i < RDNA3_MAX_DMA; ++i) {
+        if (!rt->sbt[i].pages) continue;
+        rc = rdna3_gart_unmap(c, rt->gmc, rt->sbt[i].gpu, rt->sbt[i].pages);
+        if (rc) return rc;
+        rdna3_dma_unpin(c, rt->sbt[i].slot);
+        rdna3_dma_free(c, rt->sbt[i].slot);
+        rt->sbt[i].pages = 0;
+    }
     /* Destroy all AS handles */
     for (uint32_t i = 0; i < 4096; i++) {
         if (rt->as_handles[i].used) {
@@ -801,13 +810,31 @@ int rdna3_rt_sbt_create(rdna3_core_t* c, rdna3_rt_device_t* rt,
     if (!c || !rt || !pipeline_info || !sbt_info || !sbt_mc || !sbt_stride)
         return RDNA3_E_INVAL;
 
+    if (!rt->gmc || !c->hal.dma_cpu) return RDNA3_E_NOTREADY;
+    const uint64_t addresses[] = {sbt_info->miss_mc, sbt_info->hit_group_mc, sbt_info->callable_mc};
+    const uint32_t counts[] = {sbt_info->miss_count, sbt_info->hit_group_count, sbt_info->callable_count};
+    const uint8_t* sources[3] = {0};
+    uint64_t total_records = 1;
+    for (unsigned j = 0; j < 3; ++j) {
+        if (!counts[j]) continue;
+        total_records += counts[j];
+        for (unsigned i = 0; i < RDNA3_MAX_DMA; ++i) {
+            const rdna3_dma_slot_t* d = &c->dma[i];
+            if (!d->used || addresses[j] < d->iova) continue;
+            uint64_t off = addresses[j] - d->iova;
+            if (off > d->size || counts[j] > (d->size - off) / 8) continue;
+            const uint8_t* bytes = c->hal.dma_cpu(c->hal.ctx, d->opaque);
+            if (!bytes) return RDNA3_E_IO;
+            sources[j] = bytes + off;
+            break;
+        }
+        if (!sources[j]) return RDNA3_E_NOENT;
+    }
     /* Calculate SBT size and stride */
     uint32_t record_size = RDNA3_RT_SBT_RECORD_SIZE;
     uint32_t stride = (record_size + 255) & ~255;  /* 256-byte aligned */
-    *sbt_stride = stride;
-
-    uint32_t total_records = 1 + sbt_info->miss_count + sbt_info->hit_group_count + sbt_info->callable_count;
-    uint64_t total_size = total_records * stride;
+    uint64_t total_size = (total_records * stride + 4095u) & ~4095ull;
+    if (total_size / 4096 > rt->gmc->gart_pages) return RDNA3_E_NOSPC;
 
     /* Allocate SBT buffer */
     uint32_t slot = 0;
@@ -835,25 +862,13 @@ int rdna3_rt_sbt_create(rdna3_core_t* c, rdna3_rt_device_t* rt,
     /* Raygen */
     memcpy(ptr, &sbt_info->raygen_mc, 8);
     ptr += stride;
-    /* Miss */
-    for (uint32_t i = 0; i < sbt_info->miss_count; i++) {
-        uint64_t miss_mc = ((uint64_t*)sbt_info->miss_mc)[i];
-        memcpy(ptr, &miss_mc, 8);
-        ptr += stride;
-    }
-    /* Hit groups */
-    for (uint32_t i = 0; i < sbt_info->hit_group_count; i++) {
-        uint64_t hit_mc = ((uint64_t*)sbt_info->hit_group_mc)[i];
-        memcpy(ptr, &hit_mc, 8);
-        ptr += stride;
-    }
-    /* Callable */
-    for (uint32_t i = 0; i < sbt_info->callable_count; i++) {
-        uint64_t call_mc = ((uint64_t*)sbt_info->callable_mc)[i];
-        memcpy(ptr, &call_mc, 8);
-        ptr += stride;
-    }
-
+    for (unsigned j = 0; j < 3; ++j)
+        for (uint32_t i = 0; i < counts[j]; ++i, ptr += stride)
+            memcpy(ptr, sources[j] + (uint64_t)i * 8, 8);
+    rt->sbt[slot].gpu = gpu;
+    rt->sbt[slot].slot = slot;
+    rt->sbt[slot].pages = npages;
+    *sbt_stride = stride;
     *sbt_mc = gpu;
     return RDNA3_OK;
 }

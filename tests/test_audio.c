@@ -1,169 +1,33 @@
-/* Audio (AZALIA/ACP) host tests (mock HAL) */
-#include "rdna3_core.h"
+#include "mock_gmc.h"
 #include "rdna3_audio.h"
-#include "rdna3_gmc.h"
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
-
 #define TEST(name) do { printf("TEST %s: ", name); fflush(stdout); } while (0)
 #define PASS() do { printf("PASS\n"); } while (0)
 #define FAIL(msg) do { printf("FAIL: %s\n", msg); return -1; } while (0)
 
-/* Mock HAL implementation */
-static uint32_t mock_regs[65536];
-static uint8_t mock_bar_type[6];
-static uint64_t mock_bar_size[6];
-static uint8_t mock_bar_index[6];
-static uint32_t mock_vendor = 0x1002;
-static uint32_t mock_device = 0x747E;  /* Navi 32 */
-static uint32_t mock_revision = 0x00;
-static uint32_t mock_command = 0;
 
-static int mock_cfg_read16(void* ctx, uint16_t off, uint16_t* v) {
-    (void)ctx;
-    switch (off) {
-        case 0x00: *v = mock_vendor; break;
-        case 0x02: *v = mock_device; break;
-        case 0x08: *v = mock_revision; break;
-        case 0x04: *v = mock_command; break;
-        default: *v = 0; break;
-    }
-    return 0;
-}
-
-static int mock_cfg_write16(void* ctx, uint16_t off, uint16_t v) {
-    (void)ctx;
-    if (off == 0x04) mock_command = v;
-    return 0;
-}
-
-static int mock_bar_info(void* ctx, uint8_t i, uint8_t* idx, uint64_t* sz, uint8_t* t) {
-    (void)ctx;
-    if (i >= 6) return -1;
-    *idx = mock_bar_index[i];
-    *sz = mock_bar_size[i];
-    *t = mock_bar_type[i];
-    return 0;
-}
-
-static int mock_mmio_read32(void* ctx, uint8_t bar, uint32_t off, uint32_t* v) {
-    (void)ctx; (void)bar;
-    uint32_t idx = off / 4;
-    if (idx < 65536) *v = mock_regs[idx];
-    else *v = 0xFFFFFFFFu;
-    return 0;
-}
-
-static int mock_mmio_write32(void* ctx, uint8_t bar, uint32_t off, uint32_t v) {
-    (void)ctx; (void)bar;
-    uint32_t idx = off / 4;
-    if (idx < 65536) mock_regs[idx] = v;
-    return 0;
-}
-
-static int mock_dma_alloc(void* ctx, uint64_t sz, void** opaque, uint64_t* iova) {
-    (void)ctx;
-    size_t aligned = (size_t)((sz + 4095ull) & ~4095ull);
-    void* p = aligned_alloc(4096, aligned);
-    if (!p) return -1;
-    memset(p, 0, aligned);
-    *opaque = p;
-    *iova = (uint64_t)(uintptr_t)p;
-    return 0;
-}
-
-static void mock_dma_free(void* ctx, void* opaque) { (void)ctx; free(opaque); }
-
-static void mock_delay_ms(void* ctx, uint32_t ms) { (void)ctx; (void)ms; }
-
-static void* mock_dma_cpu(void* ctx, void* opaque) { (void)ctx; return opaque; }
-
-/* Setup mock audio hardware */
-static void setup_mock_audio(rdna3_core_t* c)
-{
-    memset(mock_regs, 0, sizeof(mock_regs));
-    memset(mock_bar_type, 0, sizeof(mock_bar_type));
-    memset(mock_bar_size, 0, sizeof(mock_bar_size));
-    memset(mock_bar_index, 0, sizeof(mock_bar_index));
-
-    /* BAR0: VRAM (256 MB) */
-    mock_bar_type[0] = 0; mock_bar_size[0] = 256ull << 20; mock_bar_index[0] = 0;
-    /* BAR2: Doorbell (2 MB) */
-    mock_bar_type[2] = 0; mock_bar_size[2] = 2ull << 20; mock_bar_index[2] = 2;
-    /* BAR5: MMIO (512 KB) */
-    mock_bar_type[5] = 0; mock_bar_size[5] = 512ull << 10; mock_bar_index[5] = 5;
-
-    /* Minimal IP discovery for AZALIA/ACP */
-    c->ip_valid = 1;
-    c->ip_info.numIPs = 0;
-    c->ip[c->ip_info.numIPs].hwID = RDNA3_HWID_AUDIO_AZ;
-    c->ip[c->ip_info.numIPs].instance = 0;
-    c->ip[c->ip_info.numIPs].numBase = 1;
-    c->ip[c->ip_info.numIPs].major = 1;
-    c->ip[c->ip_info.numIPs].minor = 0;
-    c->ip[c->ip_info.numIPs].revision = 0;
-    c->ip[c->ip_info.numIPs].base[0] = 0x10000 / 4;
-    c->ip_info.numIPs++;
-    c->ip[c->ip_info.numIPs].hwID = RDNA3_HWID_ACP;
-    c->ip[c->ip_info.numIPs].instance = 0;
-    c->ip[c->ip_info.numIPs].numBase = 1;
-    c->ip[c->ip_info.numIPs].major = 6;
-    c->ip[c->ip_info.numIPs].minor = 0;
-    c->ip[c->ip_info.numIPs].revision = 0;
-    c->ip[c->ip_info.numIPs].base[0] = 0x20000 / 4;
-    c->ip_info.numIPs++;
-    c->ip_info.totalIPs = c->ip_info.numIPs;
-
-    /* AZALIA register base at 0x10000 */
-    mock_regs[0x10000 / 4 + RDNA3_AZ_REG_GCAP] = RDNA3_AZ_GCAP_64BIT_OK | RDNA3_AZ_GCAP_OSS_16 | RDNA3_AZ_GCAP_ISS_16;
-    mock_regs[0x10000 / 4 + RDNA3_AZ_REG_VMAJ] = 1;
-    mock_regs[0x10000 / 4 + RDNA3_AZ_REG_VMIN] = 0;
-    mock_regs[0x10000 / 4 + RDNA3_AZ_REG_OUTPAY] = 0;
-    mock_regs[0x10000 / 4 + RDNA3_AZ_REG_INPAY] = 0;
-
-    /* ACP register base at 0x20000 */
-    mock_regs[0x20000 / 4 + RDNA3_ACP_REG_FW_VERSION] = 0x00010000;
-    mock_regs[0x20000 / 4 + RDNA3_ACP_REG_FW_STATUS] = 0;
-    mock_regs[0x20000 / 4 + RDNA3_ACP_REG_MAILBOX_STATUS] = 0;  /* Ready */
-}
-
-/* Minimal GMC for tests */
-static void setup_mock_gmc(rdna3_core_t* c, rdna3_gmc_t* gmc)
-{
-    (void)c;
-    gmc->ready = 1;
-    gmc->info.vramSize = 256ull << 20;
-    gmc->info.visibleVramSize = 256ull << 20;
-    gmc->info.fbStart = 0;
-    gmc->info.fbEnd = (256ull << 20) - 1;
-    gmc->info.gartStart = 0xFFFF00000000ull;
-    gmc->info.gartEnd = 0xFFFFFFFFFFFFull;
-    gmc->gart_pages = 512;
+static int audio_write(void* ctx, uint8_t bar, uint32_t off, uint32_t value) {
+    if (off / 4 == 0x8000 + RDNA3_ACP_REG_MAILBOX_CMD)
+        regs[0x8000 + RDNA3_ACP_REG_MAILBOX_DATA] = 0;
+    return mw(ctx, bar, off, value);
 }
 
 int main(void) {
-    rdna3_core_t core = {0};
-    rdna3_hal_t hal = {
-        .ctx = NULL,
-        .cfg_read16 = mock_cfg_read16,
-        .cfg_write16 = mock_cfg_write16,
-        .bar_info = mock_bar_info,
-        .mmio_read32 = mock_mmio_read32,
-        .mmio_write32 = mock_mmio_write32,
-        .dma_alloc = mock_dma_alloc,
-        .dma_free = mock_dma_free,
-        .delay_ms = mock_delay_ms,
-        .dma_cpu = mock_dma_cpu,
-    };
+    int rc;
+    setup(0, 0);
+    core.hal.mmio_write32 = audio_write;
+    add_ip(RDNA3_HWID_AUDIO_AZ, 1, 0, 0x4000, 0);
+    add_ip(RDNA3_HWID_ACP, 6, 0, 0x8000, 0);
+    /* AZALIA register base at 0x10000 */
+    regs[0x10000 / 4 + RDNA3_AZ_REG_GCAP] = RDNA3_AZ_GCAP_64BIT_OK | RDNA3_AZ_GCAP_OSS_16 | RDNA3_AZ_GCAP_ISS_16;
+    regs[0x10000 / 4 + RDNA3_AZ_REG_VMAJ] = 1;
+    regs[0x10000 / 4 + RDNA3_AZ_REG_VMIN] = 0;
+    regs[0x10000 / 4 + RDNA3_AZ_REG_OUTPAY] = 0;
+    regs[0x10000 / 4 + RDNA3_AZ_REG_INPAY] = 0;
 
-    int rc = rdna3_core_init(&core, &hal);
-    if (rc) FAIL("core_init failed");
-    setup_mock_audio(&core);
-    rc = rdna3_core_probe(&core);
-    if (rc) FAIL("core_probe failed");
-
-    /* Test 1: AZALIA Probe */
+    /* ACP register base at 0x20000 */
+    regs[0x20000 / 4 + RDNA3_ACP_REG_FW_VERSION] = 0x00010000;
+    regs[0x20000 / 4 + RDNA3_ACP_REG_FW_STATUS] = 0;
+    regs[0x20000 / 4 + RDNA3_ACP_REG_MAILBOX_STATUS] = 0;  /* Ready */
     TEST("AZALIA probe");
     rdna3_azalia_t az = {0};
     az.core = &core;
@@ -174,15 +38,7 @@ int main(void) {
 
     /* Test 2: GMC Init (required for AZALIA) */
     TEST("GMC init for AZALIA");
-    rdna3_gmc_t gmc = {0};
-    rdna3_gmc_config_t gmc_cfg = { .gart_size = 512ull << 20 };
-    setup_mock_gmc(&core, &gmc);
-    rc = rdna3_gmc_init(&core, &gmc, &gmc_cfg);
-    if (rc) {
-        printf("SKIP (mock GMC init not fully wired, rc=%d)\n", rc);
-        printf("test_audio: OK (probe passed)\n");
-        return 0;
-    }
+    if (rdna3_gmc_init(&core, &gmc, NULL)) FAIL("GMC init failed");
     PASS();
 
     /* Test 3: AZALIA Init */
@@ -201,8 +57,8 @@ int main(void) {
     TEST("AZALIA codec verb");
     uint32_t response = 0;
     /* Mock codec response */
-    mock_regs[(0x10000 + RDNA3_AZ_REG_RIRBWP * 4) / 4] = 1;
-    mock_regs[(0x10000 + RDNA3_AZ_REG_RIRBWP * 4 + 4) / 4] = 0x12345678;
+    regs[(0x10000 + RDNA3_AZ_REG_RIRBWP * 4) / 4] = az.rirb_wp + 1;
+    az.rirb_cpu[az.rirb_wp] = 0x12345678;
     rc = rdna3_azalia_codec_send_verb(&core, &az, 0, 0xF0000, &response);
     if (rc) FAIL("codec_send_verb failed");
     if (response != 0x12345678) FAIL("unexpected response");
@@ -210,8 +66,8 @@ int main(void) {
 
     /* Test 6: Codec Parameter Read */
     TEST("AZALIA codec read param");
-    mock_regs[(0x10000 + RDNA3_AZ_REG_RIRBWP * 4) / 4] = 1;
-    mock_regs[(0x10000 + RDNA3_AZ_REG_RIRBWP * 4 + 4) / 4] = 0x10020001;  /* Vendor ID */
+    regs[(0x10000 + RDNA3_AZ_REG_RIRBWP * 4) / 4] = az.rirb_wp + 1;
+    az.rirb_cpu[az.rirb_wp] = 0x10020001;  /* Vendor ID */
     uint32_t value = 0;
     rc = rdna3_azalia_codec_read_param(&core, &az, 0, 0, RDNA3_AZ_PARAM_VENDOR_ID, &value);
     if (rc) FAIL("codec_read_param failed");
@@ -295,11 +151,11 @@ int main(void) {
     void* fw_opaque;
     rc = rdna3_dma_get(&core, fw_slot, &fw_opaque);
     if (rc) FAIL("dma_get for ACP fw failed");
-    memset(hal.dma_cpu(hal.ctx, fw_opaque), 0, 128 << 10);
+    memset(dc(NULL, fw_opaque), 0, 128 << 10);
 
     /* Mock mailbox ready */
-    mock_regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_STATUS * 4) / 4] = 0;
-    mock_regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_DATA * 4) / 4] = 0;  /* Response OK */
+    regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_STATUS * 4) / 4] = 2;
+    regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_DATA * 4) / 4] = 0;  /* Response OK */
 
     rc = rdna3_acp_load_firmware(&core, &acp, fw_slot, 128 << 10);
     /* Note: Will check mailbox response */
@@ -307,8 +163,8 @@ int main(void) {
 
     /* Test 18: ACP Start */
     TEST("ACP start");
-    mock_regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_STATUS * 4) / 4] = 0;
-    mock_regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_DATA * 4) / 4] = 0;
+    regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_STATUS * 4) / 4] = 2;
+    regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_DATA * 4) / 4] = 0;
     rc = rdna3_acp_start(&core, &acp);
     if (rc) FAIL("acp_start failed");
     if (!acp.dsp_running) FAIL("DSP not running");
@@ -316,8 +172,8 @@ int main(void) {
 
     /* Test 18b: ACP Feature Enable */
     TEST("ACP feature enable");
-    mock_regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_STATUS * 4) / 4] = 0;
-    mock_regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_DATA * 4) / 4] = 0;
+    regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_STATUS * 4) / 4] = 2;
+    regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_DATA * 4) / 4] = 0;
     rc = rdna3_acp_enable_feature(&core, &acp, RDNA3_ACP_FEATURE_NOISE_SUPPRESSION);
     if (rc) FAIL("enable_feature failed");
     if (!(acp.enabled_features & RDNA3_ACP_FEATURE_NOISE_SUPPRESSION)) FAIL("feature not enabled");
@@ -325,24 +181,24 @@ int main(void) {
 
     /* Test 19: ACP I2S Config */
     TEST("ACP I2S config");
-    mock_regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_STATUS * 4) / 4] = 0;
-    mock_regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_DATA * 4) / 4] = 0;
+    regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_STATUS * 4) / 4] = 2;
+    regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_DATA * 4) / 4] = 0;
     rc = rdna3_acp_config_i2s(&core, &acp, 48000, 2, 16, 1);
     if (rc) FAIL("config_i2s failed");
     PASS();
 
     /* Test 20: ACP PDM Config */
     TEST("ACP PDM config");
-    mock_regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_STATUS * 4) / 4] = 0;
-    mock_regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_DATA * 4) / 4] = 0;
+    regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_STATUS * 4) / 4] = 2;
+    regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_DATA * 4) / 4] = 0;
     rc = rdna3_acp_config_pdm(&core, &acp, 48000, 2, 3072000);
     if (rc) FAIL("config_pdm failed");
     PASS();
 
     /* Test 21: ACP Volume Control */
     TEST("ACP volume control");
-    mock_regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_STATUS * 4) / 4] = 0;
-    mock_regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_DATA * 4) / 4] = 0;
+    regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_STATUS * 4) / 4] = 2;
+    regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_DATA * 4) / 4] = 0;
     rc = rdna3_acp_set_volume(&core, &acp, 0, 50);
     if (rc) FAIL("set_volume failed");
     uint32_t vol = 0;
@@ -352,8 +208,8 @@ int main(void) {
 
     /* Test 22: ACP Stop */
     TEST("ACP stop");
-    mock_regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_STATUS * 4) / 4] = 0;
-    mock_regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_DATA * 4) / 4] = 0;
+    regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_STATUS * 4) / 4] = 2;
+    regs[(0x20000 + RDNA3_ACP_REG_MAILBOX_DATA * 4) / 4] = 0;
     rc = rdna3_acp_stop(&core, &acp);
     if (rc) FAIL("acp_stop failed");
     if (acp.dsp_running) FAIL("DSP still running");
@@ -381,6 +237,9 @@ int main(void) {
     if (rc != RDNA3_E_NOENT) FAIL("expected E_NOENT for missing ACP IP");
     PASS();
 
+    assert(!rdna3_gmc_fini(&core, &gmc));
+    rdna3_core_shutdown(&core);
+    assert(!live);
     printf("\n=== ALL AUDIO TESTS PASSED ===\n");
     return 0;
 }

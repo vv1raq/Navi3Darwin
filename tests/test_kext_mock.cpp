@@ -333,7 +333,7 @@ static void test_navi31_pci_failure() {
             if (!enable || !refuseMemory) IOPCIDevice::setMemoryEnable(enable);
         }
     };
-    for (int fault = 0; fault < 4; ++fault) {
+    for (int fault = 0; fault < 5; ++fault) {
         FaultPCI pci;
         pci.refuseMemory = fault == 0;
         if (fault == 1) pci.cfg16[kIOPCIConfigCommand] = 0xffff;
@@ -345,6 +345,11 @@ static void test_navi31_pci_failure() {
         memset(&regs[RDNA3_REG_MP0_C2PMSG_33], 0xff, 4);
         uint32_t mb = 20480;
         memcpy(&regs[RDNA3_REG_RCC_CONFIG_MEMSIZE], &mb, sizeof(mb));
+        if (fault == 4) {
+            uint32_t ready = 0x80000000u;
+            memset(&regs[RDNA3_REG_RCC_CONFIG_MEMSIZE], 0xff, 4);
+            memcpy(&regs[RDNA3_REG_MP0_C2PMSG_33], &ready, 4);
+        }
         auto* drv = new RDNA3Driver();
         assert(drv->init(nullptr));
         drv->setProperty("RDNA3SafeProbe", kOSBooleanFalse);

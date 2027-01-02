@@ -46,7 +46,7 @@ static int mw(void* c, uint8_t b, uint32_t o, uint32_t v) { (void)c; (void)b; wr
 static int da(void* c, uint64_t size, void** op, uint64_t* iova)
 {
     (void)c;
-    void* p = taligned_alloc(4096, size);
+    void* p = taligned_alloc(4096, (size + 4095u) & ~4095ull);
     assert(p);
     *op = p; *iova = (uint64_t)(uintptr_t)p & RDNA3_PTE_ADDR_MASK;
     live++;

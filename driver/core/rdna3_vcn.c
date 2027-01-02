@@ -363,6 +363,34 @@ static void vcn_free_session(rdna3_vcn_t* vcn, rdna3_vcn_session_handle_t handle
     }
 }
 
+/* Portable ring model: two cursor words, then a circular payload in dwords.
+ * The caller serializes producers. Leave one word unused to distinguish full. */
+static int vcn_queue_packet(rdna3_core_t* c, rdna3_vcn_t* vcn, rdna3_vcn_ring_id_t ring,
+                            uint32_t reg, const uint32_t* packet, uint32_t count)
+{
+    if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
+    uint32_t slot = vcn->ring_slots[ring];
+    void* opaque = NULL;
+    int rc = rdna3_dma_get(c, slot, &opaque);
+    if (rc) return rc;
+    uint32_t size = vcn->ring_sizes[ring];
+    if (size < 12 * sizeof(uint32_t) || size % 4 || size > c->dma[slot].size ||
+        vcn->ring_iovas[ring] != c->dma[slot].iova) return RDNA3_E_INVAL;
+    uint32_t* words = c->hal.dma_cpu(c->hal.ctx, opaque);
+    if (!words) return RDNA3_E_IO;
+    uint32_t capacity = size / 4 - 2;
+    uint32_t w = __atomic_load_n(words, __ATOMIC_RELAXED);
+    uint32_t r = __atomic_load_n(words + 1, __ATOMIC_ACQUIRE);
+    if (w >= capacity || r >= capacity) return RDNA3_E_IO;
+    if ((r + capacity - w - 1) % capacity < count) return RDNA3_E_BUSY;
+    for (uint32_t i = 0; i < count; ++i)
+        words[2 + (w + i) % capacity] = packet[i];
+    __atomic_store_n(words, (w + count) % capacity, __ATOMIC_RELEASE);
+    rc = rdna3_vcn_reg_write(c, vcn, reg, vcn_doorbell_offset(ring));
+    if (rc) __atomic_store_n(words, w, __ATOMIC_RELEASE);
+    return rc;
+}
+
 int rdna3_vcn_dec_session_create(rdna3_core_t* c, rdna3_vcn_t* vcn,
                                  const rdna3_vcn_dec_session_info_t* info,
                                  rdna3_vcn_session_handle_t* handle)
@@ -387,35 +415,27 @@ int rdna3_vcn_dec_session_create(rdna3_core_t* c, rdna3_vcn_t* vcn,
     if (ring >= RDNA3_VCN_RING_COUNT) { vcn_free_session(vcn, h); return RDNA3_E_UNSUPP; }
 
     /* Build VCN command packet for session create */
-    uint32_t* ring_cpu = NULL;
-    void* opaque = NULL;
-    rdna3_dma_get(c, vcn->ring_slots[ring], &opaque);
-    ring_cpu = c->hal.dma_cpu(c->hal.ctx, opaque);
-
-    if (ring_cpu) {
-        /* VCN_DECODE_SESSION_CREATE packet */
-        ring_cpu[0] = VCN_CMD_HDR(RDNA3_VCN_CMD_DECODE_SESSION_CREATE, 16);
-        ring_cpu[1] = h;
-        ring_cpu[2] = info->codec;
-        ring_cpu[3] = info->width;
-        ring_cpu[4] = info->height;
-        ring_cpu[5] = (uint32_t)info->dpb_buf_mc;
-        ring_cpu[6] = (uint32_t)(info->dpb_buf_mc >> 32);
-        ring_cpu[7] = (uint32_t)info->ctx_buf_mc;
-        ring_cpu[8] = (uint32_t)(info->ctx_buf_mc >> 32);
-        ring_cpu[9] = (uint32_t)info->it_buf_mc;
-        ring_cpu[10] = (uint32_t)(info->it_buf_mc >> 32);
-        ring_cpu[11] = (uint32_t)info->bitstream_buf_mc;
-        ring_cpu[12] = (uint32_t)(info->bitstream_buf_mc >> 32);
-        ring_cpu[13] = info->dpb_size;
-        ring_cpu[14] = info->max_ref_frames;
-        ring_cpu[15] = info->enable_crop ? 1 : 0;
-        ring_cpu[16] = 0;  /* padding */
-
-        /* Ring doorbell */
-        uint32_t doorbell = vcn_doorbell_offset(ring);
-        rdna3_vcn_reg_write(c, vcn, RDNA3_VCN_REG_CMD_DEC_0 + ring, doorbell);
-    }
+    uint32_t packet[17] = {0};
+    packet[0] = VCN_CMD_HDR(RDNA3_VCN_CMD_DECODE_SESSION_CREATE, 16);
+    packet[1] = h;
+    packet[2] = info->codec;
+    packet[3] = info->width;
+    packet[4] = info->height;
+    packet[5] = (uint32_t)info->dpb_buf_mc;
+    packet[6] = (uint32_t)(info->dpb_buf_mc >> 32);
+    packet[7] = (uint32_t)info->ctx_buf_mc;
+    packet[8] = (uint32_t)(info->ctx_buf_mc >> 32);
+    packet[9] = (uint32_t)info->it_buf_mc;
+    packet[10] = (uint32_t)(info->it_buf_mc >> 32);
+    packet[11] = (uint32_t)info->bitstream_buf_mc;
+    packet[12] = (uint32_t)(info->bitstream_buf_mc >> 32);
+    packet[13] = info->dpb_size;
+    packet[14] = info->max_ref_frames;
+    packet[15] = info->enable_crop ? 1 : 0;
+    packet[16] = 0;  /* padding */
+    int rc = vcn_queue_packet(c, vcn, ring, RDNA3_VCN_REG_CMD_DEC_0 + ring,
+                              packet, sizeof(packet) / sizeof(packet[0]));
+    if (rc) { vcn_free_session(vcn, h); return rc; }
 
     *handle = h;
     return RDNA3_OK;
@@ -434,19 +454,13 @@ int rdna3_vcn_dec_session_destroy(rdna3_core_t* c, rdna3_vcn_t* vcn,
     if (ring >= RDNA3_VCN_RING_COUNT) return RDNA3_E_UNSUPP;
 
     /* Submit session destroy command */
-    uint32_t* ring_cpu = NULL;
-    void* opaque = NULL;
-    rdna3_dma_get(c, vcn->ring_slots[ring], &opaque);
-    ring_cpu = c->hal.dma_cpu(c->hal.ctx, opaque);
-
-    if (ring_cpu) {
-        ring_cpu[0] = VCN_CMD_HDR(RDNA3_VCN_CMD_DECODE_SESSION_DESTROY, 2);
-        ring_cpu[1] = handle;
-        ring_cpu[2] = 0;
-
-        uint32_t doorbell = vcn_doorbell_offset(ring);
-        rdna3_vcn_reg_write(c, vcn, RDNA3_VCN_REG_CMD_DEC_0 + ring, doorbell);
-    }
+    uint32_t packet[3] = {0};
+    packet[0] = VCN_CMD_HDR(RDNA3_VCN_CMD_DECODE_SESSION_DESTROY, 2);
+    packet[1] = handle;
+    packet[2] = 0;
+    int rc = vcn_queue_packet(c, vcn, ring, RDNA3_VCN_REG_CMD_DEC_0 + ring,
+                              packet, sizeof(packet) / sizeof(packet[0]));
+    if (rc) { return rc; }
 
     vcn_free_session(vcn, handle);
     return RDNA3_OK;
@@ -471,42 +485,36 @@ int rdna3_vcn_enc_session_create(rdna3_core_t* c, rdna3_vcn_t* vcn,
     if (ring >= RDNA3_VCN_RING_COUNT) { vcn_free_session(vcn, h); return RDNA3_E_UNSUPP; }
 
     /* Build VCN_ENCODE_SESSION_CREATE packet */
-    uint32_t* ring_cpu = NULL;
-    void* opaque = NULL;
-    rdna3_dma_get(c, vcn->ring_slots[ring], &opaque);
-    ring_cpu = c->hal.dma_cpu(c->hal.ctx, opaque);
-
-    if (ring_cpu) {
-        ring_cpu[0] = VCN_CMD_HDR(RDNA3_VCN_CMD_ENCODE_SESSION_CREATE, 24);
-        ring_cpu[1] = h;
-        ring_cpu[2] = info->codec;
-        ring_cpu[3] = info->width;
-        ring_cpu[4] = info->height;
-        ring_cpu[5] = info->framerate_num;
-        ring_cpu[6] = info->framerate_den;
-        ring_cpu[7] = info->bitrate;
-        ring_cpu[8] = info->max_bitrate;
-        ring_cpu[9] = info->vbv_buffer_size;
-        ring_cpu[10] = info->gop_size;
-        ring_cpu[11] = info->profile;
-        ring_cpu[12] = info->level;
-        ring_cpu[13] = info->tier;
-        ring_cpu[14] = info->enable_bframe ? 1 : 0;
-        ring_cpu[15] = info->enable_prefetch ? 1 : 0;
-        ring_cpu[16] = (uint32_t)info->bitstream_buf_mc;
-        ring_cpu[17] = (uint32_t)(info->bitstream_buf_mc >> 32);
-        ring_cpu[18] = (uint32_t)info->ctx_buf_mc;
-        ring_cpu[19] = (uint32_t)(info->ctx_buf_mc >> 32);
-        ring_cpu[20] = (uint32_t)info->enc_buf_mc;
-        ring_cpu[21] = (uint32_t)(info->enc_buf_mc >> 32);
-        ring_cpu[22] = (uint32_t)info->feedback_buf_mc;
-        ring_cpu[23] = (uint32_t)(info->feedback_buf_mc >> 32);
-        ring_cpu[24] = 0;
-        ring_cpu[25] = 0;
-
-        uint32_t doorbell = vcn_doorbell_offset(ring);
-        rdna3_vcn_reg_write(c, vcn, RDNA3_VCN_REG_CMD_ENC_0 + (ring - RDNA3_VCN_RING_ENC_0), doorbell);
-    }
+    uint32_t packet[26] = {0};
+    packet[0] = VCN_CMD_HDR(RDNA3_VCN_CMD_ENCODE_SESSION_CREATE, 25);
+    packet[1] = h;
+    packet[2] = info->codec;
+    packet[3] = info->width;
+    packet[4] = info->height;
+    packet[5] = info->framerate_num;
+    packet[6] = info->framerate_den;
+    packet[7] = info->bitrate;
+    packet[8] = info->max_bitrate;
+    packet[9] = info->vbv_buffer_size;
+    packet[10] = info->gop_size;
+    packet[11] = info->profile;
+    packet[12] = info->level;
+    packet[13] = info->tier;
+    packet[14] = info->enable_bframe ? 1 : 0;
+    packet[15] = info->enable_prefetch ? 1 : 0;
+    packet[16] = (uint32_t)info->bitstream_buf_mc;
+    packet[17] = (uint32_t)(info->bitstream_buf_mc >> 32);
+    packet[18] = (uint32_t)info->ctx_buf_mc;
+    packet[19] = (uint32_t)(info->ctx_buf_mc >> 32);
+    packet[20] = (uint32_t)info->enc_buf_mc;
+    packet[21] = (uint32_t)(info->enc_buf_mc >> 32);
+    packet[22] = (uint32_t)info->feedback_buf_mc;
+    packet[23] = (uint32_t)(info->feedback_buf_mc >> 32);
+    packet[24] = 0;
+    packet[25] = 0;
+    int rc = vcn_queue_packet(c, vcn, ring, RDNA3_VCN_REG_CMD_ENC_0 + (ring - RDNA3_VCN_RING_ENC_0),
+                              packet, sizeof(packet) / sizeof(packet[0]));
+    if (rc) { vcn_free_session(vcn, h); return rc; }
 
     *handle = h;
     return RDNA3_OK;
@@ -525,19 +533,13 @@ int rdna3_vcn_enc_session_destroy(rdna3_core_t* c, rdna3_vcn_t* vcn,
     rdna3_vcn_ring_id_t ring = vcn_session_to_ring(type);
     if (ring >= RDNA3_VCN_RING_COUNT) return RDNA3_E_UNSUPP;
 
-    uint32_t* ring_cpu = NULL;
-    void* opaque = NULL;
-    rdna3_dma_get(c, vcn->ring_slots[ring], &opaque);
-    ring_cpu = c->hal.dma_cpu(c->hal.ctx, opaque);
-
-    if (ring_cpu) {
-        ring_cpu[0] = VCN_CMD_HDR(RDNA3_VCN_CMD_ENCODE_SESSION_DESTROY, 2);
-        ring_cpu[1] = handle;
-        ring_cpu[2] = 0;
-
-        uint32_t doorbell = vcn_doorbell_offset(ring);
-        rdna3_vcn_reg_write(c, vcn, RDNA3_VCN_REG_CMD_ENC_0 + (ring - RDNA3_VCN_RING_ENC_0), doorbell);
-    }
+    uint32_t packet[3] = {0};
+    packet[0] = VCN_CMD_HDR(RDNA3_VCN_CMD_ENCODE_SESSION_DESTROY, 2);
+    packet[1] = handle;
+    packet[2] = 0;
+    int rc = vcn_queue_packet(c, vcn, ring, RDNA3_VCN_REG_CMD_ENC_0 + (ring - RDNA3_VCN_RING_ENC_0),
+                              packet, sizeof(packet) / sizeof(packet[0]));
+    if (rc) { return rc; }
 
     vcn_free_session(vcn, handle);
     return RDNA3_OK;
@@ -545,41 +547,19 @@ int rdna3_vcn_enc_session_destroy(rdna3_core_t* c, rdna3_vcn_t* vcn,
 
 /* ---- Job Submission ---- */
 
-/* Portable ring model: two cursor words, then a circular payload in dwords.
- * The caller serializes producers. Leave one word unused to distinguish full. */
 static int vcn_queue_job(rdna3_core_t* c, rdna3_vcn_t* vcn, const rdna3_vcn_job_t* job,
                          rdna3_vcn_ring_id_t ring, uint32_t cmd, uint32_t reg)
 {
     if (!job->cmd_buf_size || (job->cmd_buf_mc & 3) || (job->fence_mc & 3) ||
         job->cmd_buf_mc > UINT64_MAX - (job->cmd_buf_size - 1u))
         return RDNA3_E_INVAL;
-    if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
-    uint32_t slot = vcn->ring_slots[ring];
-    void* opaque = NULL;
-    int rc = rdna3_dma_get(c, slot, &opaque);
-    if (rc) return rc;
-    uint32_t size = vcn->ring_sizes[ring];
-    if (size < 12 * sizeof(uint32_t) || size % 4 || size > c->dma[slot].size ||
-        vcn->ring_iovas[ring] != c->dma[slot].iova) return RDNA3_E_INVAL;
-    uint32_t* words = c->hal.dma_cpu(c->hal.ctx, opaque);
-    if (!words) return RDNA3_E_IO;
-    uint32_t capacity = size / 4 - 2;
-    uint32_t w = __atomic_load_n(words, __ATOMIC_RELAXED);
-    uint32_t r = __atomic_load_n(words + 1, __ATOMIC_ACQUIRE);
-    if (w >= capacity || r >= capacity) return RDNA3_E_IO;
     const uint32_t packet[] = {
         VCN_CMD_HDR(cmd, 8), job->session_handle, (uint32_t)job->cmd_buf_mc,
         (uint32_t)(job->cmd_buf_mc >> 32), job->cmd_buf_size,
         (uint32_t)job->fence_mc, (uint32_t)(job->fence_mc >> 32), job->fence_value, 0
     };
     const uint32_t count = sizeof(packet) / sizeof(packet[0]);
-    if ((r + capacity - w - 1) % capacity < count) return RDNA3_E_BUSY;
-    for (uint32_t i = 0; i < count; ++i)
-        words[2 + (w + i) % capacity] = packet[i];
-    __atomic_store_n(words, (w + count) % capacity, __ATOMIC_RELEASE);
-    rc = rdna3_vcn_reg_write(c, vcn, reg, vcn_doorbell_offset(ring));
-    if (rc) __atomic_store_n(words, w, __ATOMIC_RELEASE);
-    return rc;
+    return vcn_queue_packet(c, vcn, ring, reg, packet, count);
 }
 
 int rdna3_vcn_dec_submit(rdna3_core_t* c, rdna3_vcn_t* vcn,

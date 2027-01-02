@@ -6,7 +6,7 @@ set -euo pipefail
 #
 # Usage:
 #   tools/collect-bringup.sh [--stage NAME] [--out DIR] [--runtime PATH]
-#                            [--last DURATION] [--no-log] [--boot-only]
+#                            [--last DURATION] [--no-log] [--boot-only] [--panic FILE]
 #
 # Files written into DIR (default: ~/rdna3-bringup):
 #   <stage>/meta.txt, displays.txt, ioreg.txt, loaded.txt, flags.txt
@@ -22,6 +22,7 @@ RUNTIME=""
 LAST="10m"
 CAPTURE_LOG=1
 BOOT_ONLY=0
+PANIC_FILE=""
 
 usage() {
   sed -n '1,20p' "$0"
@@ -35,6 +36,7 @@ while [[ $# -gt 0 ]]; do
     --last|-l) LAST="${2:-}"; shift 2 ;;
     --no-log) CAPTURE_LOG=0; shift ;;
     --boot-only) BOOT_ONLY=1; shift ;;
+    --panic) PANIC_FILE="${2:?missing panic report}"; shift 2 ;;
     --help|-h) usage; exit 0 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -44,6 +46,9 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 
 [[ -n "$STAGE" && "$STAGE" != "." && "$STAGE" != ".." ]] || die "invalid stage name"
 [[ "$STAGE" =~ ^[A-Za-z0-9._-]+$ ]] || die "stage name may only contain letters, digits, '.', '_' and '-'"
+if [[ -n "$PANIC_FILE" ]]; then
+  [[ -f "$PANIC_FILE" && -r "$PANIC_FILE" ]] || die "unreadable panic report"
+fi
 [[ "$(uname -s)" == "Darwin" ]] || die "this collector is macOS-only"
 
 if [[ "$BOOT_ONLY" == 0 && -z "$RUNTIME" ]]; then
@@ -87,7 +92,12 @@ if [[ "$CAPTURE_LOG" -eq 1 ]]; then
     echo "    log unavailable (see $STAGE-log.txt)" >&2
   fi
 fi
-awk -f "$ROOT/tools/boot-summary.awk" "$LOG_INPUT" "$OUT/ioreg.txt" | tee "$OUT/boot-summary.txt"
+{
+  awk -f "$ROOT/tools/boot-summary.awk" "$LOG_INPUT" "$OUT/ioreg.txt"
+  if [[ -n "$PANIC_FILE" ]]; then
+    awk -f "$ROOT/tools/panic-summary.awk" < "$PANIC_FILE"
+  fi
+} | tee "$OUT/boot-summary.txt"
 if [[ "$BOOT_ONLY" == 1 ]]; then exit 0; fi
 system_profiler SPDisplaysDataType > "$OUT/displays.txt" 2>&1 || true
 { kmutil showloaded 2>&1 || true; } | grep -i RDNA3 > "$OUT/loaded.txt" || true

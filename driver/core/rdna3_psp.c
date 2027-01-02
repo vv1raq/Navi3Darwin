@@ -66,16 +66,19 @@ int rdna3_psp_probe(rdna3_core_t* c)
     int rc;
 
     if (!c) return RDNA3_E_INVAL;
-    const uint64_t addr = c->sos_pending ? c->psp_info.fwMcAddr : 0;
-    const uint32_t size = c->sos_pending ? c->psp_info.fwSize : 0;
+    const uint64_t addr = c->sos_pending_addr;
+    const uint32_t size = c->sos_pending_size;
     c->psp_valid = 0;
     memset(&c->psp_info, 0, sizeof(c->psp_info));
     if ((rc = psp_resolve(c, &base))) return rc;
 
     rc = psp_capture(c, base, addr, size);
-    if (!rc && c->sos_pending && (c->psp_info.flags & kRDNA3PSPFlagSosAlive)) {
-        rc = rdna3_dma_unpin(c, c->sos_pending - 1u);
-        if (!rc) c->sos_pending = 0;
+    if (!rc && addr && (c->psp_info.flags & kRDNA3PSPFlagSosAlive)) {
+        if (c->sos_pending) rc = rdna3_dma_unpin(c, c->sos_pending - 1u);
+        if (!rc) {
+            c->sos_pending = c->sos_pending_size = 0;
+            c->sos_pending_addr = 0;
+        }
     }
     return rc;
 }
@@ -120,7 +123,13 @@ static int psp_boot_sos(rdna3_core_t* c, uint64_t fw_mc_addr, uint32_t fw_size,
     int rc;
 
     if (!c) return RDNA3_E_INVAL;
-    if (c->sos_pending) return RDNA3_E_BUSY;
+    if (c->sos_pending_addr) {
+        if (c->sos_pending || c->sos_pending_addr != fw_mc_addr ||
+            c->sos_pending_size != fw_size) return RDNA3_E_BUSY;
+        rc = rdna3_psp_probe(c);
+        if (rc) return rc;
+        return c->sos_pending_addr ? RDNA3_E_BUSY : RDNA3_OK;
+    }
     if (fw_size == 0 || fw_size > RDNA3_FW_MAX_SIZE) return RDNA3_E_INVAL;
     if (fw_mc_addr == 0 || (fw_mc_addr & (RDNA3_PSP_FW_ALIGN - 1u))) return RDNA3_E_INVAL;
     if ((fw_mc_addr >> 20) > 0xFFFFFFFFull) return RDNA3_E_INVAL;
@@ -154,6 +163,8 @@ static int psp_boot_sos(rdna3_core_t* c, uint64_t fw_mc_addr, uint32_t fw_size,
     if ((rc = rdna3_reg_write(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_36),
                               (uint32_t)(fw_mc_addr >> 20)))) return rc;
     c->sos_pending = slot_plus_one;
+    c->sos_pending_addr = fw_mc_addr;
+    c->sos_pending_size = fw_size;
     if ((rc = rdna3_reg_write(c, psp_reg(base, RDNA3_MP0_SMN_C2PMSG_35),
                               RDNA3_PSP_BL__LOAD_SOSDRV))) return rc;
 
@@ -173,6 +184,7 @@ static int psp_boot_sos(rdna3_core_t* c, uint64_t fw_mc_addr, uint32_t fw_size,
     if (capture) return capture;
     if (!c->psp_info.status) return rc ? rc : RDNA3_E_NOTREADY;
     c->sos_pending = 0;
+    c->sos_pending_addr = c->sos_pending_size = 0;
     return RDNA3_OK;
 }
 
@@ -189,7 +201,7 @@ int rdna3_psp_load_slot(rdna3_core_t* c, uint32_t slot, uint32_t blob_size)
     if (!c || slot >= RDNA3_MAX_DMA) return RDNA3_E_INVAL;
     if (!c->dma[slot].used || c->dma[slot].size == 0) return RDNA3_E_NOENT;
     if (blob_size == 0 || blob_size > c->dma[slot].size) return RDNA3_E_INVAL;
-    if (c->sos_pending) {
+    if (c->sos_pending_addr) {
         /* The first attempt already compacted the image in place. Poll the
          * outstanding command instead of parsing or uploading the slot again. */
         if (c->sos_pending != slot + 1u) return RDNA3_E_BUSY;
@@ -475,7 +487,11 @@ int rdna3_psp_load_vram(rdna3_core_t* c, uint32_t slot, uint32_t blob_size,
     int rc;
 
     if (!c || slot >= RDNA3_MAX_DMA) return RDNA3_E_INVAL;
-    if (c->sos_pending) return RDNA3_E_BUSY;
+    if (c->sos_pending_addr) {
+        if (c->sos_pending || vram_offset > UINT64_MAX - c->vram_fb_start ||
+            c->vram_fb_start + vram_offset != c->sos_pending_addr) return RDNA3_E_BUSY;
+        return rdna3_psp_load_sos(c, c->sos_pending_addr, c->sos_pending_size);
+    }
     if (!c->dma[slot].used || c->dma[slot].size == 0) return RDNA3_E_NOENT;
     if (blob_size == 0 || blob_size > c->dma[slot].size) return RDNA3_E_INVAL;
     if (!c->hal.dma_cpu || !c->hal.mmio_write32) return RDNA3_E_UNSUPP;

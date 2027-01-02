@@ -209,6 +209,10 @@ typedef struct rdna3_rt_device {
     uint64_t        scratch_pool_mc;
     uint64_t        scratch_pool_size;
     uint32_t        scratch_pool_slot;
+    struct {
+        uint64_t gpu;
+        uint32_t slot, pages;
+    } sbt[RDNA3_MAX_DMA];
 
     /* AS handle allocator */
     uint32_t        next_as_handle;
@@ -425,6 +429,7 @@ int rdna3_rt_sbt_create(rdna3_core_t* c, rdna3_rt_device_t* rt,
  * Register Access Helpers
  * ============================================================================ */
 
+#define RDNA3_RT_REG_STATUS_BUILD 0x1000u
 static inline int rdna3_rt_reg_read(rdna3_core_t* c, rdna3_rt_device_t* rt,
                                     uint32_t reg, uint32_t* value) {
     if (!c || !rt || !value) return RDNA3_E_INVAL;

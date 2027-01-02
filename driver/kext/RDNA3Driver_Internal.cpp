@@ -858,7 +858,7 @@ kern_return_t RDNA3Driver::LoadFirmwareVram(uint32_t slot, uint32_t size, uint64
     BootEvent("sos-vram");
     int rc = rdna3_psp_load_vram(&ivars->core, slot, size, vramOffset);
     if (rc) {
-        BootEvent("sos-vram", "failed", rc);
+        BootEvent("sos-vram", ivars->core.sos_pending_addr ? "waiting" : "failed", rc);
         LOG("PSP VRAM firmware load failed: %d (slot %u, %u bytes, VRAM offset 0x%llx)",
             rc, slot, size, vramOffset);
         return K(rc);

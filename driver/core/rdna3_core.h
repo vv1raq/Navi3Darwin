@@ -95,6 +95,8 @@ typedef struct {
     RDNA3SMUInfo     smu_info;
     uint8_t          psp_valid;     /* complete PSP register snapshot */
     uint32_t         sos_pending;   /* DMA slot + 1 until SOS boot is confirmed */
+    uint64_t         sos_pending_addr; /* also tracks uploads staged in VRAM */
+    uint32_t         sos_pending_size;
     RDNA3PSPInfo     psp_info;
     uint8_t          vram_aperture_valid;  /* rdna3_gmc_probe_aperture() succeeded */
     uint64_t         vram_fb_start;        /* MC address of VRAM offset 0 (fb_start) */

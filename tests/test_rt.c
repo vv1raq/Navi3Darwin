@@ -1,150 +1,16 @@
-/* Ray Tracing / Mesh / Tile Shaders host tests (mock HAL) */
-#include "rdna3_core.h"
+#include "mock_gmc.h"
 #include "rdna3_rt.h"
-#include "rdna3_gmc.h"
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
-
 #define TEST(name) do { printf("TEST %s: ", name); fflush(stdout); } while (0)
 #define PASS() do { printf("PASS\n"); } while (0)
 #define FAIL(msg) do { printf("FAIL: %s\n", msg); return -1; } while (0)
 
-/* Mock HAL implementation */
-static uint32_t mock_regs[65536];
-static uint8_t mock_bar_type[6];
-static uint64_t mock_bar_size[6];
-static uint8_t mock_bar_index[6];
-static uint32_t mock_vendor = 0x1002;
-static uint32_t mock_device = 0x747E;  /* Navi 32 */
-static uint32_t mock_revision = 0x00;
-static uint32_t mock_command = 0;
-
-static int mock_cfg_read16(void* ctx, uint16_t off, uint16_t* v) {
-    (void)ctx;
-    switch (off) {
-        case 0x00: *v = mock_vendor; break;
-        case 0x02: *v = mock_device; break;
-        case 0x08: *v = mock_revision; break;
-        case 0x04: *v = mock_command; break;
-        default: *v = 0; break;
-    }
-    return 0;
-}
-
-static int mock_cfg_write16(void* ctx, uint16_t off, uint16_t v) {
-    (void)ctx;
-    if (off == 0x04) mock_command = v;
-    return 0;
-}
-
-static int mock_bar_info(void* ctx, uint8_t i, uint8_t* idx, uint64_t* sz, uint8_t* t) {
-    (void)ctx;
-    if (i >= 6) return -1;
-    *idx = mock_bar_index[i];
-    *sz = mock_bar_size[i];
-    *t = mock_bar_type[i];
-    return 0;
-}
-
-static int mock_mmio_read32(void* ctx, uint8_t bar, uint32_t off, uint32_t* v) {
-    (void)ctx; (void)bar;
-    uint32_t idx = off / 4;
-    if (idx < 65536) *v = mock_regs[idx];
-    else *v = 0xFFFFFFFFu;
-    return 0;
-}
-
-static int mock_mmio_write32(void* ctx, uint8_t bar, uint32_t off, uint32_t v) {
-    (void)ctx; (void)bar;
-    uint32_t idx = off / 4;
-    if (idx < 65536) mock_regs[idx] = v;
-    return 0;
-}
-
-static int mock_dma_alloc(void* ctx, uint64_t sz, void** opaque, uint64_t* iova) {
-    (void)ctx;
-    size_t aligned = (size_t)((sz + 4095ull) & ~4095ull);
-    void* p = aligned_alloc(4096, aligned);
-    if (!p) return -1;
-    memset(p, 0, aligned);
-    *opaque = p;
-    *iova = (uint64_t)(uintptr_t)p;
-    return 0;
-}
-
-static void mock_dma_free(void* ctx, void* opaque) { (void)ctx; free(opaque); }
-
-static void mock_delay_ms(void* ctx, uint32_t ms) { (void)ctx; (void)ms; }
-
-static void* mock_dma_cpu(void* ctx, void* opaque) { (void)ctx; return opaque; }
-
-/* Setup mock RT hardware */
-static void setup_mock_rt(rdna3_core_t* c, rdna3_rt_device_t* rt)
-{
-    (void)rt;
-    memset(mock_regs, 0, sizeof(mock_regs));
-    memset(mock_bar_type, 0, sizeof(mock_bar_type));
-    memset(mock_bar_size, 0, sizeof(mock_bar_size));
-    memset(mock_bar_index, 0, sizeof(mock_bar_index));
-
-    /* BAR0: VRAM (256 MB) */
-    mock_bar_type[0] = 0; mock_bar_size[0] = 256ull << 20; mock_bar_index[0] = 0;
-    /* BAR2: Doorbell (2 MB) */
-    mock_bar_type[2] = 0; mock_bar_size[2] = 2ull << 20; mock_bar_index[2] = 2;
-    /* BAR5: MMIO (512 KB) */
-    mock_bar_type[5] = 0; mock_bar_size[5] = 512ull << 10; mock_bar_index[5] = 5;
-
-    /* IP Discovery: RT block at base index 0 */
-    c->ip_valid = 1;
-    c->ip_info.numIPs = 0;
-    c->ip[c->ip_info.numIPs].hwID = 295; /* RDNA3_HWID_RT */
-    c->ip[c->ip_info.numIPs].instance = 0;
-    c->ip[c->ip_info.numIPs].numBase = 1;
-    c->ip[c->ip_info.numIPs].major = 1;
-    c->ip[c->ip_info.numIPs].minor = 0;
-    c->ip[c->ip_info.numIPs].revision = 0;
-    c->ip[c->ip_info.numIPs].base[0] = 0x2000;
-    c->ip_info.numIPs++;
-    c->ip_info.totalIPs = c->ip_info.numIPs;
-}
-
-/* Minimal GMC for tests */
-static void setup_mock_gmc(rdna3_core_t* c, rdna3_gmc_t* gmc)
-{
-    (void)c;
-    gmc->ready = 1;
-    gmc->info.vramSize = 256ull << 20;
-    gmc->info.visibleVramSize = 256ull << 20;
-    gmc->info.fbStart = 0;
-    gmc->info.fbEnd = (256ull << 20) - 1;
-    gmc->info.gartStart = 0xFFFF00000000ull;
-    gmc->info.gartEnd = 0xFFFFFFFFFFFFull;
-    gmc->gart_pages = 512;
-}
 
 int main(void) {
-    rdna3_core_t core = {0};
-    rdna3_hal_t hal = {
-        .ctx = NULL,
-        .cfg_read16 = mock_cfg_read16,
-        .cfg_write16 = mock_cfg_write16,
-        .bar_info = mock_bar_info,
-        .mmio_read32 = mock_mmio_read32,
-        .mmio_write32 = mock_mmio_write32,
-        .dma_alloc = mock_dma_alloc,
-        .dma_free = mock_dma_free,
-        .delay_ms = mock_delay_ms,
-        .dma_cpu = mock_dma_cpu,
-    };
-
-    int rc = rdna3_core_init(&core, &hal);
-    if (rc) FAIL("core_init failed");
-    setup_mock_rt(&core, NULL);
-    rc = rdna3_core_probe(&core);
-    if (rc) FAIL("core_probe failed");
-
-    /* Test 1: RT Probe */
+    int rc;
+    setup(0, 0);
+    core.doorbell_bar = 2;
+    core.doorbell_bar_size = 4096;
+    add_ip(295, 1, 0, 0x4000, 0);
     TEST("RT probe");
     rdna3_rt_device_t rt = {0};
     rc = rdna3_rt_probe(&core, &rt);
@@ -154,22 +20,14 @@ int main(void) {
 
     /* Test 2: GMC Init (required for RT) */
     TEST("GMC init for RT");
-    rdna3_gmc_t gmc = {0};
-    rdna3_gmc_config_t gmc_cfg = { .gart_size = 512ull << 20 };
-    setup_mock_gmc(&core, &gmc);
-    rc = rdna3_gmc_init(&core, &gmc, &gmc_cfg);
-    if (rc) {
-        printf("SKIP (mock GMC init not fully wired, rc=%d)\n", rc);
-        printf("test_rt: OK (probe passed)\n");
-        return 0;
-    }
+    if (rdna3_gmc_init(&core, &gmc, NULL)) FAIL("GMC init failed");
     PASS();
 
     /* Test 3: RT Init */
     TEST("RT init");
     rc = rdna3_rt_init(&core, &rt, &gmc, 16 << 20);  /* 16 MB scratch */
     if (rc) FAIL("rt_init failed");
-    if (!rt.rt_ring_slot || rt.rt_ring_slot >= RDNA3_MAX_DMA) FAIL("RT ring not created");
+    if (rt.rt_ring_slot >= RDNA3_MAX_DMA || !core.dma[rt.rt_ring_slot].pins) FAIL("RT ring not created");
     PASS();
 
     /* Test 4: RT Start */
@@ -194,6 +52,7 @@ int main(void) {
 
     /* Test 6: BLAS Build */
     TEST("RT BLAS build");
+    regs[rt.rt_base + RDNA3_RT_REG_STATUS_BUILD] = 1;
     uint32_t slot, geom_slot;
     uint64_t geom_iova, dst_iova, scratch_iova;
     rc = rdna3_dma_alloc(&core, 64 << 10, &geom_slot, &geom_iova);
@@ -206,7 +65,7 @@ int main(void) {
     void* geom_opaque;
     rc = rdna3_dma_get(&core, geom_slot, &geom_opaque);
     if (rc) FAIL("dma_get for geometries failed");
-    memset(hal.dma_cpu(hal.ctx, geom_opaque), 0, 64 << 10);
+    memset(dc(NULL, geom_opaque), 0, 64 << 10);
 
     build_info.geometries_mc = geom_iova;
     build_info.dst_mc = dst_iova;
@@ -261,6 +120,11 @@ int main(void) {
     if (rc) FAIL("dma_alloc for copy dst failed");
 
     rdna3_rt_as_handle_t copy_handle = 0;
+    build_info.geometry_count = 2;
+    build_info.src_mc = 0;
+    build_info.dst_mc = copy_dst_iova;
+    build_info.as_type = RDNA3_RT_AS_TYPE_BLAS;
+    if (rdna3_rt_build_blas(&core, &rt, &build_info, &copy_handle)) FAIL("copy target");
     rc = rdna3_rt_copy_as(&core, &rt, blas_handle, copy_handle, 0);  /* copy */
     if (rc) FAIL("copy_as failed");
     PASS();
@@ -306,7 +170,7 @@ int main(void) {
     void* sg_opaque;
     rc = rdna3_dma_get(&core, sg_slot, &sg_opaque);
     if (rc) FAIL("dma_get for shader groups failed");
-    memcpy(hal.dma_cpu(hal.ctx, sg_opaque), shader_groups, sizeof(shader_groups));
+    memcpy(dc(NULL, sg_opaque), shader_groups, sizeof(shader_groups));
 
     rdna3_rt_pipeline_info_t pipe_info = {
         .max_recursion_depth = 2,
@@ -402,6 +266,12 @@ int main(void) {
     };
     uint64_t sbt_mc = 0;
     uint32_t sbt_stride = 0;
+    sbt_info.miss_mc = UINT64_MAX;
+    assert(rdna3_rt_sbt_create(&core, &rt, &pipe_info, &sbt_info, &sbt_mc, &sbt_stride) == RDNA3_E_NOENT);
+    uint64_t records[] = {0x40010000, 0x40020000};
+    memcpy(sg_opaque, records, sizeof(records));
+    sbt_info.miss_mc = sg_iova;
+    sbt_info.hit_group_mc = sg_iova + 8;
     rc = rdna3_rt_sbt_create(&core, &rt, &pipe_info, &sbt_info, &sbt_mc, &sbt_stride);
     if (rc) FAIL("sbt_create failed");
 
@@ -417,6 +287,11 @@ int main(void) {
     };
     rc = rdna3_rt_dispatch(&core, &rt, &dispatch_info);
     if (rc) FAIL("rt_dispatch failed");
+    regs[rt.rt_base + RDNA3_RT_REG_STATUS_BUILD] = 0;
+    assert(rdna3_rt_dispatch(&core, &rt, &dispatch_info) == RDNA3_E_TIMEDOUT);
+    regs[rt.rt_base + RDNA3_RT_REG_STATUS_BUILD] = UINT32_MAX;
+    assert(rdna3_rt_dispatch(&core, &rt, &dispatch_info) == RDNA3_E_NODEV);
+    regs[rt.rt_base + RDNA3_RT_REG_STATUS_BUILD] = 1;
     PASS();
 
     /* Test 21: Mesh Dispatch */
@@ -472,6 +347,9 @@ int main(void) {
     if (rc != RDNA3_E_NOENT) FAIL("expected E_NOENT for missing RT IP");
     PASS();
 
+    assert(!rdna3_gmc_fini(&core, &gmc));
+    rdna3_core_shutdown(&core);
+    assert(!live);
     printf("\n=== ALL RT/MESH/TILE TESTS PASSED ===\n");
     return 0;
 }

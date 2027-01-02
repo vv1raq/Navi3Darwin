@@ -71,7 +71,7 @@ test-c: $(TESTS:%=$(BUILD)/test_%)
 
 .SECONDEXPANSION:
 $(BUILD)/test_dispatch: runtime/metal_plugin/Navi3Dispatch.h
-$(BUILD)/test_gmc $(BUILD)/test_engines: tests/mock_gmc.h
+$(BUILD)/test_gmc $(BUILD)/test_engines $(BUILD)/test_audio $(BUILD)/test_vcn $(BUILD)/test_rt: tests/mock_gmc.h
 $(BUILD)/test_kext_mock: driver/kext/RDNA3Power.h driver/kext/RDNA3Driver_Internal.h
 $(BUILD)/test_pm $(BUILD)/test_vcn: tests/mock_dma_alloc.h
 $(BUILD)/test_%: tests/test_%.c $$(SRCS_$$*) $(HDRS) | $(BUILD)

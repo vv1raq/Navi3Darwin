@@ -20,4 +20,11 @@ grep -q 'Safe probe only' <<<"$report"
 grep -q 'No completion recorded' <<<"$report"
 grep -q '"RDNA3BootStage" = "pci-probe"' <<<"$report"
 awk -f tools/boot-summary.awk /dev/null | grep -q 'Driver state unknown'
+panic=$(awk -f tools/panic-summary.awk <<'LOG'
+{"panicString":"panic(cpu 0)\nKernel Extensions in backtrace:\n org.example.RDNA3Driver(1)\n"}
+LOG
+)
+grep -q 'in the kernel extension backtrace' <<<"$panic"
+grep -q 'Last stage unknown' <<<"$panic"
+printf 'loaded kexts\nRDNA3Driver\n' | awk -f tools/panic-summary.awk | grep -q 'outside a recognized backtrace'
 echo 'Boot summary tests passed'

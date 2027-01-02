@@ -64,6 +64,12 @@ jobs:
       - name: Metal plugin syntax check
         run: make test-metal-plugin
 
+      - name: Exercise boot collector without GPU access
+        run: |
+          bash tests/test_boot_summary.sh
+          bash tools/collect-bringup.sh --boot-only --no-log --out "$RUNNER_TEMP/boot" --stage ci
+          test -s "$RUNNER_TEMP/boot/ci/boot-summary.txt"
+
       - name: Build KEXT and verify bundle
         run: |
           xcodebuild -project RDNA3Driver.xcodeproj -scheme RDNA3Driver \

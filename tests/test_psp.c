@@ -503,6 +503,26 @@ static void test_vram_load(void)
     assert(g_vram[0] == 0);             /* nothing written before the window */
 }
 
+static void test_late_vram_boot(void)
+{
+    rdna3_core_t c; mock_t m = {0};
+    init_core(&c, &m);
+    m.bootloader = 0x80000000u;
+    uint32_t slot;
+    uint64_t addr;
+    assert(!rdna3_dma_alloc(&c, DMA_SIZE, &slot, &addr));
+    build_sos(g_dma, 4096, 256, 128);
+    assert(rdna3_psp_load_vram(&c, slot, 4096, 0x200000) == RDNA3_E_TIMEDOUT);
+    assert(c.sos_pending_addr && !c.sos_pending && m.writes == 2);
+    assert(rdna3_psp_load_slot(&c, slot, 4096) == RDNA3_E_BUSY);
+    assert(rdna3_psp_load_vram(&c, slot, 4096, 0x300000) == RDNA3_E_BUSY);
+    assert(rdna3_psp_load_vram(&c, slot, 4096, 0x200000) == RDNA3_E_BUSY);
+    m.status_after = 1;
+    assert(!rdna3_psp_load_vram(&c, slot, 4096, 0x200000));
+    assert(!c.sos_pending_addr && m.writes == 2 && c.psp_info.fwSize == 128);
+    rdna3_core_shutdown(&c);
+}
+
 static void test_vram_errors(void)
 {
     rdna3_core_t c; mock_t m;
@@ -862,6 +882,7 @@ int main(void)
     test_slot_errors();
     test_slot_needs_cpu_mapping();
     test_vram_load();
+    test_late_vram_boot();
     test_vram_errors();
     test_vram_needs_cpu_mapping();
     test_vram_load_layout_source_of_truth();

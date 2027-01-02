@@ -769,7 +769,12 @@ kern_return_t RDNA3Driver::GPURecovery()
     if (ivars->ihMemoryLeaked) return kIOReturnNotPermitted;
 
     ivars->recovering = true;
+    ivars->enginesReady = false;
+    ivars->sdmaVerified = false;
+    removeProperty("RDNA3AcceleratorReady");
+    BootEvent("recovery-stop");
     auto abortRecovery = [this](int rc) {
+        BootEvent(ivars->bootStage, "failed", rc);
         ivars->cleanupFailed = true;
         ivars->enginesReady = false;
         ivars->recovering = false;
@@ -833,7 +838,7 @@ kern_return_t RDNA3Driver::GPURecovery()
         ivars->core.gart_end = ivars->gmc.info.gartEnd;
     }
 
-    /* Recreate GFX ring (best-effort; firmware must be reloaded by user space). */
+    BootEvent("recovery-rings");
     if (rdna3_gfx_probe(&ivars->core, &ivars->gfx) == RDNA3_OK) {
         SetGfxMapper(ivars);
         if (rdna3_gfx_init_ring(&ivars->core, &ivars->gfx, RDNA3_GFX_RING_SIZE) == RDNA3_OK) {
@@ -851,7 +856,13 @@ kern_return_t RDNA3Driver::GPURecovery()
         if (!firstErr) firstErr = RDNA3_E_IO;
     }
 
-    /* Recreate SDMA ring (best-effort). */
+    if (firstErr) return abortRecovery(firstErr);
+    if (ivars->pspFwLoaded) {
+        BootEvent("recovery-doorbells");
+        int rc = rdna3_nbio_doorbell_init(&ivars->core);
+        if (rc) return abortRecovery(rc);
+    }
+    BootEvent("recovery-sdma");
     if (rdna3_sdma_probe(&ivars->core, &ivars->sdma) == RDNA3_OK) {
         if (rdna3_sdma_ring_init(&ivars->core, &ivars->sdma, 0, RDNA3_SDMA_RING_SIZE) == RDNA3_OK) {
             MapSdmaRing(ivars);
@@ -861,7 +872,7 @@ kern_return_t RDNA3Driver::GPURecovery()
             int src = rdna3_sdma_start(&ivars->core, &ivars->sdma, 0);
             if (src) {
                 if (rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0)) return abortRecovery(src);
-                firstErr = src;
+                return abortRecovery(src);
             }
         } else {
             LOG("SDMA ring reinit failed during recovery");
@@ -870,6 +881,13 @@ kern_return_t RDNA3Driver::GPURecovery()
         LOG("SDMA probe failed during recovery");
     }
 
+    if (ivars->pspFwLoaded && ivars->sdma.ring[0].enabled) {
+        uint64_t fence = 0;
+        int rc = rdna3_sdma_smoke_copy(&ivars->core, &ivars->sdma, 0, 100, &fence);
+        if (rc) return abortRecovery(rc);
+        ivars->sdmaVerified = true;
+    }
+    BootEvent("recovery-queues");
     int ringRc = rdna3_ring_create_all(&ivars->core, RDNA3_RING_DEFAULT_SLOTS);
     if (ringRc != RDNA3_OK) {
         LOG("ring recreate failed during recovery: %d", ringRc);
@@ -887,8 +905,8 @@ kern_return_t RDNA3Driver::GPURecovery()
     /* Reload firmware and restart engines after reset (PSP path). */
     if (!firstErr && ivars->pspFwLoaded) {
         const rdna3_psp_boot_info_t& b = ivars->pspBoot;
-        int rc = rdna3_nbio_doorbell_init(&ivars->core);
-        if (rc) { LOG("RECOVERY: doorbell init failed: %d", rc); firstErr = rc; }
+        BootEvent("recovery-mes");
+        int rc = RDNA3_OK;
 
         if (!firstErr) {
             rc = rdna3_mes_boot_psp(&ivars->core, &ivars->mes, b.mes_start, b.mes_kiq_start);
@@ -901,7 +919,9 @@ kern_return_t RDNA3Driver::GPURecovery()
         }
 
         if (!firstErr && ivars->gfx.ring_slot < RDNA3_MAX_DMA) {
+            BootEvent("recovery-gfx");
             rc = rdna3_gfx_adopt_psp(&ivars->core, &ivars->gfx, &b.pfp, &b.me, &b.mec);
+            if (!rc) rc = rdna3_gfx_init_constants(&ivars->core, &ivars->gfx);
             if (!rc) rc = rdna3_gfx_start(&ivars->core, &ivars->gfx);
             if (!rc) rc = rdna3_gfx_mec_start(&ivars->core, &ivars->gfx);
             if (rc) { LOG("RECOVERY: GFX/MEC restart failed: %d (stage %u)", rc, (unsigned)ivars->gfx.fail_stage); firstErr = rc; }
@@ -911,13 +931,20 @@ kern_return_t RDNA3Driver::GPURecovery()
             firstErr = RDNA3_E_NOTREADY;
         }
 
-        /* MES queues were dropped by stop/reset; clients must remap. */
         if (!firstErr) {
-            /* no-op: state is clean */
+            BootEvent("recovery-fence");
+            uint64_t fence = 0;
+            firstErr = rdna3_gfx_smoke_submit(&ivars->core, &ivars->gfx, &ivars->gfx_ring, 100, &fence);
+            if (!firstErr) {
+                ivars->enginesReady = true;
+                if (ivars->acceleratorPublished) setProperty("RDNA3AcceleratorReady", kOSBooleanTrue);
+                BootEvent("recovery", "ready");
+            }
         }
     } else if (!firstErr && !ivars->pspFwLoaded) {
         /* Direct-load path: firmware must be reloaded by user space. */
         LOG("RECOVERY: direct-load firmware not auto-reloaded (reload required)");
+        BootEvent("direct-firmware", "waiting");
     }
 
     DumpEngineState(ivars, firstErr ? "recovery.end.error" : "recovery.end.ok");

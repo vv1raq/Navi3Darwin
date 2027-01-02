@@ -252,29 +252,13 @@ int main(void) {
     rc = rdna3_dma_get(&core, rlc_slot, &rlc_opaque);
     if (rc) FAIL("dma_get for RLC failed");
     memset(rlc_opaque, 0, 64ull << 10);
-    /* Minimal RLC v2.0 header */
-    uint8_t* rlc = (uint8_t*)rlc_opaque;
-    rlc[0] = 0x00; rlc[1] = 0x00; rlc[2] = 0x10; rlc[3] = 0x00;  /* file size 1MB */
-    rlc[4] = 0x00; rlc[5] = 0x00; rlc[6] = 0x10; rlc[7] = 0x00;  /* header size 1MB */
-    rlc[8] = 0x02; rlc[9] = 0x00;  /* header major=2, minor=0 */
-    rlc[10] = 0x00; rlc[11] = 0x00;
-    rlc[12] = 0x0B; rlc[13] = 0x00;  /* IP major=11 (GC) */
-    rlc[14] = 0x00; rlc[15] = 0x00;
-    rlc[16] = 0x00; rlc[17] = 0x00; rlc[18] = 0x00; rlc[19] = 0x00;  /* ucode version */
-    rlc[20] = 0x00; rlc[21] = 0x00; rlc[22] = 0x10; rlc[23] = 0x00;  /* ucode size 1MB */
-    rlc[24] = 0x44; rlc[25] = 0x00; rlc[26] = 0x00; rlc[27] = 0x00;  /* ucode offset 0x44 */
-    rlc[28] = 0x00; rlc[29] = 0x00; rlc[30] = 0x00; rlc[31] = 0x00;  /* crc32=0 */
-
-    /* RLC v2.0 specific: GPM ucode at offset 0x44, size 0x1000 */
-    rlc[0x44] = 0x01; rlc[0x45] = 0x00; rlc[0x46] = 0x00; rlc[0x47] = 0x00;  /* ucode version */
-
-    rc = rdna3_gfx_load_ucode(&core, &gfx, RDNA3_FW_RLC, rlc_slot, 64ull << 10);
-    (void)rdna3_dma_free(&core, rlc_slot);
-    if (rc) {
-        printf("SKIP (mock cannot fully emulate RLC ucode load, rc=%d)\n", rc);
-    } else {
-        PASS();
-    }
+    /* RLC v2.0 header followed by a 4 KiB payload. */
+    uint32_t header[] = {65536, 100, 2, 11, 1, 4096, 128};
+    memcpy(rlc_opaque, header, sizeof(header));
+    rc = rdna3_gfx_load_ucode(&core, &gfx, RDNA3_FW_RLC, rlc_slot, 65536);
+    if (rc) FAIL("RLC load failed");
+    if (rdna3_dma_free(&core, rlc_slot)) FAIL("RLC slot still pinned");
+    PASS();
     rdna3_gmc_fini(&core, &gmc);
     rdna3_core_shutdown(&core);
     printf("test_pm: OK (SMU/GMC smoke passed)\n");

@@ -202,6 +202,11 @@ Read `~/rdna3-bringup/rx7900xt/boot-summary.txt`. This mode works without
 `rdna3ctl` and does not open a driver client. Use a new stage name for
 each capture. Review host metadata and logs before sharing them.
 
+For cold boot, restart and firmware failure checks, follow the
+[RX 7900 XT validation procedure](docs/BRINGUP_RX7900XT.md).
+Add `--panic /path/to/report.panic` to include a separate summary of a
+saved panic report. The collector does not copy the full report.
+
 * `begin` with no later record identifies the last observed stage. A panic
   can prevent log persistence. Include the macOS panic report if available.
 * `waiting` indicates pending firmware. `polling` indicates interrupt fallback.

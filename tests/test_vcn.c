@@ -1,157 +1,25 @@
-/* VCN Encode/Decode host tests (mock HAL) */
-#include "rdna3_core.h"
+#include "mock_gmc.h"
 #include "rdna3_vcn.h"
-#include "rdna3_gmc.h"
-#include "rdna3_psp.h"
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
-#include "mock_dma_alloc.h"
-
 #define TEST(name) do { printf("TEST %s: ", name); fflush(stdout); } while (0)
 #define PASS() do { printf("PASS\n"); } while (0)
 #define FAIL(msg) do { printf("FAIL: %s\n", msg); return -1; } while (0)
 
-/* Mock HAL implementation */
-static uint32_t mock_regs[65536];
 static uint32_t fail_reg = UINT32_MAX;
-static uint8_t mock_bar_type[6];
-static uint64_t mock_bar_size[6];
-static uint8_t mock_bar_index[6];
-static uint32_t mock_vendor = 0x1002;
-static uint32_t mock_device = 0x747E;  /* Navi 32 */
-static uint32_t mock_revision = 0x00;
-static uint32_t mock_command = 0;
-
-static int mock_cfg_read16(void* ctx, uint16_t off, uint16_t* v) {
-    (void)ctx;
-    switch (off) {
-        case 0x00: *v = mock_vendor; break;
-        case 0x02: *v = mock_device; break;
-        case 0x08: *v = mock_revision; break;
-        case 0x04: *v = mock_command; break;
-        default: *v = 0; break;
-    }
-    return 0;
+static int read_vcn(void* c, uint8_t b, uint32_t o, uint32_t* v) {
+    return o / 4 == fail_reg ? -1 : mr(c,b,o,v);
+}
+static int write_vcn(void* c, uint8_t b, uint32_t o, uint32_t v) {
+    return o / 4 == fail_reg ? -1 : mw(c,b,o,v);
 }
 
-static int mock_cfg_write16(void* ctx, uint16_t off, uint16_t v) {
-    (void)ctx;
-    if (off == 0x04) mock_command = v;
-    return 0;
-}
-
-static int mock_bar_info(void* ctx, uint8_t i, uint8_t* idx, uint64_t* sz, uint8_t* t) {
-    (void)ctx;
-    if (i >= 6) return -1;
-    *idx = mock_bar_index[i];
-    *sz = mock_bar_size[i];
-    *t = mock_bar_type[i];
-    return 0;
-}
-
-static int mock_mmio_read32(void* ctx, uint8_t bar, uint32_t off, uint32_t* v) {
-    (void)ctx; (void)bar;
-    uint32_t idx = off / 4;
-    if (idx == fail_reg) return -1;
-    if (idx < 65536) *v = mock_regs[idx];
-    else *v = 0xFFFFFFFFu;
-    return 0;
-}
-
-static int mock_mmio_write32(void* ctx, uint8_t bar, uint32_t off, uint32_t v) {
-    (void)ctx; (void)bar;
-    uint32_t idx = off / 4;
-    if (idx == fail_reg) return -1;
-    if (idx < 65536) mock_regs[idx] = v;
-    return 0;
-}
-
-static int mock_dma_alloc(void* ctx, uint64_t sz, void** opaque, uint64_t* iova) {
-    (void)ctx;
-    size_t aligned = (size_t)((sz + 4095ull) & ~4095ull);
-    void* p = mock_page_alloc(aligned);
-    if (!p) return -1;
-    memset(p, 0, aligned);
-    *opaque = p;
-    *iova = (uint64_t)(uintptr_t)p;
-    return 0;
-}
-static void mock_dma_free(void* ctx, void* opaque) { (void)ctx; mock_page_free(opaque); }
-static void mock_delay_ms(void* ctx, uint32_t ms) { (void)ctx; (void)ms; }
-static void* mock_dma_cpu(void* ctx, void* opaque) { (void)ctx; return opaque; }
-
-/* Setup mock VCN hardware */
-static void setup_mock_vcn(rdna3_core_t* c, rdna3_vcn_t* vcn)
-{
-    (void)vcn;
-    memset(mock_regs, 0, sizeof(mock_regs));
-    memset(mock_bar_type, 0, sizeof(mock_bar_type));
-    memset(mock_bar_size, 0, sizeof(mock_bar_size));
-    memset(mock_bar_index, 0, sizeof(mock_bar_index));
-
-    /* BAR0: VRAM (256 MB) */
-    mock_bar_type[0] = 0; mock_bar_size[0] = 256ull << 20; mock_bar_index[0] = 0;
-    /* BAR2: Doorbell (2 MB) */
-    mock_bar_type[2] = 0; mock_bar_size[2] = 2ull << 20; mock_bar_index[2] = 2;
-    /* BAR5: MMIO (512 KB) */
-    mock_bar_type[5] = 0; mock_bar_size[5] = 512ull << 10; mock_bar_index[5] = 5;
-
-    /* Minimal IP discovery for VCN probe */
-    c->ip_valid = 1;
-    c->ip_info.numIPs = 0;
-    c->ip[c->ip_info.numIPs].hwID = RDNA3_HWID_VCN;
-    c->ip[c->ip_info.numIPs].instance = 0;
-    c->ip[c->ip_info.numIPs].numBase = 1;
-    c->ip[c->ip_info.numIPs].major = 4;
-    c->ip[c->ip_info.numIPs].minor = 0;
-    c->ip[c->ip_info.numIPs].revision = 0;
-    c->ip[c->ip_info.numIPs].base[0] = 0x1000;
-    c->ip_info.numIPs++;
-    c->ip_info.totalIPs = c->ip_info.numIPs;
-
-    /* VCN version register (simulated) */
-    mock_regs[(0x1000 + RDNA3_VCN_REG_STATUS_DEC_0)] = 0;
-    mock_regs[(0x1000 + RDNA3_VCN_REG_STATUS_ENC_0)] = 0;
-    mock_regs[(0x1000 + RDNA3_VCN_REG_STATUS_JPEG)] = 0;
-}
-
-/* Minimal GMC for tests */
-static void setup_mock_gmc(rdna3_core_t* c, rdna3_gmc_t* gmc)
-{
-    (void)c;
-    gmc->ready = 1;
-    gmc->info.vramSize = 256ull << 20;
-    gmc->info.visibleVramSize = 256ull << 20;
-    gmc->info.fbStart = 0;
-    gmc->info.fbEnd = (256ull << 20) - 1;
-    gmc->info.gartStart = 0xFFFF00000000ull;
-    gmc->info.gartEnd = 0xFFFFFFFFFFFFull;
-    gmc->gart_pages = 512;
-}
-
+static void delay(void* ctx, uint32_t ms) { (void)ctx; (void)ms; }
 int main(void) {
-    rdna3_core_t core = {0};
-    rdna3_hal_t hal = {
-        .ctx = NULL,
-        .cfg_read16 = mock_cfg_read16,
-        .cfg_write16 = mock_cfg_write16,
-        .bar_info = mock_bar_info,
-        .mmio_read32 = mock_mmio_read32,
-        .mmio_write32 = mock_mmio_write32,
-        .dma_alloc = mock_dma_alloc,
-        .dma_free = mock_dma_free,
-        .delay_ms = mock_delay_ms,
-        .dma_cpu = mock_dma_cpu,
-    };
-
-    int rc = rdna3_core_init(&core, &hal);
-    if (rc) FAIL("core_init failed");
-    setup_mock_vcn(&core, NULL);
-    rc = rdna3_core_probe(&core);
-    if (rc) FAIL("core_probe failed");
-
-    /* Test 1: VCN Probe */
+    int rc;
+    setup(0, 0);
+    add_ip(RDNA3_HWID_VCN, 4, 0, 0x3000, 0);
+    core.hal.delay_ms = delay;
+    core.hal.mmio_read32 = read_vcn;
+    core.hal.mmio_write32 = write_vcn;
     TEST("VCN probe");
     rdna3_vcn_t vcn = {0};
     rc = rdna3_vcn_probe(&core, &vcn);
@@ -163,10 +31,10 @@ int main(void) {
     TEST("VCN register errors");
     if (rdna3_vcn_set_clock_gating(&core, &vcn, 1)) FAIL("enable failed");
     uint32_t gate = vcn.vcn_base + RDNA3_VCN_REG_VCPU_CLOCK_GATING;
-    uint32_t before = mock_regs[gate];
+    uint32_t before = regs[gate];
     fail_reg = vcn.vcn_base + RDNA3_VCN_REG_VCPU_ENGINE_CLOCK_GATING;
     if (rdna3_vcn_set_clock_gating(&core, &vcn, 0) != RDNA3_E_IO ||
-        !vcn.clock_gating_enabled || mock_regs[gate] != before) FAIL("clock gating rollback failed");
+        !vcn.clock_gating_enabled || regs[gate] != before) FAIL("clock gating rollback failed");
     fail_reg = UINT32_MAX;
     uint32_t snapshot = UINT32_MAX;
     fail_reg = vcn.vcn_base + RDNA3_VCN_REG_STATUS_ENC_0;
@@ -182,7 +50,7 @@ int main(void) {
         uint32_t slot;
         uint64_t addr;
         if (rdna3_dma_alloc(&core, 4096, &slot, &addr)) FAIL("DMA allocation");
-        uint32_t* words = mock_dma_cpu(NULL, core.dma[slot].opaque);
+        uint32_t* words = dc(NULL, core.dma[slot].opaque);
         words[32] = 7;
         if (rdna3_vcn_wait_fence(&core, &q, addr + 128, 7, 0) ||
             rdna3_vcn_wait_fence(&core, &q, addr + 128, 8, 2) != RDNA3_E_TIMEDOUT ||
@@ -225,15 +93,7 @@ int main(void) {
 
     /* Test 2: GMC Init (required for VCN) */
     TEST("GMC init for VCN");
-    rdna3_gmc_t gmc = {0};
-    rdna3_gmc_config_t gmc_cfg = { .gart_size = 512ull << 20 };
-    setup_mock_gmc(&core, &gmc);
-    rc = rdna3_gmc_init(&core, &gmc, &gmc_cfg);
-    if (rc) {
-        printf("SKIP (mock GMC init not fully wired, rc=%d)\n", rc);
-        printf("test_vcn: OK (probe passed)\n");
-        return 0;
-    }
+    if (rdna3_gmc_init(&core, &gmc, NULL)) FAIL("GMC init failed");
     PASS();
 
     /* Test 3: VCN Init */
@@ -257,7 +117,7 @@ int main(void) {
     PASS();
 
     /* Test 4: VCN Firmware Load (Decode) */
-    TEST("VCN firmware load (decode)");
+    TEST("VCN malformed firmware rejection");
     uint32_t fw_slot;
     uint64_t fw_iova;
     rc = rdna3_dma_alloc(&core, 128 << 10, &fw_slot, &fw_iova);
@@ -265,7 +125,7 @@ int main(void) {
     void* fw_opaque;
     rc = rdna3_dma_get(&core, fw_slot, &fw_opaque);
     if (rc) FAIL("dma_get for VCN fw failed");
-    uint8_t* fw = hal.dma_cpu(hal.ctx, fw_opaque);
+    uint8_t* fw = dc(NULL, fw_opaque);
     memset(fw, 0, 128 << 10);
     /* Minimal VCN firmware header (v1) */
     fw[0] = 0x00; fw[1] = 0x00; fw[2] = 0x20; fw[3] = 0x00;  /* file size 2MB */
@@ -279,7 +139,9 @@ int main(void) {
     fw[28] = 0x00; fw[29] = 0x00; fw[30] = 0x00; fw[31] = 0x00;  /* crc32=0 */
 
     rc = rdna3_vcn_load_firmware(&core, &vcn, RDNA3_VCN_FW_DECODE, fw_slot, 128 << 10);
-    /* Note: Will fail at PSP load in mock, but we test the validation path */
+    if (rc != RDNA3_E_DATA || vcn.dec_fw_loaded) FAIL("invalid firmware accepted");
+    /* Model firmware already loaded by PSP for the session tests. */
+    vcn.dec_fw_loaded = vcn.enc_fw_loaded = 1;
     PASS();
 
     /* Test 5: Decode Session Create */
@@ -428,6 +290,9 @@ int main(void) {
     if (rc != RDNA3_E_NOENT) FAIL("expected E_NOENT for missing VCN IP");
     PASS();
 
+    assert(!rdna3_gmc_fini(&core, &gmc));
+    rdna3_core_shutdown(&core);
+    assert(!live);
     printf("\n=== ALL VCN TESTS PASSED ===\n");
     return 0;
 }
