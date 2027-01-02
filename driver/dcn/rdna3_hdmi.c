@@ -322,10 +322,11 @@ int rdna3_hdmi_program_avi_infoframe(rdna3_core_t* c, uint32_t hdmi_base,
     if (rc != RDNA3_OK) return rc;
     if (!c || !avi) return RDNA3_E_INVAL;
 
-    uint8_t packet[16];
+    /* AVI InfoFrame: 4-byte header + 13-byte payload = 17 bytes */
+    uint8_t packet[17];
     build_avi_infoframe(avi, packet);
 
-    /* Write to HDMI infoframe registers (typically 4 registers for 16 bytes) */
+    /* Write to HDMI infoframe registers (4 registers = 16 bytes, last byte unused) */
     for (uint32_t i = 0; i < 4; i++) {
         uint32_t reg_val = packet[i*4] | (packet[i*4+1] << 8) |
                            (packet[i*4+2] << 16) | (packet[i*4+3] << 24);
