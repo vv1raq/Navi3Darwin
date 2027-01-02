@@ -30,7 +30,18 @@ static uint8_t hdmi_infoframe_checksum(const uint8_t* data, uint8_t length)
     return (uint8_t)(0x100 - sum);
 }
 
-/* Build AVI InfoFrame payload (13 bytes + 3 header = 16 bytes) */
+/* Build AVI InfoFrame payload (13 bytes + 3 header = 16 bytes)
+ * Per HDMI spec: PB0-PB12 (13 bytes payload)
+ * PB0: Y1Y0, A0, B1B0, S1S0
+ * PB1: C1C0, M1M0, R3-R0
+ * PB2: SC1SC0, Q1Q0, EC2-EC0, ITC
+ * PB3: VIC (Video Code) - 8 bits
+ * PB4: YQ1YQ0, CN1CN0, PR3-PR0
+ * PB5-PB6: Top Bar (16-bit)
+ * PB7-PB8: Bottom Bar (16-bit)
+ * PB9-PB10: Left Bar (16-bit)
+ * PB11-PB12: Right Bar (16-bit)
+ */
 static void build_avi_infoframe(const rdna3_hdmi_avi_infoframe_t* avi, uint8_t* out)
 {
     uint8_t payload[13];
@@ -40,18 +51,18 @@ static void build_avi_infoframe(const rdna3_hdmi_avi_infoframe_t* avi, uint8_t* 
     payload[2] = (avi->picture_aspect & 0xF) | ((avi->active_aspect & 0xF) << 4);
     payload[3] = (avi->itc & 1) | ((avi->extended_colorimetry & 0x7) << 1) |
                  ((avi->quantization_range & 3) << 4) | ((avi->nups & 0x3) << 6);
-    payload[4] = avi->video_code & 0xFF;
-    payload[5] = (avi->video_code >> 8) & 0xFF;
-    payload[6] = (avi->ycc_quantization_range & 3) | ((avi->content_type & 3) << 2) |
+    payload[4] = avi->video_code & 0xFF;  /* VIC is 8-bit per HDMI spec */
+    payload[5] = (avi->ycc_quantization_range & 3) | ((avi->content_type & 3) << 2) |
                  ((avi->pixel_repeat & 0xF) << 4);
-    payload[7] = avi->top_bar & 0xFF;
-    payload[8] = (avi->top_bar >> 8) & 0xFF;
+    payload[6] = avi->top_bar & 0xFF;
+    payload[7] = (avi->top_bar >> 8) & 0xFF;
     payload[8] = avi->bottom_bar & 0xFF;
     payload[9] = (avi->bottom_bar >> 8) & 0xFF;
     payload[10] = avi->left_bar & 0xFF;
     payload[11] = (avi->left_bar >> 8) & 0xFF;
     payload[12] = avi->right_bar & 0xFF;
-    payload[13] = (avi->right_bar >> 8) & 0xFF;  /* Actually only 13 bytes payload */
+    /* Right bar high byte would be payload[13] but AVI payload is only 13 bytes */
+    /* Per HDMI 1.4/2.0 spec, Right Bar uses PB11-PB12 (indices 11-12) */
 
     out[0] = RDNA3_HDMI_INFOFRAME_AVI;
     out[1] = 2;  /* Version 2 */
