@@ -138,20 +138,26 @@ bool RDNA3Driver::start(IOService* provider)
     if (command == 0xffff) { RollbackBringup(true); return false; }
     ivars->enabledMemory = !(command & 2);
     if (ivars->enabledMemory) ivars->pci->setMemoryEnable(true);
+    if (!PciCommandReady(ivars->pci, false)) {
+        LOG("PCI memory decoding unavailable; skipping MMIO");
+        RollbackBringup(true);
+        return false;
+    }
     ivars->coreReady = true;
     setProperty("RDNA3Mode", "Discovery");
     LOG("Discovery: reading IP table before enabling engines");
-    DiscoverIPs();
-    if (getProperty("RDNA3Bringup") == kOSBooleanTrue) {
+    rc = DiscoverIPs();
+    if (rc == RDNA3_E_NODEV || rc == RDNA3_E_IO || rc == RDNA3_E_NOMEM) {
+        RollbackBringup(true);
+        return false;
+    }
+    const bool bringup = getProperty("RDNA3Bringup") == kOSBooleanTrue;
+    if (bringup) {
         if (!MatchesFirmwareCatalog(&ivars->core)) {
             LOG("bring-up refused: IP discovery does not match PCI firmware catalog");
             RollbackBringup(true);
             return false;
         }
-        ivars->enabledMaster = !(command & 4);
-        if (ivars->enabledMaster) ivars->pci->setBusMasterEnable(true);
-        ivars->hardwareEnabled = true;
-        setProperty("RDNA3Mode", "Bringup");
     }
 
     rdna3_rebar_t rebar;
@@ -166,7 +172,7 @@ bool RDNA3Driver::start(IOService* provider)
      * optional RDNA3RebarMB target. Runs after IP validation, before PSP. */
     OSBoolean* rebarGate = OSDynamicCast(OSBoolean, getProperty("RDNA3RebarResize"));
     OSNumber* rebarMB = OSDynamicCast(OSNumber, getProperty("RDNA3RebarMB"));
-    if (BringupRequested() && rebarGate == kOSBooleanTrue && rebarMB) {
+    if (bringup && rebarGate == kOSBooleanTrue && rebarMB) {
         uint64_t want = ((uint64_t)rebarMB->unsigned64BitValue()) << 20;
         rdna3_rebar_t rb = {};
         if (want && rdna3_rebar_query(&ivars->core, &rb) == RDNA3_OK) {
@@ -177,9 +183,19 @@ bool RDNA3Driver::start(IOService* provider)
                     /* Refresh BAR classification/mapping after a real size change. */
                     InvalidateBarMap(ivars, 0);
                     int rfr = rdna3_core_refresh_bars(&ivars->core);
+                    if (rfr || ivars->core.vram_bar != 0 ||
+                        ivars->core.vram_bar_size != (1ULL << (20 + best))) {
+                        LOG("BAR0 mapping does not match PCI size; aborting bring-up");
+                        RollbackBringup(true);
+                        return false;
+                    }
                     LOG("BAR0 resize: want %llu MB code %u -> rc %d (now %llu MB, refresh rc %d, vram_bar=%u doorbell_bar=%u mmio_bar=%u)",
                         want >> 20, best, rrc, ivars->core.info.barSize[0] >> 20, rfr,
                         ivars->core.vram_bar, ivars->core.doorbell_bar, ivars->core.mmio_bar);
+                } else if (rrc == RDNA3_E_IO || rrc == RDNA3_E_NODEV) {
+                    LOG("BAR0 configuration could not be verified (%d)", rrc);
+                    RollbackBringup(true);
+                    return false;
                 } else {
                     LOG("BAR0 resize: want %llu MB code %u -> rc %d (kept %llu MB). "
                         "Enable Above 4G Decoding/Resizable BAR in firmware or ensure platform can reassign BAR0.",
@@ -193,16 +209,36 @@ bool RDNA3Driver::start(IOService* provider)
         }
     }
 
+    // ReBAR temporarily disables memory decoding. Confirm it was restored.
+    if (!PciCommandReady(ivars->pci, false)) {
+        RollbackBringup(true);
+        return false;
+    }
     // Read-only: MC base of VRAM and the BAR0-visible size. Needed to stage the SOS through
     // BAR0 before the GMC is programmed (see LoadFirmwareVram()). Runs in every mode.
-    if (rdna3_gmc_probe_aperture(&ivars->core) == RDNA3_OK) {
+    rc = rdna3_gmc_probe_aperture(&ivars->core);
+    if (rc == RDNA3_E_NODEV || rc == RDNA3_E_IO) {
+        LOG("MMHUB unavailable during aperture probe (%d); aborting before DMA", rc);
+        RollbackBringup(true);
+        return false;
+    }
+    if (rc == RDNA3_OK) {
         LOG("VRAM aperture: fb_start 0x%llx, %llu MB BAR0 visible",
             ivars->core.vram_fb_start, ivars->core.vram_visible >> 20);
     } else {
         LOG("VRAM aperture probe failed; firmware can only use the system DMA slot");
     }
 
-    if (BringupRequested()) {
+    if (bringup) {
+        ivars->enabledMaster = !(command & 4);
+        if (ivars->enabledMaster) ivars->pci->setBusMasterEnable(true);
+        if (!PciCommandReady(ivars->pci, true)) {
+            LOG("PCI command verification failed; skipping DMA");
+            RollbackBringup(true);
+            return false;
+        }
+        ivars->hardwareEnabled = true;
+        setProperty("RDNA3Mode", "Bringup");
         ivars->bringupFlags = RDNA3_DCN_BRINGUP_MODESET;
         if (PSPLoadRequested())
             ivars->bringupFlags |= RDNA3_DCN_BRINGUP_DCCG | RDNA3_DCN_BRINGUP_LINK;
@@ -907,13 +943,14 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
 
 // IP discovery. Not fatal: without it the driver still loads, it just cannot look up register bases.
 // Runs before registerService(), so no user client can touch MM_INDEX/MM_DATA concurrently.
-void RDNA3Driver::DiscoverIPs()
+int RDNA3Driver::DiscoverIPs()
 {
+    ivars->core.ip_valid = 0;
     uint8_t* buf = (uint8_t*)IOMallocZero(RDNA3_DISCOVERY_BUF_SIZE);
-    if (!buf) { LOG("IP discovery: out of memory"); return; }
+    if (!buf) { LOG("IP discovery: out of memory"); return RDNA3_E_NOMEM; }
     int rc = rdna3_discovery_load(&ivars->core, buf, RDNA3_DISCOVERY_BUF_SIZE);
     IOFree(buf, RDNA3_DISCOVERY_BUF_SIZE);
-    if (rc) { LOG("IP discovery failed: %d", rc); return; }
+    if (rc) { LOG("IP discovery failed: %d", rc); return rc; }
 
     const RDNA3IPSummary& s = ivars->core.ip_info;
     LOG("IP discovery: %u MB VRAM, table at 0x%llx, binary v%u.%u, table v%u, %u die(s), %u IPs%s",
@@ -924,6 +961,7 @@ void RDNA3Driver::DiscoverIPs()
         LOG("  %s(%u) #%u v%u.%u.%u base0=0x%x (%u base%s)", rdna3_ip_name(e.hwID), e.hwID, e.instance,
             e.major, e.minor, e.revision, e.numBase ? e.base[0] : 0, e.numBase, e.numBase == 1 ? "" : "s");
     }
+    return RDNA3_OK;
 }
 
 // Bring-up mode is opt-in through the RDNA3Bringup boolean in the IOKit personality (Info.plist).
@@ -1548,6 +1586,7 @@ struct RDNA3PowerHardware {
         uint16_t command = iv->pci->configRead16(kIOPCIConfigCommand);
         if (command == 0xffff) return RDNA3_E_NODEV;
         if (!(command & 2)) iv->pci->setMemoryEnable(true);
+        if (!PciCommandReady(iv->pci, false)) return RDNA3_E_NODEV;
         int rc = rdna3_smu_baco_exit(&iv->core);
         if (!rc) rc = rdna3_smu_exit_gfxoff(&iv->core);
         if (rc) return rc;
@@ -1557,9 +1596,11 @@ struct RDNA3PowerHardware {
         if (!rc) rc = rdna3_core_probe_passive(&iv->core);
         if (rc || iv->core.info.deviceID != device) return RDNA3_E_NODEV;
         iv->coreReady = true;
-        driver->DiscoverIPs();
+        rc = driver->DiscoverIPs();
+        if (rc) return rc;
         if (!MatchesFirmwareCatalog(&iv->core)) return RDNA3_E_DATA;
         if (!(command & 4)) iv->pci->setBusMasterEnable(true);
+        if (!PciCommandReady(iv->pci, true)) return RDNA3_E_NODEV;
         iv->hardwareEnabled = true;
         rc = rdna3_gmc_probe_aperture(&iv->core);
         if (rc || !driver->InitPSP()) return RDNA3_E_NOTREADY;

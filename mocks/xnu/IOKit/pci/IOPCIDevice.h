@@ -33,8 +33,16 @@ public:
     virtual void configWrite16(uint16_t offset, uint16_t v) { cfg16[offset]=v; }
     virtual uint32_t configRead32(uint16_t offset) { auto it=cfg32.find(offset); return it==cfg32.end()?0:it->second; }
     virtual void configWrite32(uint16_t offset, uint32_t v) { cfg32[offset]=v; }
-    virtual void setBusMasterEnable(bool v) { busMaster=v; }
-    virtual void setMemoryEnable(bool v) { memoryEnable=v; }
+    virtual void setBusMasterEnable(bool v) {
+        busMaster = v;
+        auto& command = cfg16[kIOPCIConfigCommand];
+        command = v ? command | 4u : command & ~4u;
+    }
+    virtual void setMemoryEnable(bool v) {
+        memoryEnable = v;
+        auto& command = cfg16[kIOPCIConfigCommand];
+        command = v ? command | 2u : command & ~2u;
+    }
 
     virtual IODeviceMemory* getDeviceMemoryWithRegister(uint8_t reg, IOOptionBits = 0) {
         auto it = bars.find(reg);

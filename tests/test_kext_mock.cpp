@@ -258,6 +258,44 @@ static void test_userclient_abi_dispatch_basic() {
     printf("test_userclient_abi_dispatch_basic: OK\n");
 }
 
+static void test_navi31_pci_failure() {
+    struct FaultPCI : MockNavi3PCIDevice {
+        bool refuseMemory = false;
+        void setMemoryEnable(bool enable) override {
+            if (!enable || !refuseMemory) IOPCIDevice::setMemoryEnable(enable);
+        }
+    };
+    for (int fault = 0; fault < 4; ++fault) {
+        FaultPCI pci;
+        pci.refuseMemory = fault == 0;
+        if (fault == 1) pci.cfg16[kIOPCIConfigCommand] = 0xffff;
+        if (fault == 3) {
+            pci.setMemoryEnable(true);
+            pci.setBusMasterEnable(true);
+        }
+        auto& regs = pci.bars[0x24].mem;
+        memset(&regs[RDNA3_REG_MP0_C2PMSG_33], 0xff, 4);
+        uint32_t mb = 20480;
+        memcpy(&regs[RDNA3_REG_RCC_CONFIG_MEMSIZE], &mb, sizeof(mb));
+        auto* drv = new RDNA3Driver();
+        assert(drv->init(nullptr));
+        drv->setProperty("RDNA3SafeProbe", kOSBooleanFalse);
+        assert(!drv->start(&pci));
+        assert(!pci.isOpen());
+        assert(pci.memoryEnable == (fault == 3) && pci.busMaster == (fault == 3));
+        assert(!regs[RDNA3_REG_MM_INDEX + 3]);
+        assert(!drv->getProperty("RDNA3AcceleratorReady"));
+        drv->free();
+    }
+    FaultPCI pci;
+    pci.setMemoryEnable(true);
+    assert(PciCommandReady(&pci, false) && !PciCommandReady(&pci, true));
+    pci.setBusMasterEnable(true);
+    assert(PciCommandReady(&pci, true));
+    pci.cfg16[kIOPCIConfigCommand] = 0xffff;
+    assert(!PciCommandReady(&pci, true));
+}
+
 static void test_dma_lifetime() {
     static RDNA3Driver::IVars iv{};
     iv.opened = iv.hardwareEnabled = true;
@@ -280,6 +318,7 @@ static void test_dma_lifetime() {
 }
 
 int main() {
+    test_navi31_pci_failure();
     test_dma_lifetime();
     IOPCIDevice provider;
     auto* deferred = new MockReadyDriver();

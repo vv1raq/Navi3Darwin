@@ -249,6 +249,9 @@ static void test_load(void)
     assert(rdna3_discovery_load(&g_core, g_buf, sizeof(g_buf)) == RDNA3_OK && g_delays == 2000);
 
     /* device does not respond / table in system memory */
+    gpu_setup(b, n, 20480); g_c2p = 0xFFFFFFFFu;
+    assert(rdna3_discovery_load(&g_core, g_buf, sizeof(g_buf)) == RDNA3_E_NODEV);
+    assert(!g_core.ip_valid && !g_data_reads && !g_delays && !g_idx);
     gpu_setup(b, n, 16384); g_memsize = 0xFFFFFFFFu;
     assert(rdna3_discovery_load(&g_core, g_buf, sizeof(g_buf)) == RDNA3_E_NODEV && !g_core.ip_valid);
     gpu_setup(b, n, 16384); g_memsize = 0;

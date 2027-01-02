@@ -25,7 +25,7 @@ public:
     static void InterruptOccurred(OSObject* owner, IOInterruptEventSource* src, int count);
 
     // Internal API for user clients (in-kernel calls)
-    void DiscoverIPs();
+    int DiscoverIPs();
     void InitRings();
     bool InitIH();
     void StopIH();	

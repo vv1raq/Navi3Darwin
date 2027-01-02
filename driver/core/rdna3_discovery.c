@@ -145,14 +145,15 @@ static int vram_read(rdna3_core_t* c, uint64_t pos, uint8_t* dst, uint32_t size)
 int rdna3_discovery_load(rdna3_core_t* c, uint8_t* buf, uint32_t buf_size)
 {
     if (!c || !buf || buf_size < RDNA3_DISCOVERY_BUF_SIZE) return RDNA3_E_INVAL;
-    if (c->mmio_bar == 0xFF) return RDNA3_E_NODEV;
     c->ip_valid = 0;
+    if (c->mmio_bar == 0xFF) return RDNA3_E_NODEV;
 
     /* The IFWI can still be initialising right after power-up; wait for it (up to 2 s).
      * If the bit never sets we still try: some boards/bring-up states expose the TMR. */
     uint32_t msg = 0;
     for (int i = 0; i < 2000; i++) {
         if (rdna3_reg_read(c, RDNA3_REG_MP0_C2PMSG_33, &msg)) return RDNA3_E_IO;
+        if (msg == 0xFFFFFFFFu) return RDNA3_E_NODEV;
         if (msg & 0x80000000u) break;
         if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
     }

@@ -133,29 +133,34 @@ int rdna3_rebar_resize(rdna3_core_t* c, uint8_t code)
     int rc = rdna3_rebar_query(c, &r);
     if (rc) return rc;
     if (code >= 28 || !(r.supported & (1u << code))) return RDNA3_E_INVAL;
+    if (r.current_code >= 28) return RDNA3_E_IO;
     if (code == r.current_code) return RDNA3_OK;
 
     uint16_t cmd;
     if (c->hal.cfg_read16(c->hal.ctx, CFG_COMMAND, &cmd)) return RDNA3_E_IO;
+    if (cmd == 0xffff) return RDNA3_E_NODEV;
     if (c->hal.cfg_write16(c->hal.ctx, CFG_COMMAND, (uint16_t)(cmd & ~CMD_MEM))) return RDNA3_E_IO;
+    uint16_t check = 0;
+    if (c->hal.cfg_read16(c->hal.ctx, CFG_COMMAND, &check) || (check & CMD_MEM)) {
+        (void)c->hal.cfg_write16(c->hal.ctx, CFG_COMMAND, cmd);
+        return RDNA3_E_IO;
+    }
 
     uint16_t ctrl_off = (uint16_t)(r.cap_off + r.entry * 8 + REBAR_CTRL);
     rc = set_size(c, ctrl_off, code);
+    uint32_t ctrl = 0;
+    if (!rc && (rd(c, ctrl_off, &ctrl) || CTRL_SIZE(ctrl) != code)) rc = RDNA3_E_IO;
     if (!rc) rc = c->hal.bar_reassign(c->hal.ctx, 0, 1ull << (20 + code));
+    if (!rc && (rd(c, ctrl_off, &ctrl) || CTRL_SIZE(ctrl) != code)) rc = RDNA3_E_IO;
     if (rc) {
-        /* Put the old size back and let the host place the BAR again. Best-effort:
-         * the original resize failed, so the device is in a degraded state. */
-        if (!set_size(c, ctrl_off, r.current_code))
-            (void)c->hal.bar_reassign(c->hal.ctx, 0, 1ull << (20 + r.current_code));
-    }
-    if (c->hal.cfg_write16(c->hal.ctx, CFG_COMMAND, cmd) && !rc) rc = RDNA3_E_IO;
-
-    if (!rc) {
-        /* Confirm the size actually took effect before trusting it. */
-        uint32_t ctrl = 0;
-        if (rd(c, ctrl_off, &ctrl) == RDNA3_OK && CTRL_SIZE(ctrl) != code)
+        if (set_size(c, ctrl_off, r.current_code) || rd(c, ctrl_off, &ctrl) ||
+            CTRL_SIZE(ctrl) != r.current_code ||
+            c->hal.bar_reassign(c->hal.ctx, 0, 1ull << (20 + r.current_code)))
             rc = RDNA3_E_IO;
     }
+    if (c->hal.cfg_write16(c->hal.ctx, CFG_COMMAND, cmd) ||
+        c->hal.cfg_read16(c->hal.ctx, CFG_COMMAND, &check) || check != cmd)
+        return RDNA3_E_IO;
     if (!rc) {
         uint64_t want_size = 1ull << (20 + code);
         /* Refresh BAR sizes/roles from the HAL. If the platform HAL cache is stale,

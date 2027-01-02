@@ -5,12 +5,12 @@
 
 static uint32_t cfg[1024];
 static uint16_t cmd_reg = 0x0006;
-static int reassign_fail, reassigns;
+static int reassign_fail, reassigns, refuse_disable, ignore_size;
 
 static int r32(void* c, uint16_t o, uint32_t* v) { (void)c; *v = cfg[o / 4]; return 0; }
-static int w32(void* c, uint16_t o, uint32_t v)  { (void)c; assert(!(cmd_reg & 2)); cfg[o / 4] = v; return 0; }
+static int w32(void* c, uint16_t o, uint32_t v)  { (void)c; assert(!(cmd_reg & 2)); if (!ignore_size) cfg[o / 4] = v; return 0; }
 static int r16(void* c, uint16_t o, uint16_t* v) { (void)c; assert(o == 4); *v = cmd_reg; return 0; }
-static int w16(void* c, uint16_t o, uint16_t v)  { (void)c; assert(o == 4); cmd_reg = v; return 0; }
+static int w16(void* c, uint16_t o, uint16_t v)  { (void)c; assert(o == 4); if (!refuse_disable) cmd_reg = v; return 0; }
 static int reassign(void* c, uint8_t bar, uint64_t size)
 {
     (void)c; (void)size; assert(bar == 0);
@@ -52,6 +52,16 @@ int main(void)
     }
 
     c.hal.bar_reassign = reassign;
+    cmd_reg = 0xffff;
+    assert(rdna3_rebar_resize(&c, 14) == RDNA3_E_NODEV && !reassigns);
+    cmd_reg = 6;
+    refuse_disable = 1;
+    assert(rdna3_rebar_resize(&c, 14) == RDNA3_E_IO && !reassigns && cmd_reg == 6);
+    refuse_disable = 0;
+    ignore_size = 1;
+    assert(rdna3_rebar_resize(&c, 14) == RDNA3_E_IO && cmd_reg == 6);
+    assert(((cfg[0x208 / 4] >> 8) & 0x3F) == 8);
+    ignore_size = reassigns = 0;
     assert(rdna3_rebar_resize(&c, 10) == RDNA3_E_INVAL);
     reassign_fail = 1;
     assert(rdna3_rebar_resize(&c, 14) == RDNA3_E_NOSPC);       /* rolled back */

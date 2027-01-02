@@ -119,6 +119,13 @@ struct RDNA3Driver::IVars {
 #define RDNA3_IH_LOG_BUDGET      32u    // fault / overflow messages per driver instance
 #define RDNA3_IH_IRQ_SOURCE      0u     // logical HAL source handle: the shared IH vector
 
+static inline bool PciCommandReady(IOPCIDevice* pci, bool requireMaster)
+{
+    const uint16_t command = pci->configRead16(kIOPCIConfigCommand);
+    const uint16_t mask = requireMaster ? 6u : 2u;
+    return command != 0xffff && (command & mask) == mask;
+}
+
 static inline IOMemoryMap* BarMap(RDNA3Driver::IVars* iv, uint8_t bar)
 {
     if (!iv || !iv->opened || !iv->pci || bar >= 6) return nullptr;
@@ -254,6 +261,11 @@ static int hBarReassign(void* c, uint8_t bar, uint64_t size)
             base, size);
         return RDNA3_E_NOSPC;
     }
+
+    // A base aligned to the new size does not prove that the PCI bridge
+    // assigned that window. Require the host descriptor before committing.
+    IODeviceMemory* window = iv->pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+    if (!window || window->getLength() != size) return RDNA3_E_NOSPC;
 
     /* Re-latch the assigned base (flags preserved) and invalidate stale mapping. */
     iv->pci->configWrite32(kIOPCIConfigBaseAddress1, hi);
