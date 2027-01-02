@@ -110,6 +110,7 @@ public:
     struct IVars;
 private:
     void BootEvent(const char* stage, const char* state = "begin", int rc = 0);
+    int RecordFence(bool sdma, int rc, uint64_t fence);
     bool FailStart(int rc);
     int StopScheduler();
     friend struct RDNA3PowerHardware;

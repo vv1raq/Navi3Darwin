@@ -66,8 +66,10 @@ kern_return_t RDNA3Driver::OpenNative(void* server)
 {
     if (!DriverReady(ivars) || !server) return kIOReturnNotReady;
     if (!ivars->gmc.ready) return kIOReturnNotReady;
-    if (ivars->gfx.ring_slot != 0xFFFFFFFFu)
-        (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+    if (ivars->gfx.ring_slot != 0xFFFFFFFFu) {
+        int initRc = rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+        if (initRc) return K(initRc);
+    }
     rdna3_n48n_ring_t ring = {};
     ring.ctx = &ivars->gfx_ring;
     ring.emit = rdna3_gfx_ring_emit;
@@ -542,7 +544,8 @@ kern_return_t RDNA3Driver::GfxSmoke(uint32_t timeoutMs, uint64_t* fenceOut)
     if (!BringupRequested()) return kIOReturnUnsupported;
 
     /* Ensure ring backend is bound to current gfx state. */
-    (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+    int initRc = rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
+    if (initRc) return K(initRc);
 
     uint32_t timeout = timeoutMs ? timeoutMs : 2000u;
     uint64_t fence = 0;
@@ -771,11 +774,17 @@ kern_return_t RDNA3Driver::GPURecovery()
     ivars->recovering = true;
     ivars->enginesReady = false;
     ivars->sdmaVerified = false;
+    removeProperty("RDNA3BootSDMAFence");
+    removeProperty("RDNA3BootGFXFence");
     removeProperty("RDNA3AcceleratorReady");
     BootEvent("recovery-stop");
     auto abortRecovery = [this](int rc) {
         BootEvent(ivars->bootStage, "failed", rc);
         ivars->cleanupFailed = true;
+        ivars->sdmaVerified = false;
+        setProperty("RDNA3CleanupIncomplete", kOSBooleanTrue);
+        removeProperty("RDNA3BootSDMAFence");
+        removeProperty("RDNA3BootGFXFence");
         ivars->enginesReady = false;
         ivars->recovering = false;
         removeProperty("RDNA3AcceleratorReady");
@@ -884,6 +893,7 @@ kern_return_t RDNA3Driver::GPURecovery()
     if (ivars->pspFwLoaded && ivars->sdma.ring[0].enabled) {
         uint64_t fence = 0;
         int rc = rdna3_sdma_smoke_copy(&ivars->core, &ivars->sdma, 0, 100, &fence);
+        rc = RecordFence(true, rc, fence);
         if (rc) return abortRecovery(rc);
         ivars->sdmaVerified = true;
     }
@@ -935,6 +945,7 @@ kern_return_t RDNA3Driver::GPURecovery()
             BootEvent("recovery-fence");
             uint64_t fence = 0;
             firstErr = rdna3_gfx_smoke_submit(&ivars->core, &ivars->gfx, &ivars->gfx_ring, 100, &fence);
+            firstErr = RecordFence(false, firstErr, fence);
             if (!firstErr) {
                 ivars->enginesReady = true;
                 if (ivars->acceleratorPublished) setProperty("RDNA3AcceleratorReady", kOSBooleanTrue);

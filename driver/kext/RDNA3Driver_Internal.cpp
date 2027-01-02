@@ -75,6 +75,17 @@ void RDNA3Driver::free()
     IOService::free();
 }
 
+int RDNA3Driver::RecordFence(bool sdma, int rc, uint64_t fence)
+{
+    const char* key = sdma ? "RDNA3BootSDMAFence" : "RDNA3BootGFXFence";
+    if (!rc && !fence) rc = RDNA3_E_IO;
+    if (rc) removeProperty(key);
+    else setProperty(key, fence, 64);
+    LOG("BOOT fence=%s value=%llu rc=%d", sdma ? "sdma" : "gfx",
+        (unsigned long long)fence, rc);
+    return rc;
+}
+
 void RDNA3Driver::BootEvent(const char* stage, const char* state, int rc)
 {
     if (!ivars) return;
@@ -997,6 +1008,7 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
         if (!rc) rc = rdna3_gfx_mec_start(&ivars->core, &ivars->gfx);
         uint64_t fence = 0;
         if (!rc) rc = rdna3_gfx_smoke_submit(&ivars->core, &ivars->gfx, &ivars->gfx_ring, 100, &fence);
+        rc = RecordFence(false, rc, fence);
         ivars->enginesReady = !rc;
         BootEvent("direct-gfx", rc ? "failed" : "ready", rc);
         if (rc) {
@@ -1365,6 +1377,7 @@ void RDNA3Driver::StartFirmware()
         BootEvent("sdma-fence");
         uint64_t sdmaFence = 0;
         int sRc = rdna3_sdma_smoke_copy(&ivars->core, &ivars->sdma, 0, 100, &sdmaFence);
+        sRc = RecordFence(true, sRc, sdmaFence);
         ivars->sdmaVerified = !sRc;
         if (sRc) { BootEvent("sdma-fence", "failed", sRc); return; }
         else LOG("FW: SDMA0 running");
@@ -1393,6 +1406,7 @@ void RDNA3Driver::StartFirmware()
     uint64_t fence = 0;
     BootEvent("gfx-fence");
     rc = rdna3_gfx_smoke_submit(&ivars->core, &ivars->gfx, &ivars->gfx_ring, 100, &fence);
+    rc = RecordFence(false, rc, fence);
     if (rc) {
         LOG("FW: CP started but wrote no fence: %d", rc);
         BootEvent("gfx-fence", "failed", rc);
@@ -1498,6 +1512,8 @@ void RDNA3Driver::ResetRuntimeState()
     ivars->enginesReady = false;
     ivars->vcnFirmware = false;
     ivars->sdmaVerified = false;
+    removeProperty("RDNA3BootSDMAFence");
+    removeProperty("RDNA3BootGFXFence");
     ivars->recovering = false;
     ivars->ringsCreated = false;
     if (ivars->cleanupFailed || ivars->ihMemoryLeaked) {
