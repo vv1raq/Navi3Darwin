@@ -282,6 +282,53 @@ pub fn compile(
     let mut entries = vec![];
     for blob in blobs {
         let text = llvm::to_textual(blob, &std::env::temp_dir())?;
+        let nodes: HashMap<_, _> = text
+            .lines()
+            .filter_map(|l| l.split_once(" = "))
+            .filter(|(k, _)| k.starts_with('!'))
+            .collect();
+        let mut graphics = false;
+        for kind in ["vertex", "fragment"] {
+            let key = format!("!air.{kind}");
+            if !nodes.contains_key(key.as_str()) {
+                continue;
+            }
+            for id in node(&nodes, &key)?.split(',') {
+                if !id.trim().starts_with('!') || id.contains('"') {
+                    continue;
+                }
+                let fields = ir::split_top_level(node(&nodes, id.trim())?, ',');
+                let [symbol, out, args] = fields.as_slice() else {
+                    continue;
+                };
+                let name = symbol
+                    .trim()
+                    .strip_prefix("ptr @")
+                    .ok_or("bad AIR graphics symbol")?
+                    .trim_matches('"');
+                graphics = true;
+                if entry.is_some_and(|s| s != name) {
+                    continue;
+                }
+                if stage.is_some_and(|s| s != kind) {
+                    return Err("AIR stage mismatch".into());
+                }
+                let list = |r: &str| {
+                    node(&nodes, r.trim())?
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(|s| node(&nodes, s.trim()))
+                        .collect::<Result<Vec<_>, String>>()
+                };
+                entries.push(
+                    super::graphics::compile(&text, kind, name, list(out)?, list(args)?)
+                        .map_err(|e| format!("{name}: {e}"))?,
+                );
+            }
+        }
+        if graphics {
+            continue;
+        }
         for parsed in declarations(text.trim_start_matches('\u{feff}'), stage, entry)? {
             if entry.is_some_and(|n| n != parsed.entry_point) {
                 continue;

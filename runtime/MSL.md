@@ -35,6 +35,26 @@ loader validates all translated entries with spirv-val before returning them.
 See [MetalLibraryArchive](https://github.com/YuAo/MetalLibraryArchive)
 for the MTLB section and tag layout.
 
+### SDL graphics regression
+
+The graphics path lowers forward-only numeric SSA through the MSL backend.
+It handles packed vertex results, a single float4 fragment target, constant
+buffer loads, 2D sampling, gradients and the color math in the tested SDL
+macOS library. It assumes matching varying order across stages. Loops,
+arbitrary pointer arithmetic and general graphics ABI support remain outside
+this subset.
+
+Run the integration test from this directory with the extracted macOS SDL
+metallib. The tested file has SHA-256
+`d3b97331d7421ac8d7a9ee6aaa925bb7f1d3428853d514c2a5bf32c2b1fd702b`.
+
+```sh
+SDL_METALLIB=/path/to/sdl.metallib cargo test --features accel --test sdl_metallib -- --ignored
+```
+
+The test verifies seven entry names, their stages, descriptor bindings,
+texture sample counts and Vulkan 1.1 validation. It does not compare rendered pixels.
+
 ## MSL source
 
 For example, save this as shader.metal.
