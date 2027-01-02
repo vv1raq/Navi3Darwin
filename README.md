@@ -116,6 +116,107 @@ Verify bundle/firmware:
 
 See [docs/BRINGUP_RX7800XT.md](docs/BRINGUP_RX7800XT.md) and [docs/RECOVERY_RUNBOOK.md](docs/RECOVERY_RUNBOOK.md).
 
+### Installer (macOS)
+
+Two CLI-based installation methods are provided in this repo:
+
+#### 1. System installer (.pkg)
+Builds a standard macOS installer package that installs the KEXT to `/Library/Extensions`.
+
+```bash
+# Build the KEXT first
+make kext
+
+# Create the installer package
+./tools/make-installer-pkg.sh --kext build/DerivedData/Build/Products/Release/RDNA3Driver.kext --version 0.0.1e
+# Output: dist/Navi3Darwin-0.0.1e.pkg
+
+# Install (requires root; SIP/kext consent must be configured)
+sudo installer -pkg dist/Navi3Darwin-0.0.1e.pkg -target /
+```
+
+The `.pkg` only installs the KEXT. It does **not** disable SIP, modify OpenCore, or load the kext automatically.
+
+#### 2. Manual / OpenCore installer (`install-macos.sh`)
+A flexible script for both legacy system installs and OpenCore/Hackintosh EFI installs. Also installs the optional Metal plugin and `rdna3ctl` runtime.
+
+```bash
+# System install (legacy kext flow, /Library/Extensions)
+sudo ./tools/install-macos.sh --profile dev \
+  --kext /path/to/RDNA3Driver.kext \
+  --runtime-bin /path/to/rdna3ctl \
+  --target system
+
+# OpenCore/Hackintosh install (EFI/OC/Kexts)
+sudo ./tools/install-macos.sh --profile dev \
+  --kext /path/to/RDNA3Driver.kext \
+  --target efi \
+  --efi /Volumes/EFI
+```
+
+Options:
+| Flag | Description |
+|------|-------------|
+| `--profile dev\|release` | Selects bring-up flags profile (`dev` = `RDNA3Bringup=true` etc.) |
+| `--target system\|efi` | Install to `/Library/Extensions` or OpenCore EFI |
+| `--kext <path>` | Path to built `RDNA3Driver.kext` |
+| `--metal-plugin <path>` | Optional `Navi3MetalPlugin.metalplugin` |
+| `--runtime-bin <path>` | Optional `rdna3ctl` binary (installed to `/usr/local/bin`) |
+| `--efi <path>` | EFI mount point (auto-detected if omitted) |
+| `--oc-kexts <path>` | Explicit OpenCore Kexts directory |
+| `--device <PCI_ID>` | Target device for bundle check (default `0x747E`) |
+| `--skip-check` | Skip `check-kext-bundle.sh` validation |
+| `--dry-run` | Print commands without executing |
+
+**Important:** The OpenCore path only copies the KEXT to `EFI/OC/Kexts`. You must still add/enable `RDNA3Driver.kext` in your `config.plist` (Kernel → Add) and reboot. This project is pre-alpha and may panic; keep a known-good EFI backup.
+
+#### Bring-up flags (via `--profile dev` or manual `Info.plist` edit)
+
+| Flag | Effect |
+|------|--------|
+| `RDNA3SafeProbe` | Default `true`. Only `false` permits IP discovery and user clients. |
+| `RDNA3Bringup` | Enables hardware bring-up after discovery. |
+| `RDNA3EnablePM` | Opt into power management (GFXOFF, BACO, etc.). |
+| `RDNA3EnableAccelerator` | Publish experimental `IOAccelerator` nub. |
+| `RDNA3EnableBACO` | Experimental cold restart (see recovery runbook). |
+| `RDNA3PSPLoad` | Route firmware loads through PSP (`LOAD_IP_FW`). |
+| `RDNA3PSPLoadAll` | With `RDNA3PSPLoad`, load full firmware set at `Start()`. |
+| `RDNA3DMUBLoad` | Load/start DCN DMUB firmware (may blank boot display). |
+
+### GUI Installer (separate repo: `naviprobe`)
+
+A cross-platform GUI installer is maintained in a separate repository:
+
+🔗 **[vv1raq/naviprobe](https://github.com/vv1raq/naviprobe)** — "Installer Navi3Darwin Driver"
+
+| Platform | App | Tech | Features |
+|----------|-----|------|----------|
+| **macOS** | `Navi3Darwin Installer.app` | SwiftUI (universal `arm64` + `x86_64`) | Self-contained `.app` with bundled payload (KEXT, Metal plugin, `rdna3ctl`). System target (`/Library/Extensions`, `/Library/Metal`, `/usr/local/bin`) and OpenCore EFI target. Runs `check-kext-bundle.sh` before install. No SIP/policy changes, no auto-load. |
+| **Windows** | `NaviProbe` | Rust + `eframe`/`egui` | Detects RDNA 3 GPUs via SetupAPI. Downloads OpenCore, standard kexts (Lilu, VirtualSMC, WhateverGreen), AMD_Vanilla patches, macOS Recovery. Generates `config.plist` (MacPro7,1 SMBIOS). Builds bootable USB (GPT + FAT32 EFI + Recovery) or installs OpenCore to internal disk ESP. Validates payload (SHA-256). Legacy OpenCore EFI tab copies KEXT with backup/report. |
+
+**macOS build (from `naviprobe` repo):**
+```bash
+# Build driver artifacts first (in sibling Navi3Darwin checkout)
+cd ../Navi3Darwin
+make kext
+cd runtime && cargo build --release --features accel
+cd ../.. && make metal-plugin-bundle
+
+# Build the installer app
+cd naviprobe
+./macos/build.sh --version 0.0.1f --zip
+# Output: build/Navi3Darwin Installer.app, dist/Navi3Darwin-<version>-Installer.zip
+```
+
+**Windows build:**
+```bash
+cd naviprobe
+cargo build --manifest-path windows/Cargo.toml --release
+# Output: build/windows/release/naviprobe.exe
+```
+
+Both installers are **unsigned / not notarized** (ad-hoc signed on macOS). The KEXT is unsigned. Loading requires appropriate macOS kext consent / policy. Pre-alpha — may hang or panic.
+
 ### Metal plugin bundle (macOS)
 
 ```bash
@@ -156,7 +257,7 @@ Please open an issue with:
 - CAMetalLayer/IOSurface/standalone presenter path exists but is not hardware-verified.
 - MSL and AIR support is partial. SPIR-V validation checks the generated module without executing it on a GPU.
 - DCN cold bring-up/power management/HDMI/full DML path is incomplete.
-- KEXT is unsigned; no installer is shipped.
+- KEXT is unsigned; installer scripts are provided (`tools/make-installer-pkg.sh`, `tools/install-macos.sh`) but no pre-built packages are distributed.
 - User clients do not enforce privilege checks yet.
 - Experimental software: may hang or panic.
 
