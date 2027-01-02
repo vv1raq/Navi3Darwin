@@ -1666,24 +1666,31 @@ impl<'a> Exec<'a> {
         check_texture_region(tex, dst_slice, dst_level, dst_origin, size)?;
         let (_, _, block_bytes) = texel_block(tex.format)
             .ok_or_else(|| "unsupported texture format for buffer copy".to_string())?;
-        if bytes_per_row < size[0] as u64 * block_bytes || bytes_per_row % block_bytes != 0 {
+        let min_row = (size[0] as u64).checked_mul(block_bytes)
+            .ok_or_else(|| "texture row size overflow".to_string())?;
+        if bytes_per_row < min_row || bytes_per_row % block_bytes != 0 {
             return Err("invalid bytesPerRow for buffer-to-texture copy".into());
         }
+        let min_image = bytes_per_row.checked_mul(size[1] as u64)
+            .ok_or_else(|| "texture image size overflow".to_string())?;
         let total = if size[2] > 1 || bytes_per_image != 0 {
-            if bytes_per_image < bytes_per_row * size[1] as u64 {
+            if bytes_per_image < min_image {
                 return Err("bytesPerImage too small".into());
             }
-            bytes_per_image * size[2] as u64
+            bytes_per_image.checked_mul(size[2] as u64)
+                .ok_or_else(|| "texture copy size overflow".to_string())?
         } else {
-            bytes_per_row * size[1] as u64
+            min_image
         };
         if src_offset.checked_add(total).map(|e| e > buffer.size).unwrap_or(true) {
             return Err("buffer range for texture copy out of bounds".into());
         }
         transition_texture(self.device, self.cmd, tex, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
-        let row_len = (bytes_per_row / block_bytes) as u32;
+        let row_len = u32::try_from(bytes_per_row / block_bytes)
+            .map_err(|_| "texture row length exceeds Vulkan limit".to_string())?;
         let image_height = if size[2] > 1 || bytes_per_image != 0 {
-            (bytes_per_image / bytes_per_row) as u32
+            u32::try_from(bytes_per_image / bytes_per_row)
+                .map_err(|_| "texture image height exceeds Vulkan limit".to_string())?
         } else {
             0
         };
@@ -1745,24 +1752,31 @@ impl<'a> Exec<'a> {
         check_texture_region(tex, src_slice, src_level, src_origin, size)?;
         let (_, _, block_bytes) = texel_block(tex.format)
             .ok_or_else(|| "unsupported texture format for buffer copy".to_string())?;
-        if bytes_per_row < size[0] as u64 * block_bytes || bytes_per_row % block_bytes != 0 {
+        let min_row = (size[0] as u64).checked_mul(block_bytes)
+            .ok_or_else(|| "texture row size overflow".to_string())?;
+        if bytes_per_row < min_row || bytes_per_row % block_bytes != 0 {
             return Err("invalid bytesPerRow for texture-to-buffer copy".into());
         }
+        let min_image = bytes_per_row.checked_mul(size[1] as u64)
+            .ok_or_else(|| "texture image size overflow".to_string())?;
         let total = if size[2] > 1 || bytes_per_image != 0 {
-            if bytes_per_image < bytes_per_row * size[1] as u64 {
+            if bytes_per_image < min_image {
                 return Err("bytesPerImage too small".into());
             }
-            bytes_per_image * size[2] as u64
+            bytes_per_image.checked_mul(size[2] as u64)
+                .ok_or_else(|| "texture copy size overflow".to_string())?
         } else {
-            bytes_per_row * size[1] as u64
+            min_image
         };
         if dst_offset.checked_add(total).map(|e| e > buffer.size).unwrap_or(true) {
             return Err("buffer range for texture copy out of bounds".into());
         }
         transition_texture(self.device, self.cmd, tex, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
-        let row_len = (bytes_per_row / block_bytes) as u32;
+        let row_len = u32::try_from(bytes_per_row / block_bytes)
+            .map_err(|_| "texture row length exceeds Vulkan limit".to_string())?;
         let image_height = if size[2] > 1 || bytes_per_image != 0 {
-            (bytes_per_image / bytes_per_row) as u32
+            u32::try_from(bytes_per_image / bytes_per_row)
+                .map_err(|_| "texture image height exceeds Vulkan limit".to_string())?
         } else {
             0
         };

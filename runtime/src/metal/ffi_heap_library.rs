@@ -12,6 +12,12 @@ pub struct MetalResidencySet {
     pub committed: bool,
 }
 
+fn align_heap_offset(used: u64, align: u64) -> Option<u64> {
+    let align = align.max(1);
+    let rounded = used.checked_add(align - 1)?;
+    Some((rounded / align) * align)
+}
+
 unsafe fn find_memory_type_local(dev: &VulkanDevice, type_bits: u32, props: vk::MemoryPropertyFlags) -> Result<u32, String> {
     let mem = dev.memory_properties();
     for i in 0..mem.memory_type_count {
@@ -81,12 +87,51 @@ pub unsafe extern "C" fn navi3_heap_alloc(heap: *mut c_void, size: u64, align: u
     let align = align.max(1);
     loop {
         let used = h.used.load(std::sync::atomic::Ordering::Relaxed);
-        let aligned = (used + align - 1) / align * align;
+        let aligned = match align_heap_offset(used, align) { Some(v) => v, None => return u64::MAX };
         let new_used = match aligned.checked_add(size) { Some(v) => v, None => return u64::MAX };
         if new_used > h.size { return u64::MAX; }
         if h.used.compare_exchange(used, new_used, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::Relaxed).is_ok() {
             return aligned;
         }
+    }
+}
+
+#[cfg(test)]
+mod heap_alignment_tests {
+    use super::align_heap_offset;
+
+    #[test]
+    fn aligns_non_power_of_two_and_zero_alignment() {
+        assert_eq!(align_heap_offset(7, 3), Some(9));
+        assert_eq!(align_heap_offset(7, 0), Some(7));
+    }
+
+    #[test]
+    fn rejects_alignment_overflow() {
+        assert_eq!(align_heap_offset(u64::MAX, 2), None);
+    }
+}
+
+#[cfg(test)]
+mod fat_macho_tests {
+    use super::fat_macho_slices;
+
+    #[test]
+    fn malformed_fat_table_is_bounded_by_input() {
+        let mut data = vec![0u8; 28];
+        data[..4].copy_from_slice(&0xCAFEBABEu32.to_be_bytes());
+        data[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(fat_macho_slices(&data).is_empty());
+    }
+
+    #[test]
+    fn valid_fat_slice_is_returned() {
+        let mut data = vec![0u8; 32];
+        data[..4].copy_from_slice(&0xCAFEBABEu32.to_be_bytes());
+        data[4..8].copy_from_slice(&1u32.to_be_bytes());
+        data[16..20].copy_from_slice(&28u32.to_be_bytes());
+        data[20..24].copy_from_slice(&4u32.to_be_bytes());
+        assert_eq!(fat_macho_slices(&data), vec![&data[28..32]]);
     }
 }
 
@@ -244,21 +289,26 @@ fn fat_macho_slices(data: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     if is_64 {
         let rec = 32usize;
-        for i in 0..nfat {
-            let off = 8 + i * rec;
-            if off + rec > data.len() { break; }
-            let offset = u64::from_be_bytes(data[off+8..off+16].try_into().unwrap()) as usize;
-            let size = u64::from_be_bytes(data[off+16..off+24].try_into().unwrap()) as usize;
-            if offset + size <= data.len() && size > 0 { out.push(&data[offset..offset+size]); }
+        let count = nfat.min(data.len().saturating_sub(8) / rec);
+        for i in 0..count {
+            let Some(off) = i.checked_mul(rec).and_then(|v| 8usize.checked_add(v)) else { break };
+            let offset64 = u64::from_be_bytes(data[off + 8..off + 16].try_into().unwrap());
+            let size64 = u64::from_be_bytes(data[off + 16..off + 24].try_into().unwrap());
+            let (Ok(offset), Ok(size)) = (usize::try_from(offset64), usize::try_from(size64)) else { continue };
+            if size > 0 && offset.checked_add(size).is_some_and(|end| end <= data.len()) {
+                out.push(&data[offset..offset + size]);
+            }
         }
     } else {
         let rec = 20usize;
-        for i in 0..nfat {
-            let off = 8 + i * rec;
-            if off + rec > data.len() { break; }
-            let offset = u32::from_be_bytes(data[off+8..off+12].try_into().unwrap()) as usize;
-            let size = u32::from_be_bytes(data[off+12..off+16].try_into().unwrap()) as usize;
-            if offset + size <= data.len() && size > 0 { out.push(&data[offset..offset+size]); }
+        let count = nfat.min(data.len().saturating_sub(8) / rec);
+        for i in 0..count {
+            let Some(off) = i.checked_mul(rec).and_then(|v| 8usize.checked_add(v)) else { break };
+            let offset = u32::from_be_bytes(data[off + 8..off + 12].try_into().unwrap()) as usize;
+            let size = u32::from_be_bytes(data[off + 12..off + 16].try_into().unwrap()) as usize;
+            if size > 0 && offset.checked_add(size).is_some_and(|end| end <= data.len()) {
+                out.push(&data[offset..offset + size]);
+            }
         }
     }
     out

@@ -504,23 +504,30 @@ impl Texture {
         if width == 0 || height == 0 || depth == 0 {
             return Ok(());
         }
-        if x + width > extent.width || y + height > extent.height || z + depth > extent.depth {
+        if x.checked_add(width).map(|v| v > extent.width).unwrap_or(true)
+            || y.checked_add(height).map(|v| v > extent.height).unwrap_or(true)
+            || z.checked_add(depth).map(|v| v > extent.depth).unwrap_or(true)
+        {
             return Err("texture region out of bounds".into());
         }
-        let min_row = width as u64 * block_bytes;
+        let min_row = (width as u64).checked_mul(block_bytes)
+            .ok_or_else(|| "texture row size overflow".to_string())?;
         if bytes_per_row < min_row {
             return Err("bytesPerRow is smaller than the region row".into());
         }
         if bytes_per_row % block_bytes != 0 {
             return Err("bytesPerRow must be a multiple of the texel size".into());
         }
-        let total = if depth > 1 {
-            if bytes_per_image < bytes_per_row * height as u64 {
+        let min_image = bytes_per_row.checked_mul(height as u64)
+            .ok_or_else(|| "texture image size overflow".to_string())?;
+        let total = if depth > 1 || bytes_per_image != 0 {
+            if bytes_per_image < min_image {
                 return Err("bytesPerImage is smaller than the region image".into());
             }
-            bytes_per_image * depth as u64
+            bytes_per_image.checked_mul(depth as u64)
+                .ok_or_else(|| "texture region size overflow".to_string())?
         } else {
-            bytes_per_row * height as u64
+            min_image
         };
         if (bytes.len() as u64) < total {
             return Err("source buffer is smaller than the region".into());
@@ -532,17 +539,19 @@ impl Texture {
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.mapped as *mut u8, total as usize);
         }
-        let prev = *self.layout.lock().unwrap();
+        let prev = *self.layout.lock().map_err(|_| "texture layout lock poisoned".to_string())?;
         let dst_layout = if prev == vk::ImageLayout::UNDEFINED {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
         } else {
             prev
         };
         let range = self.subresource_range();
-        let row_len = (bytes_per_row / block_bytes) as u32;
+        let row_len = u32::try_from(bytes_per_row / block_bytes)
+            .map_err(|_| "texture row length exceeds Vulkan limit".to_string())?;
         let img_height = if depth > 1 || bytes_per_image != 0 {
             if bytes_per_row > 0 {
-                (bytes_per_image / bytes_per_row) as u32
+                u32::try_from(bytes_per_image / bytes_per_row)
+                    .map_err(|_| "texture image height exceeds Vulkan limit".to_string())?
             } else {
                 0
             }
@@ -622,7 +631,7 @@ impl Texture {
             }
         });
         if result.is_ok() {
-            *self.layout.lock().unwrap() = dst_layout;
+            *self.layout.lock().map_err(|_| "texture layout lock poisoned".to_string())? = dst_layout;
         }
         result
     }
@@ -653,38 +662,48 @@ impl Texture {
         let width = width.max(1);
         let height = height.max(1);
         let depth = depth.max(1);
-        if x + width > extent.width || y + height > extent.height || z + depth > extent.depth {
+        if x.checked_add(width).map(|v| v > extent.width).unwrap_or(true)
+            || y.checked_add(height).map(|v| v > extent.height).unwrap_or(true)
+            || z.checked_add(depth).map(|v| v > extent.depth).unwrap_or(true)
+        {
             return Err("texture region out of bounds".into());
         }
-        if bytes_per_row < width as u64 * block_bytes {
+        let min_row = (width as u64).checked_mul(block_bytes)
+            .ok_or_else(|| "texture row size overflow".to_string())?;
+        if bytes_per_row < min_row {
             return Err("bytesPerRow is smaller than the region row".into());
         }
         if bytes_per_row % block_bytes != 0 {
             return Err("bytesPerRow must be a multiple of the texel size".into());
         }
-        let total = if depth > 1 {
-            if bytes_per_image < bytes_per_row * height as u64 {
+        let min_image = bytes_per_row.checked_mul(height as u64)
+            .ok_or_else(|| "texture image size overflow".to_string())?;
+        let total = if depth > 1 || bytes_per_image != 0 {
+            if bytes_per_image < min_image {
                 return Err("bytesPerImage is smaller than the region image".into());
             }
-            bytes_per_image * depth as u64
+            bytes_per_image.checked_mul(depth as u64)
+                .ok_or_else(|| "texture region size overflow".to_string())?
         } else {
-            bytes_per_row * height as u64
+            min_image
         };
         if (out.len() as u64) < total {
             return Err("destination buffer is smaller than the region".into());
         }
         let staging = Buffer::create(self.device, total, 0)?;
-        let prev = *self.layout.lock().unwrap();
+        let prev = *self.layout.lock().map_err(|_| "texture layout lock poisoned".to_string())?;
         let restore = if prev == vk::ImageLayout::UNDEFINED {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
         } else {
             prev
         };
         let range = self.subresource_range();
-        let row_len = (bytes_per_row / block_bytes) as u32;
+        let row_len = u32::try_from(bytes_per_row / block_bytes)
+            .map_err(|_| "texture row length exceeds Vulkan limit".to_string())?;
         let img_height = if depth > 1 || bytes_per_image != 0 {
             if bytes_per_row > 0 {
-                (bytes_per_image / bytes_per_row) as u32
+                u32::try_from(bytes_per_image / bytes_per_row)
+                    .map_err(|_| "texture image height exceeds Vulkan limit".to_string())?
             } else {
                 0
             }
@@ -763,7 +782,7 @@ impl Texture {
             unsafe {
                 std::ptr::copy_nonoverlapping(staging.mapped as *const u8, out.as_mut_ptr(), total as usize);
             }
-            *self.layout.lock().unwrap() = restore;
+            *self.layout.lock().map_err(|_| "texture layout lock poisoned".to_string())? = restore;
         }
         result
     }

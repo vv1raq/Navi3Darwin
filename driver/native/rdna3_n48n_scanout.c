@@ -349,13 +349,16 @@ static uint32_t scan_inst_register(rdna3_n48n_t* s, scan_inst_t* i, const struct
     if (r->format != N48N_SCAN_FMT_ARGB8888) return RDNA3_KR_BAD_ARGUMENT;
     if (!*i->mode_valid) return RDNA3_KR_NOT_READY;
     if (r->width != *i->w || r->height != *i->h) return RDNA3_KR_BAD_ARGUMENT;
-    if (r->pitch_bytes != *i->pitch_px * 4u) return RDNA3_KR_BAD_ARGUMENT;
+    if (*i->pitch_px > UINT32_MAX / 4u || r->pitch_bytes != *i->pitch_px * 4u)
+        return RDNA3_KR_BAD_ARGUMENT;
     rdna3_n48n_bo_t* b = bo_of(s, r->handle);
     if (!b) return RDNA3_KR_NOT_FOUND;
     /* Scanout requires a visible VRAM BO (ABI contract). */
     if (b->domain != N48N_GEM_DOMAIN_VRAM || b->is_import) return RDNA3_KR_BAD_ARGUMENT;
-    const uint64_t need = r->offset + (uint64_t)r->pitch_bytes * (uint64_t)r->height;
-    if (need < r->offset || need > b->size) return RDNA3_KR_BAD_ARGUMENT;
+    const uint64_t frame_bytes = (uint64_t)r->pitch_bytes * (uint64_t)r->height;
+    if (r->offset > b->size || frame_bytes > b->size - r->offset)
+        return RDNA3_KR_BAD_ARGUMENT;
+    if (r->offset > UINT64_MAX - b->iova) return RDNA3_KR_BAD_ARGUMENT;
     const uint64_t mc = b->iova + r->offset;
     if (mc & 0xFFFFu) return RDNA3_KR_BAD_ARGUMENT; /* 64KB aligned */
     /* Reuse existing slot for same BO/offset or allocate free slot. */
