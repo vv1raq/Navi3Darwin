@@ -226,44 +226,45 @@ int rdna3_smu_write_od_table(rdna3_core_t* c, const rdna3_smu_od_table_t* in)
 
 /* ---- DCN clock interface (display bring-up path) ---- */
 
-/* PPCLK_e values used by the display path (smu_v13_0_0 driver IF). DISPCLK
- * requests go through the DAL mailbox; the PPSMC mailbox rejects them. */
-#define RDNA3_SMU_PPCLK_DISPCLK 1
-#define RDNA3_SMU_PPCLK_DPPCLK  2
-#define RDNA3_SMU_PPCLK_DCFCLK  8
+/* SMU13 PPCLK_e occupies bits 23:16. A minimum must round up to MHz. */
+static int smu_display_min(rdna3_core_t* c, uint32_t domain, uint32_t khz)
+{
+    if (!c || khz < 1000u || khz > 65535000u) return RDNA3_E_INVAL;
+    uint32_t mhz = (khz + 999u) / 1000u;
+    return rdna3_smu_dal_send(c, RDNA3_DALSMC_SET_HARD_MIN_BY_FREQ,
+                              (domain << 16) | mhz, NULL, NULL);
+}
 
-static int smu_dcn_set_dispclk(void* ctx, uint32_t khz) __attribute__((unused));
-static int smu_dcn_set_dppclk(void* ctx, uint32_t pipe, uint32_t khz) __attribute__((unused));
-static int smu_dcn_get_dispclk(void* ctx, uint32_t* out_khz) __attribute__((unused));
+int rdna3_smu_set_dcfclk_min(rdna3_core_t* c, uint32_t khz)
+{
+    return smu_display_min(c, RDNA3_SMU_PPCLK_DCFCLK, khz);
+}
 
 static int smu_dcn_set_dispclk(void* ctx, uint32_t khz)
 {
-    rdna3_core_t* c = (rdna3_core_t*)ctx;
-    uint32_t mhz = khz / 1000u;
-    if (!mhz) return RDNA3_E_INVAL;
-    return rdna3_smu_dal_send(c, RDNA3_DALSMC_SET_HARD_MIN_BY_FREQ,
-                              (RDNA3_SMU_PPCLK_DISPCLK << 16) | mhz, NULL, NULL);
+    return smu_display_min((rdna3_core_t*)ctx, RDNA3_SMU_PPCLK_DISPCLK, khz);
 }
 
 static int smu_dcn_set_dppclk(void* ctx, uint32_t pipe, uint32_t khz)
 {
-    rdna3_core_t* c = (rdna3_core_t*)ctx;
-    uint32_t mhz = khz / 1000u;
-    if (!mhz || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
-    return rdna3_smu_dal_send(c, RDNA3_DALSMC_SET_HARD_MIN_BY_FREQ,
-                              (RDNA3_SMU_PPCLK_DPPCLK << 16) | mhz, NULL, NULL);
+    if (pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
+    return smu_display_min((rdna3_core_t*)ctx, RDNA3_SMU_PPCLK_DPPCLK, khz);
 }
 
 static int smu_dcn_get_dispclk(void* ctx, uint32_t* out_khz)
 {
-    uint32_t levels = 0;
+    if (!ctx || !out_khz) return RDNA3_E_INVAL;
+    const uint32_t domain = RDNA3_SMU_PPCLK_DISPCLK << 16;
+    uint32_t levels = 0, top = 0;
     int rc = rdna3_smu_dal_send((rdna3_core_t*)ctx, RDNA3_DALSMC_GET_DPM_FREQ_BY_INDEX,
-                                0xFFu, &levels, NULL);   /* 0xFF: level count */
+                                domain | 0xFFu, &levels, NULL);
     if (rc) return rc;
-    uint32_t top = 0;
+    levels &= 0x7fffffffu;
+    if (!levels || levels > 255) return RDNA3_E_IO;
     rc = rdna3_smu_dal_send((rdna3_core_t*)ctx, RDNA3_DALSMC_GET_DPM_FREQ_BY_INDEX,
-                            levels ? levels - 1u : 0u, &top, NULL);
+                            domain | (levels - 1u), &top, NULL);
     if (rc) return rc;
+    if (!top || top > 65535) return RDNA3_E_IO;
     *out_khz = top * 1000u;
     return RDNA3_OK;
 }

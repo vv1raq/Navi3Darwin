@@ -124,15 +124,16 @@ enum {
     RDNA3_SMU_PPCLK_SOCCLK     = 1,   /* SoC clock */
     RDNA3_SMU_PPCLK_UCLK       = 2,   /* Memory clock (UCLK/FCLK) */
     RDNA3_SMU_PPCLK_FCLK       = 3,   /* Fabric clock */
-    RDNA3_SMU_PPCLK_VCLK0      = 4,   /* Video clock 0 */
-    RDNA3_SMU_PPCLK_DCLK0      = 5,   /* Display clock 0 */
-    RDNA3_SMU_PPCLK_VCLK1      = 6,   /* Video clock 1 */
-    RDNA3_SMU_PPCLK_DCLK1      = 7,   /* Display clock 1 */
+    RDNA3_SMU_PPCLK_VCLK0      = 5,   /* Video clock 0 */
+    RDNA3_SMU_PPCLK_DCLK0      = 4,   /* Display clock 0 */
+    RDNA3_SMU_PPCLK_VCLK1      = 7,   /* Video clock 1 */
+    RDNA3_SMU_PPCLK_DCLK1      = 6,   /* Display clock 1 */
     RDNA3_SMU_PPCLK_DISPCLK    = 8,   /* Display clock (DISPCLK) */
     RDNA3_SMU_PPCLK_DPPCLK     = 9,   /* DPP clock */
-    RDNA3_SMU_PPCLK_DCFCLK     = 10,  /* DCF clock */
-    RDNA3_SMU_PPCLK_DTBCLK     = 11,  /* DTB clock */
-    RDNA3_SMU_PPCLK_COUNT      = 12,
+    RDNA3_SMU_PPCLK_DPREFCLK   = 10,
+    RDNA3_SMU_PPCLK_DCFCLK     = 11,  /* DCF clock */
+    RDNA3_SMU_PPCLK_DTBCLK     = 12,  /* DTB clock */
+    RDNA3_SMU_PPCLK_COUNT      = 13,
 };
 
 /* Display (DAL) mailbox message IDs, relative to the MP1 base. The display
@@ -256,6 +257,7 @@ int rdna3_smu_fan_get_duty(const rdna3_core_t* c, uint8_t* duty_percent);
 
 /* Display clock requests through the DAL mailbox, shaped as the DCN state
  * machine's clock interface (rdna3_dcn_clock_if_t). `core` is the ctx. */
+int rdna3_smu_set_dcfclk_min(rdna3_core_t* core, uint32_t khz);
 int rdna3_smu_dcn_clock_if(rdna3_core_t* core, rdna3_dcn_clock_if_t* out);
 
 /* Human readable name of a response code ("?" if unknown). */
