@@ -83,13 +83,6 @@ static void mock_delay_ms(void* ctx, uint32_t ms)
 
     if (*fence != 0) return;
 
-    /* smoke_copy path: no next_fence tracking and no explicit completion requested */
-    if (g_complete_fence == 0 && g_complete_scratch == 0 && r->next_fence == 0) {
-        *scratch = 0xDEADBEEFu;
-        *fence = 1u;
-        return;
-    }
-
     uint64_t seq = g_complete_fence ? g_complete_fence : r->next_fence;
     if (seq == 0) seq = 1;
     if (g_complete_scratch) *scratch = g_complete_scratch;
@@ -190,16 +183,40 @@ static void test_start_emit_smoke(void)
 
     /* Smoke */
     g_smoke_core = &c; g_smoke_sdma = &s; g_smoke_inst = 0;
+    g_complete_scratch = 0xDEADBEEFu;
     uint64_t fence = 0;
     assert(rdna3_sdma_smoke_copy(&c, &s, 0, 10, &fence) == RDNA3_OK);
     assert(fence == 1);
+    s.ring[0].ring_size += 8u;
+    assert(rdna3_sdma_smoke_copy(&c, &s, 0, 10, &fence) == RDNA3_E_INVAL);
+    s.ring[0].ring_size -= 8u;
+    g_complete_fence = 2;
+    g_complete_scratch = 0xBADC0DEu;
+    uint32_t start = s.ring[0].wptr;
+    assert(rdna3_sdma_smoke_ib(&c, &s, 0, 10, &fence) == RDNA3_OK);
+    assert(fence == 2 && !s.ring[0].smoke_ib_pending);
+    g_complete_scratch = 0xDEADBEEFu;
+    g_complete_fence = 0;
+    s.ring[0].next_fence = UINT32_MAX;
+    assert(!rdna3_sdma_smoke_copy(&c, &s, 0, 10, &fence));
+    assert(fence == 0x100000000ull && s.ring[0].last_fence_completed == fence);
+    const uint32_t* cmd = (const uint32_t*)base + start;
+    assert((((uint64_t)cmd[2] << 32) | cmd[1]) ==
+           rdna3_sdma_wb_addr(&s, 0) + RDNA3_SDMA_WB_SMOKE_IB_OFF);
+    g_complete_fence = g_complete_scratch = 0;
+    g_smoke_core = NULL;
+    assert(rdna3_sdma_smoke_ib(&c, &s, 0, 1, &fence) == RDNA3_E_TIMEDOUT);
+    assert(!fence && s.ring[0].smoke_ib_pending);
+    assert(rdna3_sdma_smoke_ib(&c, &s, 0, 1, &fence) == RDNA3_E_BUSY);
 
     /* stop */
     ignore_rb_stop = 1;
     assert(rdna3_sdma_stop(&c, &s, 0) == RDNA3_E_IO);
+    assert(s.ring[0].smoke_ib_pending);
     assert(s.ring[0].enabled && (g_mmio[0x80] & 1u));
     ignore_rb_stop = 0;
     assert(rdna3_sdma_stop(&c, &s, 0) == RDNA3_OK);
+    assert(!s.ring[0].smoke_ib_pending);
     assert(!s.ring[0].enabled);
     uint32_t rb_cntl_after = g_mmio[0x0000 + 0x0080];
     assert((rb_cntl_after & 1u) == 0);
@@ -376,6 +393,8 @@ static void test_copy_fill_fence(void)
     assert(s.ring[0].last_fence_completed == 2);
 
     /* invalid addresses */
+    assert(rdna3_sdma_copy(&c, &s, 0, UINT64_MAX - 3, 0x200000u, 8, 10, NULL) == RDNA3_E_INVAL);
+    assert(rdna3_sdma_fill(&c, &s, 0, UINT64_MAX - 3, 0, 2, 10, NULL) == RDNA3_E_INVAL);
     assert(rdna3_sdma_copy(&c, &s, 0, 0, 0x200000u, 16, 10, NULL) == RDNA3_E_INVAL);
     assert(rdna3_sdma_copy(&c, &s, 0, 0x100001u, 0x200000u, 16, 10, NULL) == RDNA3_E_INVAL);
     assert(rdna3_sdma_fill(&c, &s, 0, 0, 0x1u, 4, 10, NULL) == RDNA3_E_INVAL);

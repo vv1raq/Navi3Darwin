@@ -716,7 +716,7 @@ static void test_full_sequence_smoke_submit(void)
     /* doorbell control enabled */
     assert(g_mmio[B0 + 0x1e8d] & 0x40000000u);
 
-    rdna3_gfx_ring_t ring;
+    rdna3_gfx_ring_t ring = {0};
     assert(rdna3_gfx_ring_init(&ring, &c, &gfx) == RDNA3_OK);
     assert(ring.doorbell_bar_valid);
 
@@ -735,7 +735,25 @@ static void test_full_sequence_smoke_submit(void)
     uint64_t fence = 0;
     assert(rdna3_gfx_smoke_submit(&c, &gfx, &ring, 100, &fence) == RDNA3_OK);
     assert(fence == 1);
-    assert(ring.wptr > 0);
+    assert(ring.wptr == 16);
+    void* ring_mem = NULL;
+    assert(rdna3_dma_get(&c, gfx.ring_slot, &ring_mem) == RDNA3_OK);
+    const uint32_t* cmd = (const uint32_t*)ring_mem;
+    const uint64_t wb = rdna3_gfx_wb_addr(&gfx);
+    assert(cmd[0] == 0xffff1000u && cmd[15] == 0xffff1000u);
+    assert(cmd[1] == 0xc0043700u && cmd[2] == 0x00100500u);
+    assert((((uint64_t)cmd[4] << 32) | cmd[3]) == wb + RDNA3_GFX_WB_SCRATCH_OFF);
+    assert(cmd[5] == fence && cmd[6] == 0xcafebabeu);
+    assert(cmd[7] == 0xc0064900u && cmd[9] == (2u << 29));
+    assert((((uint64_t)cmd[11] << 32) | cmd[10]) == wb + RDNA3_GFX_WB_FENCE_OFF);
+    assert(cmd[12] == fence && cmd[13] == 0 && cmd[14] == 0);
+    rdna3_gfx_ring_t rebound;
+    memset(&rebound, 0xA5, sizeof(rebound));
+    assert(!rdna3_gfx_ring_init(&rebound, &c, &gfx));
+    assert(rebound.wptr == ring.wptr);
+    rdna3_gfx_t oversized = gfx;
+    oversized.ring_size += 8u;
+    assert(rdna3_gfx_ring_init(&rebound, &c, &oversized) == RDNA3_E_INVAL);
     /* doorbell was rung */
     assert(g_doorbell[RDNA3_GFX_DOORBELL_INDEX] == ring.wptr);
 

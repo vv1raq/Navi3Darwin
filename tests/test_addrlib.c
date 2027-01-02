@@ -66,6 +66,20 @@ static void test_dcc_offsets_bc(void) {
 }
 
 int main(void) {
+    rdna3_surface_desc_t d = {0};
+    rdna3_surface_layout_t l = {0};
+    d.width = 65; d.height = 2; d.depth = 1;
+    d.format = RDNA3_FMT_BGRA8_UNORM;
+    d.swizzle = RDNA3_SW_64KB_R_X;
+    assert(!rdna3_addrlib_compute(&d, &l));
+    assert(l.slice_bytes == 131072);
+    assert(rdna3_addrlib_addr(&l, &d, 64, 0, 0) == 65536);
+    assert(rdna3_addrlib_addr(&l, &d, 64, 0, 32) == UINT64_MAX);
+    d.levels = 33;
+    assert(rdna3_addrlib_compute(&d, &l) != 0);
+    d.levels = 1;
+    d.width = d.height = UINT32_MAX;
+    assert(rdna3_addrlib_compute(&d, &l) != 0);
     test_formats_and_alignments();
     test_linear_layout();
     test_swizzle_64kb_and_mips();

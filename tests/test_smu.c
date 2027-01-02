@@ -93,13 +93,13 @@ static void dal_execute(void)
     g_dal_pend_arg = g_dal_arg;
     switch (g_dal_msg) {
         case RDNA3_DALSMC_SET_HARD_MIN_BY_FREQ:
-            if ((g_dal_arg >> 16) == 1) g_dal_dispclk_mhz = g_dal_arg & 0xFFFF;
-            else if ((g_dal_arg >> 16) == 2) g_dal_dppclk_mhz = g_dal_arg & 0xFFFF;
-            else g_dal_pend_resp = RDNA3_SMU_RESP_FAILED;
+            if ((g_dal_arg >> 16) == 8) g_dal_dispclk_mhz = g_dal_arg & 0xFFFF;
+            else if ((g_dal_arg >> 16) == 9) g_dal_dppclk_mhz = g_dal_arg & 0xFFFF;
+            else if ((g_dal_arg >> 16) != 11) g_dal_pend_resp = RDNA3_SMU_RESP_FAILED;
             break;
         case RDNA3_DALSMC_GET_DPM_FREQ_BY_INDEX:
             /* two levels: index 0xFF returns the count, else 1200 MHz */
-            g_dal_pend_arg = (g_dal_arg == 0xFFu) ? 2u : 1200u;
+            g_dal_pend_arg = ((g_dal_arg & 0xFFFFu) == 0xFFu) ? 2u : 1200u;
             break;
         case RDNA3_DALSMC_GET_SMU_VERSION: g_dal_pend_arg = g_ver; break;
         default: g_dal_pend_resp = RDNA3_SMU_RESP_UNKNOWN;
@@ -309,11 +309,11 @@ static void test_dal_mailbox(void)
     setup(13, 0, 1);
     g_reject_msg = RDNA3_SMU_MSG_TEST; g_reject_code = RDNA3_SMU_RESP_FAILED;
     assert(rdna3_smu_dal_send(&g_core, RDNA3_DALSMC_SET_HARD_MIN_BY_FREQ,
-                              (1u << 16) | 600u, NULL, &resp) == RDNA3_OK);
+                              (8u << 16) | 600u, NULL, &resp) == RDNA3_OK);
     assert(g_dal_msgs == 1 && g_dal_dispclk_mhz == 600);
     assert(g_msgs == 0);                                  /* PPSMC mailbox untouched */
     assert(rdna3_smu_dal_send(&g_core, RDNA3_DALSMC_SET_HARD_MIN_BY_FREQ,
-                              (2u << 16) | 600u, NULL, &resp) == RDNA3_OK);
+                              (9u << 16) | 600u, NULL, &resp) == RDNA3_OK);
     assert(g_dal_dppclk_mhz == 600 && g_dal_msgs == 2);
 
     /* Out value and error decode. */
@@ -344,6 +344,9 @@ static void test_dcn_clock_if(void)
     assert(cif.set_dppclk_khz(cif.ctx, 0, 600000u) == RDNA3_OK);
     assert(g_dal_dppclk_mhz == 600);
 
+    assert(rdna3_smu_set_dcfclk_min(&g_core, 200001) == RDNA3_OK);
+    assert(g_dal_arg == ((11u << 16) | 201u));
+    assert(rdna3_smu_set_dcfclk_min(&g_core, UINT32_MAX) == RDNA3_E_INVAL);
     /* Zero / out-of-range clocks rejected before any mailbox traffic. */
     g_dal_msgs = 0;
     assert(cif.set_dispclk_khz(cif.ctx, 0) == RDNA3_E_INVAL);

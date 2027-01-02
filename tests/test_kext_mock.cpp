@@ -36,10 +36,16 @@ struct MockReadyDriver : RDNA3Driver {
         StartFirmware(); // no NBIF IP, must stop before accessing MES or CP
         checkBoot(this, "doorbells", "failed", RDNA3_E_NOENT);
         assert(!ivars->enginesReady && !ivars->mes.running);
+        assert(RecordFence(false, 0, 0) == RDNA3_E_IO);
+        assert(!getProperty("RDNA3BootGFXFence"));
+        assert(!RecordFence(false, 0, 0x100000001ull));
+        assert(!RecordFence(true, 0, 2));
+        assert(getProperty("RDNA3BootGFXFence") && getProperty("RDNA3BootSDMAFence"));
         ivars->cleanupFailed = true;
         ivars->mes.mes_ring_slot = 3;
         ResetRuntimeState();
         assert(ivars->mes.mes_ring_slot == 3 && getProperty("RDNA3CleanupIncomplete"));
+        assert(!getProperty("RDNA3BootGFXFence") && !getProperty("RDNA3BootSDMAFence"));
         free();
     }
     int publications = 0, registrations = 0;

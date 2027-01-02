@@ -661,7 +661,20 @@ static void test_sm_modeset_flip_hotplug(void)
     assert(rdna3_dcn_atomic_flip_sm(&g_core, &st, 0, surf2, 1, 2, &fs) == RDNA3_E_NOTREADY);
     assert(st.pipe[0].vsync_waits == 0);
 
+    assert(rdna3_dcn_adopt_scanout(&g_core, &st, 0) == RDNA3_E_BUSY);
+    assert(st.pipe[0].state != RDNA3_DCN_PIPE_ENABLED);
+    g_regs[BYTE(RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(0)) / 4] = 0;
+    assert(rdna3_dcn_adopt_scanout(&g_core, &st, 0) == RDNA3_OK);
+    assert(st.pipe[0].committed_mc == surf && st.pipe[0].mode_w == W);
+    assert(rdna3_dcn_atomic_flip_sm(&g_core, &st, 0, surf2, 1, 2, &fs) == RDNA3_OK);
+    assert(fs.current_mc == surf2 && st.pipe[0].last_good_mc == surf2);
+    rdna3_dcn_mode_calc_t calc;
+    rdna3_dcn_timing_t huge = tm;
+    huge.h_total = huge.v_total = UINT32_MAX;
+    assert(rdna3_dcn_calc_mode(&huge, 100, &calc) == RDNA3_E_INVAL && !calc.valid);
+
     /* Simulate an already enabled pipe with a stuck flip and no fallback surface. */
+    g_regs[BYTE(RDNA3_DCN_HUBPREQ_DCSURF_FLIP_CONTROL(0)) / 4] = RDNA3_DCN_M_DCSURF_FLIP_CONTROL__SURFACE_FLIP_PENDING;
     st.pipe[0].state = RDNA3_DCN_PIPE_ENABLED;
     st.pipe[0].last_good_mc = 0;
     assert(rdna3_dcn_atomic_flip_sm(&g_core, &st, 0, surf2, 0, 0, &fs) == RDNA3_E_BUSY);
