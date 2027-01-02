@@ -186,9 +186,76 @@ fn software_vulkan_runs_compiled_msl_compute_shader() {
 
 unsafe fn run_compute(dev_ptr: *mut c_void) {
     run_kernel(dev_ptr, SIMPLE);
+    run_kernel(dev_ptr, INTEGER_OPS);
+    run_kernel(dev_ptr, POINTER_OPS);
     // Same result, computed through pointer, reference, method and loop paths.
     run_kernel(dev_ptr, FEATURES);
     run_kernel(dev_ptr, SHARED);
+    render_and_readback(dev_ptr);
+}
+
+unsafe fn render_and_readback(dev: *mut c_void) {
+    let src = r#"
+        vertex float4 fullscreen(uint i [[vertex_id]]) {
+            float x = i == 1u ? 3.0f : -1.0f;
+            float y = i == 2u ? 3.0f : -1.0f;
+            return float4(x, y, 0.0f, 1.0f);
+        }
+        fragment float4 solid() { return float4(1.0f, 0.0f, 0.0f, 1.0f); }
+    "#;
+    let mut err = [0i8; 1024];
+    let lib = metal::navi3_library_compile(src.as_ptr().cast(), src.len(), err.as_mut_ptr(), err.len());
+    assert!(!lib.is_null(), "{}", err_buf_str(&err));
+    let mut color: metal::Navi3ColorAttachmentDesc = std::mem::zeroed();
+    color.pixel_format = 70; // RGBA8Unorm
+    color.write_mask = 15;
+    let mut desc: metal::Navi3RenderPipelineDesc = std::mem::zeroed();
+    desc.vertex_function = metal::navi3_library_function_named(lib, b"fullscreen\0".as_ptr().cast());
+    desc.fragment_function = metal::navi3_library_function_named(lib, b"solid\0".as_ptr().cast());
+    assert!(!desc.vertex_function.is_null() && !desc.fragment_function.is_null());
+    desc.color_count = 1;
+    desc.colors = &color;
+    desc.sample_count = 1;
+    desc.raster_sample_count = 1;
+    desc.rasterization_enabled = 1;
+    let pipeline = metal::navi3_render_pipeline_create(dev, &desc, err.as_mut_ptr(), err.len());
+    assert!(!pipeline.is_null(), "{}", err_buf_str(&err));
+    let texture = metal::navi3_texture_create(dev, &metal::Navi3TextureDesc {
+        texture_type: 2, pixel_format: 70, width: 8, height: 8, depth: 1,
+        mipmap_level_count: 1, sample_count: 1, array_length: 1, usage: 5,
+        storage_mode: 0, swizzle_r: 2, swizzle_g: 3, swizzle_b: 4, swizzle_a: 5,
+    });
+    assert!(!texture.is_null(), "{}", last_error());
+    let mut pass: metal::Navi3RenderPassDesc = std::mem::zeroed();
+    pass.width = 8;
+    pass.height = 8;
+    pass.layers = 1;
+    pass.color_count = 1;
+    pass.colors[0].texture = texture;
+    pass.colors[0].load_action = 2;
+    pass.colors[0].store_action = 1;
+    pass.colors[0].clear_b = 1.0;
+    let queue = metal::navi3_queue_create(dev);
+    assert!(!queue.is_null());
+    let cb = metal::navi3_cmdbuf_create(queue);
+    assert!(!cb.is_null());
+    metal::navi3_cmd_begin_render_pass(cb, &pass);
+    metal::navi3_cmd_set_render_pipeline(cb, pipeline);
+    metal::navi3_cmd_draw(cb, 3, 0, 3, 1, 0);
+    metal::navi3_cmd_end_encoding(cb);
+    assert_eq!(metal::navi3_cmdbuf_commit(cb), 0, "{}", last_error());
+    let mut pixels = [0u8; 256];
+    let rc = metal::navi3_texture_get_bytes(dev, texture, 0, 0, 0, 8, 8, 1, 0, 0,
+                                             pixels.as_mut_ptr().cast(), 32, 256);
+    assert_eq!(rc, 0, "{}", last_error());
+    for pixel in pixels.chunks_exact(4) {
+        assert_eq!(pixel, [255, 0, 0, 255]);
+    }
+    metal::navi3_cmdbuf_destroy(cb);
+    metal::navi3_queue_destroy(queue);
+    metal::navi3_texture_destroy(texture);
+    metal::navi3_render_pipeline_destroy(pipeline);
+    metal::navi3_library_destroy(lib);
 }
 
 const SHARED: &str = r#"
@@ -234,6 +301,24 @@ kernel void main0(device uint* out [[buffer(0)]], uint gid [[thread_position_in_
 }
 "#;
 
+const INTEGER_OPS: &str = r#"
+kernel void main0(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    uint x = gid ^ 7u;
+    out[gid] = ((x ^ 7u) * 5u - gid * 2u) + 1u;
+}
+"#;
+
+const POINTER_OPS: &str = r#"
+struct Number { uint v; };
+Number operator+(Number a, uint b) { return Number{a.v + b}; }
+kernel void main0(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    device uint* p = out + gid;
+    Number a = Number{gid * 3u};
+    Number result = a + 1u;
+    *p = result.v;
+}
+"#;
+
 const SIMPLE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -243,6 +328,10 @@ kernel void main0(device uint* out [[buffer(0)]], uint gid [[thread_position_in_
 "#;
 
 unsafe fn run_kernel(dev_ptr: *mut c_void, src: &str) {
+    if src == INTEGER_OPS || src == SIMPLE {
+        let native = rdna3::shader::gfx11_isa::compile_msl(src, "compute", Some("main0")).unwrap();
+        assert!(native.disasm.contains("global_store_dword"));
+    }
     let mut err = [0i8; 1024];
     let lib = metal::navi3_library_compile(
         src.as_ptr() as *const _,

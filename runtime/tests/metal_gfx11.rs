@@ -4,6 +4,25 @@ use rdna3::metal::addrlib::{self, SurfaceDesc, SurfaceFormat, SwizzleMode};
 use rdna3::metal::gfx11;
 
 #[test]
+fn partial_tile_rows_and_invalid_texture_sizes() {
+    let mut d = SurfaceDesc {
+        width: 65, height: 2, depth: 1, levels: 1,
+        format: SurfaceFormat::Bgra8Unorm, swizzle: SwizzleMode::Sw64kbRX, dcc: false,
+    };
+    let l = addrlib::compute(&d);
+    assert_eq!(l.slice_bytes, 131072);
+    assert_eq!(addrlib::addr(&l, &d, 64, 0, 0), 65536);
+    assert_eq!(addrlib::addr(&l, &d, 65, 0, 0), u64::MAX);
+    assert_eq!(addrlib::addr(&l, &d, 0, 0, 32), u64::MAX);
+    d.levels = 33;
+    assert_eq!(addrlib::compute(&d).size, 0);
+    d.levels = 1;
+    d.width = u32::MAX;
+    d.height = u32::MAX;
+    assert_eq!(addrlib::compute(&d).size, 0);
+}
+
+#[test]
 fn mtltexture_descriptor_layout_and_dcc_alignment() {
     let d = SurfaceDesc { width:1024, height:1024, depth:1, levels:1, format:SurfaceFormat::Bc7, swizzle:SwizzleMode::Sw64kbRX, dcc:true };
     let l = addrlib::compute(&d);

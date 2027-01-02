@@ -58,14 +58,17 @@ pub fn format_info(fmt: SurfaceFormat) -> (u32,u32,u32,u32) { // bpp,bw,bh,bb
 }
 
 fn level_size(w:u32,h:u32,bw:u32,bh:u32,bb:u32,pitch_align:u64,slice_align:u64) -> (u64,u64) {
-    let bw_count = ((w + bw - 1) / bw) as u64;
-    let bh_count = ((h + bh - 1) / bh) as u64;
-    let pitch = align_up(bw_count * bb as u64, pitch_align);
-    let sz = align_up(pitch * bh_count, slice_align);
-    (sz, pitch)
+    let cols = u64::from(w).div_ceil(bw.into());
+    let mut rows = u64::from(h).div_ceil(bh.into());
+    if slice_align == 65536 { rows = align_up(rows, 256); }
+    let pitch = align_up(cols * u64::from(bb), pitch_align);
+    (pitch.checked_mul(rows).unwrap_or(0), pitch)
 }
 
 pub fn compute(desc: &SurfaceDesc) -> SurfaceLayout {
+    if desc.levels > 32 || desc.width == 0 || desc.height == 0 || desc.depth == 0 {
+        return SurfaceLayout::default();
+    }
     let (bpp,bw,bh,bb) = format_info(desc.format);
     let pitch_align = 256u64;
     let slice_align = if desc.swizzle == SwizzleMode::Linear { 256u64 } else { 65536u64 };
@@ -78,14 +81,19 @@ pub fn compute(desc: &SurfaceDesc) -> SurfaceLayout {
         let h = (desc.height >> mip).max(1);
         let (sz,pitch) = level_size(w,h,bw,bh,bb,pitch_align,slice_align);
         if mip == 0 { pitch0 = pitch; slice0 = sz; }
-        total += sz * desc.depth.max(1) as u64;
+        if sz == 0 || sz > (u64::MAX - total) / u64::from(desc.depth) {
+            return SurfaceLayout::default();
+        }
+        total += sz * u64::from(desc.depth);
     }
     let (dcc_offset, dcc_size, total2) = if desc.dcc {
         let dcc_align = 4096u64;
+        if total > u64::MAX - (dcc_align - 1) { return SurfaceLayout::default(); }
         let surface_bytes = align_up(total, dcc_align);
-        let tiles = (slice0 + 255) / 256;
+        let tiles = total / 256;
         let dcc_size = align_up(tiles, dcc_align);
-        (surface_bytes, dcc_size, surface_bytes + dcc_size)
+        let Some(size) = surface_bytes.checked_add(dcc_size) else { return SurfaceLayout::default() };
+        (surface_bytes, dcc_size, size)
     } else {
         (0, 0, align_up(total, 256))
     };
@@ -93,10 +101,13 @@ pub fn compute(desc: &SurfaceDesc) -> SurfaceLayout {
 }
 
 pub fn addr(layout: &SurfaceLayout, desc: &SurfaceDesc, x:u32, y:u32, mip:u32) -> u64 {
+    if mip >= desc.levels.max(1) || layout.size == 0 || *layout != compute(desc) {
+        return u64::MAX;
+    }
     let (.., bw,bh,bb) = (layout.bpp, layout.block_w, layout.block_h, layout.block_bytes);
     let w = (desc.width >> mip).max(1);
     let h = (desc.height >> mip).max(1);
-    assert!(x < w && y < h);
+    if x >= w || y >= h { return u64::MAX; }
     let levels = desc.levels.max(1);
     let pitch_align = 256u64;
     let slice_align = if desc.swizzle == SwizzleMode::Linear { 256u64 } else { 65536u64 };

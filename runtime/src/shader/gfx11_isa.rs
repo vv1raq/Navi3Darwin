@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 use crate::shader::ir::{self, Ty};
 
+mod compute_spv;
+
 #[derive(Clone, Debug, Default)]
 pub struct Gfx11ShaderConfig {
     pub stage: String, // compute|vertex|fragment
@@ -53,8 +55,7 @@ pub fn enc_sop2(op: u8, sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
 }
 
 pub fn enc_s_waitcnt_vmcnt(vmcnt: u8) -> u32 {
-    // GFX10-style waitcnt encoding (accepted by remu for vmcnt/lgkmnt fields in tests).
-    0xBF89_0000 | ((vmcnt as u32) & 0x3F) | (0x3F << 8)
+    0xBF89_03F7 | ((u32::from(vmcnt) & 0x3f) << 10)
 }
 
 pub fn enc_s_load_b64(sdst: u8, sbase: u8, offset: u32) -> Vec<u32> {
@@ -93,7 +94,7 @@ pub fn enc_v_add_nc_u32(vdst: u8, src0: u16, vsrc1: u8) -> u32 {
 }
 
 pub fn enc_v_lshlrev_b32(vdst: u8, src0: u16, vsrc1: u8) -> u32 {
-    let op: u32 = 0x12; // v_lshlrev_b32
+    let op: u32 = 0x18; // v_lshlrev_b32
     (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | ((src0 as u32) & 0x1FF)
 }
 
@@ -136,10 +137,10 @@ pub fn enc_buffer_store_b128(vdata: u8, vaddr: u8, srsrc: u8, soffset: u8) -> Ve
 }
 
 pub fn enc_global_load_b32(vdst: u8, addr_v: u8, saddr: u8) -> Vec<u32> {
-    vec![0xDC50_0000u32, ((vdst as u32) & 0xFF) | (((addr_v as u32) & 0xFF) << 8) | (((saddr as u32) & 0x7F) << 16)]
+    vec![0xDC52_0000, u32::from(addr_v) | (u32::from(saddr & 127) << 16) | (u32::from(vdst) << 24)]
 }
 pub fn enc_global_store_b32(addr_v: u8, vdata: u8, saddr: u8) -> Vec<u32> {
-    vec![0xDC70_0000u32, ((addr_v as u32) & 0xFF) | (((vdata as u32) & 0xFF) << 8) | (((saddr as u32) & 0x7F) << 16)]
+    vec![0xDC6A_0000u32, ((addr_v as u32) & 0xFF) | (((vdata as u32) & 0xFF) << 8) | (((saddr as u32) & 0x7F) << 16)]
 }
 
 pub fn enc_ds_load_b32(vdst: u8, addr: u8) -> Vec<u32> {
@@ -200,7 +201,10 @@ pub fn disassemble(code: &[u32]) -> String {
             let mnem = match op { 0 => "s_movk_i32", _ => "sopk" };
             s = format!("{} s{}, 0x{:x}", mnem, sdst, imm as u16);
             i += 1;
-        } else if (w & 0xC000_0000) == 0x8000_0000 {
+        } else if w == 0xbc7c0000 {
+            s = "s_waitcnt_vscnt null, 0".into();
+            i += 1;
+        } else if (w & 0xC000_0000) == 0x8000_0000 && (w & 0xFF80_0000) != 0xBF80_0000 {
             let op = ((w >> 23) & 0x7F) as u8;
             let sdst = ((w >> 16) & 0x7F) as u8;
             let ssrc1 = ((w >> 8) & 0xFF) as u8;
@@ -213,9 +217,7 @@ pub fn disassemble(code: &[u32]) -> String {
             else if (w & 0xFFFF_0000) == 0xBF84_0000 { s = format!("s_cbranch_scc0 {}", (w & 0xFFFF) as i16); i += 1; }
             else if (w & 0xFFFF_0000) == 0xBF85_0000 { s = format!("s_cbranch_scc1 {}", (w & 0xFFFF) as i16); i += 1; }
             else if (w & 0xFFFF_0000) == 0xBF89_0000 {
-                let vmcnt = w & 0x3F;
-                let lgkm = (w >> 8) & 0x3F;
-                s = format!("s_waitcnt vmcnt({}) lgkmcnt({})", vmcnt, lgkm);
+                s = format!("s_waitcnt vmcnt({})", (w >> 10) & 63);
                 i += 1;
             } else {
                 s = format!(".dword 0x{:08x}", w); i += 1;
@@ -231,12 +233,21 @@ pub fn disassemble(code: &[u32]) -> String {
             i += 2;
         } else if (w & 0xFE00_0000) == 0x7E00_0000 {
             let op = ((w >> 9) & 0xFF) as u32;
-            let vdst = ((w >> 17) & 0x7F) as u32;
+            let vdst = ((w >> 17) & 0xFF) as u32;
             let src0 = (w & 0x1FF) as u16;
             let mnem = match op { 1 => "v_mov_b32", _ => "vop1" };
-            s = format!("{} v{}, {}", mnem, vdst, vsrc_name(src0));
+            if src0 == 255 && i + 1 < code.len() {
+                i += 1;
+                s = format!("{} v{}, 0x{:08x}", mnem, vdst, code[i]);
+            } else {
+                s = format!("{} v{}, {}", mnem, vdst, vsrc_name(src0));
+            }
             i += 1;
-        } else if (w & 0xF800_0000) == 0xD400_0000 {
+        } else if w & 0xffff_ff00 == 0xd72c_0000 && i + 1 < code.len() {
+            let args = code[i + 1];
+            s = format!("v_mul_lo_u32 v{}, v{}, v{}", w & 255, args & 255, (args >> 9) & 255);
+            i += 2;
+        } else if (w & 0xFC00_0000) == 0xD400_0000 {
             let op = w & 0x3FF;
             let d1 = if i + 1 < code.len() { code[i+1] } else { 0 };
             let vdst = d1 & 0xFF;
@@ -245,13 +256,13 @@ pub fn disassemble(code: &[u32]) -> String {
             let mnem = match op { 0x213 => "v_fma_f32", _ => "vop3" };
             s = format!("{} v{}, {}, {}, v?", mnem, vdst, vsrc_name(src0), vsrc_name(src1));
             i += 2;
-        } else if (w & 0xC000_0000) == 0x0000_0000 || (w & 0xF000_0000) == 0x0000_0000 {
+        } else if w & 0x8000_0000 == 0 {
             // VOP2 (top 6 bits op, bit31=0). Distinguish from others by range.
             let op = ((w >> 25) & 0x3F) as u32;
             let vdst = ((w >> 17) & 0xFF) as u32;
             let vsrc1 = ((w >> 9) & 0xFF) as u32;
             let src0 = (w & 0x1FF) as u16;
-            let mnem = match op { 0x03 => "v_add_f32", 0x08 => "v_mul_f32", 0x12 => "v_lshlrev_b32", 0x25 => "v_add_nc_u32", _ => "" };
+            let mnem = match op { 0x03 => "v_add_f32", 0x08 => "v_mul_f32", 0x18 => "v_lshlrev_b32", 0x26 => "v_sub_nc_u32", 0x1b => "v_and_b32", 0x1c => "v_or_b32", 0x1d => "v_xor_b32", 0x25 => "v_add_nc_u32", _ => "" };
             if !mnem.is_empty() {
                 s = format!("{} v{}, {}, v{}", mnem, vdst, vsrc_name(src0), vsrc1);
                 i += 1;
@@ -260,12 +271,12 @@ pub fn disassemble(code: &[u32]) -> String {
             }
         } else if (w & 0xFF00_0000) == 0xDC00_0000 {
             let d1 = if i + 1 < code.len() { code[i+1] } else { 0 };
-            let is_store = (w & 0x00F0_0000) == 0x0070_0000;
-            let vdst = d1 & 0xFF;
-            let vaddr = (d1 >> 8) & 0xFF;
+            let is_store = w & 0xfffe_0000 == 0xdc6a_0000;
+            let vdst = d1 >> 24;
+            let vaddr = d1 & 0xff;
             let saddr = (d1 >> 16) & 0x7F;
             if is_store {
-                s = format!("global_store_dword v{}, v{}, s[{}:{}]", vdst, vaddr, saddr, saddr+1);
+                s = format!("global_store_dword v{}, v{}, s[{}:{}]", vaddr, (d1 >> 8) & 255, saddr, saddr+1);
             } else {
                 s = format!("global_load_dword v{}, v{}, s[{}:{}]", vdst, vaddr, saddr, saddr+1);
             }
@@ -586,78 +597,23 @@ fn parse_value_to_vgpr(tok: &str, ra: &mut RegAlloc, code: &mut Vec<u32>) -> u8 
 
 /// Compile MSL source (supported subset) into GFX11 ISA.
 /// Supports simple compute kernels: `kernel void name(device uint* buf [[buffer(0)]], uint id [[thread_position_in_grid]]) { buf[id] = ...; }`
-/// For unsupported/complex MSL, falls back to a minimal valid kernel for the stage (still valid ISA).
+/// Compute uses SPIR-V data flow. Graphics stages still emit preview code.
 pub fn compile_msl(msl: &str, stage: &str, entry: Option<&str>) -> Result<Gfx11ShaderBinary, String> {
     let stage = parse_stage_name(stage)?;
-    // Try to find kernel/function name
-    let name = entry.map(|s| s.to_string()).or_else(|| {
-        for line in msl.lines() {
-            let t = line.trim();
-            for kw in ["kernel void ", "vertex ", "fragment "] {
-                if let Some(pos) = t.find(kw) {
-                    let rest = &t[pos + kw.len()..];
-                    let n: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-                    if !n.is_empty() && n != "void" { return Some(n); }
-                }
-            }
-        }
-        None
-    }).unwrap_or_else(|| "main".to_string());
-
-    // Minimal MSL compute lowering: produce a valid kernel that reads/writes a buffer when pattern looks like compute.
+    let modules = super::msl::compile_with_constants(msl, entry, &HashMap::new())?;
+    let mut matching = modules.into_iter()
+        .filter(|m| parse_stage_name(m.stage.as_str()).ok() == Some(stage));
+    let module = matching.next().ok_or("no matching MSL stage and entry point")?;
+    if matching.next().is_some() { return Err("select an MSL entry point".into()); }
+    let name = module.entry_point;
+    if stage == "compute" {
+        return compute_spv::lower(&module.spirv, &name);
+    }
     let mut ra = RegAlloc::new(0);
-    let mut code: Vec<u32> = Vec::new();
-    let mut user_sgprs: u8 = 0;
-    let mut lds_bytes: u32 = 0;
-
-    let is_compute = stage == "compute" || msl.contains("kernel void");
-    let is_fragment = stage == "fragment" || msl.contains("fragment ");
-    let is_vertex = stage == "vertex" || msl.contains("vertex ");
-
-    if is_compute {
-        // user SGPRs: s[0:1] buffer descriptor ptr
-        let sbase: u8 = 0;
-        user_sgprs = 2;
-        ra.next_sgpr = 2;
-        // v0 = thread id
-        let v_tid = 0u8; ra.next_vgpr = 1;
-        let v_addr = ra.get_v("__addr");
-        let v_val = ra.get_v("__val");
-        let v_tmp = ra.get_v("__tmp");
-        // prologue: load buffer descriptor
-        let load = enc_s_load_b128(sbase, sbase, 0);
-        code.extend_from_slice(&load);
-        code.push(enc_s_waitcnt_vmcnt(0));
-        // addr = tid * 4
-        code.push(enc_v_lshlrev_b32(v_addr, 2, v_tid));
-        // load existing value
-        code.extend_from_slice(&enc_global_load_b32(v_val, v_addr, sbase));
-        code.push(enc_s_waitcnt_vmcnt(0));
-        // If source contains '+', add constant 1 (simple recognizable pattern) else just move
-        if msl.contains("+ 1") || msl.contains("+1") {
-            code.push(enc_v_add_nc_u32(v_tmp, (256 + v_val as u16), 129 /*inline const 1*/));
-            code.push(enc_v_mov_b32(v_val, (256 + v_tmp as u16)));
-        } else if msl.contains("* 2") || msl.contains("*2") {
-            code.push(enc_v_add_nc_u32(v_tmp, (256 + v_val as u16), v_val));
-            code.push(enc_v_mov_b32(v_val, (256 + v_tmp as u16)));
-        } else if msl.contains("thread_position_in_grid") {
-            // store tid or computed value; keep v_val
-        }
-        // store
-        code.extend_from_slice(&enc_global_store_b32(v_addr, v_val, sbase));
-        code.push(enc_s_waitcnt_vmcnt(0));
-        code.push(OP_S_ENDPGM);
-        // LDS usage if barrier/shared mentioned
-        if msl.contains("threadgroup") || msl.contains("shared") || msl.contains("barrier") {
-            lds_bytes = 256;
-            let mut extra: Vec<u32> = Vec::new();
-            extra.extend_from_slice(&enc_ds_store_b32(0, v_val));
-            extra.extend_from_slice(&enc_ds_load_b32(v_tmp, 0));
-            extra.push(enc_s_barrier());
-            let pos = code.len().saturating_sub(1);
-            code.splice(pos..pos, extra);
-        }
-    } else if is_vertex || is_fragment {
+    let mut code = Vec::new();
+    let user_sgprs: u8;
+    let lds_bytes = 0;
+    if stage == "vertex" || stage == "fragment" {
         user_sgprs = 0;
         ra.next_vgpr = 4;
         // minimal VS/FS: mov v0..v3 and export/end
