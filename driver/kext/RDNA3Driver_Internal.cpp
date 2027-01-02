@@ -809,15 +809,14 @@ int RDNA3Driver::EnsurePSPRing()
         rc = rdna3_psp_ring_init(&ivars->core, &ivars->psp_ring);
         if (rc) {
             LOG("PSP ring init failed: %d", rc);
-            memset(&ivars->psp_ring, 0, sizeof(ivars->psp_ring));
             return rc;
         }
     }
     rc = rdna3_psp_tmr_init(&ivars->core, &ivars->psp_ring);
     if (rc) {
         LOG("PSP SETUP_TMR failed: %d (status 0x%x)", rc, ivars->core.psp_info.status);
-        (void)rdna3_psp_ring_destroy(&ivars->core, &ivars->psp_ring);
-        memset(&ivars->psp_ring, 0, sizeof(ivars->psp_ring));
+        if (rdna3_psp_ring_destroy(&ivars->core, &ivars->psp_ring))
+            LOG("PSP ring stop pending; retaining DMA mappings");
     }
     return rc;
 }
@@ -1141,8 +1140,8 @@ void RDNA3Driver::LoadAllFirmware()
             if (!rc) rc = rdna3_psp_load_all(&ivars->core, &ivars->psp_ring, &set, &type);
             if (rc) {
                 LOG("FW: full load failed %d (type %u, status 0x%x)", rc, type, ivars->core.psp_info.status);
-                (void)rdna3_psp_ring_destroy(&ivars->core, &ivars->psp_ring);
-                memset(&ivars->psp_ring, 0, sizeof(ivars->psp_ring));
+                if (rdna3_psp_ring_destroy(&ivars->core, &ivars->psp_ring))
+                    LOG("PSP ring stop pending; retaining DMA mappings");
                 memset(&ivars->pspBoot, 0, sizeof(ivars->pspBoot));
             } else {
                 LOG("FW: PSP loaded all firmware, RLC autoload complete");

@@ -214,7 +214,8 @@ typedef struct {
 typedef struct {
     uint8_t  initialized;
     uint8_t  use_vram;     /* 1 when ring/cmd/fence/tmr are staged in VRAM BAR0 window */
-    uint8_t  _pad[2];
+    uint8_t  pending_control; /* outstanding KM ring mailbox operation */
+    uint8_t  needs_stop;
     uint32_t ring_slot;
     uint32_t cmd_slot;
     uint32_t fence_slot;

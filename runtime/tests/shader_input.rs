@@ -45,12 +45,16 @@ fn cli_compiles_two_embedded_modules() {
     let mut table = 2u32.to_le_bytes().to_vec();
     let mut code = Vec::new();
     let mut expected = vec![];
-    for name in ["first", "second"] {
+    // Exercise both Darwin's wrapped bitcode and raw bitcode on every host.
+    for (name, target) in [
+        ("first", "arm64-apple-macos11"),
+        ("second", "x86_64-unknown-linux-gnu"),
+    ] {
         let ll = dir.join(format!("{name}.ll"));
         let air = ll.with_extension("air");
         fs::write(&ll,format!("define void @{name}() {{\nentry:\n ret void\n}}\n!air.kernel = !{{!0}}\n!0 = !{{ptr @{name}, !1, !1}}\n!1 = !{{}}\n")).unwrap();
         assert!(Command::new("clang")
-            .args(["-x", "ir", "-emit-llvm", "-c"])
+            .args(["-target", target, "-x", "ir", "-emit-llvm", "-c"])
             .arg(&ll)
             .arg("-o")
             .arg(&air)
@@ -77,8 +81,13 @@ fn cli_compiles_two_embedded_modules() {
         record.extend(b"ENDT");
         table.extend((record.len() as u32 + 4).to_le_bytes());
         table.extend(record);
-        for word in [0x0b17c0deu32, 0, 20, bc.len() as u32, u32::MAX] {
-            code.extend(word.to_le_bytes());
+        // A metallib record needs exactly one LLVM wrapper.
+        if bc.starts_with(b"BC\xc0\xde") {
+            for word in [0x0b17c0deu32, 0, 20, bc.len() as u32, u32::MAX] {
+                code.extend(word.to_le_bytes());
+            }
+        } else {
+            assert!(bc.starts_with(b"\xde\xc0\x17\x0b"));
         }
         code.extend(bc);
         while code.len() % 16 != 0 {

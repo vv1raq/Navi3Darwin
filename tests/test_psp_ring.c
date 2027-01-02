@@ -15,6 +15,7 @@ static uint32_t regs[0x80000 / 4];
 static uint8_t* bufs[256];
 static uint64_t iovas[256];
 static int live, nbuf, ncmd;
+static int stall_control, stall_fence, fail_stop;
 static uint32_t types[64], wptrs[64], fail_status;
 
 static uint8_t* at(uint64_t gpu)
@@ -29,7 +30,11 @@ static int rd(void* x, uint8_t b, uint32_t o, uint32_t* v) { (void)x; (void)b; a
 static int wr(void* x, uint8_t b, uint32_t o, uint32_t v)
 {
     (void)x; (void)b;
-    if (o / 4 == MP0(RDNA3_MP0_SMN_C2PMSG_64)) { regs[o / 4] = 0x80000000u; return 0; }
+    if (o / 4 == MP0(RDNA3_MP0_SMN_C2PMSG_64)) {
+        if (fail_stop && v == RDNA3_GFX_CTRL_CMD_ID_DESTROY_RINGS) return RDNA3_E_IO;
+        regs[o / 4] = stall_control ? v : 0x80000000u;
+        return 0;
+    }
     if (o / 4 == MP0(RDNA3_MP0_SMN_C2PMSG_67)) {
         /* wptr is in dwords: the new frame ends at v */
         uint8_t* ring = at(regs[MP0(RDNA3_MP0_SMN_C2PMSG_69)]);
@@ -41,7 +46,7 @@ static int wr(void* x, uint8_t b, uint32_t o, uint32_t v)
         wptrs[ncmd++] = v;
         memcpy(cmd + 864, &fail_status, 4);
         if (le(cmd + 8) == RDNA3_GFX_CMD_ID_LOAD_TOC) { uint32_t t = 0x680000u; memcpy(cmd + 880, &t, 4); }
-        memcpy(at(le(f + 12)), f + 20, 4);
+        if (!stall_fence) memcpy(at(le(f + 12)), f + 20, 4);
     }
     regs[o / 4] = v;
     return 0;
@@ -196,6 +201,32 @@ int main(void)
     assert(rdna3_psp_ring_destroy(&c, &r) == RDNA3_OK);
     assert(live == 1); /* only the caller's firmware slot */
     fail_status = 0;
+    stall_control = 1;
+    assert(rdna3_psp_ring_init(&c, &r) == RDNA3_E_TIMEDOUT);
+    assert(live == 4 && r.pending_control && !r.initialized);
+    assert(rdna3_psp_ring_init(&c, &r) == RDNA3_E_BUSY);
+    regs[MP0(RDNA3_MP0_SMN_C2PMSG_64)] = 0x80000000u; /* late CREATE */
+    assert(rdna3_psp_ring_destroy(&c, &r) == RDNA3_E_TIMEDOUT);
+    assert(live == 4 && r.needs_stop && r.pending_control);
+    regs[MP0(RDNA3_MP0_SMN_C2PMSG_64)] = 0x80000000u; /* late DESTROY */
+    assert(rdna3_psp_ring_destroy(&c, &r) == RDNA3_OK && live == 1);
+    stall_control = 0;
+    assert(rdna3_psp_ring_destroy(&c, &r) == RDNA3_OK && live == 1);
+    assert(rdna3_psp_ring_init(&c, &r) == RDNA3_OK);
+    rdna3_psp_gfx_cmd_t cmd = {0};
+    regs[MP0(RDNA3_MP0_SMN_C2PMSG_67)] = 0xffffffffu;
+    assert(rdna3_psp_cmd_submit(&c, &r, &cmd) == RDNA3_E_NODEV);
+    regs[MP0(RDNA3_MP0_SMN_C2PMSG_67)] = 1;
+    assert(rdna3_psp_cmd_submit(&c, &r, &cmd) == RDNA3_E_DATA);
+    regs[MP0(RDNA3_MP0_SMN_C2PMSG_67)] = 0;
+    stall_fence = 1;
+    assert(rdna3_psp_tmr_init(&c, &r) == RDNA3_E_TIMEDOUT);
+    assert(live == 5 && r.tmr_mc && !r.initialized);
+    assert(rdna3_psp_cmd_submit(&c, &r, &cmd) == RDNA3_E_NOTREADY);
+    fail_stop = 1;
+    assert(rdna3_psp_ring_destroy(&c, &r) != RDNA3_OK && live == 5);
+    fail_stop = stall_fence = 0;
+    assert(rdna3_psp_ring_destroy(&c, &r) == RDNA3_OK && live == 1);
     test_load_all(&c);
     test_tmr_offset();
     puts("psp_ring: OK");
