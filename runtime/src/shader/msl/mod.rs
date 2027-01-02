@@ -11,15 +11,16 @@
 //! compute built-ins, locals, structured control flow, vector/matrix
 //! arithmetic, constructors, swizzles and the common math intrinsics.
 //!
-//! `half` and `double` are represented as 32-bit floats internally; this keeps
-//! the generated module free of optional 16/64-bit float capabilities while
-//! preserving arithmetic behaviour for the subset accepted here.
+//! Scalar integer and floating-point widths are retained in the parsed type
+//! tree. Lowering emits the corresponding SPIR-V types and capabilities, and
+//! reports operations that the selected backend cannot represent.
 
 use std::collections::{HashMap, HashSet};
 
 include!("types.rs");
 include!("lexer.rs");
 include!("parser/mod.rs");
+include!("semantic.rs");
 include!("spirv.rs");
 include!("lower/mod.rs");
 #[cfg(test)]

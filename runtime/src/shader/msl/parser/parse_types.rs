@@ -4,6 +4,14 @@ impl Parser {
         // `[[...]]` after a declarator is an MSL attribute, not an array bound.
         while self.at_op("[") && !self.at_op_n(1, "[") {
             self.pos += 1;
+            if !self.template_params.is_empty() {
+                    let expression = self.parse_assign()?;
+                    let sentinel = u32::MAX - self.template_extent_names.len() as u32;
+                    self.template_extent_names.insert(sentinel, expression);
+                    self.expect_op("]")?;
+                    dims.push(sentinel);
+                    continue;
+            }
             let n = self.parse_const_u32()?;
             self.expect_op("]")?;
             dims.push(n);
@@ -216,15 +224,20 @@ impl Parser {
     }
 
     fn parse_type(&mut self, prefix_space: Option<u32>) -> Result<ParsedType, String> {
+        let leading = self.parse_quals()?;
+        let prefix_space = leading.space.or(prefix_space);
         if self.at_ident("metal") && self.at_op_n(1, "::") {
             self.pos += 2;
         }
         let base = self.parse_base_type()?;
+        // cv qualifiers can occur on either side of the base type.
+        while self.eat_ident_kw("const") || self.eat_ident_kw("volatile") {}
         let mut ty = base;
         let mut is_ref = false;
         let mut space = prefix_space;
         if self.at_op("*") {
             self.pos += 1;
+            while self.eat_ident_kw("const") || self.eat_ident_kw("volatile") {}
             if self.at_op("*") {
                 return self.err("pointer-to-pointer types are not supported");
             }
@@ -244,7 +257,48 @@ impl Parser {
     }
 
     fn parse_base_type(&mut self) -> Result<Ty, String> {
-        let name = self.expect_ident()?;
+        let mut name = self.expect_ident()?;
+        while self.eat_op("::") {
+            name.push_str("::");
+            name.push_str(&self.expect_ident()?);
+        }
+        if let Some(builtin) = name.strip_prefix("metal::") {
+            name = builtin.to_owned();
+        } else {
+            name = self.resolve_name(&name)?;
+        }
+        // C++ integer type specifiers are sequences, not single identifiers.
+        // Normalize the standard signed/unsigned spellings before ordinary
+        // MSL typedef and template lookup.
+        if matches!(name.as_str(), "signed" | "unsigned") {
+            let signed = name == "signed";
+            let width = match self.peek() {
+                Tok::Ident(n) if n == "char" => { self.pos += 1; 8 }
+                Tok::Ident(n) if n == "short" => {
+                    self.pos += 1;
+                    let _ = self.eat_ident_kw("int");
+                    16
+                }
+                Tok::Ident(n) if n == "long" => {
+                    self.pos += 1;
+                    let _ = self.eat_ident_kw("long");
+                    let _ = self.eat_ident_kw("int");
+                    64
+                }
+                Tok::Ident(n) if n == "int" => { self.pos += 1; 32 }
+                _ => 32,
+            };
+            return Ok(Ty::Int(width, signed));
+        }
+        if name == "long" {
+            let _ = self.eat_ident_kw("long");
+            let _ = self.eat_ident_kw("int");
+            return Ok(Ty::Int(64, true));
+        }
+        if name == "short" {
+            let _ = self.eat_ident_kw("int");
+            return Ok(Ty::Int(16, true));
+        }
         if name == "metal" && self.eat_op("::") {
             return self.parse_base_type();
         }
@@ -288,11 +342,15 @@ impl Parser {
         Some(match n {
             "void" => Ty::Void,
             "bool" => Ty::Bool,
-            "float" | "half" | "double" | "float32_t" | "float16_t" | "float64_t" => Ty::Float(32),
-            "int" | "int32_t" | "short" | "int16_t" | "char" | "int8_t" | "ptrdiff_t"
-            | "intptr_t" => Ty::Int(32, true),
-            "uint" | "uint32_t" | "ushort" | "uint16_t" | "uchar" | "uint8_t" | "size_t"
-            | "uintptr_t" => Ty::Int(32, false),
+            "float" | "float32_t" => Ty::Float(32),
+            "half" | "float16_t" => Ty::Float(16),
+            "double" | "float64_t" => Ty::Float(64),
+            "int" | "int32_t" | "ptrdiff_t" | "intptr_t" => Ty::Int(32, true),
+            "short" | "int16_t" => Ty::Int(16, true),
+            "char" | "int8_t" => Ty::Int(8, true),
+            "uint" | "uint32_t" | "size_t" | "uintptr_t" => Ty::Int(32, false),
+            "ushort" | "uint16_t" => Ty::Int(16, false),
+            "uchar" | "uint8_t" => Ty::Int(8, false),
             "long" | "int64_t" => Ty::Int(64, true),
             "ulong" | "uint64_t" => Ty::Int(64, false),
             "atomic_int" => Ty::Int(32, true),
@@ -308,9 +366,15 @@ impl Parser {
         let n = name.strip_prefix("packed_").unwrap_or(name);
         let (base, count) = split_vec_name(n)?;
         let elem = match base {
-            "float" | "half" | "double" | "float32_t" => Ty::Float(32),
-            "int" | "int32_t" | "short" | "char" => Ty::Int(32, true),
-            "uint" | "uint32_t" | "ushort" | "uchar" => Ty::Int(32, false),
+            "float" | "float32_t" => Ty::Float(32),
+            "half" | "float16_t" => Ty::Float(16),
+            "double" | "float64_t" => Ty::Float(64),
+            "int" | "int32_t" => Ty::Int(32, true),
+            "short" | "int16_t" => Ty::Int(16, true),
+            "char" | "int8_t" => Ty::Int(8, true),
+            "uint" | "uint32_t" => Ty::Int(32, false),
+            "ushort" | "uint16_t" => Ty::Int(16, false),
+            "uchar" | "uint8_t" => Ty::Int(8, false),
             "long" => Ty::Int(64, true),
             "ulong" => Ty::Int(64, false),
             "bool" => Ty::Bool,
@@ -344,7 +408,9 @@ impl Parser {
             return None;
         }
         let elem = match base {
-            "float" | "half" | "double" | "float32_t" => Ty::Float(32),
+            "float" | "float32_t" => Ty::Float(32),
+            "half" | "float16_t" => Ty::Float(16),
+            "double" | "float64_t" => Ty::Float(64),
             _ => return None,
         };
         Some(if packed {
@@ -462,7 +528,15 @@ impl Parser {
         loop {
             // Try type first, then integer constant.
             let save = self.pos;
-            if let Ok(ty) = self.parse_type(None) {
+            let dependent = match self.peek() {
+                Tok::Ident(name) if self.template_params.contains(name)
+                    && !self.template_param_map.contains_key(name) => Some(name.clone()),
+                _ => None,
+            };
+            if let Some(name) = dependent {
+                self.pos += 1;
+                args.push(TemplateArg::DependentValue(name));
+            } else if let Ok(ty) = self.parse_type(None) {
                 // If this looks like a type arg, accept it.
                 if self.at_op(",") || self.at_op(">") {
                     args.push(TemplateArg::Type(ty.ty));
@@ -490,7 +564,9 @@ impl Parser {
     }
 
     fn parse_const_i64_expr(&mut self) -> Result<i64, String> {
-        let e = self.parse_assign()?;
+        // An unparenthesized closing angle terminates a template argument;
+        // relational/shift expressions remain available in parentheses.
+        let e = self.parse_bin(8)?;
         self.eval_const_i64(&e)
     }
 
@@ -508,8 +584,10 @@ impl Parser {
                     BinOp::Add => av.wrapping_add(bv),
                     BinOp::Sub => av.wrapping_sub(bv),
                     BinOp::Mul => av.wrapping_mul(bv),
-                    BinOp::Div => if bv == 0 { 0 } else { av / bv },
-                    BinOp::Mod => if bv == 0 { 0 } else { av % bv },
+                    BinOp::Div => av.checked_div(bv).ok_or_else(||
+                        "invalid division in template constant expression".to_string())?,
+                    BinOp::Mod => av.checked_rem(bv).ok_or_else(||
+                        "invalid remainder in template constant expression".to_string())?,
                     BinOp::Shl => av.wrapping_shl((bv as u32) & 63),
                     BinOp::Shr => av.wrapping_shr((bv as u32) & 63),
                     BinOp::BitAnd => av & bv,
@@ -546,6 +624,7 @@ impl Parser {
             match a {
                 TemplateArg::Type(t) => out.push_str(&Self::mangle_ty(t)),
                 TemplateArg::Value(v) => { out.push('v'); out.push_str(&v.to_string()); }
+                TemplateArg::DependentValue(name) => { out.push_str("dependent_"); out.push_str(name); }
             }
         }
         out
@@ -610,11 +689,32 @@ impl Parser {
         }
     }
 
+    fn match_class_pattern(template: &TemplateStructDef, arguments: &[TemplateArg]) -> Option<(HashMap<u32, Ty>, HashMap<String, TemplateArg>)> {
+        let pattern = template.pattern.as_ref()?;
+        if pattern.len() != arguments.len() { return None; }
+        let mut substitutions = HashMap::new();
+        let mut values = HashMap::new();
+        for (formal, actual) in pattern.iter().zip(arguments) {
+            let matches = match (formal, actual) {
+                (TemplateArg::Type(p), TemplateArg::Type(a)) =>
+                    deduce_template_type(p, a, &template.params, &mut substitutions),
+                (TemplateArg::Value(p), TemplateArg::Value(a)) => p == a,
+                (TemplateArg::DependentValue(name), actual @ (TemplateArg::Value(_) | TemplateArg::DependentValue(_))) => {
+                    if let Some(previous) = values.get(name) { previous == actual }
+                    else { values.insert(name.clone(), actual.clone()); true }
+                }
+                _ => false,
+            };
+            if !matches { return None; }
+        }
+        Some((substitutions, values))
+    }
+
     fn instantiate_template_struct(&mut self, name: &str, args: &[TemplateArg]) -> Result<Ty, String> {
         let tmpl = self
             .template_structs
             .iter()
-            .find(|s| s.name == name)
+            .find(|s| s.name == name && s.pattern.is_none())
             .cloned()
             .ok_or_else(|| format!("unknown template type `{name}`"))?;
         if tmpl.params.len() != args.len() {
@@ -624,10 +724,64 @@ impl Parser {
                 args.len()
             ));
         }
+        for (parameter, argument) in tmpl.params.iter().zip(args) {
+            match (parameter, argument) {
+                (TemplateParam::Type(_), TemplateArg::Type(_)) => {}
+                (TemplateParam::Value(ty, parameter), TemplateArg::Value(value)) => {
+                    let valid = match ty {
+                        Ty::Bool => matches!(value, 0 | 1),
+                        Ty::Int(64, true) => true,
+                        Ty::Int(width, true) if *width > 0 && *width < 64 => {
+                            let bound = 1i64 << (*width - 1);
+                            *value >= -bound && *value < bound
+                        }
+                        Ty::Int(64, false) => *value >= 0,
+                        Ty::Int(width, false) if *width > 0 && *width < 64 => {
+                            *value >= 0 && (*value as u64) < (1u64 << *width)
+                        }
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(format!("value {value} is not representable by template parameter `{parameter}` of type {ty:?}"));
+                    }
+                }
+                _ => return Err(format!("template argument kind does not match parameter of `{name}`")),
+            }
+        }
         let mangled = Self::mangle_template_name(name, args);
         if let Some(&id) = self.struct_names.get(&mangled) {
             return Ok(Ty::Struct(id));
         }
+        let mut candidates = Vec::new();
+        for specialization in self.template_structs.iter().filter(|s| s.name == name && s.pattern.is_some()) {
+            if let Some(bindings) = Self::match_class_pattern(specialization, args) {
+                candidates.push((specialization.clone(), bindings));
+            }
+        }
+        let mut best = Vec::new();
+        for (index, (candidate, _)) in candidates.iter().enumerate() {
+            let dominated = candidates.iter().enumerate().any(|(other_index, (other, _))| {
+                other_index != index
+                    && Self::match_class_pattern(candidate, other.pattern.as_ref().unwrap()).is_some()
+                    && Self::match_class_pattern(other, candidate.pattern.as_ref().unwrap()).is_none()
+            });
+            if !dominated { best.push(index); }
+        }
+        if best.len() > 1 { return Err(format!("ambiguous partial specialization of `{name}`")); }
+        let (tmpl, specialization_arguments) = if let Some(index) = best.pop() {
+            let (selected, (substitutions, values)) = &candidates[index];
+            let arguments = selected.params.iter().enumerate().map(|(i, parameter)| {
+                match parameter {
+                    TemplateParam::Type(_) => substitutions.get(&(0xFFFF_0000 + i as u32))
+                        .cloned().map(TemplateArg::Type)
+                        .ok_or_else(|| format!("cannot deduce parameter {} of partial specialization `{name}`", i + 1)),
+                    TemplateParam::Value(_, parameter) => values.get(parameter).cloned()
+                        .ok_or_else(|| format!("cannot deduce non-type parameter `{parameter}`")),
+                }
+            }).collect::<Result<Vec<_>, _>>()?;
+            (selected.clone(), arguments)
+        } else { (tmpl, args.to_vec()) };
+        let args = specialization_arguments.as_slice();
         // Reserve name to break recursion.
         let id = self.structs.len() as u32;
         self.struct_names.insert(mangled.clone(), id);
@@ -649,15 +803,24 @@ impl Parser {
                 (TemplateParam::Value(_, _), TemplateArg::Type(_)) => {
                     return Err(format!("template struct `{name}` parameter {} expects a value", i + 1));
                 }
+                (_, TemplateArg::DependentValue(parameter)) => {
+                    return Err(format!("unresolved dependent template argument `{parameter}`"));
+                }
             }
         }
 
         // Instantiate fields. We need to support non-type value params used in array sizes.
         // Do a simple field re-parse style substitution over Ty/array lengths by rebuilding.
         let mut fields = Vec::new();
+        let mut evaluator = self.clone();
+        evaluator.enum_values.extend(value_subs.clone());
+        let mut evaluated_extents = HashMap::new();
+        for field in &tmpl.fields {
+            self.evaluate_template_extents(&field.ty, &evaluator, &mut evaluated_extents)?;
+        }
         for f in &tmpl.fields {
             let mut ty = Self::substitute_ty(&f.ty, &subs);
-            ty = self.substitute_array_values(&ty, &value_subs);
+            ty = self.substitute_array_values(&ty, &evaluated_extents);
             fields.push(FieldDef {
                 name: f.name.clone(),
                 ty,
@@ -666,6 +829,28 @@ impl Parser {
         }
         self.structs[id as usize] = StructDef { name: mangled, fields };
         Ok(Ty::Struct(id))
+    }
+
+    fn evaluate_template_extents(&self, ty: &Ty, evaluator: &Parser, values: &mut HashMap<String, i64>) -> Result<(), String> {
+        match ty {
+            Ty::Array(element, extent) => {
+                if let Some(expression) = self.template_extent_names.get(extent) {
+                    let value = evaluator.eval_const_expr_i64(expression, 0)?;
+                    if value <= 0 || value > i64::from(u32::MAX) {
+                        return Err(format!("invalid instantiated array extent {value}"));
+                    }
+                    values.insert(extent.to_string(), value);
+                }
+                self.evaluate_template_extents(element, evaluator, values)?;
+            }
+            Ty::Vector(e, _) | Ty::PackedVector(e, _) | Ty::Matrix(e, _, _)
+            | Ty::PackedMatrix(e, _, _) | Ty::BufArray(e, _, _) | Ty::RuntimeArray(e)
+            | Ty::BufRuntimeArray(e, _) | Ty::Ptr(e, _) | Ty::SampledImage(e) => {
+                self.evaluate_template_extents(e, evaluator, values)?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn substitute_array_values(&self, ty: &Ty, values: &HashMap<String, i64>) -> Ty {
@@ -679,7 +864,10 @@ impl Parser {
             Ty::PackedVector(e, n) => Ty::PackedVector(Box::new(self.substitute_array_values(e, values)), *n),
             Ty::Matrix(e, c, r) => Ty::Matrix(Box::new(self.substitute_array_values(e, values)), *c, *r),
             Ty::PackedMatrix(e, c, r) => Ty::PackedMatrix(Box::new(self.substitute_array_values(e, values)), *c, *r),
-            Ty::Array(e, n) => Ty::Array(Box::new(self.substitute_array_values(e, values)), *n),
+            Ty::Array(e, n) => {
+                let extent = values.get(&n.to_string()).map(|v| *v as u32).unwrap_or(*n);
+                Ty::Array(Box::new(self.substitute_array_values(e, values)), extent)
+            }
             Ty::BufArray(e, n, s) => Ty::BufArray(Box::new(self.substitute_array_values(e, values)), *n, *s),
             Ty::RuntimeArray(e) => Ty::RuntimeArray(Box::new(self.substitute_array_values(e, values))),
             Ty::BufRuntimeArray(e, s) => Ty::BufRuntimeArray(Box::new(self.substitute_array_values(e, values)), *s),

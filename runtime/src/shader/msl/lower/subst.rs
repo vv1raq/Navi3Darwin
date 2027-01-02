@@ -75,8 +75,8 @@ fn deduce_template_type(param_ty: &Ty, arg_ty: &Ty, params: &[TemplateParam], su
             Ty::BufArray(ae, an, _) | Ty::Array(ae, an) if pn == an => deduce_template_type(pe, ae, params, subs),
             _ => false,
         },
-        Ty::Ptr(pe, _) => match arg_ty {
-            Ty::Ptr(ae, _) => deduce_template_type(pe, ae, params, subs),
+        Ty::Ptr(pe, ps) => match arg_ty {
+            Ty::Ptr(ae, address_space) if ps == address_space => deduce_template_type(pe, ae, params, subs),
             _ => false,
         },
         Ty::Image(pimg) => match arg_ty {

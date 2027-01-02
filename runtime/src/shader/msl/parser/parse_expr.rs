@@ -1,4 +1,12 @@
 impl Parser {
+    fn check_const_write(&self, expression: &Expr) -> Result<(), String> {
+        match expression {
+            Expr::Ident(name) if self.const_locals.contains(name) =>
+                Err(format!("cannot modify const variable `{name}`")),
+            Expr::Member(base, _, false) | Expr::Index(base, _) => self.check_const_write(base),
+            _ => Ok(()),
+        }
+    }
     fn parse_attrs(&mut self) -> Result<Vec<Attr>, String> {
         let mut out = Vec::new();
         while self.at_op("[") && self.at_op_n(1, "[") {
@@ -109,6 +117,10 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Stmt, String> {
+        let outer_names = self.local_names.clone();
+        let outer_constants = self.const_locals.clone();
+        let outer_aliases = self.type_aliases.clone();
+        let outer_enums = self.enum_values.clone();
         self.expect_op("{")?;
         let mut stmts = Vec::new();
         while !self.at_op("}") {
@@ -118,6 +130,10 @@ impl Parser {
             stmts.push(self.parse_stmt()?);
         }
         self.expect_op("}")?;
+        self.local_names = outer_names;
+        self.const_locals = outer_constants;
+        self.type_aliases = outer_aliases;
+        self.enum_values = outer_enums;
         Ok(Stmt::Block(stmts))
     }
 
@@ -152,10 +168,13 @@ impl Parser {
             let mut decls = Vec::new();
             loop {
                 let name = self.expect_ident()?;
+                self.local_names.insert(name.clone());
                 if !self.eat_op("=") {
                     return self.err("`auto` declaration requires an initializer");
                 }
                 let init = self.parse_assign()?;
+                self.const_locals.remove(&name);
+                if q.is_const { self.const_locals.insert(name.clone()); }
                 decls.push(Stmt::DeclAuto(name, init));
                 if self.eat_op(",") {
                     continue;
@@ -175,6 +194,7 @@ impl Parser {
         let mut decls = Vec::new();
         loop {
             let name = self.expect_ident()?;
+            self.local_names.insert(name.clone());
             let mut ty = pty.ty.clone();
             let dims = self.parse_array_dims()?;
             for d in dims.into_iter().rev() {
@@ -185,6 +205,11 @@ impl Parser {
             } else {
                 None
             };
+            self.const_locals.remove(&name);
+            if q.is_const && !matches!(ty, Ty::Ptr(..)) {
+                if init.is_none() { return self.err(format!("const variable `{name}` requires an initializer")); }
+                self.const_locals.insert(name.clone());
+            }
             decls.push(Stmt::Decl(ty, name, init));
             if self.eat_op(",") {
                 continue;
@@ -423,7 +448,16 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_assign()
+        let first = self.parse_assign()?;
+        if !self.eat_op(",") {
+            return Ok(first);
+        }
+        let mut items = vec![first];
+        loop {
+            items.push(self.parse_assign()?);
+            if !self.eat_op(",") { break; }
+        }
+        Ok(Expr::Comma(items))
     }
 
     fn parse_assign(&mut self) -> Result<Expr, String> {
@@ -443,6 +477,12 @@ impl Parser {
             _ => None,
         };
         if let Some(op) = op {
+            self.check_const_write(&lhs)?;
+            if let Expr::Ident(name) = &lhs {
+                if self.const_locals.contains(name) {
+                    return self.err(format!("cannot assign to const variable `{name}`"));
+                }
+            }
             self.pos += 1;
             let rhs = self.parse_assign()?;
             return Ok(Expr::Assign(op, Box::new(lhs), Box::new(rhs)));
@@ -453,7 +493,7 @@ impl Parser {
     fn parse_ternary(&mut self) -> Result<Expr, String> {
         let cond = self.parse_bin(0)?;
         if self.eat_op("?") {
-            let a = self.parse_assign()?;
+            let a = self.parse_expr()?;
             self.expect_op(":")?;
             let b = self.parse_assign()?;
             return Ok(Expr::Ternary(Box::new(cond), Box::new(a), Box::new(b)));
@@ -510,6 +550,7 @@ impl Parser {
         if let Some(op) = op {
             self.pos += 1;
             let e = self.parse_unary()?;
+            if matches!(op, UnOp::PreInc | UnOp::PreDec) { self.check_const_write(&e)?; }
             return Ok(Expr::Unary(op, Box::new(e)));
         }
         self.parse_postfix()
@@ -532,8 +573,10 @@ impl Parser {
                 let name = self.expect_ident()?;
                 e = Expr::Member(Box::new(e), name, true);
             } else if self.eat_op("++") {
+                self.check_const_write(&e)?;
                 e = Expr::Unary(UnOp::PostInc, Box::new(e));
             } else if self.eat_op("--") {
+                self.check_const_write(&e)?;
                 e = Expr::Unary(UnOp::PostDec, Box::new(e));
             } else {
                 break;
@@ -652,6 +695,9 @@ impl Parser {
     }
 
     fn parse_ident_expr(&mut self, name: String) -> Result<Expr, String> {
+        let name = if self.local_names.contains(&name) || self.at_op("::") {
+            name
+        } else { self.resolve_name(&name)? };
         if name == "true" {
             return Ok(Expr::BoolLit(true));
         }
@@ -722,6 +768,11 @@ impl Parser {
                 return self.parse_ident_expr(rest.to_string());
             }
             // If it ended up as just an identifier-like scoped name, treat as ident (may be function)
+            let scoped = self.resolve_name(&scoped)?;
+            if self.looks_like_ctor_name(&scoped) && self.eat_op("(") {
+                let ty = self.parse_known_type(&scoped)?;
+                return Ok(Expr::Construct(ty, self.parse_call_args(")")?));
+            }
             return Ok(Expr::Ident(scoped));
         }
         if name == "as_type" && self.at_op("<") {

@@ -38,12 +38,14 @@ impl Compiler {
                 self.variable_pointer_ty(&laid, SC_STORAGE_BUFFER)
             }
             SC_WORKGROUP => self.variable_pointer_ty(inner, SC_WORKGROUP),
-            // `constant T&` is read-only, so it is passed by value.
+            // `constant T&` is read-only and can be passed by value.
             SC_UNIFORM if p.is_ref => self.layout_ty(inner, Layout::Std140),
-            SC_UNIFORM => Err(format!(
-                "`constant T*` parameter `{}` of a user function is not supported; use `constant T&` or `device`",
-                p.name
-            )),
+            // Preserve pointer semantics for constant-address-space pointers.
+            // SPIR-V requires VariablePointers for this function parameter ABI.
+            SC_UNIFORM => {
+                let laid = self.layout_ty(inner, Layout::Std140)?;
+                self.variable_pointer_ty(&laid, SC_UNIFORM)
+            }
             _ => Ok(p.ty.clone()),
         }
     }
@@ -116,6 +118,18 @@ impl Compiler {
             return Ok(Some(tmp));
         }
         if sc == SC_UNIFORM {
+            if let (false, Val::Buf(br)) = (p.is_ref, v) {
+                let Ty::Ptr(elem, _) = self.param_abi(p)? else {
+                    return Err("internal: expected a constant pointer parameter".into());
+                };
+                if br.sc == sc && br.elem == *elem {
+                    return Ok(Some(self.buf_elem_ptr(ctx, br, &[], &elem)?));
+                }
+                return Err(format!(
+                    "argument for `{}` is in the wrong address space or has the wrong type",
+                    p.name
+                ));
+            }
             let (id, ty) = self.as_rvalue(ctx, v.clone())?;
             let want = self.param_abi(p)?;
             return Ok(Some(self.coerce(ctx, id, &ty, &want)?));
@@ -149,7 +163,7 @@ impl Compiler {
         if p.is_ref {
             let local = Local { ptr: pid, ty: (**elem).clone(), sc: *sc };
             ctx.scopes.last_mut().expect("scope stack").insert(p.name.clone(), local);
-        } else if *sc == SC_STORAGE_BUFFER || *sc == SC_WORKGROUP {
+        } else if *sc == SC_STORAGE_BUFFER || *sc == SC_WORKGROUP || *sc == SC_UNIFORM {
             let br = BufferRef { ptr: pid, elem: (**elem).clone(), is_array: true, sc: *sc, raw: true };
             ctx.names.insert(p.name.clone(), Val::Buf(br));
         } else {

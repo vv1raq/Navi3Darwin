@@ -130,10 +130,11 @@ enum TemplateParam {
     Value(Ty, String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum TemplateArg {
     Type(Ty),
     Value(i64),
+    DependentValue(String),
 }
 
 #[derive(Clone, Debug)]
@@ -144,6 +145,7 @@ struct TemplateFuncDef {
 
 #[derive(Clone, Debug)]
 struct TemplateStructDef {
+    pattern: Option<Vec<TemplateArg>>,
     params: Vec<TemplateParam>,
     name: String,
     fields: Vec<FieldDef>,
@@ -284,18 +286,19 @@ enum Stmt {
 
 fn parse_module(source: &str) -> Result<Module, String> {
     let (clean, defs) = preprocess(source)?;
-    let mut toks = lex(&clean, &defs, 0)?;
-    flatten_namespaces(&mut toks);
+    let toks = lex(&clean, &defs, 0)?;
     let mut p = Parser::new(toks);
     p.parse_items()?;
-    Ok(Module {
+    let module = Module {
         structs: p.structs,
         struct_names: p.struct_names,
         funcs: p.funcs,
         globals: p.globals,
         template_funcs: p.template_funcs,
         template_structs: p.template_structs,
-    })
+    };
+    validate_semantics(&module)?;
+    Ok(module)
 }
 
 /// Drop user `namespace X { ... }` wrappers and `X::` qualifiers. Names that
@@ -347,7 +350,15 @@ fn parse_snippet(src: &str) -> Result<Expr, String> {
     p.parse_expr()
 }
 
+#[derive(Clone)]
 struct Parser {
+    const_locals: HashSet<String>,
+    template_extent_names: HashMap<u32, Expr>,
+    namespace_aliases: HashMap<String, String>,
+    using_names: HashMap<String, String>,
+    using_namespaces: Vec<(String, String)>,
+    local_names: HashSet<String>,
+    namespace: Vec<String>,
     toks: Vec<(Tok, Span)>,
     pos: usize,
     structs: Vec<StructDef>,
@@ -365,6 +376,13 @@ struct Parser {
 impl Parser {
     fn new(toks: Vec<(Tok, Span)>) -> Self {
         Parser {
+            const_locals: HashSet::new(),
+            template_extent_names: HashMap::new(),
+            namespace_aliases: HashMap::new(),
+            using_names: HashMap::new(),
+            using_namespaces: Vec::new(),
+            local_names: HashSet::new(),
+            namespace: Vec::new(),
             toks,
             pos: 0,
             structs: Vec::new(),

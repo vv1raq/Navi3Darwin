@@ -646,6 +646,17 @@ impl Compiler {
                 p.ty = substitute_ty_static(&p.ty, &subs);
             }
             func.body = func.body.as_ref().map(|s| substitute_stmt(s, &subs));
+            let specialization_args: Option<Vec<TemplateArg>> = tmpl.params.iter().enumerate()
+                .map(|(i, parameter)| match parameter {
+                    TemplateParam::Type(_) => subs.get(&(0xFFFF_0000 + i as u32)).cloned().map(TemplateArg::Type),
+                    _ => None,
+                }).collect();
+            if let Some(arguments) = specialization_args {
+                let specialized_name = Parser::mangle_template_name(name, &arguments);
+                if let Some(specialization) = self.funcs.iter().find(|f| f.name == specialized_name) {
+                    func = specialization.clone();
+                }
+            }
 
             // Score match quality after substitution.
             let mut score = 0u32;
@@ -1244,14 +1255,30 @@ impl Compiler {
             }
             "simd_is_first" | "simd_is_last" => {
                 Self::arity(name, args, 0)?;
-                if name == "simd_is_last" {
-                    return Err("`simd_is_last` is not supported by this MSL frontend".into());
+                if name == "simd_is_first" {
+                    let scope = self.simd_scope()?;
+                    let tid = self.ty_id(&Ty::Bool)?;
+                    let out = self.id();
+                    self.emit(ctx, 333, &[tid, out, scope]); // OpGroupNonUniformElect
+                    return Ok(Val::R(out, Ty::Bool));
                 }
-                let scope = self.simd_scope()?;
-                let tid = self.ty_id(&Ty::Bool)?;
-                let out = self.id();
-                self.emit(ctx, 333, &[tid, out, scope]); // OpGroupNonUniformElect
-                Ok(Val::R(out, Ty::Bool))
+
+                // Metal's last SIMD lane is the lane immediately before the
+                // subgroup size. Use the same execution-scope built-ins as
+                // `threads_per_simdgroup` and `thread_index_in_simdgroup`.
+                let uint = Ty::Int(32, false);
+                let lane_ptr = self.builtin_input(&uint, BI_SUBGROUP_LOCAL_INVOCATION_ID)?;
+                let size_ptr = self.builtin_input(&uint, BI_SUBGROUP_SIZE)?;
+                let lane = self.load(ctx, lane_ptr, &uint)?;
+                let size = self.load(ctx, size_ptr, &uint)?;
+                let one = self.const_u32(1)?;
+                let last = self.id();
+                let uint_id = self.ty_id(&uint)?;
+                self.emit(ctx, 130, &[uint_id, last, size, one]); // OpISub
+                let result = self.id();
+                let bool_id = self.ty_id(&Ty::Bool)?;
+                self.emit(ctx, 170, &[bool_id, result, lane, last]); // OpIEqual
+                Ok(Val::R(result, Ty::Bool))
             }
             "simd_ballot" => {
                 Self::arity(name, args, 1)?;
