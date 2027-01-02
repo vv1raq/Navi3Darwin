@@ -386,16 +386,13 @@ void RDNA3Driver::InitRings()
                 return;
             }
             UnmapSdmaRing(ivars);
+            if (ivars->cleanupFailed) return;
             rdna3_sdma_fini(&ivars->core, &ivars->sdma);
             rdna3_sdma_emit_fini(&ivars->sdma_emit);
             ResetSdmaState(&ivars->sdma);
         }
         if (gfxReady) {
-            if (rdna3_gfx_stop(&ivars->core, &ivars->gfx)) {
-                ivars->cleanupFailed = true;
-                return;
-            }
-            UnmapGfxRing(ivars);
+            if (StopMappedGfx(ivars)) return;
             rdna3_gfx_ring_fini(&ivars->gfx_ring);
             ResetGfxState(&ivars->gfx);
         }
@@ -926,8 +923,7 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
                 st.cp_stat, st.rb_active, st.grbm_soft_reset,
                 st.rlc_cntl, st.me_cntl, st.mec_cntl);
             /* Do not leave partially staged/started GFX firmware behind. */
-            (void)rdna3_gfx_stop(&ivars->core, &ivars->gfx);
-            UnmapGfxRing(ivars);
+            if (StopMappedGfx(ivars)) return kIOReturnIOError;
             rdna3_gfx_ring_fini(&ivars->gfx_ring);
             ResetGfxState(&ivars->gfx);
             ivars->gfx_ring_gart = 0;
@@ -955,8 +951,7 @@ kern_return_t RDNA3Driver::LoadGCFirmware(uint32_t slot, uint32_t size, uint32_t
                 st.cp_stat, st.rb_active, st.rb_cntl, st.grbm_soft_reset,
                 st.rlc_cntl, st.me_cntl, st.mec_cntl);
             /* Do not leave a half-started CP exposed as usable. */
-            (void)rdna3_gfx_stop(&ivars->core, &ivars->gfx);
-            UnmapGfxRing(ivars);
+            if (StopMappedGfx(ivars)) return kIOReturnIOError;
             rdna3_gfx_ring_fini(&ivars->gfx_ring);
             ResetGfxState(&ivars->gfx);
             ivars->gfx_ring_gart = 0;
@@ -1282,8 +1277,7 @@ void RDNA3Driver::StartFirmware()
     if (!rc) rc = rdna3_gfx_mec_start(&ivars->core, &ivars->gfx);
     if (rc) {
         LOG("FW: CP start failed: %d (stage %u)", rc, (unsigned)ivars->gfx.fail_stage);
-        (void)rdna3_gfx_stop(&ivars->core, &ivars->gfx);
-        UnmapGfxRing(ivars);
+        if (StopMappedGfx(ivars)) return;
         rdna3_gfx_ring_fini(&ivars->gfx_ring);
         ResetGfxState(&ivars->gfx);
         (void)rdna3_mes_stop(&ivars->core, &ivars->mes);
@@ -1296,8 +1290,7 @@ void RDNA3Driver::StartFirmware()
     rc = rdna3_gfx_smoke_submit(&ivars->core, &ivars->gfx, &ivars->gfx_ring, 100, &fence);
     if (rc) {
         LOG("FW: CP started but wrote no fence: %d", rc);
-        (void)rdna3_gfx_stop(&ivars->core, &ivars->gfx);
-        UnmapGfxRing(ivars);
+        if (StopMappedGfx(ivars)) return;
         rdna3_gfx_ring_fini(&ivars->gfx_ring);
         ResetGfxState(&ivars->gfx);
         (void)rdna3_mes_stop(&ivars->core, &ivars->mes);
@@ -1468,7 +1461,7 @@ void RDNA3Driver::TeardownHardware()
         int mesRc = rdna3_mes_stop(&ivars->core, &ivars->mes);
         if (mesRc) { ivars->cleanupFailed = true; LOG("MES stop failed during teardown: %d", mesRc); }
 
-        int gfxRc = rdna3_gfx_stop(&ivars->core, &ivars->gfx);
+        int gfxRc = StopMappedGfx(ivars);
         if (gfxRc) { ivars->cleanupFailed = true; LOG("GFX stop failed during teardown: %d", gfxRc); }
 
         for (uint32_t i = 0; i < RDNA3_SDMA_MAX_INSTANCES && i < ivars->sdma.num_instances; i++) {
@@ -1476,8 +1469,6 @@ void RDNA3Driver::TeardownHardware()
             int sRc = rdna3_sdma_stop(&ivars->core, &ivars->sdma, i);
             if (sRc) { ivars->cleanupFailed = true; LOG("SDMA%u stop failed during teardown: %d", i, sRc); }
         }
-        /* Release SDMA DMA/queue state (idempotent; frees only slots still owned). */
-        if (!ivars->cleanupFailed) rdna3_sdma_fini(&ivars->core, &ivars->sdma);
     }
 
     /* PSP ring/TMR are GART-mapped: destroy before GMC teardown. */
@@ -1492,8 +1483,12 @@ void RDNA3Driver::TeardownHardware()
     memset(&ivars->psp_ring, 0, sizeof(ivars->psp_ring));
 
     /* Unmap ring GART windows while GMC tables are still valid. */
-    UnmapGfxRing(ivars);
     UnmapSdmaRing(ivars);
+    if (ivars->cleanupFailed) {
+        ivars->coreReady = ivars->hardwareEnabled = false;
+        return;
+    }
+    if (ivars->coreReady) rdna3_sdma_fini(&ivars->core, &ivars->sdma);
 
     if (ivars->coreReady) {
         int gmcRc = RDNA3_OK;

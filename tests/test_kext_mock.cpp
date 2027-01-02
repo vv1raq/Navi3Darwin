@@ -22,6 +22,28 @@ struct MockReadyDriver : RDNA3Driver {
     void registerService() override { ++publications; }
     void PMinit() override { ++registrations; }
 
+    void testFailedRingUnmap() {
+        assert(init(nullptr));
+        ivars->coreReady = ivars->started = true;
+        ivars->power = RDNA3Power::Performance;
+        ivars->gmc.ready = 1;
+        assert(DriverReady(ivars));
+        ivars->gfx.ring_slot = 3;
+        ivars->gfx.ring_gpu = ivars->gfx_ring_gart = 0x2000;
+        ivars->gfx_ring_gart_pages = 1;
+        assert(StopMappedGfx(ivars) == RDNA3_E_IO);
+        assert(ivars->cleanupFailed && !DriverReady(ivars));
+        assert(ivars->gfx.ring_slot == 3 && ivars->gfx_ring_gart == 0x2000);
+        assert(ivars->gfx.ring_gpu == 0x2000 && ivars->gfx_ring_gart_pages == 1);
+        ivars->cleanupFailed = false;
+        ivars->sdma_ring_gart = 0x3000;
+        ivars->sdma_ring_gart_pages = 2;
+        UnmapSdmaRing(ivars);
+        assert(ivars->cleanupFailed && !DriverReady(ivars));
+        assert(ivars->sdma_ring_gart == 0x3000 && ivars->sdma_ring_gart_pages == 2);
+        free();
+    }
+
     void testInterruptCleanup() {
         assert(init(nullptr));
         auto* loop = ivars->workLoop = IOWorkLoop::workLoop();
@@ -342,6 +364,8 @@ int main() {
     test_navi31_pci_failure();
     test_dma_lifetime();
     IOPCIDevice provider;
+    auto* failedUnmap = new MockReadyDriver();
+    failedUnmap->testFailedRingUnmap();
     auto* interrupts = new MockReadyDriver();
     interrupts->testInterruptCleanup();
     auto* deferred = new MockReadyDriver();

@@ -391,7 +391,8 @@ static kern_return_t K(int rc)
 
 static inline bool DriverReady(RDNA3Driver::IVars* iv)
 {
-    return iv && iv->coreReady && iv->started && !iv->stopping && RDNA3PowerActive(iv->power);
+    return iv && iv->coreReady && iv->started && !iv->stopping &&
+           !iv->cleanupFailed && !iv->ihMemoryLeaked && RDNA3PowerActive(iv->power);
 }
 
 static inline bool DriverBringupReady(RDNA3Driver::IVars* iv)
@@ -408,20 +409,38 @@ static inline void DriverUnlock(RDNA3Driver::IVars* iv) { if (iv && iv->lock) IO
 
 static void UnmapGfxRing(RDNA3Driver::IVars* ivars)
 {
-    if (!ivars || !ivars->gfx_ring_gart || !ivars->gmc.ready) return;
-    if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ivars->gfx_ring_gart, ivars->gfx_ring_gart_pages))
+    if (!ivars || !ivars->gfx_ring_gart) return;
+    if (!ivars->gmc.ready || rdna3_gart_unmap(&ivars->core, &ivars->gmc, ivars->gfx_ring_gart, ivars->gfx_ring_gart_pages)) {
         LOG("GFX ring GART unmap failed");
+        ivars->cleanupFailed = true;
+        return;
+    }
     ivars->gfx_ring_gart = 0;
     ivars->gfx_ring_gart_pages = 0;
     ivars->gfx.ring_gpu = 0;
     ivars->gfx.wb_gpu = 0;
 }
 
+static int StopMappedGfx(RDNA3Driver::IVars* ivars)
+{
+    int rc = rdna3_gfx_quiesce(&ivars->core, &ivars->gfx);
+    if (!rc) {
+        UnmapGfxRing(ivars);
+        if (ivars->gfx_ring_gart) rc = RDNA3_E_IO;
+    }
+    if (!rc) rc = rdna3_gfx_release_stopped(&ivars->core, &ivars->gfx);
+    if (rc) ivars->cleanupFailed = true;
+    return rc;
+}
+
 static void UnmapSdmaRing(RDNA3Driver::IVars* ivars)
 {
-    if (!ivars || !ivars->sdma_ring_gart || !ivars->gmc.ready) return;
-    if (rdna3_gart_unmap(&ivars->core, &ivars->gmc, ivars->sdma_ring_gart, ivars->sdma_ring_gart_pages))
+    if (!ivars || !ivars->sdma_ring_gart) return;
+    if (!ivars->gmc.ready || rdna3_gart_unmap(&ivars->core, &ivars->gmc, ivars->sdma_ring_gart, ivars->sdma_ring_gart_pages)) {
         LOG("SDMA ring GART unmap failed");
+        ivars->cleanupFailed = true;
+        return;
+    }
     ivars->sdma_ring_gart = 0;
     ivars->sdma_ring_gart_pages = 0;
     if (ivars->sdma.num_instances > 0) {

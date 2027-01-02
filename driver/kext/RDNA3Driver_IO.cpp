@@ -690,10 +690,16 @@ kern_return_t RDNA3Driver::RecoverSource(uint32_t kind, uint32_t instance)
         if (instance >= RDNA3_SDMA_MAX_INSTANCES) return kIOReturnBadArgument;
         if (ivars->sdma.num_instances <= instance) return kIOReturnNotReady;
         LOG("RECOVERY: SDMA%u source recovery requested", instance);
-        int rc = rdna3_sdma_soft_reset(&ivars->core, &ivars->sdma, instance);
-        if (rc) LOG("SDMA%u: soft reset failed during source recovery: %d", instance, rc);
-        rc = rdna3_sdma_start(&ivars->core, &ivars->sdma, instance);
+        if (ivars->sdma.ring[instance].ring_slot >= RDNA3_MAX_DMA) return kIOReturnNotReady;
+        int rc = rdna3_sdma_stop(&ivars->core, &ivars->sdma, instance);
+        if (!rc) rc = rdna3_sdma_soft_reset(&ivars->core, &ivars->sdma, instance);
+        if (!rc) rc = rdna3_sdma_start(&ivars->core, &ivars->sdma, instance);
         if (rc) {
+            if (rdna3_sdma_stop(&ivars->core, &ivars->sdma, instance)) {
+                ivars->cleanupFailed = true;
+                ivars->enginesReady = false;
+                removeProperty("RDNA3AcceleratorReady");
+            }
             LOG("SDMA%u: restart failed during source recovery: %d", instance, rc);
             messageClients(kRDNA3MessageEvent,
                            (void*)rdna3_event_pack(RDNA3_EVT_RECOVERY, 2u, (uint64_t)instance + 1));
@@ -763,40 +769,50 @@ kern_return_t RDNA3Driver::GPURecovery()
     if (ivars->ihMemoryLeaked) return kIOReturnNotPermitted;
 
     ivars->recovering = true;
+    auto abortRecovery = [this](int rc) {
+        ivars->cleanupFailed = true;
+        ivars->enginesReady = false;
+        ivars->recovering = false;
+        removeProperty("RDNA3AcceleratorReady");
+        return K(rc);
+    };
     DumpEngineState(ivars, "recovery.begin");
 
-    /* Best-effort halt: keep going to reach a consistent quiesced state. */
+    StopIH();
+    if (ivars->ihMemoryLeaked) return abortRecovery(RDNA3_E_IO);
     int firstErr = RDNA3_OK;
     int mesRc = rdna3_mes_stop(&ivars->core, &ivars->mes);
     if (mesRc) {
         LOG("MES stop failed during recovery: %d", mesRc);
-        if (!firstErr) firstErr = mesRc;
+        return abortRecovery(mesRc);
     }
     /* MES state is not rebuilt here; user space must reload MES firmware. */
     ivars->mes.running = 0;
     ivars->mes.booted = 0;
     ivars->mes.kiq_booted = 0;
-    int gfxRc = rdna3_gfx_stop(&ivars->core, &ivars->gfx);
+    int gfxRc = StopMappedGfx(ivars);
     if (gfxRc) {
         LOG("GFX stop failed during recovery: %d", gfxRc);
-        if (!firstErr) firstErr = gfxRc;
+        return abortRecovery(gfxRc);
     }
     /* Best-effort hard reset of hung CP/GFX block before rebuilding rings. */
     if (!ivars->gfx.gc_base) (void)rdna3_gfx_probe(&ivars->core, &ivars->gfx);
     if (ivars->gfx.gc_base) {
         SetGfxMapper(ivars);
         int rst = rdna3_gfx_soft_reset(&ivars->core, &ivars->gfx);
-        if (rst) LOG("GFX soft reset during recovery failed: %d", rst);
+        if (rst) return abortRecovery(rst);
     }
-    if (ivars->sdma.num_instances > 0) {
-        int sRc = rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0);
-        if (sRc) LOG("SDMA stop failed during recovery: %d", sRc);
-        (void)rdna3_sdma_soft_reset(&ivars->core, &ivars->sdma, 0);
+    for (uint32_t i = 0; i < ivars->sdma.num_instances && i < RDNA3_SDMA_MAX_INSTANCES; ++i) {
+        if (ivars->sdma.ring[i].ring_slot >= RDNA3_MAX_DMA) continue;
+        int sRc = rdna3_sdma_stop(&ivars->core, &ivars->sdma, i);
+        if (sRc) return abortRecovery(sRc);
+        sRc = rdna3_sdma_soft_reset(&ivars->core, &ivars->sdma, i);
+        if (sRc) return abortRecovery(sRc);
     }
 
-    StopIH();
-    UnmapGfxRing(ivars);
     UnmapSdmaRing(ivars);
+    if (ivars->cleanupFailed) return abortRecovery(RDNA3_E_IO);
+    rdna3_sdma_fini(&ivars->core, &ivars->sdma);
 
     /* Drop stale ring objects before rebuilding. core_shutdown is not used here because
      * the core/GMC may remain valid; destroy rings explicitly. */
@@ -810,8 +826,7 @@ kern_return_t RDNA3Driver::GPURecovery()
         int rc = rdna3_gmc_init(&ivars->core, &ivars->gmc, nullptr);
         if (rc) {
             LOG("GMC init failed during recovery: %d", rc);
-            ivars->recovering = false;
-            return K(rc);
+            return abortRecovery(rc);
         }
         ivars->core.gart_aperture_valid = 1;
         ivars->core.gart_start = ivars->gmc.info.gartStart;
@@ -824,6 +839,7 @@ kern_return_t RDNA3Driver::GPURecovery()
         if (rdna3_gfx_init_ring(&ivars->core, &ivars->gfx, RDNA3_GFX_RING_SIZE) == RDNA3_OK) {
             ivars->gfx.doorbell_index = RDNA3_GFX_DOORBELL_INDEX;
             MapGfxRing(ivars);
+            if (!ivars->gfx_ring_gart) return abortRecovery(RDNA3_E_IO);
             (void)rdna3_gfx_ring_init(&ivars->gfx_ring, &ivars->core, &ivars->gfx);
         } else {
             LOG("GFX ring reinit failed during recovery");
@@ -838,9 +854,13 @@ kern_return_t RDNA3Driver::GPURecovery()
     if (rdna3_sdma_probe(&ivars->core, &ivars->sdma) == RDNA3_OK) {
         if (rdna3_sdma_ring_init(&ivars->core, &ivars->sdma, 0, RDNA3_SDMA_RING_SIZE) == RDNA3_OK) {
             MapSdmaRing(ivars);
+            if (!ivars->sdma_ring_gart) return abortRecovery(RDNA3_E_IO);
             (void)rdna3_sdma_emit_init(&ivars->sdma_emit, &ivars->core, &ivars->sdma, 0);
             int src = rdna3_sdma_start(&ivars->core, &ivars->sdma, 0);
-            if (src) LOG("SDMA0 restart skipped/failed during recovery: %d", src);
+            if (src) {
+                if (rdna3_sdma_stop(&ivars->core, &ivars->sdma, 0)) return abortRecovery(src);
+                firstErr = src;
+            }
         } else {
             LOG("SDMA ring reinit failed during recovery");
         }
@@ -851,8 +871,7 @@ kern_return_t RDNA3Driver::GPURecovery()
     int ringRc = rdna3_ring_create_all(&ivars->core, RDNA3_RING_DEFAULT_SLOTS);
     if (ringRc != RDNA3_OK) {
         LOG("ring recreate failed during recovery: %d", ringRc);
-        ivars->recovering = false;
-        return K(ringRc);
+        return abortRecovery(ringRc);
     }
     ivars->ringsCreated = true;
 
@@ -862,6 +881,7 @@ kern_return_t RDNA3Driver::GPURecovery()
             rdna3_ring_irq_attach(&ivars->core, i);
     }
 
+    if (ivars->ihMemoryLeaked) return abortRecovery(RDNA3_E_IO);
     /* Reload firmware and restart engines after reset (PSP path). */
     if (!firstErr && ivars->pspFwLoaded) {
         const rdna3_psp_boot_info_t& b = ivars->pspBoot;
@@ -899,6 +919,7 @@ kern_return_t RDNA3Driver::GPURecovery()
     }
 
     DumpEngineState(ivars, firstErr ? "recovery.end.error" : "recovery.end.ok");
+    if (firstErr) abortRecovery(firstErr);
     ivars->recovering = false;
     {
         uint8_t src = firstErr ? 1u : 0u;

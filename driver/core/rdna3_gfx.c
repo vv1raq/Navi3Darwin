@@ -409,6 +409,12 @@ int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx)
 }
 int rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx)
 {
+    int rc = rdna3_gfx_quiesce(c, gfx);
+    return rc ? rc : rdna3_gfx_release_stopped(c, gfx);
+}
+
+int rdna3_gfx_quiesce(rdna3_core_t* c, rdna3_gfx_t* gfx)
+{
     if (!c || !gfx) return RDNA3_E_INVAL;
 
     /* Stop every engine before releasing any RS64 or ring allocation. On a
@@ -429,11 +435,18 @@ int rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx)
     }
 
     if (c->hal.mmio_write32 && gfx->gc_num_base) {
-        (void)rdna3_reg_write(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), 0);
-        (void)rdna3_reg_write(c, gc_reg0(gfx, GC_CP_RB0_CNTL), 0);
-        if (gfx->doorbell_index)
-            (void)rdna3_reg_write(c, gc_reg0(gfx, GC_CP_RB_DOORBELL_CONTROL), 0);
+        int rc = rdna3_reg_write(c, gc_reg0(gfx, GC_CP_RB_ACTIVE), 0);
+        if (!rc) rc = rdna3_reg_write(c, gc_reg0(gfx, GC_CP_RB0_CNTL), 0);
+        if (!rc && gfx->doorbell_index)
+            rc = rdna3_reg_write(c, gc_reg0(gfx, GC_CP_RB_DOORBELL_CONTROL), 0);
+        if (rc) return rc;
     }
+    return RDNA3_OK;
+}
+
+int rdna3_gfx_release_stopped(rdna3_core_t* c, rdna3_gfx_t* gfx)
+{
+    if (!c || !gfx) return RDNA3_E_INVAL;
     for (uint32_t i = 0; i < RDNA3_GFX_RS64_BUFS; i++)
         rs64_release(c, gfx, i);
     gfx_csib_release(c, gfx);

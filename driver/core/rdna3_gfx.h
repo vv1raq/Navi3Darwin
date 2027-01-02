@@ -156,6 +156,10 @@ uint64_t rdna3_gfx_ring_addr(const rdna3_gfx_t* gfx);
 uint64_t rdna3_gfx_wb_addr(const rdna3_gfx_t* gfx);
 int rdna3_gfx_start(rdna3_core_t* c, rdna3_gfx_t* gfx);
 int rdna3_gfx_stop(rdna3_core_t* c, rdna3_gfx_t* gfx);
+/* Split shutdown for callers with an external ring mapping. Release only
+ * after successful quiesce and removal of the GART mapping. */
+int rdna3_gfx_quiesce(rdna3_core_t* c, rdna3_gfx_t* gfx);
+int rdna3_gfx_release_stopped(rdna3_core_t* c, rdna3_gfx_t* gfx);
 
 /* gfx_v11_0_constants_init(): GRBM read timeout, golden registers, per-VMID
  * SH_MEM_CONFIG/SH_MEM_BASES and compute-VMID (8..15) GDS/debug setup.

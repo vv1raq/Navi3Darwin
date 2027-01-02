@@ -51,10 +51,14 @@ static void run(uint8_t gc_rev, uint8_t mm_rev)
 
     /* A hub that never acknowledges. */
     ack_dead = 1;
+    assert(rdna3_gart_unmap(&core, &gmc, b, 2) == RDNA3_E_TIMEDOUT);
+    assert(rdna3_gart_validate_range(&gmc, b, 4096) == RDNA3_E_NOENT);
+    assert(rdna3_gart_validate_range(&gmc, b - 4, 8) == RDNA3_E_NOENT);
     assert(rdna3_vm_map(&core, &gmc, 1, 0x10000, 0, 0x1000, RDNA3_VM_READ) == RDNA3_E_TIMEDOUT);
     assert(rdna3_vm_pt_lookup(&gmc.vm[0], 0x10000, &pte) == RDNA3_E_NOENT);
     assert(rdna3_vm_destroy(&core, &gmc, 2) == RDNA3_E_TIMEDOUT && gmc.vm[1].used);
     ack_dead = 0;
+    assert(rdna3_gart_unmap(&core, &gmc, b, 2) == RDNA3_OK);
     assert(rdna3_vm_destroy(&core, &gmc, 2) == RDNA3_OK);
     assert(rdna3_vm_destroy(&core, &gmc, 2) == RDNA3_E_INVAL);
     assert(rdna3_vm_destroy(&core, &gmc, 0) == RDNA3_E_INVAL);

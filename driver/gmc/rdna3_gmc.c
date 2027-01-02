@@ -696,8 +696,11 @@ int rdna3_gart_validate_range(const rdna3_gmc_t* g, uint64_t gpu_addr, uint64_t 
     uint64_t first = (gpu_addr - g->info.gartStart) / RDNA3_GPU_PAGE_SIZE;
     uint64_t last = (end - 1u - g->info.gartStart) / RDNA3_GPU_PAGE_SIZE;
     if (last >= g->gart_pages) return RDNA3_E_INVAL;
+    /* A failed TLB flush keeps the range reserved after clearing its PTEs. */
+    if (!g->gart.cpu) return RDNA3_E_NOTREADY;
     for (uint64_t p = first; p <= last; p++)
-        if (!gart_busy(g, (uint32_t)p)) return RDNA3_E_NOENT;
+        if (!gart_busy(g, (uint32_t)p) || !(g->gart.cpu[p] & RDNA3_PTE_VALID))
+            return RDNA3_E_NOENT;
     return RDNA3_OK;
 }
 
