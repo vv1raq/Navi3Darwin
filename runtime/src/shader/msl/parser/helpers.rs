@@ -29,6 +29,7 @@ fn msl_type_size_align(ty: &Ty, structs: &[StructDef]) -> Result<(u32, u32), Str
         }
         match ty {
             Ty::Bool => Ok((1, 1)),
+            Ty::Ptr(..) => Ok((8, 8)),
             Ty::Int(w, _) | Ty::Float(w) => {
                 let b = (*w / 8).max(1);
                 Ok((b, b))

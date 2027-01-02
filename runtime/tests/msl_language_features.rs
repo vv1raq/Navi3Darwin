@@ -53,5 +53,7 @@ fn integer_builtins() {
 #[test]
 fn rejected_forms() {
     let src = "kernel void f(device int *u [[buffer(0)]]) { u[0] = addsat(u[0], 1); }";
-    assert!(compile_source(src).unwrap_err().contains("signed `addsat`"));
+    compile_source(src).unwrap();
+    assert!(compile_source(&src.replace("addsat(u[0], 1)", "addsat(1.0f, 2.0f)")).is_err());
+    assert!(compile_source(&src.replace("addsat(u[0], 1)", "addsat(u[0])")).is_err());
 }

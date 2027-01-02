@@ -195,10 +195,7 @@ impl Parser {
                 if name == "sizeof" || name == "alignof" {
                     let is_align = name == "alignof";
                     self.pos += 1;
-                    self.expect_op("(")?;
-                    let _ = self.parse_quals()?;
-                    let ty = self.parse_type(None)?.ty;
-                    self.expect_op(")")?;
+                    let ty = self.size_operand()?;
                     let (size, align) = msl_type_size_align(&ty, &self.structs)?;
                     return Ok(i64::from(if is_align { align } else { size }));
                 }

@@ -96,7 +96,7 @@ impl Compiler {
                 return Ok(None);
             }
             // Copy-in / copy-out, valid for any lvalue including members and elements.
-            let place = self.eval_place(ctx, arg).ok();
+            let place = if read_only { None } else { self.eval_place(ctx, arg).ok() };
             let value = match &place {
                 Some(pl) => self.load_place(ctx, pl)?,
                 None => v.clone(),
@@ -170,6 +170,50 @@ impl Compiler {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    fn pointer_value(&mut self, ctx: &mut FnCtx, value: Val, expected: Option<&Ty>) -> Result<(u32, Ty), String> {
+        let (ptr, elem, sc) = match value {
+            Val::Buf(br) if br.is_array => (self.buf_elem_ptr(ctx, &br, &[], &br.elem)?, br.elem, br.sc),
+            Val::R(id, Ty::Ptr(inner, sc)) => (id, *inner, sc),
+            _ => return Err("pointer initializer requires a pointer".into()),
+        };
+        if !matches!(sc, SC_STORAGE_BUFFER | SC_WORKGROUP | SC_FUNCTION) {
+            return Err("unsupported local pointer address space".into());
+        }
+        let ty = if sc == SC_FUNCTION { Ty::Ptr(Box::new(elem), sc) }
+                 else { self.variable_pointer_ty(&elem, sc)? };
+        if expected.is_some_and(|target| *target != ty) {
+            return Err("incompatible pointer initializer".into());
+        }
+        Ok((ptr, ty))
+    }
+
+    fn bind_pointer(&mut self, ctx: &mut FnCtx, name: &str, ptr: u32, ty: Ty) -> Result<(), String> {
+        if matches!(ty, Ty::Ptr(_, SC_FUNCTION)) {
+            // Logical addressing cannot put a Function pointer in OpVariable.
+            let scope = ctx.scopes.last_mut().ok_or("missing alias scope")?;
+            scope.insert(name.into(), Local { ptr, ty, sc: SC_FUNCTION });
+        } else {
+            let slot = self.add_local(ctx, name, &ty)?;
+            self.store(ctx, slot, ptr);
+        }
+        Ok(())
+    }
+
+    fn update_pointer(&mut self, ctx: &mut FnCtx, place: &Place, op: BinOp, delta: Val, post: bool) -> Result<Val, String> {
+        let ty = place_type(place).clone();
+        let Ty::Ptr(elem, sc @ (SC_STORAGE_BUFFER | SC_WORKGROUP)) = &ty else {
+            return Err("pointer arithmetic requires device or threadgroup storage".into());
+        };
+        let Val::R(ptr, _) = self.load_place(ctx, place)? else {
+            return Err("pointer update requires a local pointer variable".into());
+        };
+        let before = BufferRef { ptr, elem: (**elem).clone(), sc: *sc, is_array: true, raw: true };
+        let after = self.offset_pointer(ctx, before.clone(), op, delta)?;
+        let (id, _) = self.pointer_value(ctx, after.clone(), Some(&ty))?;
+        self.store_place(ctx, place, id, &ty)?;
+        Ok(if post { Val::Buf(before) } else { after })
     }
 
     fn offset_pointer(&mut self, ctx: &mut FnCtx, br: BufferRef, op: BinOp, r: Val) -> Result<Val, String> {
@@ -250,10 +294,13 @@ impl Compiler {
             "sinpi" => (1, "sin(__a0 * 3.14159265359f)"),
             "cospi" => (1, "cos(__a0 * 3.14159265359f)"),
             "tanpi" => (1, "tan(__a0 * 3.14159265359f)"),
+            "asinpi" => (1, "asin(__a0) * 0.3183098861837907f"),
+            "acospi" => (1, "acos(__a0) * 0.3183098861837907f"),
+            "atanpi" => (1, "atan(__a0) * 0.3183098861837907f"),
+            "atan2pi" => (2, "atan2(__a0, __a1) * 0.3183098861837907f"),
             "length_squared" => (1, "dot(__a0, __a0)"),
             "distance_squared" => (2, "dot(__a0 - __a1, __a0 - __a1)"),
             "powr" => (2, "pow(__a0, __a1)"),
-            "copysign" => (2, "select(abs(__a0), -abs(__a0), __a1 < 0.0f)"),
             "fdim" => (2, "max(__a0 - __a1, __a0 - __a0)"),
             "max3" => (3, "max(__a0, max(__a1, __a2))"),
             "min3" => (3, "min(__a0, min(__a1, __a2))"),
@@ -268,11 +315,26 @@ impl Compiler {
             let (id, ty) = self.as_rvalue(ctx, v)?;
             values.push(Val::R(id, ty));
         }
-        for (i, v) in values.into_iter().enumerate() {
-            ctx.names.insert(format!("__a{i}"), v);
-        }
+        self.expand_library_expr(ctx, body, values)
+    }
+
+    fn expand_library_expr(&mut self, ctx: &mut FnCtx, body: &str, values: Vec<Val>) -> Result<Option<Val>, String> {
         let expr = parse_snippet(body)?;
-        self.eval(ctx, &expr).map(Some)
+        let mut saved = Vec::new();
+        for (i, v) in values.into_iter().enumerate() {
+            let key = format!("__a{i}");
+            let old = ctx.names.insert(key.clone(), v);
+            saved.push((key, old));
+        }
+        let result = self.eval(ctx, &expr);
+        for (key, old) in saved {
+            if let Some(value) = old {
+                ctx.names.insert(key, value);
+            } else {
+                ctx.names.remove(&key);
+            }
+        }
+        result.map(Some)
     }
 
     /// `[[function_constant(n)]]` becomes a specialization constant with SpecId `n`.

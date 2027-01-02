@@ -13,6 +13,25 @@ fn validate_semantics(module: &Module) -> Result<(), String> {
         }
     }
     for function in module.funcs.iter().chain(module.template_funcs.iter().map(|t| &t.func)) {
+        if let Some(symbol) = function.name.rsplit("::").next().and_then(|n| n.strip_prefix("operator"))
+            .filter(|s| !s.is_empty() && !s.starts_with(char::is_alphanumeric) && !s.starts_with('_')) {
+            let member = function.params.first().is_some_and(|p| p.name == "this");
+            let count = function.params.len();
+            let valid = match symbol {
+                "()" => member,
+                "[]" => member && count == 2,
+                "!" | "~" => count == 1,
+                "+" | "-" => count == 1 || count == 2,
+                _ => count == 2,
+            };
+            if !valid || function.stage.is_some() {
+                return Err(format!("invalid signature for operator{symbol}"));
+            }
+            if !function.params.iter().any(|p| matches!(p.ty, Ty::Struct(_)) ||
+                (p.is_ref && matches!(&p.ty, Ty::Ptr(inner, _) if matches!(**inner, Ty::Struct(_))))) {
+                return Err(format!("operator{symbol} requires a class operand"));
+            }
+        }
         let Some(body) = &function.body else { continue; };
         let mut checker = StatementChecker {
             origins: vec![HashMap::new()],
@@ -123,17 +142,33 @@ impl StatementChecker {
         }
     }
 
-    fn expression(&self, expression: &Expr) -> Result<(), String> {
+    fn expression(&mut self, expression: &Expr) -> Result<(), String> {
         fn assignable(expression: &Expr) -> bool {
             matches!(expression, Expr::Ident(_) | Expr::Member(..) | Expr::Index(..)
                 | Expr::Unary(UnOp::Deref, _))
         }
         match expression {
-            Expr::Assign(_, target, value) => {
+            Expr::Assign(op, target, value) => {
                 if !assignable(target) { return Err("assignment requires a modifiable lvalue".into()); }
                 self.expression(target)?;
-                if let Some(ty) = self.expression_type(target) { self.check_conversion(value, &ty)?; }
-                self.expression(value)
+                if let Some(ty) = self.expression_type(target) {
+                    if matches!(ty, Ty::Ptr(..)) && *op != AssignOp::Assign {
+                        if !matches!(op, AssignOp::Add | AssignOp::Sub)
+                            || self.expression_type(value).is_some_and(|t| !matches!(t, Ty::Int(..))) {
+                            return Err("pointer update requires an integer offset".into());
+                        }
+                    } else { self.check_conversion(value, &ty)?; }
+                }
+                self.expression(value)?;
+                if let Expr::Ident(n) = target.as_ref() {
+                    if matches!(self.expression_type(target), Some(Ty::Ptr(..))) && self.points_to_automatic(value) {
+                        // Keep a possible local origin across conditional assignments.
+                        if let Some(origin) = self.origins.iter_mut().rev().find_map(|s| s.get_mut(n)) {
+                            *origin = true;
+                        }
+                    }
+                }
+                Ok(())
             }
             Expr::Unary(operation, operand) => {
                 if matches!(operation, UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec | UnOp::AddrOf)
@@ -157,6 +192,10 @@ impl StatementChecker {
             Expr::Construct(_, arguments) | Expr::TemplateCall(_, _, arguments)
             | Expr::InitList(arguments) | Expr::Comma(arguments) => {
                 arguments.iter().try_for_each(|argument| self.expression(argument))
+            }
+            Expr::Cast(target @ Ty::Ptr(..), value, _) => {
+                self.check_conversion(value, target)?;
+                self.expression(value)
             }
             Expr::Cast(_, value, _) | Expr::Member(value, _, _) => self.expression(value),
             _ => Ok(()),

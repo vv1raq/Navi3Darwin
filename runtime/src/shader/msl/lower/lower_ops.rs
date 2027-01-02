@@ -75,6 +75,10 @@ impl Compiler {
     }
 
     fn common_type(&self, a: &Ty, b: &Ty) -> Result<Ty, String> {
+        Self::arithmetic_type(a, b)
+    }
+
+    fn arithmetic_type(a: &Ty, b: &Ty) -> Result<Ty, String> {
         if a == b {
             return Ok(a.clone());
         }
@@ -138,10 +142,10 @@ impl Compiler {
             (Ty::Float(_), Ty::Float(_)) => {
                 self.emit(ctx, 115, &[tid, out, id]);
             }
-            (Ty::Float(_), Ty::Int(_, true)) => {
+            (Ty::Float(_), Ty::Int(_, false)) => {
                 self.emit(ctx, 109, &[tid, out, id]);
             }
-            (Ty::Float(_), Ty::Int(_, false)) => {
+            (Ty::Float(_), Ty::Int(_, true)) => {
                 self.emit(ctx, 110, &[tid, out, id]);
             }
             (Ty::Int(_, true), Ty::Float(_)) => {
@@ -150,19 +154,25 @@ impl Compiler {
             (Ty::Int(_, false), Ty::Float(_)) => {
                 self.emit(ctx, 112, &[tid, out, id]);
             }
-            (Ty::Int(w1, _), Ty::Int(w2, _)) => {
+            (Ty::Int(w1, src_signed), Ty::Int(w2, dst_signed)) => {
                 if w1 == w2 {
                     self.emit(ctx, 124, &[tid, out, id]);
-                } else if *w1 > *w2 {
-                    if matches!(fe, Ty::Int(_, true)) {
-                        self.emit(ctx, 114, &[tid, out, id]);
-                    } else {
-                        self.emit(ctx, 113, &[tid, out, id]);
-                    }
-                } else if matches!(te, Ty::Int(_, true)) {
-                    self.emit(ctx, 114, &[tid, out, id]);
                 } else {
-                    self.emit(ctx, 113, &[tid, out, id]);
+                    // Extend according to the source sign before reinterpreting the result.
+                    let op = if *src_signed { 114 } else { 113 };
+                    if src_signed == dst_signed {
+                        self.emit(ctx, op, &[tid, out, id]);
+                    } else {
+                        let scalar = Ty::Int(*w2, *src_signed);
+                        let intermediate = match to {
+                            Ty::Vector(_, n) => Ty::Vector(Box::new(scalar), *n),
+                            _ => scalar,
+                        };
+                        let mid = self.ty_id(&intermediate)?;
+                        let converted = self.id();
+                        self.emit(ctx, op, &[mid, converted, id]);
+                        self.emit(ctx, 124, &[tid, out, converted]);
+                    }
                 }
             }
             _ => {
@@ -375,7 +385,7 @@ impl Compiler {
         match e {
             Expr::Ident(_) => true,
             Expr::Member(b, _, _) | Expr::Index(b, _) => Self::is_place_expr(b),
-            Expr::Unary(UnOp::Deref, _) => true,
+            Expr::Unary(UnOp::Deref, _) | Expr::Cast(Ty::Ptr(..), ..) => true,
             _ => false,
         }
     }
@@ -418,7 +428,13 @@ impl Compiler {
             }
             Expr::Ident(name) => {
                 if let Some(l) = self.lookup_local(ctx, name) {
+                    if matches!(l.ty, Ty::Ptr(_, SC_FUNCTION)) {
+                        return Ok(Val::R(l.ptr, l.ty));
+                    }
                     let id = self.load(ctx, l.ptr, &l.ty)?;
+                    if let Ty::Ptr(elem, sc @ (SC_STORAGE_BUFFER | SC_WORKGROUP)) = &l.ty {
+                        return Ok(Val::Buf(BufferRef { ptr: id, elem: (**elem).clone(), sc: *sc, raw: true, is_array: true }));
+                    }
                     return Ok(Val::R(id, l.ty));
                 }
                 if let Some(v) = ctx.names.get(name) {
@@ -480,12 +496,29 @@ impl Compiler {
             Expr::Binary(op, a, b) => {
                 let l = self.eval(ctx, a)?;
                 let r = self.eval(ctx, b)?;
+                let symbol = match op {
+                    BinOp::Add => "+", BinOp::Sub => "-", BinOp::Mul => "*", BinOp::Div => "/",
+                    BinOp::Mod => "%", BinOp::Eq => "==", BinOp::Ne => "!=", BinOp::Lt => "<",
+                    BinOp::Le => "<=", BinOp::Gt => ">", BinOp::Ge => ">=", BinOp::BitAnd => "&",
+                    BinOp::BitOr => "|", BinOp::BitXor => "^", BinOp::Shl => "<<", BinOp::Shr => ">>",
+                    BinOp::And | BinOp::Or => return self.binary(ctx, *op, l, r),
+                };
+                if let Some(v) = self.operator_call(ctx, symbol, &[(a, &l), (b, &r)])? { return Ok(v); }
                 self.binary(ctx, *op, l, r)
             }
             Expr::Assign(op, lhs, rhs) => {
                 let p = self.eval_place(ctx, lhs)?;
                 let pty = place_type(&p).clone();
                 let r = self.eval(ctx, rhs)?;
+                if matches!(pty, Ty::Ptr(..)) && matches!(op, AssignOp::Add | AssignOp::Sub) {
+                    let bop = if *op == AssignOp::Add { BinOp::Add } else { BinOp::Sub };
+                    return self.update_pointer(ctx, &p, bop, r, false);
+                }
+                if matches!(pty, Ty::Ptr(..)) && *op == AssignOp::Assign {
+                    let (id, ty) = self.pointer_value(ctx, r, Some(&pty))?;
+                    self.store_place(ctx, &p, id, &ty)?;
+                    return Ok(Val::R(id, ty));
+                }
                 let (rid, rty) = self.as_rvalue(ctx, r)?;
                 let value = match op {
                     AssignOp::Assign => self.coerce(ctx, rid, &rty, &pty)?,
@@ -569,6 +602,15 @@ impl Compiler {
             Expr::Construct(ty, args) => self.construct(ctx, ty, args),
             Expr::Cast(ty, inner, kind) => {
                 let v = self.eval(ctx, inner)?;
+                if let Ty::Ptr(elem, space) = ty {
+                    let compatible = match &v {
+                        Val::Buf(br) => br.is_array && br.sc == *space && br.elem == **elem,
+                        Val::R(_, from) => from == ty,
+                        _ => false,
+                    };
+                    if compatible { return Ok(v); }
+                    return Err("pointer cast changes address space or pointee type".into());
+                }
                 let (id, from) = self.as_rvalue(ctx, v)?;
                 match kind {
                     CastKind::Convert => {
@@ -612,6 +654,13 @@ impl Compiler {
                 }
             }
             Expr::Index(base, idx) => {
+                if let Expr::Ident(n) = base.as_ref() {
+                    if let Some(Local { ty: Ty::Struct(sid), .. }) = self.lookup_local(ctx, n) {
+                        let method = format!("{}::operator[]", self.struct_base_name(sid));
+                        return self.try_call_user(ctx, &method, &[(**base).clone(), (**idx).clone()])?
+                            .ok_or_else(|| format!("{n} has no matching subscript operator"));
+                    }
+                }
                 let constant = matches!(&**base, Expr::Ident(n)
                     if self.lookup_local(ctx, n).is_none() && self.global_const_map.contains_key(n));
                 if constant {
@@ -653,6 +702,9 @@ impl Compiler {
         match e {
             Expr::Ident(name) => {
                 if let Some(l) = self.lookup_local(ctx, name) {
+                    if matches!(l.ty, Ty::Ptr(_, SC_FUNCTION)) {
+                        return Err("cannot rebind a thread pointer in logical addressing".into());
+                    }
                     return Ok(Place::Ptr {
                         ptr: l.ptr,
                         ty: l.ty,
@@ -720,7 +772,7 @@ impl Compiler {
                     }
                 }
             }
-            Expr::Binary(BinOp::Add | BinOp::Sub, _, _) => match self.eval(ctx, e)? {
+            Expr::Cast(Ty::Ptr(..), ..) | Expr::Binary(BinOp::Add | BinOp::Sub, _, _) => match self.eval(ctx, e)? {
                 Val::Buf(br) => Ok(Place::Buf(br)),
                 _ => Err("expression is not an lvalue".into()),
             },
@@ -841,6 +893,11 @@ impl Compiler {
                 }
             }
             Place::Ptr { ptr, ty, sc } => match &ty {
+                Ty::Ptr(e, space @ (SC_STORAGE_BUFFER | SC_WORKGROUP)) => {
+                    let value = self.load(ctx, ptr, &ty)?;
+                    let br = BufferRef { ptr: value, elem: (**e).clone(), sc: *space, raw: true, is_array: true };
+                    self.index_place(ctx, Place::Buf(br), idx)
+                }
                 Ty::Array(e, _) | Ty::BufArray(e, _, _) | Ty::RuntimeArray(e)
                 | Ty::BufRuntimeArray(e, _) => {
                     let ety = (**e).clone();
@@ -960,9 +1017,13 @@ impl Compiler {
 
     fn eval_unary(&mut self, ctx: &mut FnCtx, op: UnOp, inner: &Expr) -> Result<Val, String> {
         match op {
-            UnOp::Plus => self.eval(ctx, inner),
+            UnOp::Plus => {
+                let v = self.eval(ctx, inner)?;
+                Ok(self.operator_call(ctx, "+", &[(inner, &v)])?.unwrap_or(v))
+            }
             UnOp::Neg => {
                 let v = self.eval(ctx, inner)?;
+                if let Some(result) = self.operator_call(ctx, "-", &[(inner, &v)])? { return Ok(result); }
                 let (id, ty) = self.as_rvalue(ctx, v)?;
                 let elem = scalar_elem(&ty)
                     .ok_or_else(|| format!("cannot negate {ty:?}"))?
@@ -991,6 +1052,7 @@ impl Compiler {
             }
             UnOp::Not => {
                 let v = self.eval(ctx, inner)?;
+                if let Some(result) = self.operator_call(ctx, "!", &[(inner, &v)])? { return Ok(result); }
                 let (id, ty) = self.as_rvalue(ctx, v)?;
                 // `!` on a boolean vector is component-wise.
                 let (id, ty) = match ty {
@@ -1004,6 +1066,7 @@ impl Compiler {
             }
             UnOp::BitNot => {
                 let v = self.eval(ctx, inner)?;
+                if let Some(result) = self.operator_call(ctx, "~", &[(inner, &v)])? { return Ok(result); }
                 let (id, ty) = self.as_rvalue(ctx, v)?;
                 if !matches!(scalar_elem(&ty), Some(Ty::Int(_, _))) {
                     return Err("bitwise not requires an integer operand".into());
@@ -1030,6 +1093,11 @@ impl Compiler {
             UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec => {
                 let p = self.eval_place(ctx, inner)?;
                 let pty = place_type(&p).clone();
+                if matches!(pty, Ty::Ptr(..)) {
+                    let bop = if matches!(op, UnOp::PreInc | UnOp::PostInc) { BinOp::Add } else { BinOp::Sub };
+                    let delta = Val::R(self.const_i32(1)?, Ty::Int(32, true));
+                    return self.update_pointer(ctx, &p, bop, delta, matches!(op, UnOp::PostInc | UnOp::PostDec));
+                }
                 let old = self.load_place(ctx, &p)?;
                 let (oid, oty) = self.as_rvalue(ctx, old)?;
                 let elem = scalar_elem(&oty)
@@ -1200,6 +1268,11 @@ impl Compiler {
     }
 
     fn binary(&mut self, ctx: &mut FnCtx, op: BinOp, l: Val, r: Val) -> Result<Val, String> {
+        if matches!(op, BinOp::Add) {
+            if let Val::Buf(br) = &r {
+                if br.is_array { return self.offset_pointer(ctx, br.clone(), op, l); }
+            }
+        }
         if matches!(op, BinOp::Add | BinOp::Sub) {
             if let Val::Buf(br) = &l {
                 if br.is_array {

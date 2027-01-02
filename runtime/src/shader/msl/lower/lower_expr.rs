@@ -352,6 +352,13 @@ impl Compiler {
     ) -> Result<Val, String> {
         match callee {
             Expr::Ident(name) => {
+                if let Some(Local { ty: Ty::Struct(sid), .. }) = self.lookup_local(ctx, name) {
+                    let method = format!("{}::operator()", self.struct_base_name(sid));
+                    let mut all = vec![callee.clone()];
+                    all.extend_from_slice(args);
+                    return self.try_call_user(ctx, &method, &all)?
+                        .ok_or_else(|| format!("{name} has no matching call operator"));
+                }
                 let norm = normalize_call_name(name);
                 if let Some(result) = self.try_call_user(ctx, norm, args)? {
                     return Ok(result);
@@ -464,6 +471,39 @@ impl Compiler {
         for a in args {
             arg_vals.push(self.eval(ctx, a)?);
         }
+        self.resolve_evaluated_call(ctx, name, args, candidates, arg_vals)
+    }
+
+    fn operator_call(&mut self, ctx: &mut FnCtx, symbol: &str, operands: &[(&Expr, &Val)]) -> Result<Option<Val>, String> {
+        let mut names = vec![format!("operator{symbol}")];
+        let mut user_type = false;
+        for (i, (_, value)) in operands.iter().enumerate() {
+            if let Ty::Struct(sid) = self.val_type(value)? {
+                user_type = true;
+                let owner = self.struct_base_name(sid);
+                if i == 0 { names.push(format!("{owner}::operator{symbol}")); }
+                if let Some((ns, _)) = owner.rsplit_once("::") {
+                    names.push(format!("{ns}::operator{symbol}"));
+                }
+            }
+        }
+        if !user_type { return Ok(None); }
+        let candidates: Vec<_> = self.funcs.iter().enumerate().filter(|(_, f)|
+            names.contains(&f.name) && f.params.len() == operands.len() && f.stage.is_none()
+                && f.body.is_some()).map(|(i, _)| i).collect();
+        let templates: Vec<_> = self.template_funcs.iter().filter(|t|
+            names.contains(&t.func.name) && t.func.params.len() == operands.len()).cloned().collect();
+        if candidates.is_empty() && templates.is_empty() { return Ok(None); }
+        let args: Vec<_> = operands.iter().map(|(e, _)| (*e).clone()).collect();
+        let values = operands.iter().map(|(_, v)| (*v).clone()).collect();
+        if candidates.is_empty() {
+            return self.resolve_template_values(ctx, &names[0], &[], &args, templates, values);
+        }
+        self.resolve_evaluated_call(ctx, &names[0], &args, candidates, values)
+    }
+
+    fn resolve_evaluated_call(&mut self, ctx: &mut FnCtx, name: &str, args: &[Expr],
+                              candidates: Vec<usize>, arg_vals: Vec<Val>) -> Result<Option<Val>, String> {
         let arg_types: Vec<Ty> = arg_vals
             .iter()
             .map(|v| self.val_type(v))
@@ -587,11 +627,13 @@ impl Compiler {
         for a in args {
             arg_vals.push(self.eval(ctx, a)?);
         }
-        let arg_types: Vec<Ty> = arg_vals
-            .iter()
-            .map(|v| self.val_type(v))
-            .collect::<Result<_, _>>()?;
+        self.resolve_template_values(ctx, name, explicit, args, candidates, arg_vals)
+    }
 
+    fn resolve_template_values(&mut self, ctx: &mut FnCtx, name: &str, explicit: &[Ty],
+                               args: &[Expr], candidates: Vec<TemplateFuncDef>,
+                               arg_vals: Vec<Val>) -> Result<Option<Val>, String> {
+        let arg_types: Vec<Ty> = arg_vals.iter().map(|v| self.val_type(v)).collect::<Result<_, _>>()?;
         let mut matched: Vec<(FnDef, u32)> = Vec::new();
         for tmpl in &candidates {
             if tmpl.func.params.len() != arg_types.len() {
@@ -1321,6 +1363,33 @@ impl Compiler {
                 }
                 Ok(Val::R(out, ty))
             }
+            "quad_sum" | "quad_product" | "quad_min" | "quad_max" | "quad_and"
+            | "quad_or" | "quad_xor" | "quad_all" | "quad_any" => {
+                Self::arity(name, args, 1)?;
+                let (value, ty) = self.eval_arg_r(ctx, args, 0)?;
+                let elem = match &ty {
+                    Ty::Vector(e, _) => e.as_ref(),
+                    _ => &ty,
+                };
+                let kind = match name {
+                    "quad_sum" => "add",
+                    "quad_product" => "mul",
+                    "quad_all" | "quad_any" if ty != Ty::Bool =>
+                        return Err(format!("{name} expects bool")),
+                    "quad_all" => "and",
+                    "quad_any" => "or",
+                    _ => &name[5..],
+                };
+                let opcode = Self::simd_group_operand_opcode(elem, kind)?;
+                self.capability(63); // GroupNonUniformArithmetic
+                self.capability(67); // GroupNonUniformClustered
+                let scope = self.simd_scope()?;
+                let four = self.const_u32(4)?;
+                let tid = self.ty_id(&ty)?;
+                let out = self.id();
+                self.emit(ctx, opcode, &[tid, out, scope, 3, value, four]);
+                Ok(Val::R(out, ty))
+            }
             "quad_broadcast" | "quad_shuffle" | "quad_shuffle_xor" => {
                 Self::arity(name, args, 2)?;
                 let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
@@ -1429,7 +1498,7 @@ impl Compiler {
         if name.starts_with("atomic_") {
             return self.atomic_intrinsic(ctx, name, args);
         }
-        if name.starts_with("simd_") || matches!(name, "quad_broadcast" | "quad_shuffle" | "quad_shuffle_xor") {
+        if name.starts_with("simd_") || name.starts_with("quad_") {
             return self.simd_intrinsic(ctx, name, args);
         }
         if let Some(v) = self.extra_builtin(ctx, name, args)? {
@@ -1664,7 +1733,7 @@ impl Compiler {
                 Ok(Val::R(id, ty))
             }
             "fma" | "mad" => self.ext_ternary_float(ctx, "fma", args, GLSL_FMA),
-            "rint" => self.ext_unary_float(ctx, name, args, GLSL_ROUND),
+            "rint" => self.ext_unary_float(ctx, name, args, 2), // RoundEven
             "length" => {
                 Self::arity(name, args, 1)?;
                 let (id, ty) = self.eval_arg_r(ctx, args, 0)?;

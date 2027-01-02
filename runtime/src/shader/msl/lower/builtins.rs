@@ -27,35 +27,87 @@ impl Compiler {
         }
 
         match name {
-            "signbit" => {
-                Self::arity(name, args, 1)?;
-                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
-                let (bits, result) = match &ty {
-                    Ty::Float(32) => (uint.clone(), Ty::Bool),
-                    Ty::Vector(e, n) if **e == f32_ty => (
-                        Ty::Vector(Box::new(uint.clone()), *n),
-                        Ty::Vector(Box::new(Ty::Bool), *n),
-                    ),
-                    _ => return Err("`signbit` requires a float argument".into()),
+            "signbit" | "isnormal" | "copysign" | "isequal" | "isnotequal"
+            | "isless" | "islessequal" | "isgreater" | "isgreaterequal"
+            | "islessgreater" | "isordered" | "isunordered" => {
+                let count = if matches!(name, "signbit" | "isnormal") { 1 } else { 2 };
+                Self::arity(name, args, count)?;
+                let (ids, ty) = self.common_args(ctx, args, count)?;
+                if matches!(ty, Ty::Matrix(..) | Ty::PackedMatrix(..)) {
+                    return Err(format!("{name} requires a scalar or vector"));
+                }
+                let width = match scalar_elem(&ty) {
+                    Some(Ty::Float(w)) => *w,
+                    _ => return Err(format!("{name} requires floating-point operands")),
                 };
-                let raw = self.bitcast_as(ctx, id, &bits)?;
-                // The sign bit is set exactly when the signed view is negative.
-                let signed = match &bits {
-                    Ty::Vector(_, n) => Ty::Vector(Box::new(Ty::Int(32, true)), *n),
-                    _ => Ty::Int(32, true),
+                let shape = |elem| match &ty {
+                    Ty::Vector(_, n) | Ty::PackedVector(_, n) => Ty::Vector(Box::new(elem), *n),
+                    _ => elem,
                 };
-                let raw = self.bitcast_as(ctx, raw, &signed)?;
-                let zero = match &signed {
-                    Ty::Vector(e, _) => {
-                        let z = self.const_bits(e, 0)?;
-                        self.splat(ctx, z, &signed)?
-                    }
-                    _ => self.const_bits(&signed, 0)?,
+                let pred = shape(Ty::Bool);
+                let bool_id = self.ty_id(&pred)?;
+                let binary = |this: &mut Self, ctx: &mut FnCtx, op, tid, a, b| {
+                    let result = this.id();
+                    this.emit(ctx, op, &[tid, result, a, b]);
+                    result
                 };
-                let tid = self.ty_id(&result)?;
-                let out = self.id();
-                self.emit(ctx, 177, &[tid, out, raw, zero]); // OpSLessThan
-                Ok(Some(Val::R(out, result)))
+                let x = ids[0];
+                if matches!(name, "isordered" | "isunordered") {
+                    let a = self.id();
+                    let b = self.id();
+                    self.emit(ctx, 156, &[bool_id, a, x]);
+                    self.emit(ctx, 156, &[bool_id, b, ids[1]]);
+                    let either = binary(self, ctx, 166, bool_id, a, b);
+                    if name == "isunordered" { return Ok(Some(Val::R(either, pred))); }
+                    let out = self.id();
+                    self.emit(ctx, 168, &[bool_id, out, either]);
+                    return Ok(Some(Val::R(out, pred)));
+                }
+                let op = match name {
+                    "isequal" => 180, "isnotequal" => 183, "islessgreater" => 182,
+                    "isless" => 184, "isgreater" => 186,
+                    "islessequal" => 188, "isgreaterequal" => 190,
+                    _ => 0,
+                };
+                if op != 0 {
+                    let out = binary(self, ctx, op, bool_id, x, ids[1]);
+                    return Ok(Some(Val::R(out, pred)));
+                }
+
+                // Preserve NaN payloads and signed zero by manipulating IEEE bits.
+                let elem = Ty::Int(width, false);
+                let bits = shape(elem.clone());
+                let tid = self.ty_id(&bits)?;
+                let mask = |this: &mut Self, ctx: &mut FnCtx, value| -> Result<u32, String> {
+                    let scalar = this.const_bits(&elem, value)?;
+                    if bits == elem { Ok(scalar) } else { this.splat(ctx, scalar, &bits) }
+                };
+                let raw = self.bitcast_as(ctx, x, &bits)?;
+                let sign = 1u64 << (width - 1);
+                if name == "isnormal" {
+                    let exp = match width {
+                        16 => 0x7c00, 32 => 0x7f800000, 64 => 0x7ff0000000000000,
+                        _ => return Err("unsupported exponent width".into()),
+                    };
+                    let all = mask(self, ctx, exp)?;
+                    let zero = mask(self, ctx, 0)?;
+                    let field = binary(self, ctx, 199, tid, raw, all);
+                    let nonzero = binary(self, ctx, 171, bool_id, field, zero);
+                    let finite = binary(self, ctx, 171, bool_id, field, all);
+                    let out = binary(self, ctx, 167, bool_id, nonzero, finite);
+                    return Ok(Some(Val::R(out, pred)));
+                }
+                let high = mask(self, ctx, sign)?;
+                if name == "signbit" {
+                    let out = binary(self, ctx, 174, bool_id, raw, high);
+                    return Ok(Some(Val::R(out, pred)));
+                }
+                let low = mask(self, ctx, sign - 1)?;
+                let y = self.bitcast_as(ctx, ids[1], &bits)?;
+                let magnitude = binary(self, ctx, 199, tid, raw, low);
+                let polarity = binary(self, ctx, 199, tid, y, high);
+                let out = binary(self, ctx, 197, tid, magnitude, polarity);
+                Ok(Some(Val::R(self.bitcast_as(ctx, out, &ty)?, ty)))
             }
             "ldexp" => {
                 Self::arity(name, args, 2)?;
@@ -101,14 +153,32 @@ impl Compiler {
                 self.store_place(ctx, &place, second, &second_ty)?;
                 Ok(Some(Val::R(result, ty)))
             }
+            "mulhi" | "madhi" => {
+                let count = if name == "madhi" { 3 } else { 2 };
+                Self::arity(name, args, count)?;
+                let (ids, ty) = self.common_args(ctx, args, count)?;
+                let Some(Ty::Int(_, signed)) = scalar_elem(&ty) else {
+                    return Err(format!("{name} requires integers"));
+                };
+                let op = if *signed { 152 } else { 151 };
+                let tid = self.ty_id(&ty)?;
+                // OpSMulExtended / OpUMulExtended return {low, high}.
+                let pair = self.id();
+                self.decls.extend([hdr(30, 4), pair, tid, tid]);
+                let product = self.id();
+                self.emit(ctx, op, &[pair, product, ids[0], ids[1]]);
+                let high = self.id();
+                self.emit(ctx, 81, &[tid, high, product, 1]);
+                if name == "mulhi" { return Ok(Some(Val::R(high, ty))); }
+                let sum = self.id();
+                self.emit(ctx, 128, &[tid, sum, high, ids[2]]);
+                Ok(Some(Val::R(sum, ty)))
+            }
             "rotate" => {
                 Self::arity(name, args, 2)?;
                 let (ids, ty) = self.common_args(ctx, args, 2)?;
                 if !matches!(scalar_elem(&ty), Some(Ty::Int(32, _))) {
                     return Err("`rotate` supports 32-bit integers only".into());
-                }
-                for (i, id) in ids.iter().enumerate() {
-                    ctx.names.insert(format!("__a{i}"), Val::R(*id, ty.clone()));
                 }
                 // Unsigned shifts; masking keeps a zero rotation defined.
                 let u = match &ty {
@@ -123,8 +193,8 @@ impl Compiler {
                 let body = format!(
                     "{back}(({u}(__a0) << ({u}(__a1) & 31u)) | ({u}(__a0) >> ((32u - ({u}(__a1) & 31u)) & 31u)))"
                 );
-                let expr = parse_snippet(&body)?;
-                self.eval(ctx, &expr).map(Some)
+                let values = ids.into_iter().map(|id| Val::R(id, ty.clone())).collect();
+                self.expand_library_expr(ctx, &body, values)
             }
             "extract_bits" | "insert_bits" => {
                 let insert = name == "insert_bits";
@@ -151,14 +221,56 @@ impl Compiler {
                 let n = if name == "mad24" { 3 } else { 2 };
                 Self::arity(name, args, n)?;
                 let (ids, ty) = self.common_args(ctx, args, n)?;
-                let Some(Ty::Int(32, signed)) = scalar_elem(&ty).cloned() else {
-                    return Err(format!("`{name}` supports 32-bit integers only"));
+                let Some(Ty::Int(width, signed)) = scalar_elem(&ty).cloned() else {
+                    return Err(format!("{name} requires integers"));
                 };
-                if signed && matches!(name, "addsat" | "subsat") {
-                    return Err(format!("signed `{name}` is not supported"));
+                if matches!(name, "addsat" | "subsat") {
+                    let tid = self.ty_id(&ty)?;
+                    let pred = match &ty {
+                        Ty::Vector(_, n) | Ty::PackedVector(_, n) => Ty::Vector(Box::new(Ty::Bool), *n),
+                        _ => Ty::Bool,
+                    };
+                    let bid = self.ty_id(&pred)?;
+                    let mut constant = |v| {
+                        let id = self.const_bits(&Ty::Int(width, signed), v)?;
+                        if matches!(ty, Ty::Int(..)) { Ok(id) } else { self.splat(ctx, id, &ty) }
+                    };
+                    let zero = constant(0)?;
+                    let (a, b) = (ids[0], ids[1]);
+                    let sub = name == "subsat";
+                    let high = 1u64 << (width - 1);
+                    let min = if signed { constant((0u64).wrapping_sub(high))? } else { zero };
+                    let max = constant(if signed { high - 1 } else { high | (high - 1) })?;
+                    let result = self.id();
+                    self.emit(ctx, if sub { 130 } else { 128 }, &[tid, result, a, b]);
+                    if !signed {
+                        let overflow = self.id();
+                        let out = self.id();
+                        let (left, right, limit) = if sub { (a, b, min) } else { (result, a, max) };
+                        self.emit(ctx, 176, &[bid, overflow, left, right]);
+                        self.emit(ctx, 169, &[tid, out, overflow, limit, result]);
+                        return Ok(Some(Val::R(out, ty)));
+                    }
+                    // Addition overflows when both signs differ from the sum.
+                    // Subtraction requires opposite input signs and a sign change.
+                    let lhs = self.id();
+                    let rhs = self.id();
+                    let flags = self.id();
+                    self.emit(ctx, 198, &[tid, lhs, a, result]);
+                    self.emit(ctx, 198, &[tid, rhs, b, if sub { a } else { result }]);
+                    self.emit(ctx, 199, &[tid, flags, lhs, rhs]);
+                    let overflow = self.id();
+                    let negative = self.id();
+                    self.emit(ctx, 177, &[bid, overflow, flags, zero]);
+                    self.emit(ctx, 177, &[bid, negative, a, zero]);
+                    let limit = self.id();
+                    let out = self.id();
+                    self.emit(ctx, 169, &[tid, limit, negative, min, max]);
+                    self.emit(ctx, 169, &[tid, out, overflow, limit, result]);
+                    return Ok(Some(Val::R(out, ty)));
                 }
-                for (i, id) in ids.iter().enumerate() {
-                    ctx.names.insert(format!("__a{i}"), Val::R(*id, ty.clone()));
+                if width != 32 {
+                    return Err(format!("{name} requires 32-bit integers"));
                 }
                 let unsigned = match &ty {
                     Ty::Vector(_, n) => format!("uint{n}"),
@@ -169,13 +281,11 @@ impl Compiler {
                     "absdiff" => format!("{unsigned}(max(__a0, __a1)) - {unsigned}(min(__a0, __a1))"),
                     "hadd" => "(__a0 >> 1) + (__a1 >> 1) + (__a0 & __a1 & 1)".into(),
                     "rhadd" => "(__a0 >> 1) + (__a1 >> 1) + ((__a0 | __a1) & 1)".into(),
-                    "addsat" => "__a0 + min(__a1, ~__a0)".into(),
-                    "subsat" => "__a0 - min(__a0, __a1)".into(),
                     "mul24" => "__a0 * __a1".into(),
                     _ => "__a0 * __a1 + __a2".into(),
                 };
-                let expr = parse_snippet(&body)?;
-                self.eval(ctx, &expr).map(Some)
+                let values = ids.into_iter().map(|id| Val::R(id, ty.clone())).collect();
+                self.expand_library_expr(ctx, &body, values)
             }
             _ => Ok(None),
         }

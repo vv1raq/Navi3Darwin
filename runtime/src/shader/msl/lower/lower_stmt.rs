@@ -141,6 +141,12 @@ impl Compiler {
                 Ok(())
             }
             Stmt::Decl(ty, name, init) => {
+                if matches!(ty, Ty::Ptr(..)) {
+                    let e = init.as_ref().ok_or("local pointer requires an initializer")?;
+                    let v = self.eval(ctx, e)?;
+                    let (ptr, ty) = self.pointer_value(ctx, v, Some(ty))?;
+                    return self.bind_pointer(ctx, name, ptr, ty);
+                }
                 let var = self.add_local(ctx, name, ty)?;
                 let value = if let Some(e) = init {
                     let v = self.eval_init(ctx, e, Some(ty))?;
@@ -154,6 +160,10 @@ impl Compiler {
             }
             Stmt::DeclAuto(name, init) => {
                 let v = self.eval(ctx, init)?;
+                if matches!(&v, Val::Buf(br) if br.is_array) || matches!(v, Val::R(_, Ty::Ptr(..))) {
+                    let (ptr, ty) = self.pointer_value(ctx, v, None)?;
+                    return self.bind_pointer(ctx, name, ptr, ty);
+                }
                 let (id, ty) = self.as_rvalue(ctx, v)?;
                 if matches!(
                     ty,

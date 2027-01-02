@@ -90,7 +90,10 @@ Texture arrays accept a separate integer slice after the spatial coordinate
 for sample, read, write, gather and depth comparison operations. Supply
 gradients for spatial dimensions only.
 
-Quad operations include `quad_broadcast`, `quad_shuffle` and
+Quad reductions include `quad_sum`, `quad_product`, `quad_min`, `quad_max`,
+`quad_and`, `quad_or`, `quad_xor`, `quad_all` and `quad_any`. They require
+clustered subgroup arithmetic with groups of four lanes.
+Other quad operations include `quad_broadcast`, `quad_shuffle` and
 `quad_shuffle_xor`. Constant indices use subgroup quad instructions.
 Dynamic indices require subgroup shuffle support. Device support for the
 requested stage and subgroup operations must be checked at runtime.
@@ -136,10 +139,34 @@ Range-for over local arrays (by value or `const auto&`), comma-separated `for`
 steps, `T{...}` construction, explicit template type arguments, `!` on boolean
 vectors, `signbit`, `ldexp`, `modf`, `frexp`, `sincos`, 4x8 and 2x16 norm
 pack/unpack, `rotate`, `extract_bits`, `insert_bits`, `absdiff`, `hadd`,
-`rhadd`, `mul24`, `mad24` and unsigned `addsat`/`subsat`. Integer helpers
+`rhadd`, `mul24` and `mad24`. Integer helpers
 listed here accept 32-bit types.
 
-Still unsupported: user operator overloading, C-style pointer casts such as
-`(device atomic_uint*)p`, `sizeof(variable)`, `mulhi` and signed
-`addsat`/`subsat`. These features are validated with spirv-val only and have
-not been executed on a GPU.
+`mulhi`, `madhi`, `addsat` and `subsat` accept signed and unsigned 8-, 16-,
+32- and 64-bit scalars and vectors. Floating-point helpers include
+`isnormal`, `copysign`, ordered and unordered comparisons, `asinpi`,
+`acospi`, `atanpi` and `atan2pi`. Run
+`RDNA3_VALIDATE_MSL=1 cargo test --features accel --test metal_intrinsics`
+from the runtime directory with spirv-val on PATH. This checks module
+validity. Numerical results still need GPU execution tests.
+
+### Operators, layout and pointers
+
+Structs support free and member operator overloads, including arithmetic,
+comparisons, unary negation and member `operator[]` and `operator()`.
+Template overloads are a fallback when ordinary candidates are absent.
+Overload selection does not implement all C++ ranking rules.
+
+`sizeof` and `alignof` inspect parameters, explicit and inferred locals,
+array elements, swizzles and dereferences without emitting side effects.
+For example, `sizeof(i++)` leaves `i` unchanged. Pointer size is 8 bytes.
+
+Buffer pointers support local aliases, indexing, reassignment and offset
+updates. Casts such as `(device atomic_uint*)p` require compatible storage
+and cannot change address space. Thread pointers to locals can be
+dereferenced but cannot be rebound. Escape checks conservatively retain
+possible local targets across assignments, so a later unconditional
+overwrite may still lead to a diagnostic.
+
+Run `RDNA3_VALIDATE_MSL=1 cargo test --features accel --test msl_cpp`
+with spirv-val on PATH for positive and negative examples.

@@ -118,6 +118,7 @@ impl Parser {
 
     fn parse_block(&mut self) -> Result<Stmt, String> {
         let outer_names = self.local_names.clone();
+        let outer_types = self.local_types.clone();
         let outer_constants = self.const_locals.clone();
         let outer_aliases = self.type_aliases.clone();
         let outer_enums = self.enum_values.clone();
@@ -131,6 +132,7 @@ impl Parser {
         }
         self.expect_op("}")?;
         self.local_names = outer_names;
+        self.local_types = outer_types;
         self.const_locals = outer_constants;
         self.type_aliases = outer_aliases;
         self.enum_values = outer_enums;
@@ -173,6 +175,9 @@ impl Parser {
                     return self.err("`auto` declaration requires an initializer");
                 }
                 let init = self.parse_assign()?;
+                let inferred = self.unevaluated_type(&init);
+                self.local_types.remove(&name);
+                if let Some(ty) = inferred { self.local_types.insert(name.clone(), ty); }
                 self.const_locals.remove(&name);
                 if q.is_const { self.const_locals.insert(name.clone()); }
                 decls.push(Stmt::DeclAuto(name, init));
@@ -200,6 +205,7 @@ impl Parser {
             for d in dims.into_iter().rev() {
                 ty = Ty::Array(Box::new(ty), d);
             }
+            self.local_types.insert(name.clone(), ty.clone());
             let init = if self.eat_op("=") {
                 Some(self.parse_assign()?)
             } else {
@@ -334,9 +340,11 @@ impl Parser {
             return Ok(Stmt::If(cond, then, els));
         }
         if self.at_ident("for") {
+            let outer = (self.local_names.clone(), self.local_types.clone(), self.const_locals.clone());
             self.pos += 1;
             self.expect_op("(")?;
             if let Some(stmt) = self.parse_range_for()? {
+                (self.local_names, self.local_types, self.const_locals) = outer;
                 return Ok(stmt);
             }
             let init = if self.eat_op(";") {
@@ -366,6 +374,7 @@ impl Parser {
                 if items.len() == 1 { items.pop() } else { Some(Expr::Comma(items)) }
             };
             let body = Box::new(self.parse_stmt()?);
+            (self.local_names, self.local_types, self.const_locals) = outer;
             return Ok(Stmt::For(init, cond, step, body));
         }
         if self.at_ident("while") {
@@ -614,7 +623,8 @@ impl Parser {
                 // C-style cast: (type) unary-expr
                 let save = self.pos;
                 self.pos += 1; // '('
-                if let Ok(pty) = self.parse_type(None) {
+                let quals = self.parse_quals()?;
+                if let Ok(pty) = self.parse_type(quals.space) {
                     if self.at_op(")") {
                         // Lookahead: only treat as cast if next token can start an expression/cast target.
                         let after = self.pos + 1;
@@ -694,6 +704,103 @@ impl Parser {
             || self.type_aliases.contains_key(name)
     }
 
+    // Resolve layout without lowering the operand: sizeof(x++) must never write x.
+    fn size_operand(&mut self) -> Result<Ty, String> {
+        if !self.eat_op("(") {
+            let operand = self.parse_unary()?;
+            return self.unevaluated_type(&operand).ok_or_else(|| "unknown sizeof operand".into());
+        }
+        let start = self.pos;
+        if !matches!(self.peek(), Tok::Ident(n) if self.local_names.contains(n)) {
+            let q = self.parse_quals()?;
+            if let Ok(pty) = self.parse_type(q.space) {
+                if self.eat_op(")") { return Ok(pty.ty); }
+            }
+        }
+        self.pos = start;
+        let expr = self.parse_expr()?;
+        self.expect_op(")")?;
+        self.unevaluated_type(&expr).ok_or_else(|| "unknown sizeof/alignof operand".into())
+    }
+
+    fn unevaluated_type(&self, expr: &Expr) -> Option<Ty> {
+        match expr {
+            Expr::Ident(n) if self.local_names.contains(n) => self.local_types.get(n).cloned(),
+            Expr::Ident(n) => self.globals.iter().find(|g| g.name == *n).map(|g| g.ty.clone()),
+            Expr::Construct(t, _) | Expr::Cast(t, ..) => Some(t.clone()),
+            Expr::IntLit(_, suffix) => Some(Ty::Int(32, !matches!(suffix, Some('u' | 'U')))),
+            Expr::BoolLit(_) => Some(Ty::Bool),
+            Expr::FloatLit(_, suffix) => Some(Ty::Float(if matches!(suffix, Some('h' | 'H')) {16} else {32})),
+            Expr::Unary(UnOp::AddrOf, x) => Some(Ty::Ptr(Box::new(self.unevaluated_type(x)?), STORAGE_FUNCTION)),
+            Expr::Unary(UnOp::Deref, x) => match self.unevaluated_type(x)? {
+                Ty::Ptr(t, _) => Some(*t), _ => None,
+            },
+            Expr::Unary(UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec, x)
+            | Expr::Assign(_, x, _) => self.unevaluated_type(x),
+            Expr::Unary(UnOp::Plus | UnOp::Neg | UnOp::BitNot, x) => {
+                let ty = self.unevaluated_type(x)?;
+                match ty {
+                    Ty::Int(8 | 16, _) | Ty::Bool => Some(Ty::Int(32, true)),
+                    Ty::Float(_) | Ty::Int(..) | Ty::Vector(..) => Some(ty),
+                    _ => None,
+                }
+            }
+            Expr::Unary(UnOp::Not, x) => match self.unevaluated_type(x)? {
+                Ty::Vector(_, n) => Some(Ty::Vector(Box::new(Ty::Bool), n)),
+                Ty::Int(..) | Ty::Float(_) | Ty::Bool => Some(Ty::Bool),
+                _ => None,
+            },
+            Expr::Binary(op, a, b) => {
+                let lhs = self.unevaluated_type(a)?;
+                let rhs = self.unevaluated_type(b)?;
+                if matches!(op, BinOp::Add | BinOp::Sub) && matches!(lhs, Ty::Ptr(..))
+                    && matches!(rhs, Ty::Int(..)) { return Some(lhs); }
+                if matches!(lhs, Ty::Struct(..)) || matches!(rhs, Ty::Struct(..)) { return None; }
+                let common = Compiler::arithmetic_type(&lhs, &rhs).ok()?;
+                match op {
+                    BinOp::Eq | BinOp::Ne | BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le |
+                    BinOp::And | BinOp::Or => match common {
+                        Ty::Vector(_, n) => Some(Ty::Vector(Box::new(Ty::Bool), n)),
+                        _ => Some(Ty::Bool),
+                    },
+                    _ => Some(common),
+                }
+            }
+            Expr::Ternary(_, a, b) =>
+                Compiler::arithmetic_type(&self.unevaluated_type(a)?, &self.unevaluated_type(b)?).ok(),
+            Expr::Index(x, _) => match self.unevaluated_type(x)? {
+                Ty::Array(t, _) | Ty::Vector(t, _) | Ty::PackedVector(t, _) | Ty::Ptr(t, _) => Some(*t),
+                Ty::Matrix(t, _, rows) => Some(Ty::Vector(t, rows)),
+                _ => None,
+            },
+            Expr::Member(x, field, arrow) => {
+                let mut base = self.unevaluated_type(x)?;
+                if *arrow {
+                    let Ty::Ptr(inner, _) = base else { return None };
+                    base = *inner;
+                }
+                match base {
+                    Ty::Struct(s) => self.structs.get(s as usize)?.fields.iter()
+                        .find(|f| f.name == *field).map(|f| f.ty.clone()),
+                    Ty::Vector(t, n) | Ty::PackedVector(t, n) if (1..=4).contains(&field.len()) => {
+                        if !["xyzw", "rgba"].iter().any(|set| field.chars().all(|c|
+                            set.find(c).is_some_and(|i| i < n as usize))) { return None; }
+                        Some(if field.len() == 1 { *t } else { Ty::Vector(t, field.len() as u32) })
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Call(callee, args) => {
+                let Expr::Ident(name) = callee.as_ref() else { return None };
+                let mut funcs = self.funcs.iter().filter(|f| f.name == *name && f.params.len() == args.len());
+                let first = funcs.next()?;
+                funcs.all(|f| f.ret == first.ret).then(|| first.ret.clone())
+            }
+            Expr::Comma(items) => self.unevaluated_type(items.last()?),
+            _ => None,
+        }
+    }
+
     fn parse_ident_expr(&mut self, name: String) -> Result<Expr, String> {
         let name = if self.local_names.contains(&name) || self.at_op("::") {
             name
@@ -706,10 +813,7 @@ impl Parser {
         }
         if name == "sizeof" || name == "alignof" {
             let is_align = name == "alignof";
-            self.expect_op("(")?;
-            let _ = self.parse_quals()?;
-            let ty = self.parse_type(None)?.ty;
-            self.expect_op(")")?;
+            let ty = self.size_operand()?;
             let (size, align) = msl_type_size_align(&ty, &self.structs)?;
             return Ok(const_int_expr(i64::from(if is_align { align } else { size })));
         }
@@ -786,7 +890,8 @@ impl Parser {
         }
         if (name == "static_cast" || name == "reinterpret_cast") && self.at_op("<") {
             self.pos += 1;
-            let ty = self.parse_type(None)?.ty;
+            let quals = self.parse_quals()?;
+            let ty = self.parse_type(quals.space)?.ty;
             self.expect_op(">")?;
             self.expect_op("(")?;
             let e = self.parse_expr()?;

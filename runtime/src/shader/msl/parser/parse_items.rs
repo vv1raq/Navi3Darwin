@@ -315,7 +315,7 @@ impl Parser {
             }
             let quals = self.parse_quals()?;
             let pty = self.parse_type(quals.space)?;
-            let identifier = self.expect_ident()?;
+            let identifier = self.function_or_variable_name()?;
             let name = self.declaration_name(identifier);
             if self.at_op("(") {
                 self.parse_function(quals, pty, name)?;
@@ -448,7 +448,7 @@ impl Parser {
             // Function template.
             let quals = self.parse_quals()?;
             let pty = self.parse_type(quals.space)?;
-            let identifier = self.expect_ident()?;
+            let identifier = self.function_or_variable_name()?;
             let name = self.declaration_name(identifier);
             if !self.at_op("(") {
                 return Err("template variable declarations are not supported".into());
@@ -582,7 +582,7 @@ impl Parser {
                 return self.err("stage qualifier is not valid on a struct field");
             }
             let pty = self.parse_type(q.space)?;
-            let fname = self.expect_ident()?;
+            let fname = self.function_or_variable_name()?;
             if fields.iter().any(|field: &FieldDef| field.name == fname) {
                 return self.err(format!("duplicate member `{fname}` in struct `{name}`"));
             }
@@ -620,6 +620,21 @@ impl Parser {
         let _ = self.eat_op(";");
         self.structs[id as usize].fields = fields;
         Ok(())
+    }
+
+    fn function_or_variable_name(&mut self) -> Result<String, String> {
+        let name = self.expect_ident()?;
+        if name != "operator" { return Ok(name); }
+        if self.eat_op("[") { self.expect_op("]")?; return Ok("operator[]".into()); }
+        if self.eat_op("(") { self.expect_op(")")?; return Ok("operator()".into()); }
+        let Tok::Op(symbol) = self.peek().clone() else { return self.err("expected operator symbol"); };
+        if !matches!(symbol, "+" | "-" | "*" | "/" | "%" | "==" | "!=" | "<" | ">" |
+            "<=" | ">=" | "&" | "|" | "^" | "<<" | ">>" | "!" | "~") {
+            return self.err("unsupported operator declaration");
+        }
+        self.pos += 1;
+        if !self.at_op("(") { return self.err("expected operator parameters"); }
+        Ok(format!("operator{symbol}"))
     }
 
     fn parse_function(&mut self, quals: Quals, ret: ParsedType, name: String) -> Result<(), String> {
@@ -678,6 +693,14 @@ impl Parser {
             attrs.push(Attr { name: "const_method".into(), args: Vec::new() });
         }
         let outer_names = std::mem::take(&mut self.local_names);
+        let outer_types = std::mem::take(&mut self.local_types);
+        for p in &params {
+            let ty = match &p.ty {
+                Ty::Ptr(inner, _) if p.is_ref => (**inner).clone(),
+                ty => ty.clone(),
+            };
+            self.local_types.insert(p.name.clone(), ty);
+        }
         let outer_constants = std::mem::take(&mut self.const_locals);
         self.local_names.extend(params.iter().map(|p| p.name.clone()));
         let body = if self.eat_op("{") {
@@ -688,6 +711,7 @@ impl Parser {
             None
         };
         self.local_names = outer_names;
+        self.local_types = outer_types;
         self.const_locals = outer_constants;
         let f = FnDef {
             name: name.clone(),
