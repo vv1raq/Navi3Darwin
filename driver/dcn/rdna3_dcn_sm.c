@@ -85,13 +85,16 @@ int rdna3_dcn_calc_mode(const rdna3_dcn_timing_t* tm, uint32_t refclk_mhz, rdna3
     bpp = rdna3_dcn_format_bpp(tm->pixel_format);
     if (!bpp) return RDNA3_E_INVAL;
     /* Conservative pixel clock: assume 60Hz when not otherwise specified. */
-    pixclk = (uint64_t)tm->h_total * (uint64_t)tm->v_total * 60ull;
+    pixclk = (uint64_t)tm->h_total * tm->v_total;
+    if (pixclk > ((uint64_t)UINT32_MAX * 1000u) / 60u) return RDNA3_E_INVAL;
+    pixclk *= 60u;
     out->pixel_clock_khz = (uint32_t)(pixclk / 1000ull);
     out->bytes_per_pixel = bpp / 8u;
     out->refclk_mhz = refclk_mhz ? refclk_mhz : 100u;
     /* Bandwidth in KB/s. */
     bw = pixclk * (uint64_t)out->bytes_per_pixel / 1000ull;
-    out->bandwidth_kbps = (uint32_t)(bw > UINT32_MAX ? UINT32_MAX : bw);
+    if (bw > UINT32_MAX) return RDNA3_E_INVAL;
+    out->bandwidth_kbps = (uint32_t)bw;
     /* Clocks: DISPCLK must cover pixel clock; DPPCLK at least pixel clock. */
     out->dispclk_khz = out->pixel_clock_khz < 100000u ? 100000u : out->pixel_clock_khz;
     out->dppclk_khz = out->pixel_clock_khz < 100000u ? 100000u : out->pixel_clock_khz;
@@ -114,41 +117,49 @@ int rdna3_dcn_calc_mode(const rdna3_dcn_timing_t* tm, uint32_t refclk_mhz, rdna3
     return RDNA3_OK;
 }
 
-static void __attribute__((unused)) dcn_sm_rollback_pipe(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pipe,
-                                 const rdna3_dcn_pipe_sm_t* prev)
+int rdna3_dcn_adopt_scanout(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pipe)
 {
-    if (!c || !st || pipe >= RDNA3_DCN_MAX_PIPES || !prev) return;
-    /* Best-effort restore previous committed surface/mode. */
-    if (prev->state == RDNA3_DCN_PIPE_ENABLED && prev->last_good_mc) {
-        (void)rdna3_dcn_set_scanout(c, pipe, prev->last_good_mc, NULL);
-        st->pipe[pipe] = *prev;
-        st->pipe[pipe].recovery_count++;
-        return;
-    }
-    /* No known good state: blank/disable. */
-    (void)rdna3_dcn_disable_pipe(c, pipe, RDNA3_DCN_BRINGUP_MODESET);
-    st->pipe[pipe] = *prev;
-    st->pipe[pipe].state = RDNA3_DCN_PIPE_ERROR;
-    st->pipe[pipe].recovery_count++;
+    if (!c || !st || pipe >= RDNA3_DCN_MAX_PIPES) return RDNA3_E_INVAL;
+    rdna3_dcn_info_t info;
+    int rc = rdna3_dcn_probe(c, &info);
+    if (rc) return rc;
+    const rdna3_dcn_pipe_t* p = &info.pipe[pipe];
+    if (!p->otg_enabled || !p->hubp_active) return RDNA3_E_NOTREADY;
+    if (p->sw_mode || p->dcc_enable || !p->bpp) return RDNA3_E_UNSUPP;
+    if (!p->h_active || !p->v_active || p->pitch_pixels < p->h_active ||
+        p->h_active > p->h_total || p->v_active > p->v_total ||
+        (p->surface_mc & (RDNA3_DCN_SURFACE_ALIGN - 1u))) return RDNA3_E_INVAL;
+    if ((rc = validate_scanout_target(c, p, p->surface_mc))) return rc;
+    rdna3_dcn_flip_status_t fs;
+    if ((rc = rdna3_dcn_get_flip_status(c, pipe, &fs))) return rc;
+    if (fs.pending || fs.locked || fs.current_mc != p->surface_mc) return RDNA3_E_BUSY;
+    if (!st->initialized) rdna3_dcn_state_init(st, NULL, 100);
+    rdna3_dcn_pipe_sm_t* dst = &st->pipe[pipe];
+    dst->mode_w = p->h_active;
+    dst->mode_h = p->v_active;
+    dst->mode_fmt = p->pixel_format;
+    dst->mode_pitch_px = p->pitch_pixels;
+    dst->committed_mc = dst->last_good_mc = dst->scanout_mc = p->surface_mc;
+    dst->flip_pending = 0;
+    dst->pending_mc = 0;
+    dst->calc.valid = 0; /* readback cannot establish the firmware clock policy */
+    dst->state = RDNA3_DCN_PIPE_ENABLED;
+    return RDNA3_OK;
 }
 
-int rdna3_dcn_modeset_sm(rdna3_core_t* c __attribute__((unused)), rdna3_dcn_state_t* st __attribute__((unused)),
-                         uint32_t pipe __attribute__((unused)), uint32_t output_id __attribute__((unused)),
-                         const rdna3_dcn_timing_t* tm, uint64_t mc_addr __attribute__((unused)),
+int rdna3_dcn_modeset_sm(rdna3_core_t* c, rdna3_dcn_state_t* st,
+                         uint32_t pipe, uint32_t output_id,
+                         const rdna3_dcn_timing_t* tm, uint64_t mc_addr,
                          uint32_t bringup_flags)
 {
-    /* INCOMPLETE: The DCN state machine modeset lacks:
-     * - DML watermark calculation (HUBP DLG/TTU/RQ, HUBBUB watermark sets A-D)
-     * - DISPCLK/DPPCLK/DCFCLK programming via SMU (mock clock interface only)
-     * - DPP/OPP/MPC/HUBBUB pipe setup (stubs only, no real HW programming)
-     * - PHY/DIO/link enable for the output
-     * Returns RDNA3_E_UNSUPP until the full DCN pipeline is implemented and validated on hardware. */
-    if ((bringup_flags & RDNA3_DCN_BRINGUP_MODESET) == 0) return RDNA3_E_INVAL;
-    if (!tm) return RDNA3_E_INVAL;
-    if (!tm->h_active || !tm->v_active || !tm->h_total || !tm->v_total) return RDNA3_E_INVAL;
-    if (tm->h_active > tm->h_total || tm->v_active > tm->v_total) return RDNA3_E_INVAL;
-    if (!tm->pitch_pixels) return RDNA3_E_INVAL;
-    if (!rdna3_dcn_format_bpp(tm->pixel_format)) return RDNA3_E_INVAL;
+    if (!c || !st || !tm || pipe >= RDNA3_DCN_MAX_PIPES ||
+        output_id >= RDNA3_DCN_MAX_OUTPUTS || !mc_addr || (mc_addr >> 48) ||
+        (mc_addr & (RDNA3_DCN_SURFACE_ALIGN - 1u)) ||
+        !(bringup_flags & RDNA3_DCN_BRINGUP_MODESET)) return RDNA3_E_INVAL;
+    rdna3_dcn_mode_calc_t calc;
+    int rc = rdna3_dcn_calc_mode(tm, 100, &calc);
+    if (rc) return rc;
+    /* Cold modeset requires a validated DML configuration and PHY sequence. */
     return RDNA3_E_UNSUPP;
 }
 
@@ -197,6 +208,16 @@ int rdna3_dcn_atomic_flip_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pi
         if (rc) { st->pipe[pipe].flip_errors++; st->atomic_flip_failures++; return rc; }
     }
 
+    if (st->pipe[pipe].flip_pending) {
+        if ((rc = rdna3_dcn_get_flip_status(c, pipe, &fs))) return rc;
+        if (fs.pending || fs.locked) return RDNA3_E_BUSY;
+        if (fs.current_mc != st->pipe[pipe].pending_mc) return RDNA3_E_IO;
+        st->pipe[pipe].last_good_mc = st->pipe[pipe].committed_mc = fs.current_mc;
+        st->pipe[pipe].scanout_mc = fs.current_mc;
+        st->pipe[pipe].pending_mc = 0;
+        st->pipe[pipe].flip_pending = 0;
+    }
+
     /* Program flip. */
     st->pipe[pipe].pending_mc = mc_addr;
     st->pipe[pipe].flip_pending = 1;
@@ -205,6 +226,7 @@ int rdna3_dcn_atomic_flip_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pi
         st->pipe[pipe].flip_errors++;
         st->atomic_flip_failures++;
         st->pipe[pipe].flip_pending = 0;
+        st->pipe[pipe].pending_mc = 0;
         /* Recovery: do not leave half-configured committed state. */
         if (st->pipe[pipe].last_good_mc) {
             int rr = rdna3_dcn_set_scanout(c, pipe, st->pipe[pipe].last_good_mc, NULL);
@@ -223,6 +245,10 @@ int rdna3_dcn_atomic_flip_sm(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pi
         return rc;
     }
 
+    if (fs.pending || fs.locked) {
+        if (out) *out = fs;
+        return RDNA3_OK;
+    }
     /* Success. */
     st->pipe[pipe].committed_mc = mc_addr;
     st->pipe[pipe].last_good_mc = mc_addr;

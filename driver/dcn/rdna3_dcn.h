@@ -605,6 +605,9 @@ typedef struct {
 void rdna3_dcn_state_init(rdna3_dcn_state_t* st, const rdna3_dcn_clock_if_t* clock, uint32_t refclk_mhz);
 int rdna3_dcn_calc_mode(const rdna3_dcn_timing_t* tm, uint32_t refclk_mhz, rdna3_dcn_mode_calc_t* out);
 
+/* Adopt an active firmware-configured linear scanout, without touching clocks or PHY. */
+int rdna3_dcn_adopt_scanout(rdna3_core_t* c, rdna3_dcn_state_t* st, uint32_t pipe);
+
 /* Full software modeset state machine: validate -> calc DML/watermarks/timing -> clocks (SMU)
  * -> DCCG/DPPCLK -> DPP/OPP/MPC/HUBBUB/watermarks -> HUBP/OTG -> commit state.
  * On failure rolls back to previous pipe state (no half-programmed committed state).

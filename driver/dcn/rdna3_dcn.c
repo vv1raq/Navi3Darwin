@@ -1013,18 +1013,13 @@ int rdna3_dcn_clocks_set_min(rdna3_core_t* c, uint32_t dispclk_khz, uint32_t dpp
     rc = rdna3_smu_dcn_clock_if(c, &clock_if);
     if (rc) return rc;
 
-    if (dispclk_khz) {
-        rc = clock_if.set_dispclk_khz(clock_if.ctx, dispclk_khz);
-        if (rc) return rc;
-    }
-    if (dppclk_khz) {
-        for (uint32_t p = 0; p < RDNA3_DCN_MAX_PIPES; p++) {
-            rc = clock_if.set_dppclk_khz(clock_if.ctx, p, dppclk_khz);
-            if (rc) return rc;
-        }
-    }
-    /* DCFCLK is set globally via SMU if needed */
-    (void)dcfclk_khz;
+    const uint32_t requested[] = {dcfclk_khz, dispclk_khz, dppclk_khz};
+    for (unsigned i = 0; i < 3; i++)
+        if (requested[i] && (requested[i] < 1000 || requested[i] > 65535000))
+            return RDNA3_E_INVAL;
+    if (dcfclk_khz && (rc = rdna3_smu_set_dcfclk_min(c, dcfclk_khz))) return rc;
+    if (dispclk_khz && (rc = clock_if.set_dispclk_khz(clock_if.ctx, dispclk_khz))) return rc;
+    if (dppclk_khz) return clock_if.set_dppclk_khz(clock_if.ctx, 0, dppclk_khz);
     return RDNA3_OK;
 }
 
