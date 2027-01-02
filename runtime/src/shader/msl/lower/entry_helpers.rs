@@ -56,7 +56,7 @@ fn validate_words(words: &[u32], bound: u32) -> Result<(), String> {
     if words[0] != 0x0723_0203 {
         return Err("internal: bad SPIR-V magic number".into());
     }
-    if words[1] != 0x0001_0300 {
+    if !matches!(words[1], 0x0001_0300 | 0x0001_0400) {
         return Err("internal: bad SPIR-V version word".into());
     }
     if words[3] != bound || bound < 2 || bound > i32::MAX as u32 {

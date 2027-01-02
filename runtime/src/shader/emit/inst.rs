@@ -1,7 +1,7 @@
 use super::*;
 use crate::shader::ir;
 
-mod ops;
+pub(super) mod ops;
 
 pub(super) enum PtrArg {
     Val { val: Val, pointee: Ty, sc: u32 },
@@ -27,7 +27,7 @@ impl Emitter {
     fn check_ann(&self, ann: &Ty, val: &Val, tok: &str) -> Result<(), String> {
         match ann {
             Ty::OpaquePtr(_) => {
-                if matches!(val.ty, Ty::Ptr(..)) {
+                if matches!(val.ty, Ty::Ptr(..)) || &val.ty == ann {
                     Ok(())
                 } else {
                     Err(format!("operand {tok} is not a pointer (has {:?})", val.ty))
@@ -156,6 +156,7 @@ impl Emitter {
                 other => return Err(format!("operand {tok} is not a concrete pointer (has {other:?})")),
             };
             let matches = match sc {
+                2 => asp == 2,           // Uniform
                 4 => asp == 3,           // Workgroup <-> LLVM addrspace(3)
                 6 | 7 => asp == 0,       // Private/Function <-> LLVM default AS
                 12 => asp == 1 || asp == 2, // StorageBuffer <-> AS 1 or 2
@@ -364,8 +365,11 @@ impl Emitter {
             "load" => ops::lower_load(self, lhs, rest),
             "call" => ops::lower_call(self, &format!("call {rest}"), lhs),
             "phi" => self.lower_phi(line),
-            "fence" | "atomicrmw" | "cmpxchg" | "extractvalue" | "insertvalue"
-            | "extractelement" | "insertelement" | "shufflevector" | "freeze"
+            "extractvalue" => ops::lower_extractvalue(self, lhs, rest),
+            "insertvalue" => ops::lower_insertvalue(self, lhs, rest),
+            "extractelement" => ops::lower_extractelement(self, lhs, rest),
+            "insertelement" => ops::lower_insertelement(self, lhs, rest),
+            "fence" | "atomicrmw" | "cmpxchg" | "shufflevector" | "freeze"
             | "va_arg" | "landingpad" | "catchpad" | "cleanuppad" => {
                 Err(format!("unsupported LLVM IR instruction '{op}': {line}"))
             }

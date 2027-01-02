@@ -483,6 +483,21 @@ pub unsafe extern "C" fn navi3_function_binding_count(function: *mut c_void) -> 
     (*(function as *const ShaderFunction)).compiled.bindings.len() as u32
 }
 
+/// Return an argument resource class (1 buffer, 2 texture, 3 sampler), or zero.
+/// # Safety
+/// `function` must be null or a pointer from a live library.
+#[no_mangle]
+pub unsafe extern "C" fn navi3_function_argument_kind(function: *mut c_void, parent:u32, slot:u32) -> u32 {
+    use crate::shader::msl::BindingKind;
+    let Some(f) = (function as *const ShaderFunction).as_ref() else { return 0 };
+    match f.compiled.bindings.iter().find(|b| b.argument_buffer==Some(parent) && b.msl_index==slot).map(|b| b.kind) {
+        Some(BindingKind::UniformBuffer | BindingKind::StorageBuffer) => 1,
+        Some(BindingKind::SampledImage | BindingKind::StorageImage) => 2,
+        Some(BindingKind::Sampler) => 3,
+        None => 0,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pipelines
 // ---------------------------------------------------------------------------

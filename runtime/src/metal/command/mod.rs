@@ -82,6 +82,7 @@ pub enum Command {
     ComputeBarrier,
     EndCompute,
     SetComputePipeline(*mut ComputePipeline),
+    SetThreadgroupMemory { index: u32, bytes: u32 },
     Dispatch {
         groups: [u32; 3],
         local: [u32; 3],

@@ -217,6 +217,7 @@ void *navi3_library_function_at(void *library, uint32_t index);
 void *navi3_library_function_named(void *library, const char *name);
 const char *navi3_function_name(void *function);
 uint32_t navi3_function_stage(void *function);
+uint32_t navi3_function_argument_kind(void *function, uint32_t parent, uint32_t slot);
 
 void *navi3_render_pipeline_create(void *vk_device, const Navi3RenderPipelineDesc *desc, char *errbuf, size_t errcap);
 void  navi3_render_pipeline_destroy(void *pipeline);
@@ -246,6 +247,8 @@ void navi3_cmd_draw(void *cmdbuf, uint32_t primitive, uint32_t vertex_start, uin
 void navi3_cmd_draw_indexed(void *cmdbuf, uint32_t primitive, uint32_t index_count, uint32_t index_type, void *index_buffer, uint64_t index_offset, int32_t vertex_start, uint32_t instance_count, uint32_t base_instance);
 void navi3_cmd_begin_compute(void *cmdbuf);
 void navi3_cmd_set_compute_pipeline(void *cmdbuf, void *pipeline);
+void navi3_cmd_set_threadgroup_memory(void *cmdbuf, uint64_t index, uint64_t length);
+void navi3_buffer_set_argument(void *buffer, uint64_t byte_offset, uint32_t kind, void *resource, uint64_t offset);
 void navi3_cmd_dispatch(void *cmdbuf, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z, uint32_t local_x, uint32_t local_y, uint32_t local_z);
 void navi3_cmd_draw_indirect(void *cmdbuf, void *buffer, uint64_t offset, uint32_t draw_count, uint32_t stride);
 void navi3_cmd_draw_indexed_indirect(void *cmdbuf, void *buffer, uint64_t offset, uint32_t draw_count, uint32_t stride, void *index_buffer, uint32_t index_type);

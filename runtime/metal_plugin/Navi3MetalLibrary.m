@@ -24,8 +24,23 @@
 - (NSArray<MTLVertexAttribute *> *)vertexAttributes { return @[]; }
 - (NSArray<MTLAttribute *> *)stageInputAttributes { return @[]; }
 - (NSDictionary<NSString *,MTLFunctionConstant *> *)functionConstantsDictionary { return @{}; }
-- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex { (void)bufferIndex; return nil; }
-- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex reflection:(MTLAutoreleasedArgument *)reflection { (void)bufferIndex; (void)reflection; return nil; }
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex {
+    if (bufferIndex > UINT32_MAX) return nil;
+    NSMutableArray<MTLArgumentDescriptor *> *args = [NSMutableArray array];
+    for (uint32_t slot = 0; slot < 256; ++slot) {
+        uint32_t kind = navi3_function_argument_kind(_handle, (uint32_t)bufferIndex, slot);
+        if (!kind) continue;
+        MTLArgumentDescriptor *arg = [MTLArgumentDescriptor argumentDescriptor];
+        arg.index = slot;
+        arg.dataType = kind == 1 ? MTLDataTypePointer : kind == 2 ? MTLDataTypeTexture : MTLDataTypeSampler;
+        [args addObject:arg];
+    }
+    return args.count ? [self.device newArgumentEncoderWithArguments:args] : nil;
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex reflection:(MTLAutoreleasedArgument *)reflection {
+    if (reflection) *reflection = nil;
+    return [self newArgumentEncoderWithBufferIndex:bufferIndex];
+}
 - (MTLFunctionOptions)options { return 0; }
 - (NSString *)label { return _name; }
 - (void)setLabel:(NSString *)label { (void)label; }

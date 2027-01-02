@@ -178,6 +178,7 @@ fn parse_global(line: &str, named: &HashMap<String, Ty>) -> Result<Global, Strin
         return Err(format!("constant globals are unsupported on @{name}"));
     }
     let prefix = prefix.trim();
+    let prefix = prefix.strip_prefix("internal ").unwrap_or(prefix);
     let addrspace = if prefix.is_empty() {
         0
     } else {

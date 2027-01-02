@@ -1294,6 +1294,53 @@ impl Compiler {
                 }
                 Ok(Val::R(out, ty))
             }
+            "quad_broadcast" | "quad_shuffle" | "quad_shuffle_xor" => {
+                Self::arity(name, args, 2)?;
+                let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
+                if !matches!(ty, Ty::Int(..) | Ty::Float(_) | Ty::Bool | Ty::Vector(..)) {
+                    return Err(format!("invalid value type {ty:?} for {name}"));
+                }
+                let scope = self.simd_scope()?;
+                let tid = self.ty_id(&ty)?;
+                let out = self.id();
+                if let Ok(index) = self.const_case_i64(&args[1]) {
+                    if !(0..4).contains(&index) {
+                        return Err(format!("{name} index must be in 0..4"));
+                    }
+                    let swap = name == "quad_shuffle_xor";
+                    if swap && index == 0 { return Ok(Val::R(id, ty)); }
+                    // QuadSwap directions horizontal, vertical and diagonal map
+                    // to lane XOR masks 1, 2 and 3 respectively.
+                    let lane = self.const_u32(index as u32 - u32::from(swap))?;
+                    self.capability(68);
+                    self.emit(ctx, if swap { 366 } else { 365 }, &[tid, out, scope, id, lane]);
+                } else {
+                    // SPIR-V 1.3 QuadBroadcast requires a constant index.
+                    // Dynamic indices use subgroup shuffle within the same quad.
+                    let (index, it) = self.eval_arg_r(ctx, args, 1)?;
+                    if !matches!(it, Ty::Int(..)) { return Err(format!("{name} requires an integer index")); }
+                    let uint = Ty::Int(32, false);
+                    let u = self.ty_id(&uint)?;
+                    let index = self.coerce(ctx, index, &it, &uint)?;
+                    let three = self.const_u32(3)?;
+                    let low = self.id();
+                    self.emit(ctx, 199, &[u, low, index, three]);
+                    self.capability(65);
+                    if name == "quad_shuffle_xor" {
+                        self.emit(ctx, 346, &[tid, out, scope, id, low]);
+                    } else {
+                        let input = self.builtin_input(&uint, BI_SUBGROUP_LOCAL_INVOCATION_ID)?;
+                        let lane = self.load(ctx, input, &uint)?;
+                        let mask = self.const_u32(!3)?;
+                        let base = self.id();
+                        self.emit(ctx, 199, &[u, base, lane, mask]);
+                        let source = self.id();
+                        self.emit(ctx, 197, &[u, source, base, low]);
+                        self.emit(ctx, 345, &[tid, out, scope, id, source]);
+                    }
+                }
+                Ok(Val::R(out, ty))
+            }
             "simd_shuffle" | "simd_shuffle_xor" | "simd_shuffle_up" | "simd_shuffle_down" => {
                 Self::arity(name, args, 2)?;
                 let (id, ty) = self.eval_arg_r(ctx, args, 0)?;
@@ -1355,7 +1402,7 @@ impl Compiler {
         if name.starts_with("atomic_") {
             return self.atomic_intrinsic(ctx, name, args);
         }
-        if name.starts_with("simd_") {
+        if name.starts_with("simd_") || matches!(name, "quad_broadcast" | "quad_shuffle" | "quad_shuffle_xor") {
             return self.simd_intrinsic(ctx, name, args);
         }
         if let Some(v) = self.extra_builtin(ctx, name, args)? {
@@ -2077,6 +2124,30 @@ impl Compiler {
         Ok((size_id, count, size_ty))
     }
 
+    // Metal takes the slice separately. SPIR-V appends it to the coordinate,
+    // while gradient operands retain the spatial dimensions only.
+    fn image_coordinate(
+        &mut self, ctx: &mut FnCtx, img: &ImageTy, args: &[Expr], index: usize, sample: bool,
+    ) -> Result<(u32, Ty, usize), String> {
+        let target = if sample { sample_coord_ty(img)? } else { read_coord_ty(img)? };
+        let (coord, ty) = self.eval_arg_r(ctx, args, index)?;
+        if !img.arrayed {
+            return Ok((self.coerce(ctx, coord, &ty, &target)?, target, index + 1));
+        }
+        let Ty::Vector(elem, n) = &target else { return Err("invalid array coordinate".into()) };
+        let spatial = if *n == 2 { (**elem).clone() } else { Ty::Vector(elem.clone(), n-1) };
+        if matches!(&ty, Ty::Vector(_, width) if width == n) {
+            return Ok((self.coerce(ctx, coord, &ty, &target)?, spatial, index + 1));
+        }
+        if args.len() <= index + 1 { return Err("texture array requires a slice index".into()); }
+        let coord = self.coerce(ctx, coord, &ty, &spatial)?;
+        let (slice, slice_ty) = self.eval_arg_r(ctx, args, index + 1)?;
+        if !matches!(slice_ty, Ty::Int(..)) { return Err("texture array slice must be an integer".into()); }
+        let slice = self.coerce(ctx, slice, &slice_ty, elem)?;
+        let id = self.composite_construct(ctx, &target, &[coord, slice])?;
+        Ok((id, spatial, index + 2))
+    }
+
     fn texture_call(
         &mut self,
         ctx: &mut FnCtx,
@@ -2094,23 +2165,22 @@ impl Compiler {
                 if img.sampled_flag != 1 {
                     return Err("`sample` requires a texture with access::sample".into());
                 }
-                if args.len() != 2 && args.len() != 3 {
+                if args.len() < 2 {
                     return Err(format!(
-                        "texture.sample expects 2 or 3 arguments, found {}",
+                        "texture.sample requires sampler and coordinates, found {} arguments",
                         args.len()
                     ));
                 }
                 let sampler = self.texture_sampler_arg(ctx, args, 0, "sample")?;
-                let (coord, cty) = self.eval_arg_r(ctx, args, 1)?;
-                let target = sample_coord_ty(&img)?;
-                let coord = self.coerce(ctx, coord, &cty, &target)?;
+                let (coord, target, next) = self.image_coordinate(ctx, &img, args, 1, true)?;
+                if args.len() > next + 1 { return Err("too many texture.sample arguments".into()); }
                 let sampled = self.make_sampled_image(ctx, id, &img, is_ptr, sampler)?;
                 let res_ty = Ty::Vector(img.sampled.clone(), 4);
                 let rtid = self.ty_id(&res_ty)?;
                 let out = self.id();
                 let mut ops = vec![rtid, out, sampled, coord];
                 let mut opcode = 87u32; // OpImageSampleImplicitLod
-                if let Some(extra) = args.get(2) {
+                if let Some(extra) = args.get(next) {
                     let (sopts, explicit) = self.sample_option_operands(ctx, extra, &target)?;
                     if explicit {
                         opcode = 88; // OpImageSampleExplicitLod
@@ -2118,7 +2188,7 @@ impl Compiler {
                     ops.extend_from_slice(&sopts);
                 }
                 if opcode == 87 && self.stage != Stage::Fragment {
-                    if args.len() > 2 {
+                    if args.len() > next {
                         return Err("implicit sampling options require a fragment shader".into());
                     }
                     opcode = 88;
@@ -2138,17 +2208,13 @@ impl Compiler {
                 if img.depth != 1 {
                     return Err("`sample_compare` requires a depth texture".into());
                 }
-                if args.len() != 3 && args.len() != 4 {
-                    return Err(format!(
-                        "texture.sample_compare expects 3 or 4 arguments, found {}",
-                        args.len()
-                    ));
-                }
+                if args.len() < 2 { return Err("texture.sample_compare requires a sampler and coordinates".into()); }
                 let sampler = self.texture_sampler_arg(ctx, args, 0, "sample_compare")?;
-                let (coord, cty) = self.eval_arg_r(ctx, args, 1)?;
-                let target = sample_coord_ty(&img)?;
-                let coord = self.coerce(ctx, coord, &cty, &target)?;
-                let (dref, dty) = self.eval_arg_r(ctx, args, 2)?;
+                let (coord, target, next) = self.image_coordinate(ctx, &img, args, 1, true)?;
+                if args.len() <= next || args.len() > next + 2 {
+                    return Err("invalid texture.sample_compare argument count".into());
+                }
+                let (dref, dty) = self.eval_arg_r(ctx, args, next)?;
                 if !matches!(scalar_elem(&dty), Some(Ty::Float(_)) | Some(Ty::Int(_, _))) {
                     return Err("`sample_compare` reference value must be a float scalar".into());
                 }
@@ -2159,7 +2225,7 @@ impl Compiler {
                 let out = self.id();
                 let mut ops = vec![rtid, out, sampled, coord, dref];
                 let mut opcode = 89u32; // OpImageSampleDrefImplicitLod
-                if let Some(extra) = args.get(3) {
+                if let Some(extra) = args.get(next + 1) {
                     let (sopts, explicit) = self.sample_option_operands(ctx, extra, &target)?;
                     if explicit {
                         opcode = 90; // OpImageSampleDrefExplicitLod
@@ -2167,7 +2233,7 @@ impl Compiler {
                     ops.extend_from_slice(&sopts);
                 }
                 if opcode == 89 && self.stage != Stage::Fragment {
-                    if args.len() > 3 {
+                    if args.len() > next + 1 {
                         return Err("implicit sampling options require a fragment shader".into());
                     }
                     opcode = 90;
@@ -2180,23 +2246,19 @@ impl Compiler {
                 if img.sampled_flag != 1 {
                     return Err("`gather` requires a texture with access::sample".into());
                 }
-                if args.len() < 2 || args.len() > 4 {
-                    return Err(format!(
-                        "texture.gather expects 2 to 4 arguments, found {}",
-                        args.len()
-                    ));
-                }
+                if args.len() < 2 { return Err("texture.gather requires a sampler and coordinates".into()); }
                 let sampler = self.texture_sampler_arg(ctx, args, 0, "gather")?;
-                let (coord, cty) = self.eval_arg_r(ctx, args, 1)?;
-                let target = sample_coord_ty(&img)?;
-                let coord = self.coerce(ctx, coord, &cty, &target)?;
+                let (coord, _, next) = self.image_coordinate(ctx, &img, args, 1, true)?;
+                if args.len() > next + 2 {
+                    return Err("invalid texture.gather argument count".into());
+                }
                 let mut comp_val = 0i64;
                 let mut offset: Option<u32> = None;
-                if args.len() == 3 {
-                    match self.const_case_i64(&args[2]) {
+                if args.len() == next + 1 {
+                    match self.const_case_i64(&args[next]) {
                         Ok(v) => comp_val = v,
                         Err(_) => {
-                            let (oid, oty) = self.eval_arg_r(ctx, args, 2)?;
+                            let (oid, oty) = self.eval_arg_r(ctx, args, next)?;
                             if !matches!(&oty, Ty::Vector(e, _) if matches!(**e, Ty::Int(_, _))) {
                                 return Err("`gather` third argument must be a component constant or integer offset vector".into());
                             }
@@ -2204,12 +2266,12 @@ impl Compiler {
                             offset = Some(self.coerce(ctx, oid, &oty, &target_off)?);
                         }
                     }
-                } else if args.len() == 4 {
-                    let v = self.const_case_i64(&args[2]).map_err(|_| {
+                } else if args.len() == next + 2 {
+                    let v = self.const_case_i64(&args[next]).map_err(|_| {
                         "`gather` component must be a compile-time integer constant".to_string()
                     })?;
                     comp_val = v;
-                    offset = Some(self.eval_texture_offset(ctx, &args[3], &img, "gather")?);
+                    offset = Some(self.eval_texture_offset(ctx, &args[next + 1], &img, "gather")?);
                 }
                 if !(0..=3).contains(&comp_val) {
                     return Err(format!("`gather` component {comp_val} is out of range (0..=3)"));
@@ -2235,23 +2297,19 @@ impl Compiler {
                 if img.depth != 1 {
                     return Err("`gather_compare` requires a depth texture".into());
                 }
-                if args.len() != 3 && args.len() != 4 {
-                    return Err(format!(
-                        "texture.gather_compare expects 3 or 4 arguments, found {}",
-                        args.len()
-                    ));
-                }
+                if args.len() < 2 { return Err("texture.gather_compare requires a sampler and coordinates".into()); }
                 let sampler = self.texture_sampler_arg(ctx, args, 0, "gather_compare")?;
-                let (coord, cty) = self.eval_arg_r(ctx, args, 1)?;
-                let target = sample_coord_ty(&img)?;
-                let coord = self.coerce(ctx, coord, &cty, &target)?;
-                let (dref, dty) = self.eval_arg_r(ctx, args, 2)?;
+                let (coord, _, next) = self.image_coordinate(ctx, &img, args, 1, true)?;
+                if args.len() <= next || args.len() > next + 2 {
+                    return Err("invalid texture.gather_compare argument count".into());
+                }
+                let (dref, dty) = self.eval_arg_r(ctx, args, next)?;
                 if !matches!(scalar_elem(&dty), Some(Ty::Float(_)) | Some(Ty::Int(_, _))) {
                     return Err("`gather_compare` reference value must be a float scalar".into());
                 }
                 let dref = self.coerce(ctx, dref, &dty, &Ty::Float(32))?;
-                let offset = if args.len() == 4 {
-                    Some(self.eval_texture_offset(ctx, &args[3], &img, "gather_compare")?)
+                let offset = if args.len() == next + 2 {
+                    Some(self.eval_texture_offset(ctx, &args[next + 1], &img, "gather_compare")?)
                 } else {
                     None
                 };
@@ -2269,21 +2327,15 @@ impl Compiler {
                 Ok(Val::R(out, res_ty))
             }
             "read" => {
-                if img.ms && args.len() != 2 {
+                if args.is_empty() { return Err("texture.read requires coordinates".into()); }
+                let (coord, _, next) = self.image_coordinate(ctx, &img, args, 0, false)?;
+                if img.ms && args.len() != next + 1 {
                     return Err("multisample read requires a sample index".into());
                 }
-                if img.sampled_flag == 2 && !img.ms && args.len() == 2 {
+                if img.sampled_flag == 2 && !img.ms && args.len() > next {
                     return Err("storage image reads cannot select a mip level".into());
                 }
-                if args.is_empty() || args.len() > 2 {
-                    return Err(format!(
-                        "texture.read expects 1 or 2 arguments, found {}",
-                        args.len()
-                    ));
-                }
-                let (coord, cty) = self.eval_arg_r(ctx, args, 0)?;
-                let target = read_coord_ty(&img)?;
-                let coord = self.coerce(ctx, coord, &cty, &target)?;
+                if args.len() > next + 1 { return Err("too many texture.read arguments".into()); }
                 let image = if is_ptr {
                     let t = Ty::Image(Box::new(img.clone()));
                     self.load(ctx, id, &t)?
@@ -2294,8 +2346,8 @@ impl Compiler {
                 let rtid = self.ty_id(&res_ty)?;
                 let out = self.id();
                 let mut ops = vec![rtid, out, image, coord];
-                if args.len() == 2 {
-                    let (lid, lty) = self.eval_arg_r(ctx, args, 1)?;
+                if args.len() > next {
+                    let (lid, lty) = self.eval_arg_r(ctx, args, next)?;
                     if !matches!(lty, Ty::Int(_, _)) {
                         return Err("texture.read coordinate/lod argument must be an integer".into());
                     }
@@ -2304,7 +2356,7 @@ impl Compiler {
                     ops.push(if img.ms { 0x40 } else { 0x2 });
                     ops.push(l);
                 }
-                if img.sampled_flag == 1 && args.len() == 1 {
+                if img.sampled_flag == 1 && args.len() == next {
                     ops.extend_from_slice(&[2, self.const_u32(0)?]);
                 }
                 self.emit(ctx, if img.sampled_flag == 1 { 95 } else { 98 }, &ops);
@@ -2379,25 +2431,23 @@ impl Compiler {
                 if img.sampled_flag != 2 {
                     return Err("`write` requires a texture declared with access::write or access::read_write".into());
                 }
-                if args.len() < 2 || args.len() > 3 {
-                    return Err(format!("texture.write expects 2 or 3 arguments, found {}", args.len()));
-                }
+                if args.len() < 2 { return Err("texture.write requires texel and coordinates".into()); }
                 let (texel, tety) = self.eval_arg_r(ctx, args, 0)?;
-                let (coord, cty) = self.eval_arg_r(ctx, args, 1)?;
-                let target = read_coord_ty(&img)?;
-                let coord = self.coerce(ctx, coord, &cty, &target)?;
+                let (coord, _, next) = self.image_coordinate(ctx, &img, args, 1, false)?;
+                if args.len() != next + usize::from(img.ms) {
+                    return Err("texture.write expects a sample index only for multisampled textures".into());
+                }
                 let image = if is_ptr { let t = Ty::Image(Box::new(img.clone())); self.load(ctx, id, &t)? } else { id };
                 let res_ty = Ty::Vector(img.sampled.clone(), 4);
                 let texel = self.coerce(ctx, texel, &tety, &res_ty)?;
                 let mut ops = vec![image, coord, texel];
-                if args.len() == 3 {
-                    let (lid, lty) = self.eval_arg_r(ctx, args, 2)?;
+                if img.ms {
+                    let (lid, lty) = self.eval_arg_r(ctx, args, next)?;
                     if !matches!(lty, Ty::Int(_, _)) {
                         return Err("texture.write lod/sample argument must be an integer".into());
                     }
                     let l = self.coerce(ctx, lid, &lty, &Ty::Int(32, false))?;
-                    // Multisampled storage images use the Sample operand; others use Lod.
-                    ops.push(if img.ms { 0x40 } else { 0x2 });
+                    ops.push(0x40); // Sample
                     ops.push(l);
                 }
                 // OpImageWrite = 99

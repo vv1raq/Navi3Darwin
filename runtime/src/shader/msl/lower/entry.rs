@@ -1,4 +1,4 @@
-fn compile_module(module: Module, idx: usize) -> Result<CompiledMsl, String> {
+fn compile_module(module: Module, idx: usize, constants: &HashMap<u32,String>) -> Result<CompiledMsl, String> {
     let f = module
         .funcs
         .get(idx)
@@ -14,22 +14,52 @@ fn compile_module(module: Module, idx: usize) -> Result<CompiledMsl, String> {
     }
     let name = f.name.clone();
     let mut c = Compiler::new(module)?;
+    let mut declared = HashSet::new();
+    for global in &c.globals {
+        let Some(attr) = global.attrs.iter().find(|a| a.name == "function_constant") else { continue };
+        let [AttrArg::Num(index)] = attr.args.as_slice() else {
+            return Err(format!("expected numeric function constant index for {}",global.name));
+        };
+        if *index >= 65536 {
+            return Err(format!("function constant index {index} exceeds the 16-bit range"));
+        }
+        if !declared.insert(*index) {
+            return Err(format!("duplicate function constant index {index}"));
+        }
+        let Some(value) = constants.get(index) else { continue };
+        let bits = match global.ty {
+            Ty::Bool => match value.as_str() {
+                "false" | "0" => Some(0),
+                "true" | "1" => Some(1),
+                _ => None,
+            },
+            Ty::Int(32,true) => value.parse::<i32>().ok().map(|n| n as u32),
+            Ty::Int(32,false) => value.parse::<u32>().ok(),
+            Ty::Float(32) => value.parse::<f32>().ok().filter(|n|n.is_finite()).map(f32::to_bits),
+            _ => None,
+        }.ok_or_else(||format!("invalid value '{value}' for function constant {index} ({:?})", global.ty))?;
+        c.spec_defaults.insert(*index,bits);
+    }
+    if let Some(index) = constants.keys().find(|k|!declared.contains(*k)) {
+        return Err(format!("unknown function constant index {index}"));
+    }
     c.compile_function(idx)?;
     let stage = c.stage;
     let fid = c.func_ids[idx];
-    match stage {
-        Stage::Object | Stage::Mesh => {
-            c.capability(5265); // MeshShadingEXT
+    let extension = stage.extension().map(|(cap, name)| {
+        c.capability(cap);
+        name
+    });
+    if extension.is_some() {
+        // SPIR-V 1.4 includes descriptor and workgroup variables in the interface.
+        c.interface.clear();
+        let mut globals = c.globals_code.as_slice();
+        while let Some(&head) = globals.first() {
+            if head & 0xffff == 59 {
+                c.interface.push(globals[2]);
+            }
+            globals = &globals[(head >> 16) as usize..];
         }
-        Stage::RayGeneration
-        | Stage::Intersection
-        | Stage::AnyHit
-        | Stage::ClosestHit
-        | Stage::Miss
-        | Stage::Callable => {
-            c.capability(5353); // RayTracingKHR
-        }
-        Stage::Vertex | Stage::Fragment | Stage::Kernel | Stage::Tile => {}
     }
 
     let enc = encode_str(&name);
@@ -62,9 +92,10 @@ fn compile_module(module: Module, idx: usize) -> Result<CompiledMsl, String> {
             ]);
         }
         Stage::Mesh => {
-            // MeshEXT requires OutputVertices/OutputPrimitives/OutputTrianglesEXT modes
-            // when fully specified; we emit LocalSize as a safe default for compute-like
-            // setup and leave mesh-specific outputs to explicit mesh support.
+            // Minimal bounds for entries without a declared mesh output object.
+            modes.extend_from_slice(&[hdr(16, 4), fid, 26, 1]); // OutputVertices
+            modes.extend_from_slice(&[hdr(16, 4), fid, 5270, 1]); // OutputPrimitivesEXT
+            modes.extend_from_slice(&[hdr(16, 3), fid, 27]); // OutputPoints
             modes.extend_from_slice(&[
                 hdr(16, 6),
                 fid,
@@ -105,11 +136,16 @@ fn compile_module(module: Module, idx: usize) -> Result<CompiledMsl, String> {
             + c.funcs_code.len(),
     );
     words.push(0x0723_0203);
-    words.push(0x0001_0300);
+    words.push(if extension.is_some() { 0x0001_0400 } else { 0x0001_0300 });
     words.push(0);
     words.push(c.next_id);
     words.push(0);
     words.extend_from_slice(&c.caps);
+    if let Some(name) = extension {
+        let encoded = encode_str(name);
+        words.push(hdr(10, 1 + encoded.len() as u32));
+        words.extend(encoded);
+    }
     words.extend_from_slice(&c.ext_imports);
     words.extend_from_slice(&[hdr(14, 3), 0, 1]); // Logical, GLSL450
     words.extend_from_slice(&entry);
@@ -124,6 +160,7 @@ fn compile_module(module: Module, idx: usize) -> Result<CompiledMsl, String> {
         bytes.extend_from_slice(&w.to_le_bytes());
     }
     Ok(CompiledMsl {
+        threadgroup_slots: c.threadgroup_slots,
         spirv: bytes,
         stage,
         entry_point: name,

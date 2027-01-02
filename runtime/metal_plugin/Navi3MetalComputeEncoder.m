@@ -56,7 +56,9 @@ static inline void *samplerHandle(id<MTLSamplerState> s) { return [s isKindOfCla
 - (void)setSamplerStates:(const id<MTLSamplerState> __nullable *)samplers withRange:(NSRange)range { for(NSUInteger i=0;i<range.length;i++) [self setSamplerState:samplers?samplers[i]:nil atIndex:range.location+i]; }
 - (void)setSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index { (void)lodMinClamp;(void)lodMaxClamp; [self setSamplerState:sampler atIndex:index]; }
 - (void)setSamplerStates:(const id<MTLSamplerState> __nullable *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range { (void)lodMinClamps;(void)lodMaxClamps; [self setSamplerStates:samplers withRange:range]; }
-- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index { (void)length; (void)index; }
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    navi3_cmd_set_threadgroup_memory(_cb.handle, index, length);
+}
 - (void)setStageInRegion:(MTLRegion)region { (void)region; }
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     if (!threadgroupsPerGrid.width || !threadgroupsPerGrid.height || !threadgroupsPerGrid.depth ||

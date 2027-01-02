@@ -5,6 +5,136 @@ use common::compile_source;
 use rdna3::shader::msl::Stage;
 
 #[test]
+fn argument_resources_and_ids() {
+    let src = r#"
+struct Args { device float *data [[id(0)]]; texture2d<float> tex [[id(1)]]; sampler samp [[id(2)]]; };
+kernel void test(constant Args& inputs [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    inputs.data[i] = inputs.tex.sample(inputs.samp,float2(0.5)).x;
+}"#;
+    let entries = compile_source(src).unwrap();
+    let words = spirv_words(&entries[0]);
+    for binding in 1024..1027 {
+        assert!(words.windows(4).any(|s| s[0] == (4 << 16 | 71) && s[2..] == [33, binding]));
+    }
+    assert!(compile_source(&src.replace("id(2)", "id(1)")).is_err());
+}
+
+#[test]
+fn dynamic_shared_arrays() {
+    let src = r#"
+kernel void dyn(device float* o [[buffer(0)]], threadgroup float* a [[threadgroup(0)]],
+                threadgroup float4* b [[threadgroup(2)]], uint i [[thread_index_in_threadgroup]]) {
+    a[i] = o[i];
+    b[i] = float4(a[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    o[i] = b[i].x;
+}"#;
+    let entries = compile_source(src).unwrap();
+    let slots = &entries[0].threadgroup_slots;
+    assert_eq!(slots.iter().map(|s| (s.index,s.stride,s.spec_id)).collect::<Vec<_>>(),
+               [(0,4,65536), (2,16,65538)]);
+    assert!(compile_source(&src.replace("threadgroup(2)", "threadgroup(0)")).is_err());
+}
+
+#[test]
+fn typed_specialization_defaults() {
+    use rdna3::shader::msl::compile_with_constants;
+    let src = r#"
+constant bool enabled [[function_constant(0)]];
+constant float scale [[function_constant(1)]];
+constant uint slot [[function_constant(2)]];
+constant int delta [[function_constant(3)]];
+kernel void adjust(device float *out [[buffer(0)]]) {
+    out[slot] = enabled ? scale + float(delta) : 0.0;
+}"#;
+    let mut constants = std::collections::HashMap::from([
+        (0,"true".to_owned()), (1,"2.5".to_owned()), (2,"3".to_owned()), (3,"-1".to_owned()),
+    ]);
+    let entries = compile_with_constants(src, Some("adjust"), &constants).unwrap();
+    if std::env::var_os("RDNA3_VALIDATE_MSL").is_some() {
+        rdna3::shader::validate::run_vulkan(&entries[0].spirv).unwrap();
+    }
+    let w = spirv_words(&entries[0]);
+    assert!(has_opcode(&w,48));
+    for bits in [2.5f32.to_bits(),3,u32::MAX] {
+        assert!(w.windows(4).any(|s| s[0] == (4 << 16 | 50) && s[3] == bits));
+    }
+    constants.insert(2,"-1".into());
+    assert!(compile_with_constants(src,None,&constants).is_err());
+    constants.remove(&2);
+    constants.insert(100,"1".into());
+    assert!(compile_with_constants(src,None,&constants).is_err());
+}
+
+#[test]
+fn quad_operations_constant_and_dynamic() {
+    let src = r#"
+kernel void quads(device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    float v = out[i];
+    out[i] = quad_shuffle(v, i & 3u) + quad_shuffle_xor(v, 1u)
+           + quad_broadcast(v, 2u) + quad_shuffle_xor(v, i & 3u);
+}"#;
+    let entries = compile_source(src).unwrap();
+    let w = spirv_words(&entries[0]);
+    for op in [345, 346, 365, 366] {
+        assert!(has_opcode(&w, op));
+    }
+    assert!(compile_source(&src.replace("v, 2u", "v, 4u")).is_err());
+}
+
+#[test]
+fn depth_and_color_array_gathers() {
+    let src = r#"
+fragment float4 test(depth2d_array<float> d [[texture(0)]],
+                     texture2d_array<float> c [[texture(1)]], sampler s [[sampler(0)]]) {
+    float2 uv = float2(0.5);
+    float z = d.sample_compare(s, uv, 1u, 0.3, level(0.0));
+    return d.gather_compare(s, uv, 1u, z) + c.gather(s, uv, 2u, 1);
+}"#;
+    let entries = compile_source(src).unwrap();
+    let words = spirv_words(&entries[0]);
+    for op in [90, 96, 97] {
+        assert!(has_opcode(&words, op));
+    }
+}
+
+#[test]
+fn separate_array_layers_and_gradients() {
+    let src = r#"
+kernel void layered(texture2d_array<float> a [[texture(0)]],
+                    texture2d_array<float, access::write> b [[texture(1)]],
+                    sampler s [[sampler(0)]], uint layer [[thread_position_in_grid]]) {
+    float4 x = a.sample(s, float2(0.5), layer, gradient2d(float2(0.1), float2(0.2)));
+    b.write(x + a.read(uint2(0), layer, 0u), uint2(0), layer);
+}"#;
+    let entries = compile_source(src).unwrap();
+    let words = spirv_words(&entries[0]);
+    for op in [88, 95, 99] {
+        assert!(has_opcode(&words,op));
+    }
+    let invalid = src.replace("layer, gradient", "0.5, gradient");
+    assert!(compile_source(&invalid).unwrap_err().contains("slice"));
+}
+
+#[test]
+fn extension_execution_models() {
+    for (stage, model, cap) in [
+        ("mesh",5365,5283), ("object",5364,5283), ("task",5364,5283),
+        ("raygeneration",5313,4479), ("intersection",5314,4479),
+        ("anyhit",5315,4479), ("closesthit",5316,4479),
+        ("miss",5317,4479), ("callable",5318,4479),
+    ] {
+        let source = format!("{stage} void example() {{}}");
+        let entries = compile_source(&source).unwrap();
+        let w = spirv_words(&entries[0]);
+        assert_eq!(w[1],0x0001_0400);
+        assert!(has_capability(&w,cap));
+        assert!(has_opcode(&w,10));
+        assert!(w.windows(2).any(|p| p[0] & 65535 == 15 && p[1] == model));
+    }
+}
+
+#[test]
 fn scalar_conditions_branch_before_side_effects() {
     let src = r#"
 kernel void guarded(device uint *a [[buffer(0)]], uint i [[thread_position_in_grid]]) {

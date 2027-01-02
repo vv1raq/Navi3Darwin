@@ -188,7 +188,19 @@ unsafe fn run_compute(dev_ptr: *mut c_void) {
     run_kernel(dev_ptr, SIMPLE);
     // Same result, computed through pointer, reference, method and loop paths.
     run_kernel(dev_ptr, FEATURES);
+    run_kernel(dev_ptr, SHARED);
 }
+
+const SHARED: &str = r#"
+struct Resources { device uint* output [[id(3)]]; };
+kernel void main0(constant Resources& args [[buffer(1)]],
+                  threadgroup uint* scratch [[threadgroup(2)]],
+                  uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    scratch[lane ^ 1u] = gid * 3u + 1u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    args.output[gid ^ 1u] = scratch[lane];
+}
+"#;
 
 const FEATURES: &str = r#"
 #include <metal_stdlib>
@@ -261,8 +273,23 @@ unsafe fn run_kernel(dev_ptr: *mut c_void, src: &str) {
 
     metal::navi3_cmd_begin_compute(cb);
     metal::navi3_cmd_set_compute_pipeline(cb, pipe);
-    metal::navi3_cmd_bind_buffer(cb, 2 /* compute stage */, 0, buf, 0);
-    metal::navi3_cmd_dispatch(cb, count as u32, 1, 1, 1, 1, 1);
+    let mut args = std::ptr::null_mut();
+    if src == SHARED {
+        assert_eq!(metal::navi3_function_argument_kind(func, 1, 3), 1);
+        assert_eq!(metal::navi3_function_argument_kind(func, 0, 3), 0);
+        args = metal::navi3_buffer_create(dev_ptr, 256, 0);
+        assert!(!args.is_null());
+        metal::navi3_buffer_set_argument(args, 32 + 3*32, 0, buf, 0);
+        metal::navi3_cmd_bind_buffer(cb, 2, 1, args, 32);
+        for bytes in [32,64] {
+            if bytes == 64 { metal::navi3_cmd_compute_barrier(cb); }
+            metal::navi3_cmd_set_threadgroup_memory(cb,2,bytes);
+            metal::navi3_cmd_dispatch(cb, count as u32 / 8, 1, 1, 8, 1, 1);
+        }
+    } else {
+        metal::navi3_cmd_bind_buffer(cb, 2, 0, buf, 0);
+        metal::navi3_cmd_dispatch(cb, count as u32, 1, 1, 1, 1, 1);
+    }
     metal::navi3_cmd_end_encoding(cb);
     let rc = metal::navi3_cmdbuf_commit(cb);
     assert_eq!(rc, 0, "commit failed: {}", last_error());
@@ -278,6 +305,7 @@ unsafe fn run_kernel(dev_ptr: *mut c_void, src: &str) {
 
     metal::navi3_cmdbuf_destroy(cb);
     metal::navi3_queue_destroy(queue);
+    if !args.is_null() { metal::navi3_buffer_destroy(args); }
     metal::navi3_buffer_destroy(buf);
     metal::navi3_compute_pipeline_destroy(pipe);
     metal::navi3_library_destroy(lib);

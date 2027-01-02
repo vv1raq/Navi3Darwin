@@ -1,8 +1,5 @@
 //! Shared AIR/LLVM input path for the CLI and Metal library loader.
-use super::{
-    air, emit, ir, llvm,
-    msl::{BindingInfo, BindingKind, CompiledMsl},
-};
+use super::{air, emit, ir, llvm, msl::CompiledMsl};
 use std::collections::HashMap;
 
 pub fn recognizes(bytes: &[u8]) -> bool {
@@ -333,31 +330,9 @@ pub fn compile(
             if entry.is_some_and(|n| n != parsed.entry_point) {
                 continue;
             }
-            let spirv = emit::emit(&parsed)?;
-            let mut bindings = vec![];
-            let mut buffer = |binding| {
-                bindings.push(BindingInfo {
-                    set: 0,
-                    binding,
-                    msl_index: binding,
-                    kind: BindingKind::StorageBuffer,
-                    stage: parsed.stage,
-                })
-            };
-            for (i, _) in ir::parse_module(&parsed.llvm_ir)?
-                .globals
-                .iter()
-                .filter(|g| matches!(g.addrspace, 1 | 2))
-                .enumerate()
-            {
-                buffer(i as u32);
-            }
-            for arg in &parsed.kernel_args {
-                if let air::KernelArgKind::Buffer { location_index, .. } = arg.kind {
-                    buffer(location_index);
-                }
-            }
+            let (spirv, bindings, threadgroup_slots) = emit::emit_with_bindings(&parsed)?;
             entries.push(CompiledMsl {
+                threadgroup_slots,
                 spirv,
                 stage: parsed.stage,
                 entry_point: parsed.entry_point,

@@ -3,6 +3,7 @@
 #import "Navi3MetalBuffer.h"
 #import "Navi3MetalTexture.h"
 #import "Navi3MetalSampler.h"
+#import "Navi3MetalFFI.h"
 
 /*
  * Tier 2 argument buffer layout (deterministic, Vulkan-bridge friendly):
@@ -33,7 +34,13 @@ typedef struct Navi3ArgSlot {
         _navi3Device = device;
         _arguments = [arguments copy] ?: @[];
         _alignment = 256;
-        _encodedLength = MAX(sizeof(Navi3ArgSlot) * MAX(1, _arguments.count), 32);
+        NSUInteger count = 1;
+        for (MTLArgumentDescriptor *arg in _arguments) {
+            NSUInteger length = MAX(1, arg.arrayLength);
+            if (arg.index >= 256 || length > 256 - arg.index) return nil;
+            count = MAX(count, arg.index + length);
+        }
+        _encodedLength = sizeof(Navi3ArgSlot) * count;
     }
     return self;
 }
@@ -45,18 +52,22 @@ typedef struct Navi3ArgSlot {
     _offset = offset;
     if ([argumentBuffer isKindOfClass:[Navi3MetalBuffer class]]) {
         uint8_t *base = (uint8_t *)[(Navi3MetalBuffer *)argumentBuffer contents];
-        _slots = (Navi3ArgSlot *)(base + offset);
+        _slots = base && offset <= argumentBuffer.length && _encodedLength <= argumentBuffer.length - offset
+            && offset % _Alignof(Navi3ArgSlot) == 0 ? (Navi3ArgSlot *)(base + offset) : NULL;
     } else {
         _slots = NULL;
     }
 }
 - (void)setArgumentBuffer:(id<MTLBuffer>)argumentBuffer startOffset:(NSUInteger)startOffset arrayElement:(NSUInteger)arrayElement {
-    [self setArgumentBuffer:argumentBuffer offset:startOffset + arrayElement * sizeof(Navi3ArgSlot)];
+    if (arrayElement > (NSUIntegerMax - startOffset) / _encodedLength) { _slots = NULL; return; }
+    [self setArgumentBuffer:argumentBuffer offset:startOffset + arrayElement * _encodedLength];
 }
 
-static inline void write_slot(Navi3ArgSlot *slots, NSArray<MTLArgumentDescriptor*> *args, NSUInteger index, Navi3ArgSlot s) {
-    if (!slots || index >= args.count) return;
-    slots[index] = s;
+- (void)writeSlot:(Navi3ArgSlot)s atIndex:(NSUInteger)index {
+    if (!_slots || index >= _encodedLength / sizeof(Navi3ArgSlot)) return;
+    _slots[index] = s;
+    navi3_buffer_set_argument(((Navi3MetalBuffer *)_buffer).handle,
+        _offset + index * sizeof(Navi3ArgSlot), (uint32_t)s.kind, (void *)(uintptr_t)s.value, s.offset);
 }
 
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
@@ -65,9 +76,9 @@ static inline void write_slot(Navi3ArgSlot *slots, NSArray<MTLArgumentDescriptor
         Navi3MetalBuffer *b = (Navi3MetalBuffer *)buffer;
         s.kind = 0;
         s.value = (uint64_t)(uintptr_t)b.handle;
-        s.length = (uint64_t)b.length;
+        s.length = offset <= b.length ? b.length - offset : 0;
     }
-    write_slot(_slots, _arguments, index, s);
+    [self writeSlot:s atIndex:index];
 }
 - (void)setBuffers:(const id<MTLBuffer> __nullable *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++)
@@ -76,7 +87,7 @@ static inline void write_slot(Navi3ArgSlot *slots, NSArray<MTLArgumentDescriptor
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
     Navi3ArgSlot s = {1, 0, 0, 0};
     if ([texture isKindOfClass:[Navi3MetalTexture class]]) s.value = (uint64_t)(uintptr_t)((Navi3MetalTexture *)texture).handle;
-    write_slot(_slots, _arguments, index, s);
+    [self writeSlot:s atIndex:index];
 }
 - (void)setTextures:(const id<MTLTexture> __nullable *)textures withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self setTexture:textures?textures[i]:nil atIndex:range.location + i];
@@ -84,13 +95,15 @@ static inline void write_slot(Navi3ArgSlot *slots, NSArray<MTLArgumentDescriptor
 - (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
     Navi3ArgSlot s = {2, 0, 0, 0};
     if ([sampler isKindOfClass:[Navi3MetalSampler class]]) s.value = (uint64_t)(uintptr_t)((Navi3MetalSampler *)sampler).handle;
-    write_slot(_slots, _arguments, index, s);
+    [self writeSlot:s atIndex:index];
 }
 - (void)setSamplerStates:(const id<MTLSamplerState> __nullable *)samplers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self setSamplerState:samplers?samplers[i]:nil atIndex:range.location + i];
 }
 - (void *)constantDataAtIndex:(NSUInteger)index {
-    if (!_slots || index >= _arguments.count) return NULL;
+    if (!_slots || index >= _encodedLength / sizeof(Navi3ArgSlot)) return NULL;
+    navi3_buffer_set_argument(((Navi3MetalBuffer *)_buffer).handle,
+        _offset + index * sizeof(Navi3ArgSlot), 3, NULL, 0);
     // Expose the value/offset area as constant storage.
     return (void *)&_slots[index].value;
 }

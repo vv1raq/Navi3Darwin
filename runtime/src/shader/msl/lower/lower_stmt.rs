@@ -425,13 +425,15 @@ impl Compiler {
         self.setup_globals(set)?;
         for p in &f.params {
             if let Some(n) = attr_num(&p.attrs, "buffer") {
-                self.setup_buffer_param(ctx, p, n, set)?;
+                if !self.setup_argument_buffer(ctx, p, n, set)? {
+                    self.setup_buffer_param(ctx, p, n, set, n)?;
+                }
             } else if let Some(n) = attr_num(&p.attrs, "threadgroup") {
                 self.setup_threadgroup_param(ctx, p, n)?;
             } else if let Some(n) = attr_num(&p.attrs, "texture") {
-                self.setup_texture_param(ctx, p, n, set)?;
+                self.setup_texture_param(ctx, p, n, set, n.checked_add(64).ok_or("texture index overflow")?)?;
             } else if let Some(n) = attr_num(&p.attrs, "sampler") {
-                self.setup_sampler_param(ctx, p, n, set)?;
+                self.setup_sampler_param(ctx, p, n, set, n.checked_add(96).ok_or("sampler index overflow")?)?;
             } else if has_attr(&p.attrs, "stage_in") {
                 self.setup_stage_in(ctx, p)?;
             } else if let Some(bi) = builtin_name(&p.attrs) {
@@ -443,6 +445,12 @@ impl Compiler {
                     "entry parameter `{}` has no binding or builtin attribute",
                     p.name
                 ));
+            }
+        }
+        let mut occupied = HashSet::new();
+        for b in &self.bindings {
+            if !occupied.insert((b.set,b.binding)) {
+                return Err(format!("duplicate descriptor at set {} binding {}",b.set,b.binding));
             }
         }
         self.setup_outputs(ctx, &f.ret)?;
@@ -491,7 +499,7 @@ impl Compiler {
                     let (wrapper, laid) = self.buffer_wrapper(&elem, layout, is_ptr)?;
                     let var_id = self.add_global_var(&wrapper, sc, set, binding)?;
                     let kind = if sc == SC_UNIFORM { BindingKind::UniformBuffer } else { BindingKind::StorageBuffer };
-                    self.bindings.push(BindingInfo { set, binding, msl_index: binding, kind, stage: self.stage });
+                    self.bindings.push(BindingInfo { argument_buffer: None, set, binding, msl_index: binding, kind, stage: self.stage });
                     self.global_var_map.insert(g.name.clone(), Val::Buf(BufferRef { ptr: var_id, elem: laid, is_array: is_ptr, sc, raw: false }));
                 }
                 _ => return Err(format!("unsupported address space for global `{}`", g.name)),
@@ -504,7 +512,7 @@ impl Compiler {
         &mut self,
         ctx: &mut FnCtx,
         p: &Param,
-        _n: u32,
+        n: u32,
     ) -> Result<(), String> {
         let (elem, is_ptr) = match &p.ty {
             Ty::Ptr(e, sc) => {
@@ -518,24 +526,65 @@ impl Compiler {
         if matches!(elem, Ty::Void) {
             return Err(format!("threadgroup parameter `{}` cannot be void", p.name));
         }
-        let var_ty = if is_ptr {
-            // Represent as an unsized-like array not supported; require explicit array type.
-            // Common case is `threadgroup T*` used as an array - model as runtime-sized? Not legal for Workgroup.
-            // Fallback: treat as a single element pointer.
-            elem.clone()
+        if !matches!(self.stage, Stage::Kernel | Stage::Tile) {
+            return Err("dynamic threadgroup arguments require a compute or tile entry".into());
+        }
+        let ptr_ty_id = if is_ptr {
+            if self.threadgroup_slots.iter().any(|slot|slot.index==n) {
+                return Err(format!("duplicate threadgroup({n})"));
+            }
+            let (size,align) = ty_size_align(&elem,&self.structs,Layout::Std430)?;
+            let stride = array_stride_for(size,align,Layout::Std430);
+            let spec_id = 65536u32.checked_add(n).ok_or("threadgroup index overflow")?;
+            let uint = self.ty_id(&Ty::Int(32,false))?;
+            let count = self.id();
+            self.decls.extend([hdr(50,4),uint,count,1]); // OpSpecConstant
+            self.decorate(count,1,&[spec_id]);
+            self.threadgroup_slots.push(ThreadgroupSlot{index:n,stride,spec_id});
+            let element = self.ty_id(&elem)?;
+            let array = self.id();
+            self.decls.extend([hdr(28,4),array,element,count]);
+            let ptr = self.id();
+            self.decls.extend([hdr(32,4),ptr,SC_WORKGROUP,array]);
+            ptr
         } else {
-            elem.clone()
+            self.ty_id_ptr(&elem,SC_WORKGROUP)?
         };
-        let ptr_ty = Ty::Ptr(Box::new(var_ty.clone()), SC_WORKGROUP);
-        let ptr_ty_id = self.ty_id(&ptr_ty)?;
         let var_id = self.id();
         self.globals_code.extend([hdr(59, 4), ptr_ty_id, var_id, SC_WORKGROUP]);
-        if is_ptr {
-            ctx.names.insert(p.name.clone(), Val::Buf(BufferRef { ptr: var_id, elem: var_ty, is_array: true, sc: SC_WORKGROUP, raw: false }));
-        } else {
-            ctx.names.insert(p.name.clone(), Val::Buf(BufferRef { ptr: var_id, elem: var_ty, is_array: false, sc: SC_WORKGROUP, raw: false }));
-        }
+        ctx.names.insert(p.name.clone(), Val::Buf(BufferRef { ptr: var_id, elem, is_array: is_ptr, sc: SC_WORKGROUP, raw: false }));
         Ok(())
+    }
+
+    fn setup_argument_buffer(&mut self, ctx: &mut FnCtx, p: &Param, parent: u32, set: u32) -> Result<bool, String> {
+        let Ty::Ptr(inner, SC_UNIFORM) = &p.ty else { return Ok(false) };
+        let Ty::Struct(sid) = **inner else { return Ok(false) };
+        let fields = self.structs[sid as usize].fields.clone();
+        if !fields.iter().any(|f| has_attr(&f.attrs,"id")) { return Ok(false); }
+        if !p.is_ref { return Err("argument buffers require a constant struct reference".into()); }
+        let mut used = HashSet::new();
+        for field in fields {
+            let slot = attr_num(&field.attrs,"id")
+                .ok_or_else(||format!("argument buffer member {} requires [[id]]",field.name))?;
+            if slot >= 256 || !used.insert(slot) {
+                return Err(format!("invalid or duplicate argument buffer id {slot}"));
+            }
+            // Each outer buffer has a separate 256-slot range above direct bindings.
+            let binding = parent.checked_mul(256).and_then(|v|v.checked_add(256+slot))
+                .ok_or("argument buffer index overflow")?;
+            let member = Param {
+                name: format!("{}.{}",p.name,field.name), ty:field.ty,
+                is_ref:false, space:None, attrs:Vec::new(),
+            };
+            match member.ty {
+                Ty::Ptr(_,SC_STORAGE_BUFFER) => self.setup_buffer_param(ctx,&member,slot,set,binding)?,
+                Ty::Image(_) => self.setup_texture_param(ctx,&member,slot,set,binding)?,
+                Ty::Sampler => self.setup_sampler_param(ctx,&member,slot,set,binding)?,
+                _ => return Err(format!("unsupported argument buffer member {}",member.name)),
+            }
+            self.bindings.last_mut().ok_or("missing argument descriptor")?.argument_buffer=Some(parent);
+        }
+        Ok(true)
     }
 
     fn setup_buffer_param(
@@ -544,6 +593,7 @@ impl Compiler {
         p: &Param,
         n: u32,
         set: u32,
+        binding: u32,
     ) -> Result<(), String> {
         let (elem, is_ptr, sc) = match &p.ty {
             Ty::Ptr(e, sc) => ((**e).clone(), !p.is_ref, *sc),
@@ -564,7 +614,7 @@ impl Compiler {
             Layout::Std430
         };
         let (wrapper, laid) = self.buffer_wrapper(&elem, layout, is_ptr)?;
-        let var_id = self.add_global_var(&wrapper, sc, set, n)?;
+        let var_id = self.add_global_var(&wrapper, sc, set, binding)?;
         let kind = if sc == SC_UNIFORM {
             BindingKind::UniformBuffer
         } else {
@@ -572,7 +622,8 @@ impl Compiler {
         };
         self.bindings.push(BindingInfo {
             set,
-            binding: n,
+            argument_buffer: None,
+            binding,
             msl_index: n,
             kind,
             stage: self.stage,
@@ -596,6 +647,7 @@ impl Compiler {
         p: &Param,
         n: u32,
         set: u32,
+        binding: u32,
     ) -> Result<(), String> {
         let img = match &p.ty {
             Ty::Image(img) => (**img).clone(),
@@ -607,10 +659,11 @@ impl Compiler {
             }
         };
         let var_ty = Ty::Image(Box::new(img.clone()));
-        let var_id = self.add_global_var(&var_ty, SC_UNIFORM_CONSTANT, set, 64 + n)?;
+        let var_id = self.add_global_var(&var_ty, SC_UNIFORM_CONSTANT, set, binding)?;
         self.bindings.push(BindingInfo {
             set,
-            binding: 64 + n,
+            argument_buffer: None,
+            binding,
             msl_index: n,
             kind: if img.sampled_flag == 2 {
                 BindingKind::StorageImage
@@ -636,14 +689,16 @@ impl Compiler {
         p: &Param,
         n: u32,
         set: u32,
+        binding: u32,
     ) -> Result<(), String> {
         if p.ty != Ty::Sampler {
             return Err(format!("sampler parameter `{}` must have type sampler", p.name));
         }
-        let var_id = self.add_global_var(&Ty::Sampler, SC_UNIFORM_CONSTANT, set, 96 + n)?;
+        let var_id = self.add_global_var(&Ty::Sampler, SC_UNIFORM_CONSTANT, set, binding)?;
         self.bindings.push(BindingInfo {
             set,
-            binding: 96 + n,
+            argument_buffer: None,
+            binding,
             msl_index: n,
             kind: BindingKind::Sampler,
             stage: self.stage,

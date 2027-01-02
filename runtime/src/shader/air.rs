@@ -27,6 +27,80 @@ pub enum KernelArgKind {
     /// `air.thread_position_in_grid` scalar argument (i32/i64 in LLVM IR).
     /// Mapped to `GlobalInvocationId.x` (Builtin).
     ThreadPositionInGrid,
+    /// Omitted byte count requests a dispatch-time allocation.
+    ThreadgroupPointer { location_index: u32, bytes: Option<u32> },
+    /// `air.texture` argument (sampled or storage image) bound at a Metal
+    /// texture index. Mapped to a SPIR-V `OpTypeImage` variable in
+    /// `UniformConstant` at `Binding 64 + index` (Navi3MetalPlugin ABI).
+    Texture {
+        location_index: u32,
+        access: TextureAccess,
+        /// `air.arg_type_name` payload, e.g. `texture2d<float>`.
+        type_name: String,
+    },
+    /// `air.sampler` argument bound at a Metal sampler index. Mapped to a
+    /// SPIR-V `OpTypeSampler` variable in `UniformConstant` at
+    /// `Binding 96 + index`.
+    Sampler { location_index: u32 },
+    /// `air.stage_input` struct argument (`[[stage_in]]`): each LLVM struct
+    /// field becomes one SPIR-V `Input` variable, `Location`-decorated.
+    StageInput,
+    /// Graphics built-in scalar/vector argument.
+    StageBuiltIn(StageBuiltIn),
+    /// Vertex/fragment stage output (fragment `air.render_target` or
+    /// vertex/fragment `air.location_index` output). Vertex `air.position`
+    /// outputs are `StageBuiltIn(Position)` instead.
+    StageOutput { location_index: u32 },
+}
+
+/// Texture access qualifier from `air.sample`/`air.read`/`air.write`/
+/// `air.read_write` arg metadata tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextureAccess {
+    Sample,
+    Read,
+    Write,
+    ReadWrite,
+}
+
+/// Graphics stage built-ins with their SPIR-V `BuiltIn` mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageBuiltIn {
+    /// `[[position]]`: `BuiltIn Position` in vertex, `FragCoord` in fragment.
+    Position,
+    /// `[[vertex_id]]` -> `BuiltIn VertexIndex`.
+    VertexId,
+    /// `[[instance_id]]` -> `BuiltIn InstanceIndex`.
+    InstanceId,
+    /// `[[front_facing]]` -> `BuiltIn FrontFacing`.
+    FrontFacing,
+}
+
+impl StageBuiltIn {
+    /// SPIR-V `BuiltIn` id for use as an `Input` in the given stage.
+    pub fn input_builtin(self, stage: Stage) -> Result<u32, String> {
+        match (self, stage) {
+            (StageBuiltIn::Position, Stage::Fragment) => Ok(15), // FragCoord
+            (StageBuiltIn::VertexId, Stage::Vertex) => Ok(42),    // VertexIndex
+            (StageBuiltIn::InstanceId, Stage::Vertex) => Ok(43),  // InstanceIndex
+            (StageBuiltIn::FrontFacing, Stage::Fragment) => Ok(17), // FrontFacing
+            (other, stage) => Err(format!(
+                "AIR builtin {:?} is not a valid {:?} input",
+                other, stage
+            )),
+        }
+    }
+
+    /// SPIR-V `BuiltIn` id for use as an `Output` in the given stage.
+    pub fn output_builtin(self, stage: Stage) -> Result<u32, String> {
+        match (self, stage) {
+            (StageBuiltIn::Position, Stage::Vertex) => Ok(0), // Position
+            (other, stage) => Err(format!(
+                "AIR builtin {:?} is not a valid {:?} output",
+                other, stage
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,22 +174,30 @@ pub fn parse(air_ir: &str, stage_hint: &str) -> Result<ParsedAir, String> {
     let (entry_point, kernel_args) = match decl {
         StageDecl::Name(name) => (name, Vec::new()),
         StageDecl::Kernel { name, arg_refs } => {
-            if !matches!(meta_stage, Stage::Kernel | Stage::Tile | Stage::Object | Stage::Mesh) {
-                return Err("AIR argument metadata is only supported for compute-like entry points".into());
+            if !matches!(
+                meta_stage,
+                Stage::Kernel
+                    | Stage::Tile
+                    | Stage::Object
+                    | Stage::Mesh
+                    | Stage::Vertex
+                    | Stage::Fragment
+            ) {
+                return Err("AIR argument metadata is only supported for compute-like, vertex and fragment entry points".into());
             }
             let mut args = Vec::new();
             for r in arg_refs {
                 let rhs = numbered
                     .get(&r)
-                    .ok_or_else(|| format!("kernel arg metadata {r} not found"))?;
-                args.push(parse_kernel_arg_node(rhs)?);
+                    .ok_or_else(|| format!("entry arg metadata {r} not found"))?;
+                args.push(parse_kernel_arg_node(rhs, meta_stage)?);
             }
             // Ensure arg indices are a unique 0..N-1 set matching function params.
             args.sort_by_key(|a| a.index);
             for (i, a) in args.iter().enumerate() {
                 if a.index as usize != i {
                     return Err(format!(
-                        "kernel arg metadata indices must be contiguous from 0 (missing or duplicate near index {})",
+                        "entry arg metadata indices must be contiguous from 0 (missing or duplicate near index {})",
                         a.index
                     ));
                 }
@@ -124,8 +206,18 @@ pub fn parse(air_ir: &str, stage_hint: &str) -> Result<ParsedAir, String> {
         }
     };
 
-    if !kernel_args.is_empty() && !matches!(meta_stage, Stage::Kernel | Stage::Tile | Stage::Object | Stage::Mesh) {
-        return Err("AIR argument metadata is only supported for compute-like kernels".into());
+    if !kernel_args.is_empty()
+        && !matches!(
+            meta_stage,
+            Stage::Kernel
+                | Stage::Tile
+                | Stage::Object
+                | Stage::Mesh
+                | Stage::Vertex
+                | Stage::Fragment
+        )
+    {
+        return Err("AIR argument metadata is only supported for compute-like kernels and graphics stages".into());
     }
 
     Ok(ParsedAir {
@@ -250,32 +342,213 @@ fn parse_numbered_metadata_decl(line: &str) -> Result<Option<(String, String)>, 
     Ok(Some((lhs.to_string(), rhs.to_string())))
 }
 
-fn parse_kernel_arg_node(rhs: &str) -> Result<KernelArg, String> {
+fn parse_kernel_arg_node(rhs: &str, stage: Stage) -> Result<KernelArg, String> {
     let rhs = rhs.trim().strip_prefix("distinct ").unwrap_or(rhs.trim()).trim();
     let inner = rhs
         .strip_prefix("!{")
         .and_then(|r| r.strip_suffix('}'))
-        .ok_or_else(|| format!("unsupported kernel arg metadata payload: {rhs}"))?;
+        .ok_or_else(|| format!("unsupported entry arg metadata payload: {rhs}"))?;
     let parts = split_md_top_level(inner);
     if parts.len() < 2 {
-        return Err(format!("unsupported kernel arg metadata payload: {rhs}"));
+        return Err(format!("unsupported entry arg metadata payload: {rhs}"));
     }
     let index = parse_md_i32(parts[0])
-        .ok_or_else(|| format!("kernel arg metadata missing i32 index: {rhs}"))? as u32;
+        .ok_or_else(|| format!("entry arg metadata missing i32 index: {rhs}"))? as u32;
     let tag = parse_md_string(parts[1])
-        .ok_or_else(|| format!("kernel arg metadata missing tag string: {rhs}"))?;
+        .ok_or_else(|| format!("entry arg metadata missing tag string: {rhs}"))?;
+    let compute_like = matches!(
+        stage,
+        Stage::Kernel | Stage::Tile | Stage::Object | Stage::Mesh
+    );
+    let graphics = matches!(stage, Stage::Vertex | Stage::Fragment);
     match tag.as_str() {
-        "air.buffer" => parse_buffer_arg(index, &parts, rhs),
-        "air.thread_position_in_grid" => Ok(KernelArg {
+        "air.buffer" => {
+            if !compute_like && !graphics {
+                return Err(format!(
+                    "air.buffer arg is only valid for compute-like or graphics entry points, not {stage:?}"
+                ));
+            }
+            parse_buffer_arg(index, &parts, rhs)
+        }
+        "air.texture" => {
+            if !compute_like && !graphics {
+                return Err(format!(
+                    "air.texture arg is only valid for compute-like or graphics entry points, not {stage:?}"
+                ));
+            }
+            parse_texture_arg(index, &parts, rhs)
+        }
+        "air.sampler" => {
+            if !compute_like && !graphics {
+                return Err(format!(
+                    "air.sampler arg is only valid for compute-like or graphics entry points, not {stage:?}"
+                ));
+            }
+            parse_sampler_arg(index, &parts, rhs)
+        }
+        "air.threadgroup_pointer" if compute_like => {
+            let location_index = parse_location_index(&parts, rhs)?;
+            let bytes = parts.iter().position(|p|parse_md_string(p).as_deref()==Some("air.buffer_size"))
+                .map(|i| parts.get(i+1).and_then(|p|parse_md_i32(p))
+                    .and_then(|n|u32::try_from(n).ok()).filter(|&n|n>0)
+                    .ok_or("air.threadgroup_pointer requires a positive air.buffer_size"))
+                .transpose()?;
+            Ok(KernelArg {index,kind:KernelArgKind::ThreadgroupPointer{location_index,bytes}})
+        }
+        "air.thread_position_in_grid" => {
+            if !compute_like {
+                return Err(format!(
+                    "air.thread_position_in_grid arg is only valid for compute-like entry points, not {stage:?}"
+                ));
+            }
+            Ok(KernelArg {
+                index,
+                kind: KernelArgKind::ThreadPositionInGrid,
+            })
+        }
+        "air.stage_input" => {
+            if !graphics {
+                return Err(format!(
+                    "air.stage_input arg is only valid for vertex/fragment entry points, not {stage:?}"
+                ));
+            }
+            Ok(KernelArg {
+                index,
+                kind: KernelArgKind::StageInput,
+            })
+        }
+        "air.position" => Ok(KernelArg {
             index,
-            kind: KernelArgKind::ThreadPositionInGrid,
+            kind: KernelArgKind::StageBuiltIn(StageBuiltIn::Position),
         }),
-        other => Err(format!("unsupported AIR kernel arg kind '{other}'")),
+        "air.vertex_id" => {
+            if stage != Stage::Vertex {
+                return Err(format!(
+                    "air.vertex_id arg is only valid for a vertex entry point, not {stage:?}"
+                ));
+            }
+            Ok(KernelArg {
+                index,
+                kind: KernelArgKind::StageBuiltIn(StageBuiltIn::VertexId),
+            })
+        }
+        "air.instance_id" => {
+            if stage != Stage::Vertex {
+                return Err(format!(
+                    "air.instance_id arg is only valid for a vertex entry point, not {stage:?}"
+                ));
+            }
+            Ok(KernelArg {
+                index,
+                kind: KernelArgKind::StageBuiltIn(StageBuiltIn::InstanceId),
+            })
+        }
+        "air.front_facing" => {
+            if stage != Stage::Fragment {
+                return Err(format!(
+                    "air.front_facing arg is only valid for a fragment entry point, not {stage:?}"
+                ));
+            }
+            Ok(KernelArg {
+                index,
+                kind: KernelArgKind::StageBuiltIn(StageBuiltIn::FrontFacing),
+            })
+        }
+        "air.render_target" => {
+            if stage != Stage::Fragment {
+                return Err(format!(
+                    "air.render_target arg is only valid for a fragment entry point, not {stage:?}"
+                ));
+            }
+            parse_render_target_arg(index, &parts, rhs)
+        }
+        "air.location_index" if graphics => parse_render_target_arg(index, &parts, rhs),
+        other if compute_like => Err(format!("unsupported AIR kernel arg kind '{other}'")),
+        other => Err(format!("unsupported AIR entry arg kind '{other}'")),
     }
 }
 
+fn parse_location_index(parts: &[&str], rhs: &str) -> Result<u32, String> {
+    // The tag is followed by "air.location_index", i32 <index>, i32 <size>.
+    for (i, p) in parts.iter().enumerate() {
+        if let Some(s) = parse_md_string(p) {
+            if s == "air.location_index" {
+                let val = parts
+                    .get(i + 1)
+                    .and_then(|v| parse_md_i32(v))
+                    .ok_or_else(|| format!("malformed air.location_index in: {rhs}"))?;
+                return u32::try_from(val).map_err(|_|format!("invalid air.location_index in: {rhs}"));
+            }
+        }
+    }
+    Err(format!("missing air.location_index in: {rhs}"))
+}
+
+fn parse_texture_arg(index: u32, parts: &[&str], rhs: &str) -> Result<KernelArg, String> {
+    let location_index = parse_location_index(parts, rhs)?;
+    // Access tag: air.sample (sampled), air.read/air.write/air.read_write
+    // (storage image with Unknown format).
+    let mut access: Option<TextureAccess> = None;
+    let mut type_name: Option<String> = None;
+    let mut i = 2;
+    while i < parts.len() {
+        let p = parts[i].trim();
+        if let Some(s) = parse_md_string(p) {
+            match s.as_str() {
+                "air.sample" => access = Some(TextureAccess::Sample),
+                "air.read" => access = Some(TextureAccess::Read),
+                "air.write" => access = Some(TextureAccess::Write),
+                "air.read_write" => access = Some(TextureAccess::ReadWrite),
+                "air.arg_type_name" => {
+                    if let Some(next) = parts.get(i + 1).and_then(|v| parse_md_string(v)) {
+                        type_name = Some(next);
+                        i += 2;
+                        continue;
+                    }
+                    return Err(format!("malformed air.arg_type_name in: {rhs}"));
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let access = access
+        .ok_or_else(|| format!("air.texture arg missing access tag (air.sample/air.read/air.write): {rhs}"))?;
+    let type_name = type_name
+        .ok_or_else(|| format!("air.texture arg missing air.arg_type_name: {rhs}"))?;
+    Ok(KernelArg {
+        index,
+        kind: KernelArgKind::Texture {
+            location_index,
+            access,
+            type_name,
+        },
+    })
+}
+
+fn parse_sampler_arg(index: u32, parts: &[&str], rhs: &str) -> Result<KernelArg, String> {
+    let location_index = parse_location_index(parts, rhs)?;
+    Ok(KernelArg {
+        index,
+        kind: KernelArgKind::Sampler { location_index },
+    })
+}
+
+fn parse_render_target_arg(index: u32, parts: &[&str], rhs: &str) -> Result<KernelArg, String> {
+    // air.render_target, "air.location_index", i32 <n>, i32 1
+    let location_index = match parts.get(2).and_then(|v| parse_md_i32(v)) {
+        Some(i) => u32::try_from(i).map_err(|_|format!("invalid air.render_target location in: {rhs}"))?,
+        None => parse_location_index(parts, rhs)?,
+    };
+    Ok(KernelArg {
+        index,
+        kind: KernelArgKind::StageOutput {
+            location_index,
+        },
+    })
+}
+
 fn parse_buffer_arg(index: u32, parts: &[&str], rhs: &str) -> Result<KernelArg, String> {
-    let mut location_index: Option<u32> = None;
     let mut access = BufferAccess::ReadWrite; // conservative default only overridden by explicit tag
     let mut saw_access = false;
     let mut i = 2;
@@ -284,25 +557,8 @@ fn parse_buffer_arg(index: u32, parts: &[&str], rhs: &str) -> Result<KernelArg, 
         if let Some(s) = parse_md_string(p) {
             match s.as_str() {
                 "air.location_index" => {
-                    // air.location_index, i32 <index>, i32 1
-                    let val = parts
-                        .get(i + 1)
-                        .and_then(|v| parse_md_i32(v))
-                        .ok_or_else(|| format!("malformed air.location_index in: {rhs}"))?;
-                    if val < 0 {
-                        return Err(format!("negative air.location_index in: {rhs}"));
-                    }
-                    location_index = Some(val as u32);
-                    // Skip the optional size/count field if present (usually i32 1).
+                    // Parsed and range checked by parse_location_index below.
                     i += 2;
-                    if parts.get(i + 1).is_some() {
-                        if let Some(_n) = parts.get(i + 1).and_then(|v| parse_md_i32(v)) {
-                            // Only consume if it looks like the count field following an i32 index.
-                            // Be conservative: consume one extra i32.
-                            i += 1;
-                        }
-                    }
-                    i += 1;
                     continue;
                 }
                 "air.read" => {
@@ -344,8 +600,7 @@ fn parse_buffer_arg(index: u32, parts: &[&str], rhs: &str) -> Result<KernelArg, 
         }
         i += 1;
     }
-    let location_index = location_index
-        .ok_or_else(|| format!("air.buffer arg missing air.location_index: {rhs}"))?;
+    let location_index = parse_location_index(parts, rhs)?;
     // access is optional in some forms; default read_write is safe for lowering.
     let _ = saw_access;
     Ok(KernelArg {

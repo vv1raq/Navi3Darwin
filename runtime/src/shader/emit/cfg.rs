@@ -219,6 +219,30 @@ impl Emitter {
                         _ => return Err("unsupported thread id scalar type".into()),
                     }
                 }
+                // Graphics builtin inputs: load the variable once in the
+                // entry-block prelude.
+                let builtin_setups = std::mem::take(&mut self.stage_builtin_setups);
+                for (var_id, res_id, ty) in builtin_setups {
+                    let tid = self.ty_id(&ty)?;
+                    self.body.push(hdr(61, 4)); // OpLoad
+                    self.body.extend([tid, res_id, var_id]);
+                }
+                // [[stage_in]] structs: load every field variable and rebuild
+                // the struct with OpCompositeConstruct.
+                let input_setups = std::mem::take(&mut self.stage_input_setups);
+                for (res_id, fields, struct_ty) in input_setups {
+                    let mut elem_ids = Vec::with_capacity(fields.len());
+                    for f in &fields {
+                        let ftid = self.ty_id(&f.ty)?;
+                        let loaded = self.id();
+                        self.body.push(hdr(61, 4)); // OpLoad
+                        self.body.extend([ftid, loaded, f.var_id]);
+                        elem_ids.push(loaded);
+                    }
+                    let stid = self.ty_id(&struct_ty)?;
+                    self.body.push(hdr(80, 3 + elem_ids.len() as u32)); // OpCompositeConstruct
+                    self.body.extend(std::iter::once(stid).chain(std::iter::once(res_id)).chain(elem_ids));
+                }
             }
             let mut seen_non_phi = false;
             for line in &b.insts {

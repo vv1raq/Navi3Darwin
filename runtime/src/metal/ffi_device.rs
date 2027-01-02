@@ -140,6 +140,28 @@ pub unsafe extern "C" fn navi3_buffer_create(
 }
 
 /// # Safety
+/// The destination and all non-null resources must be live handles of the
+/// indicated kind and remain alive through command completion.
+#[no_mangle]
+pub unsafe extern "C" fn navi3_buffer_set_argument(
+    buffer: *mut c_void, byte_offset: u64, kind: u32, resource: *mut c_void, offset: u64,
+) {
+    use command::Bound;
+    let Some(dst) = (buffer as *const Buffer).as_ref() else { return };
+    if byte_offset > dst.size || dst.size-byte_offset < 32 { return; }
+    let Ok(mut slots) = dst.arguments.lock() else { return };
+    slots.remove(&byte_offset);
+    if resource.is_null() { return; }
+    let value = match kind {
+        0 => Bound::Buffer(resource.cast(), offset),
+        1 => Bound::Texture(resource.cast()),
+        2 => Bound::Sampler(resource.cast()),
+        _ => return,
+    };
+    slots.insert(byte_offset, value);
+}
+
+/// # Safety
 /// `buffer` must be null or a live handle from `navi3_buffer_create`.
 #[no_mangle]
 pub unsafe extern "C" fn navi3_buffer_destroy(buffer: *mut c_void) {

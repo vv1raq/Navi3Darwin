@@ -1,10 +1,5 @@
-//! Minimal AIR/LLVM-IR -> SPIR-V 1.3 translator for the `accel` feature.
-//!
-//! This is not a complete Metal AIR frontend: only one AIR stage metadata
-//! declaration and a strict subset of textual LLVM IR are accepted, with no
-//! stage I/O or descriptor-metadata lowering. Unsupported input is rejected
-//! instead of skipped. See `docs/DRIVER.md#air-to-spir-v-shader-translator`.
-//! Pure Rust parsing/emission; calls `llvm-dis`/`spirv-val` externally.
+//! MSL and AIR shader translation for the `accel` feature.
+//! See runtime/MSL.md for input formats, stage support and validation.
 
 pub mod air;
 pub mod emit;
@@ -26,7 +21,7 @@ pub enum ShaderError {
     Tool(String),
 }
 
-/// Compile a Metal AIR input (textual LLVM IR or LLVM bitcode) to a SPIR-V 1.3
+/// Compile a Metal AIR input (textual LLVM IR or LLVM bitcode) to a SPIR-V
 /// module. `stage` is one of "vertex", "fragment", "kernel", "object"/"task",
 /// "mesh", "tile", or a ray-tracing stage ("raygeneration"/"rgen",
 /// "intersection"/"rint", "anyhit"/"rahit", "closesthit"/"rchit", "miss"/"rmiss",

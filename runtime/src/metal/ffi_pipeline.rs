@@ -535,6 +535,21 @@ pub unsafe extern "C" fn navi3_cmd_set_compute_pipeline(
 /// # Safety
 /// `cmdbuf` must be a live command buffer.
 #[no_mangle]
+pub unsafe extern "C" fn navi3_cmd_set_threadgroup_memory(cmdbuf: *mut c_void, index: u64, length: u64) {
+    let Some(cb) = cmd_slot(cmdbuf) else { return };
+    if !require_state(cb, EncodingState::Compute, "setThreadgroupMemoryLength") { return; }
+    let (Ok(index), Ok(bytes)) = (u32::try_from(index), u32::try_from(length)) else {
+        let msg = "threadgroup index or length exceeds 32 bits";
+        cb.set_error(msg);
+        set_error(msg);
+        return;
+    };
+    cb.push(Command::SetThreadgroupMemory { index, bytes });
+}
+
+/// # Safety
+/// `cmdbuf` must be a live command buffer.
+#[no_mangle]
 pub unsafe extern "C" fn navi3_cmd_compute_barrier(cmdbuf: *mut c_void) {
     let Some(cb) = cmd_slot(cmdbuf) else { return };
     if require_state(cb, EncodingState::Compute, "memoryBarrier") {

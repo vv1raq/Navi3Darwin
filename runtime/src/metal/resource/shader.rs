@@ -45,6 +45,7 @@ impl ShaderFunction {
         let name_c = CString::new(name.as_str())
             .map_err(|_| "entry point name contains NUL".to_string())?;
         let compiled = CompiledMsl {
+            threadgroup_slots: vec![],
             spirv,
             stage,
             entry_point: name,
@@ -145,6 +146,7 @@ pub fn descriptor_type(kind: BindingKind) -> vk::DescriptorType {
 
 #[derive(Clone, Debug)]
 pub struct BindingMeta {
+    pub argument_buffer: Option<u32>,
     pub binding: u32,
     pub msl_index: u32,
     pub kind: BindingKind,
@@ -161,6 +163,7 @@ pub fn collect_bindings(compiled: &CompiledMsl, set: u32) -> Vec<BindingMeta> {
             continue;
         }
         out.push(BindingMeta {
+            argument_buffer: b.argument_buffer,
             binding: b.binding,
             msl_index: b.msl_index,
             kind: b.kind,

@@ -22,7 +22,7 @@ Apple's native AMD stack ends at RDNA 2 (Navi 2x); RDNA 3 devices are not initia
 | PSP / SMU / GMC-GPUVM / interrupts | Implemented (partial) | Bring-up gated; not hardware-validated |
 | GFX / MES / SDMA / rings | Implemented (partial) | Bring-up gated; not hardware-validated |
 | DCN 3.2 display | Partial | Scanout/modeset/HPD/EDID/link paths implemented in code; cold bring-up not hardware-validated |
-| Shader compiler | Partial | [`msl2spirv`](#shader-compiler) translates supported MSL, AIR and LLVM IR to SPIR-V 1.3 and reads Apple metallib archives |
+| Shader compiler | Partial | [`msl2spirv`](#shader-compiler) translates supported MSL, AIR and LLVM IR to SPIR-V and reads Apple metallib archives |
 | Vulkan/Metal runtime | Partial | Host and mock tests cover the bridge. End-to-end RDNA 3 hardware validation is pending |
 | KEXT build/packaging | Working on macOS | Xcode build, bundle check, package script, release artifacts |
 
@@ -83,7 +83,7 @@ target/debug/msl2spirv --help
 | `.air`, `.bc` | Raw or wrapped LLVM bitcode. Disassembly uses `llvm-dis` or a compatible Clang if `llvm-dis` is missing |
 | `.ll` | Textual LLVM IR. Without AIR metadata, the entry must have signature `void ()` and defaults to the kernel stage |
 
-From `runtime/`, substitute your file and function names below. Use `--entry` to select one function for output. The optional `--validate` flag runs `spirv-val` from SPIRV-Tools against Vulkan 1.1 before writing the file.
+From `runtime/`, substitute your file and function names below. Use `--entry` to select one function for output. The optional `--validate` flag runs `spirv-val` from SPIRV-Tools before writing the file. The default target is Vulkan 1.1. MSL mesh, object and ray tracing entries use SPIR-V 1.4 with Vulkan 1.2 validation.
 
 ```bash
 target/debug/msl2spirv shader.metal --entry twice -o twice.spv

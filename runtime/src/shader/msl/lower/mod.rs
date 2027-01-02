@@ -34,6 +34,8 @@ struct Compiler {
     decorated_arrays: HashSet<u32>,
 
     spec_constants: HashMap<String, u32>,
+    spec_defaults: HashMap<u32, u32>,
+    threadgroup_slots: Vec<ThreadgroupSlot>,
 
     builtin_inputs: HashMap<u32, u32>,
     writes_depth: bool,
@@ -75,6 +77,8 @@ impl Compiler {
             layout_cache: HashMap::new(),
             decorated_arrays: HashSet::new(),
             spec_constants: HashMap::new(),
+            spec_defaults: HashMap::new(),
+            threadgroup_slots: Vec::new(),
             builtin_inputs: HashMap::new(),
             writes_depth: false,
             interface: Vec::new(),
@@ -801,6 +805,14 @@ impl Compiler {
         extra: &[u32],
         target: &Ty,
     ) -> Result<u32, String> {
+        if br.sc == SC_WORKGROUP && !br.raw {
+            if extra.is_empty() && !br.is_array { return Ok(br.ptr); }
+            if extra.is_empty() {
+                let zero = self.const_u32(0)?;
+                return self.access_chain(ctx,br.ptr,br.sc,target,&[zero]);
+            }
+            return self.access_chain(ctx,br.ptr,br.sc,target,extra);
+        }
         if br.raw {
             if extra.is_empty() {
                 return Ok(br.ptr);

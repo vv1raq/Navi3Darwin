@@ -513,7 +513,9 @@ pub struct ComputePipeline {
     pub spirv: Vec<u8>,
     pub entry: CString,
     pub workgroup_size: [u32; 3],
-    pub pipelines: Mutex<HashMap<[u32; 3], usize>>,
+    pub threadgroup_slots: Vec<msl::ThreadgroupSlot>,
+    shared_limit: u32,
+    pub pipelines: Mutex<HashMap<([u32; 3], Vec<u32>), usize>>,
 }
 
 impl ComputePipeline {
@@ -562,16 +564,20 @@ impl ComputePipeline {
             spirv: function.compiled.spirv.clone(),
             entry,
             workgroup_size,
+            threadgroup_slots: function.compiled.threadgroup_slots.clone(),
+            shared_limit: unsafe { device.instance().get_physical_device_properties(device.physical_device()) }
+                .limits.max_compute_shared_memory_size,
             pipelines: Mutex::new(HashMap::new()),
         }))
     }
 
-    pub fn get_or_create_pipeline(&self, local_size: [u32; 3]) -> Result<vk::Pipeline, String> {
+    pub fn get_or_create_pipeline(&self, local_size: [u32; 3], sizes: &HashMap<u32,u32>) -> Result<vk::Pipeline, String> {
         let local = [local_size[0].max(1), local_size[1].max(1), local_size[2].max(1)];
-        if let Ok(map) = self.pipelines.lock() {
-            if let Some(raw) = map.get(&local) {
-                return Ok(vk::Pipeline::from_raw(*raw as u64));
-            }
+        let counts = threadgroup_counts(&self.threadgroup_slots,sizes,self.shared_limit)?;
+        let key = (local, counts);
+        let mut map = self.pipelines.lock().map_err(|_| "compute pipeline cache poisoned")?;
+        if let Some(raw) = map.get(&key) {
+            return Ok(vk::Pipeline::from_raw(*raw as u64));
         }
         let device = unsafe { dev(self.device) };
         let d = device.device();
@@ -584,10 +590,16 @@ impl ComputePipeline {
             d.create_shader_module(&info, None)
                 .map_err(|e| format!("vkCreateShaderModule(compute): {e:?}"))?
         };
-        let stage = vk::PipelineShaderStageCreateInfo::default()
+        let entries: Vec<_> = self.threadgroup_slots.iter().enumerate().map(|(i,slot)| {
+            vk::SpecializationMapEntry::default().constant_id(slot.spec_id).offset((i*4) as u32).size(4)
+        }).collect();
+        let data: Vec<_> = key.1.iter().flat_map(|v|v.to_ne_bytes()).collect();
+        let spec = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
             .name(&self.entry);
+        if !entries.is_empty() { stage = stage.specialization_info(&spec); }
         let ci = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(self.layout);
@@ -599,10 +611,32 @@ impl ComputePipeline {
             Ok(mut v) => v.pop().ok_or_else(|| "vkCreateComputePipelines returned no pipeline".to_string())?,
             Err((_, e)) => return Err(format!("vkCreateComputePipelines: {e:?}")),
         };
-        if let Ok(mut map) = self.pipelines.lock() {
-            map.insert(local, pipeline.as_raw() as usize);
-        }
+        map.insert(key, pipeline.as_raw() as usize);
         Ok(pipeline)
+    }
+}
+
+fn threadgroup_counts(slots: &[msl::ThreadgroupSlot], sizes: &HashMap<u32,u32>, limit: u32) -> Result<Vec<u32>,String> {
+    let mut remaining = limit;
+    slots.iter().map(|slot| {
+        let &bytes = sizes.get(&slot.index).ok_or_else(|| format!("missing size for threadgroup({})",slot.index))?;
+        remaining = remaining.checked_sub(bytes).ok_or("threadgroup memory exceeds Vulkan device limit")?;
+        slot.elements(bytes)
+    }).collect()
+}
+
+#[test]
+fn shared_memory_specialization_limits() {
+    let slots = [
+        msl::ThreadgroupSlot { index: 2, stride: 16, spec_id: 65538 },
+        msl::ThreadgroupSlot { index: 0, stride: 4, spec_id: 65536 },
+    ];
+    let sizes = HashMap::from([(0, 12), (2, 32)]);
+    assert_eq!(threadgroup_counts(&slots, &sizes, 44).unwrap(), [2, 3]);
+    assert!(threadgroup_counts(&slots, &sizes, 43).is_err());
+    assert!(threadgroup_counts(&slots, &HashMap::from([(2, 32)]), 64).is_err());
+    for invalid in [0, 15, 17] {
+        assert!(threadgroup_counts(&slots, &HashMap::from([(2, invalid), (0, 4)]), 64).is_err());
     }
 }
 

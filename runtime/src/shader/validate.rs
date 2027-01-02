@@ -1,6 +1,6 @@
 //! Validate SPIR-V with spirv-val (SPIRV-Tools, must be on PATH).
 //!
-//! Use run for core validation or run_vulkan for the Vulkan 1.1 environment.
+//! Use run for core validation or run_vulkan for the module's Vulkan target.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,7 +11,12 @@ pub fn run(spirv: &[u8]) -> Result<(), String> {
 }
 
 pub fn run_vulkan(spirv: &[u8]) -> Result<(), String> {
-    validate(spirv, &["--target-env", "vulkan1.1"])
+    let target = if spirv.get(4..8) == Some(&0x0001_0400u32.to_le_bytes()) {
+        "vulkan1.2"
+    } else {
+        "vulkan1.1"
+    };
+    validate(spirv, &["--target-env", target])
 }
 
 fn validate(spirv: &[u8], args: &[&str]) -> Result<(), String> {

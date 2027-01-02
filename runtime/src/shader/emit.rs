@@ -2,13 +2,13 @@
 //! 1.3. Unsupported instructions, types, CFG shapes and globals are reported
 //! as errors instead of being skipped or replaced with zero.
 //!
-//! This is not an AIR metadata or Metal ABI frontend: stage metadata is
-//! stripped by `air::parse`, entry-point interface lists are empty, and
+//! AIR entry metadata drives interface and descriptor allocation.
 //! `addrspace(1)`/`addrspace(2)` globals receive synthetic sequential bindings.
 //! `shader::compile` validates the result with `spirv-val`.
 
-use crate::shader::air::{ParsedAir, Stage};
+use crate::shader::air::{ParsedAir, Stage, TextureAccess};
 use crate::shader::ir::{self, Function, Global, Ty};
+use super::msl::{BindingInfo, BindingKind, ThreadgroupSlot};
 use std::collections::{HashMap, HashSet};
 
 mod cfg;
@@ -40,9 +40,154 @@ pub(super) enum KernelParamBinding {
     Buffer { var_id: u32, elem_ty: Ty, sc: u32 },
     /// Built-in GlobalInvocationId input variable for thread_position_in_grid.
     ThreadPositionInGrid { var_id: u32, scalar_ty: Ty },
+    Workgroup { var_id: u32, array: Ty },
+    /// Sampled or storage image in UniformConstant (texture arg).
+    Texture {
+        var_id: u32,
+        img: ImageInfo,
+    },
+    /// Sampler in UniformConstant (sampler arg).
+    Sampler { var_id: u32 },
+    /// `[[stage_in]]` struct: one SPIR-V Input variable per LLVM struct field,
+    /// plus the flattened field types for prelude reconstruction.
+    StageInput {
+        fields: Vec<StageField>,
+        struct_ty: Ty,
+    },
+    /// Graphics built-in input (vertex_id/instance_id/position/front_facing).
+    BuiltInInput { var_id: u32, ty: Ty },
+}
+
+/// One flattened field of a `[[stage_in]]` input struct.
+#[derive(Clone, Debug)]
+pub(super) struct StageField {
+    pub var_id: u32,
+    pub ty: Ty,
+    /// Optional SPIR-V interpolation decoration: 14 Flat, 13 NoPerspective,
+    /// 16 Centroid. Applied together as separate decorations when present.
+    pub interp: Option<Interp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Interp {
+    Flat,
+    NoPerspective,
+    Centroid,
+}
+
+/// AIR texture/image description used to build `OpTypeImage`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ImageInfo {
+    pub access: TextureAccess,
+    /// SPIR-V sampled component type (float -> float, int -> int).
+    pub sampled_ty: Ty,
+    /// SPIR-V `Dim`: 0=1D 1=2D 2=3D 3=Cube 4=Rect 5=Buffer.
+    pub dim: u32,
+    pub arrayed: bool,
+    pub ms: bool,
+    /// 1 = sampled, 2 = storage.
+    pub sampled_flag: u32,
+    /// SPIR-V image format (0 = Unknown).
+    pub format: u32,
+    pub depth: u32,
+}
+
+impl ImageInfo {
+    /// Navi3MetalPlugin ABI: textures live at `Binding 64 + msl_index`,
+    /// samplers at `Binding 96 + msl_index`, buffers at `msl_index`.
+    pub const TEXTURE_BINDING_BASE: u32 = 64;
+    pub const SAMPLER_BINDING_BASE: u32 = 96;
+
+    /// Build the image description from an AIR `air.arg_type_name` string,
+    /// e.g. `texture2d<float>`, `texture2d<half>`, `texture2d<uint>`,
+    /// `texture2d_array<float>`, `texturecube<float>`, `texture3d<int>`,
+    /// `depth2d<float>`, or the storage form
+    /// `texture2d<access::read_write, float>`.
+    pub fn from_air_type_name(name: &str, access: TextureAccess) -> Result<Self, String> {
+        let (base, params) = name.trim().split_once('<')
+            .ok_or_else(|| format!("unsupported AIR texture type name '{name}'"))?;
+        let params = params
+            .strip_suffix('>')
+            .ok_or_else(|| format!("malformed AIR texture type name '{name}'"))?;
+        let (depth, dim) = if let Some(dim) = base.strip_prefix("depth") {
+            (1, dim)
+        } else {
+            (0, base.strip_prefix("texture").ok_or_else(|| format!("unsupported AIR texture '{name}'"))?)
+        };
+        let (dim_part, arrayed) = match dim {
+            "1d" => (0u32, false),
+            "2d" => (1, false),
+            "3d" => (2, false),
+            "cube" => (3, false),
+            "1d_array" => (0, true),
+            "2d_array" => (1, true),
+            "cube_array" => (3, true),
+            other => {
+                return Err(format!(
+                    "unsupported AIR texture dimensionality '{other}' in '{name}'"
+                ))
+            }
+        };
+        let (access_part, sampled_part) = match params.split_once(',') {
+            Some((head, tail)) if head.trim().starts_with("access::") =>
+                (Some(head.trim().trim_start_matches("access::")), tail.trim()),
+            Some((head, tail)) =>
+                (Some(tail.trim().trim_start_matches("access::")), head.trim()),
+            None => (None, params.trim()),
+        };
+        if let Some(acc) = access_part {
+            let parsed = match acc {
+                "sample" => TextureAccess::Sample,
+                "read" => TextureAccess::Read,
+                "write" => TextureAccess::Write,
+                "read_write" => TextureAccess::ReadWrite,
+                other => {
+                    return Err(format!("unsupported AIR texture access '{other}' in '{name}'"))
+                }
+            };
+            if parsed != access {
+                return Err(format!(
+                    "AIR texture access mismatch in '{name}': metadata says {access:?}, type says {parsed:?}"
+                ));
+            }
+        }
+        let sampled_ty = match sampled_part {
+            "float" => Ty::Float(32),
+            "half" => Ty::Float(16),
+            "int" => Ty::Int(32, true),
+            "uint" => Ty::Int(32, false),
+            other => return Err(format!("unsupported AIR texture sampled type '{other}'")),
+        };
+        let (sampled_flag, format) = match access {
+            TextureAccess::Sample => (1u32, 0u32),
+            // Storage images without an explicit format use Unknown and need
+            // the read/write-without-format capabilities.
+            TextureAccess::Read | TextureAccess::Write | TextureAccess::ReadWrite => (2, 0),
+        };
+        Ok(ImageInfo {
+            access,
+            sampled_ty,
+            dim: dim_part,
+            arrayed,
+            ms: false,
+            sampled_flag,
+            format,
+            depth,
+        })
+    }
+
+    /// The `OpTypeImage` result type of a sample/fetch: a 4-component vector
+    /// of the sampled type.
+    pub fn result_elem(&self) -> Ty {
+        self.sampled_ty.clone()
+    }
 }
 
 pub fn emit(parsed: &ParsedAir) -> Result<Vec<u8>, String> {
+    emit_with_bindings(parsed).map(|(bytes, _, _)| bytes)
+}
+
+pub(super) fn emit_with_bindings(parsed: &ParsedAir) -> Result<(Vec<u8>, Vec<BindingInfo>, Vec<ThreadgroupSlot>), String> {
     let module = ir::parse_module(&parsed.llvm_ir)?;
     let mut e = Emitter::new();
     e.named = module.named_types.clone();
@@ -70,39 +215,93 @@ pub fn emit(parsed: &ParsedAir) -> Result<Vec<u8>, String> {
         ));
     }
 
+    let mut bindings = Vec::new();
+    let mut dynamic_slots = Vec::new();
+    let mut bound = HashSet::new();
+    let mut bind = |kind, msl_index: u32, base: u32| -> Result<u32, String> {
+        let binding = base.checked_add(msl_index).ok_or("AIR binding overflow")?;
+        if !bound.insert(binding) {
+            return Err(format!("conflicting AIR descriptors at binding {binding}"));
+        }
+        bindings.push(BindingInfo { argument_buffer: None, set: 0, binding, msl_index, kind, stage: parsed.stage });
+        Ok(binding)
+    };
     for g in &module.globals {
+        if matches!(g.addrspace, 1 | 2) {
+            bind(BindingKind::StorageBuffer, e.next_binding, 0)?;
+        }
         e.add_global(g)?;
     }
 
-    // Lower supported AIR kernel arguments into SPIR-V interface variables.
+    // Lower supported AIR entry arguments into SPIR-V interface variables.
     let mut kernel_bindings: HashMap<String, KernelParamBinding> = HashMap::new();
     let mut interface: Vec<u32> = Vec::new();
     if !parsed.kernel_args.is_empty() {
-        if !matches!(parsed.stage, Stage::Kernel | Stage::Tile | Stage::Object | Stage::Mesh) {
-            return Err("AIR kernel argument metadata is only supported for compute-like kernels".into());
+        if !matches!(
+            parsed.stage,
+            Stage::Kernel
+                | Stage::Tile
+                | Stage::Object
+                | Stage::Mesh
+                | Stage::Vertex
+                | Stage::Fragment
+        ) {
+            return Err("AIR entry argument metadata is only supported for compute-like kernels and graphics stages".into());
         }
-        if entry_fn.params.len() != parsed.kernel_args.len() {
+        use crate::shader::air::{KernelArgKind as Arg, StageBuiltIn};
+        let inputs = entry_fn.params.len();
+        let (params, outputs) = parsed.kernel_args.split_at(inputs.min(parsed.kernel_args.len()));
+        if inputs != params.len() || (!outputs.is_empty() && !matches!(parsed.stage, Stage::Vertex | Stage::Fragment)) {
             return Err(format!(
-                "entry point @{} parameter count ({}) does not match AIR kernel arg metadata ({})",
+                "entry point @{} parameter count ({}) does not match AIR entry arg metadata ({})",
                 parsed.entry_point,
                 entry_fn.params.len(),
                 parsed.kernel_args.len()
             ));
         }
-        for (p, arg) in entry_fn.params.iter().zip(parsed.kernel_args.iter()) {
+        if !outputs.is_empty() {
+            let call = match parsed.stage {
+                Stage::Vertex => "air.write_vertex_output",
+                _ => "air.write_fragment_output",
+            };
+            let prefix = format!("call void @{call}(");
+            let args = entry_fn.blocks.iter().flat_map(|b| &b.insts)
+                .find_map(|s| s.strip_prefix(&prefix).and_then(|s|s.rsplit_once(')')))
+                .ok_or_else(||format!("missing @{call} for AIR output metadata"))?.0;
+            let args = ir::split_top_level(args, ',');
+            if args.len() != outputs.len() {return Err(format!("@{call} output count mismatch"));}
+            for (arg, operand) in outputs.iter().zip(args) {
+                let (ty, _) = ir::parse_type(operand.trim(), &module.named_types)?;
+                let var = match &arg.kind {
+                    Arg::StageBuiltIn(StageBuiltIn::Position) if parsed.stage == Stage::Vertex =>
+                        e.add_stage_builtin_var("position", &ty, 0, true)?,
+                    Arg::StageOutput {location_index} => e.add_stage_output_var(call, &ty, *location_index)?,
+                    _ => return Err(format!("invalid output metadata for @{call}")),
+                };
+                interface.push(var);
+                e.outputs.push((var, ty));
+            }
+            e.output_call = Some(call);
+        }
+        let mut next_stage_location = 0u32;
+        let mut workgroup_slots = HashSet::new();
+        for (p, arg) in entry_fn.params.iter().zip(params) {
             let pname = p.name.clone().ok_or_else(|| {
                 format!(
-                    "entry point @{} parameter {} must be named for AIR kernel arg lowering",
+                    "entry point @{} parameter {} must be named for AIR entry arg lowering",
                     parsed.entry_point, arg.index
                 )
             })?;
             match &arg.kind {
                 crate::shader::air::KernelArgKind::Buffer { location_index, .. } => {
                     let sc = match &p.ty {
-                        Ty::OpaquePtr(1) | Ty::OpaquePtr(2) => 12u32, // StorageBuffer
+                        // addrspace(1) device -> StorageBuffer.
+                        Ty::OpaquePtr(1) => 12u32,
+                        // addrspace(2) constant -> Uniform.
+                        Ty::OpaquePtr(2) => 2u32,
                         Ty::OpaquePtr(as_) => {
                             return Err(format!(
-                                "AIR buffer arg %{pname} must be ptr addrspace(1) (or 2), got addrspace({as_})"
+                                "AIR buffer arg %{pname} must be ptr addrspace(1) or addrspace(2), got addrspace({as_})"
                             ))
                         }
                         other => {
@@ -111,13 +310,47 @@ pub fn emit(parsed: &ParsedAir) -> Result<Vec<u8>, String> {
                             ))
                         }
                     };
-                    let elem_ty = infer_buffer_elem_type(entry_fn, &pname)?;
+                    let elem_ty = infer_buffer_elem_type(entry_fn, &pname, &module.named_types)?;
+                    bind(if sc == 2 { BindingKind::UniformBuffer } else { BindingKind::StorageBuffer }, *location_index, 0)?;
                     let var_id = e.add_runtime_array_buffer_global(&pname, &elem_ty, sc, *location_index)?;
                     // SPIR-V 1.3 entry interfaces only list Input and Output variables.
                     kernel_bindings.insert(
                         pname,
                         KernelParamBinding::Buffer { var_id, elem_ty, sc },
                     );
+                }
+                Arg::ThreadgroupPointer {location_index,bytes} => {
+                    if p.ty != Ty::OpaquePtr(3) || !workgroup_slots.insert(*location_index) {
+                        return Err(format!("invalid or duplicate threadgroup argument %{pname}"));
+                    }
+                    let elem = infer_buffer_elem_type(entry_fn,&pname,&module.named_types)?;
+                    let (size,align) = e.size_align(&elem)?;
+                    let stride = round_up(size,align)?;
+                    if stride == 0 { return Err("zero-sized threadgroup element".into()); }
+                    let (array,ptr) = if let Some(bytes) = bytes {
+                        if bytes % stride != 0 { return Err(format!("invalid size for {elem:?} array")); }
+                        let array = Ty::Array(Box::new(elem),bytes / stride);
+                        let ptr = e.ty_id(&Ty::Ptr(Box::new(array.clone()),4))?;
+                        (array,ptr)
+                    } else {
+                        let spec_id = 65536u32.checked_add(*location_index).ok_or("threadgroup index overflow")?;
+                        dynamic_slots.push(ThreadgroupSlot {index:*location_index,stride,spec_id});
+                        let uint = e.ty_id(&Ty::Int(32,false))?;
+                        let count = e.id();
+                        let element = e.ty_id(&elem)?;
+                        let array = e.id();
+                        let ptr = e.id();
+                        e.decls.extend([hdr(50,4),uint,count,1]);
+                        e.decls.extend([hdr(28,4),array,element,count]);
+                        e.decls.extend([hdr(32,4),ptr,4,array]);
+                        e.annot.extend([hdr(71,4),count,1,spec_id]);
+                        // The logical pointer is indexed like an unbounded array.
+                        // Its physical SPIR-V type is OpTypeArray with a SpecId length.
+                        (Ty::RuntimeArray(Box::new(elem)),ptr)
+                    };
+                    let var_id = e.id();
+                    e.decls.extend([hdr(59,4),ptr,var_id,4]);
+                    kernel_bindings.insert(pname,KernelParamBinding::Workgroup{var_id,array});
                 }
                 crate::shader::air::KernelArgKind::ThreadPositionInGrid => {
                     let scalar_ty = match &p.ty {
@@ -135,6 +368,112 @@ pub fn emit(parsed: &ParsedAir) -> Result<Vec<u8>, String> {
                         KernelParamBinding::ThreadPositionInGrid { var_id, scalar_ty },
                     );
                 }
+                crate::shader::air::KernelArgKind::Texture {
+                    location_index,
+                    access,
+                    type_name,
+                } => {
+                    let img = ImageInfo::from_air_type_name(type_name, *access)?;
+                    let var_id = e.add_image_global(
+                        &pname,
+                        &img,
+                        bind(if img.sampled_flag == 2 { BindingKind::StorageImage } else { BindingKind::SampledImage },
+                             *location_index, ImageInfo::TEXTURE_BINDING_BASE)?,
+                    )?;
+                    kernel_bindings.insert(
+                        pname,
+                        KernelParamBinding::Texture {
+                            var_id,
+                            img,
+                        },
+                    );
+                }
+                crate::shader::air::KernelArgKind::Sampler { location_index } => {
+                    let var_id = e.add_sampler_global(
+                        &pname,
+                        bind(BindingKind::Sampler, *location_index, ImageInfo::SAMPLER_BINDING_BASE)?,
+                    )?;
+                    kernel_bindings.insert(pname, KernelParamBinding::Sampler { var_id });
+                }
+                crate::shader::air::KernelArgKind::StageInput => {
+                    let fields = e.add_stage_input_struct(&pname, &p.ty, &mut next_stage_location)?;
+                    interface.extend(fields.iter().map(|f| f.var_id));
+                    kernel_bindings.insert(
+                        pname,
+                        KernelParamBinding::StageInput {
+                            fields,
+                            struct_ty: p.ty.clone(),
+                        },
+                    );
+                }
+                crate::shader::air::KernelArgKind::StageBuiltIn(builtin) => {
+                    let (bi, ty) = match (builtin, &p.ty) {
+                        (crate::shader::air::StageBuiltIn::Position, Ty::Vector(e, 4))
+                            if matches!(**e, Ty::Float(32)) =>
+                        {
+                            match parsed.stage {
+                                Stage::Fragment => (15u32, p.ty.clone()), // FragCoord
+                                Stage::Vertex => (0u32, p.ty.clone()),     // Position
+                                other => {
+                                    return Err(format!(
+                                        "AIR position arg %{pname} is not valid in stage {other:?}"
+                                    ))
+                                }
+                            }
+                        }
+                        (crate::shader::air::StageBuiltIn::VertexId, Ty::Int(32, _)) => {
+                            (42u32, p.ty.clone()) // VertexIndex
+                        }
+                        (crate::shader::air::StageBuiltIn::InstanceId, Ty::Int(32, _)) => {
+                            (43u32, p.ty.clone()) // InstanceIndex
+                        }
+                        (crate::shader::air::StageBuiltIn::FrontFacing, Ty::Bool) => {
+                            (17u32, Ty::Bool) // FrontFacing
+                        }
+                        (builtin, ty) => {
+                            return Err(format!(
+                                "AIR builtin arg %{pname} has unsupported type {ty:?} for {builtin:?}"
+                            ))
+                        }
+                    };
+                    // Inputs in fragment (FragCoord/FrontFacing) and vertex
+                    // (VertexIndex/InstanceIndex); Position is a vertex Output.
+                    let is_output =
+                        matches!(builtin, crate::shader::air::StageBuiltIn::Position)
+                            && parsed.stage == Stage::Vertex;
+                    let var_id =
+                        e.add_stage_builtin_var(&pname, &ty, bi, is_output)?;
+                    interface.push(var_id);
+                    kernel_bindings.insert(
+                        pname,
+                        KernelParamBinding::BuiltInInput { var_id, ty },
+                    );
+                }
+                crate::shader::air::KernelArgKind::StageOutput { location_index } => {
+                    if matches!(p.ty, Ty::Void | Ty::OpaquePtr(_) | Ty::Ptr(..)) {
+                        return Err(format!(
+                            "AIR stage output arg %{pname} has unsupported type {:?}",
+                            p.ty
+                        ));
+                    }
+                    // A location attached to a value parameter is an input.
+                    // Output locations follow the parameters in the AIR metadata.
+                    let ptr = e.ty_id(&Ty::Ptr(Box::new(p.ty.clone()), 1))?;
+                    let var_id = e.id();
+                    e.decls.extend([hdr(59,4),ptr,var_id,1]);
+                    e.annot.extend([hdr(71,4),var_id,30,*location_index]);
+                    if scalar_int(&p.ty).is_some() && parsed.stage == Stage::Fragment {
+                        e.annot.extend([hdr(71,3),var_id,14]);
+                    }
+                    interface.push(var_id);
+                    kernel_bindings.insert(
+                        pname,
+                        KernelParamBinding::BuiltInInput {
+                            var_id,
+                            ty: p.ty.clone(),
+                        },
+                    );
+                }
             }
         }
     } else if !entry_fn.params.is_empty() {
@@ -145,29 +484,27 @@ pub fn emit(parsed: &ParsedAir) -> Result<Vec<u8>, String> {
     }
 
     let entry_id = e.func_ids[&parsed.entry_point];
-    let exec = match parsed.stage {
-        Stage::Vertex => 0,      // Vertex
-        Stage::Fragment => 4,    // Fragment
-        Stage::Kernel => 5,      // GLCompute
-        Stage::Object => 5267,   // TaskEXT
-        Stage::Mesh => 5266,     // MeshEXT
-        Stage::Tile => 5,        // GLCompute (tile-kernel style)
-        Stage::RayGeneration => 5313,
-        Stage::Intersection => 5314,
-        Stage::AnyHit => 5315,
-        Stage::ClosestHit => 5316,
-        Stage::Miss => 5317,
-        Stage::Callable => 5318,
-    };
-    match parsed.stage {
-        Stage::Object | Stage::Mesh => e.capability(5265), // MeshShadingEXT
-        Stage::RayGeneration
-        | Stage::Intersection
-        | Stage::AnyHit
-        | Stage::ClosestHit
-        | Stage::Miss
-        | Stage::Callable => e.capability(5353), // RayTracingKHR
-        Stage::Vertex | Stage::Fragment | Stage::Kernel | Stage::Tile => {}
+    let exec = parsed.stage.execution_model();
+    let mut extensions = Vec::new();
+    if let Some((capability, name)) = parsed.stage.extension() {
+        e.capability(capability);
+        let encoded = encode_str(name);
+        extensions.push(hdr(10, 1 + encoded.len() as u32));
+        extensions.extend(encoded);
+        // SPIR-V 1.4 requires descriptor and workgroup variables as well as stage IO.
+        interface.clear();
+        let mut declarations = e.decls.as_slice();
+        while let Some(&head) = declarations.first() {
+            if head & 0xffff == 59 {
+                interface.push(declarations[2]);
+            }
+            declarations = &declarations[(head >> 16) as usize..];
+        }
+    }
+    if parsed.stage == Stage::Mesh {
+        e.execution_mode(entry_id, 26, &[1]);
+        e.execution_mode(entry_id, 5270, &[1]);
+        e.execution_mode(entry_id, 27, &[]);
     }
     e.entry_point(exec, &parsed.entry_point, entry_id, &interface);
     match parsed.stage {
@@ -189,10 +526,10 @@ pub fn emit(parsed: &ParsedAir) -> Result<Vec<u8>, String> {
     for idx in order {
         e.emit_function(&module.functions[idx], &parsed.entry_point)?;
     }
-    Ok(e.into_bytes())
+    Ok((e.into_bytes(&extensions), bindings, dynamic_slots))
 }
 
-fn infer_buffer_elem_type(f: &Function, param: &str) -> Result<Ty, String> {
+fn infer_buffer_elem_type(f: &Function, param: &str, named: &HashMap<String, Ty>) -> Result<Ty, String> {
     // Minimal inference for AIR buffer args: look for the first GEP/load/store
     // that uses the param directly and take its element/base type.
     let mut found: Option<Ty> = None;
@@ -205,7 +542,7 @@ fn infer_buffer_elem_type(f: &Function, param: &str) -> Result<Ty, String> {
                 if parts.len() >= 2 {
                     let ptr_part = parts[1].trim();
                     if operand_mentions_param(ptr_part, param) {
-                        let (ty, _) = ir::parse_type(parts[0].trim(), &HashMap::new())
+                        let (ty, _) = ir::parse_type(parts[0].trim(), named)
                             .map_err(|e| format!("cannot infer buffer element type for %{param}: {e}"))?;
                         if !matches!(ty, Ty::Void | Ty::OpaquePtr(_) | Ty::Ptr(..)) {
                             found.get_or_insert(ty);
@@ -218,7 +555,7 @@ fn infer_buffer_elem_type(f: &Function, param: &str) -> Result<Ty, String> {
                 let s = rest.trim().strip_prefix("volatile ").unwrap_or(rest.trim());
                 let parts = ir::split_top_level(s, ',');
                 if parts.len() >= 2 && operand_mentions_param(parts[1], param) {
-                    let (ty, _) = ir::parse_type(parts[0].trim(), &HashMap::new())
+                    let (ty, _) = ir::parse_type(parts[0].trim(), named)
                         .map_err(|e| format!("cannot infer buffer element type for %{param}: {e}"))?;
                     if !matches!(ty, Ty::Void | Ty::OpaquePtr(_) | Ty::Ptr(..)) {
                         found.get_or_insert(ty);
@@ -237,7 +574,7 @@ fn infer_buffer_elem_type(f: &Function, param: &str) -> Result<Ty, String> {
                 }
                 let parts = ir::split_top_level(s, ',');
                 if parts.len() >= 2 && operand_mentions_param(parts[1], param) {
-                    let (ty, _) = ir::parse_type(parts[0].trim(), &HashMap::new())
+                    let (ty, _) = ir::parse_type(parts[0].trim(), named)
                         .map_err(|e| format!("cannot infer buffer element type for %{param}: {e}"))?;
                     if !matches!(ty, Ty::Void | Ty::OpaquePtr(_) | Ty::Ptr(..)) {
                         found.get_or_insert(ty);
@@ -261,6 +598,16 @@ fn operand_mentions_param(operand: &str, param: &str) -> bool {
         .any(|t| t == needle)
 }
 
+/// True when the type's scalar element is an integer (integer stage inputs
+/// must be `Flat` in Vulkan).
+fn scalar_int(ty: &Ty) -> Option<bool> {
+    match ty {
+        Ty::Int(..) => Some(true),
+        Ty::Vector(e, _) => matches!(**e, Ty::Int(..)).then_some(true),
+        _ => None,
+    }
+}
+
 pub(super) struct Emitter {
     pub named: HashMap<String, Ty>,
     pub functions: HashMap<String, Function>,
@@ -277,6 +624,8 @@ pub(super) struct Emitter {
     pub globals: HashMap<String, GlobalInfo>,
     pub next_binding: u32,
     pub type_cache: HashMap<Ty, u32>,
+    /// Named ids for types that have no `Ty` representation (images, samplers).
+    pub type_ids: HashMap<String, u32>,
     pub const_cache: HashMap<(Ty, String), u32>,
     pub null_cache: HashMap<u32, u32>,
     pub undef_cache: HashMap<u32, u32>,
@@ -284,6 +633,14 @@ pub(super) struct Emitter {
     pub decorated_structs: HashSet<u32>,
     pub kernel_bindings: HashMap<String, KernelParamBinding>,
     pub kernel_thread_id_setups: Vec<(u32, u32, Ty)>, // (var_id,res_id,scalar_ty)
+    /// Graphics builtin inputs: (var_id, reserved result id, type). The prelude
+    /// emits `OpLoad` for each.
+    pub stage_builtin_setups: Vec<(u32, u32, Ty)>,
+    /// `[[stage_in]]` structs: (reserved result id, fields, struct type). The
+    /// prelude loads each field and rebuilds the struct.
+    pub stage_input_setups: Vec<(u32, Vec<StageField>, Ty)>,
+    pub outputs: Vec<(u32, Ty)>,
+    pub output_call: Option<&'static str>,
     // Current function state.
     pub vals: HashMap<String, Val>,
     pub prevals: HashMap<String, Val>,
@@ -311,6 +668,7 @@ impl Emitter {
             globals: HashMap::new(),
             next_binding: 0,
             type_cache: HashMap::new(),
+            type_ids: HashMap::new(),
             const_cache: HashMap::new(),
             null_cache: HashMap::new(),
             undef_cache: HashMap::new(),
@@ -318,6 +676,10 @@ impl Emitter {
             decorated_structs: HashSet::new(),
             kernel_bindings: HashMap::new(),
             kernel_thread_id_setups: Vec::new(),
+            stage_builtin_setups: Vec::new(),
+            stage_input_setups: Vec::new(),
+            outputs: Vec::new(),
+            output_call: None,
             vals: HashMap::new(),
             prevals: HashMap::new(),
             ids: HashMap::new(),
@@ -600,6 +962,16 @@ impl Emitter {
         sc: u32,
         binding: u32,
     ) -> Result<u32, String> {
+        if sc == 2 && matches!(elem_ty, Ty::Struct(_)) {
+            self.decorate_layout(elem_ty)?;
+            let block = self.ty_id(elem_ty)?;
+            self.annot.extend([hdr(71, 3), block, 2]);
+            let ptr = self.ty_id(&Ty::Ptr(Box::new(elem_ty.clone()), sc))?;
+            let id = self.id();
+            self.decls.extend([hdr(59,4), ptr,id,sc]);
+            self.annot.extend([hdr(71,4),id,34,0,hdr(71,4),id,33,binding]);
+            return Ok(id);
+        }
         if !matches!(sc, 12) {
             return Err(format!("buffer arg @{name} must use StorageBuffer storage class"));
         }
@@ -638,6 +1010,181 @@ impl Emitter {
         Ok(var_id)
     }
 
+    /// Add an `OpTypeImage` variable in `UniformConstant` with the
+    /// Navi3MetalPlugin descriptor binding.
+    pub(super) fn add_image_global(
+        &mut self,
+        name: &str,
+        img: &ImageInfo,
+        binding: u32,
+    ) -> Result<u32, String> {
+        if img.sampled_flag == 2 && img.format == 0 {
+            // Storage images with Unknown format.
+            if img.access != TextureAccess::Write { self.capability(55); }
+            if img.access != TextureAccess::Read { self.capability(56); }
+        }
+        if img.dim == 0 {
+            // 1D images need a capability in Vulkan.
+            self.capability(if img.sampled_flag == 1 { 43 } else { 44 }); // Sampled1D / Image1D
+        }
+        let image_ty_id = inst::ops::image_type_id(self,img);
+        let var_id = self.id();
+        let _ = name;
+        // OpVariable needs a full pointer type id; emit it inline.
+        let ptr_id = self.image_ptr_id(image_ty_id, 0); // UniformConstant
+        match img.access {
+            TextureAccess::Read => self.annot.extend([hdr(71,3),var_id,24]), // NonWritable
+            TextureAccess::Write => self.annot.extend([hdr(71,3),var_id,25]), // NonReadable
+            _ => {}
+        }
+        self.decls.push(hdr(59, 4));
+        self.decls.extend([ptr_id, var_id, 0]); // OpVariable UniformConstant
+        self.annot.extend([hdr(71, 4), var_id, 34, 0]); // DescriptorSet 0
+        self.annot.extend([hdr(71, 4), var_id, 33, binding]); // Binding
+        Ok(var_id)
+    }
+
+    /// Build (and cache) the pointer type id for an image variable.
+    fn image_ptr_id(&mut self, image_ty_id: u32, sc: u32) -> u32 {
+        let key = format!("__img_ptr_{image_ty_id}_{sc}");
+        if let Some(&id) = self.type_ids.get(&key) {
+            return id;
+        }
+        let id = self.id();
+        self.decls.push(hdr(32, 4)); // OpTypePointer
+        self.decls.extend([id, sc, image_ty_id]);
+        self.type_ids.insert(key, id);
+        id
+    }
+
+    /// Add an `OpTypeSampler` variable in `UniformConstant`.
+    pub(super) fn add_sampler_global(
+        &mut self,
+        name: &str,
+        binding: u32,
+    ) -> Result<u32, String> {
+        let sampler_ty_id = self.sampler_type_id();
+        let ptr_id = self.image_ptr_id(sampler_ty_id, 0); // UniformConstant
+        let var_id = self.id();
+        let _ = name;
+        self.decls.push(hdr(59, 4));
+        self.decls.extend([ptr_id, var_id, 0]); // OpVariable UniformConstant
+        self.annot.extend([hdr(71, 4), var_id, 34, 0]); // DescriptorSet 0
+        self.annot.extend([hdr(71, 4), var_id, 33, binding]); // Binding
+        Ok(var_id)
+    }
+
+    fn sampler_type_id(&mut self) -> u32 {
+        if let Some(&id) = self.type_ids.get("__sampler") {
+            return id;
+        }
+        let id = self.id();
+        self.decls.push(hdr(26, 2)); // OpTypeSampler
+        self.decls.extend([id]);
+        self.type_ids.insert("__sampler".to_string(), id);
+        id
+    }
+
+    pub(super) fn sampler_type_id_pub(&mut self) -> u32 {
+        self.sampler_type_id()
+    }
+
+    /// Add a stage Input/Output builtin variable (`[[position]]`,
+    /// `[[vertex_id]]`, ...) with its `BuiltIn` decoration.
+    pub(super) fn add_stage_builtin_var(
+        &mut self,
+        name: &str,
+        ty: &Ty,
+        builtin: u32,
+        is_output: bool,
+    ) -> Result<u32, String> {
+        let sc = if is_output { 3u32 } else { 1u32 };
+        let ptr_ty = Ty::Ptr(Box::new(ty.clone()), sc);
+        let ptr_ty_id = self.ty_id(&ptr_ty)?;
+        let var_id = self.id();
+        self.decls.push(hdr(59, 4));
+        self.decls.extend([ptr_ty_id, var_id, sc]);
+        self.annot.extend([hdr(71, 4), var_id, 11, builtin]); // BuiltIn
+        let _ = name;
+        Ok(var_id)
+    }
+
+    /// Add a stage Output variable with a `Location` decoration
+    /// (fragment render target or explicit vertex/fragment user output).
+    pub(super) fn add_stage_output_var(
+        &mut self,
+        name: &str,
+        ty: &Ty,
+        location: u32,
+    ) -> Result<u32, String> {
+        if !matches!(
+            ty,
+            Ty::Float(_) | Ty::Int(..) | Ty::Bool | Ty::Vector(..)
+        ) {
+            return Err(format!(
+                "AIR stage output @{name} has unsupported type {ty:?}"
+            ));
+        }
+        let ptr_ty = Ty::Ptr(Box::new(ty.clone()), 3u32); // Output
+        let ptr_ty_id = self.ty_id(&ptr_ty)?;
+        let var_id = self.id();
+        self.decls.push(hdr(59, 4));
+        self.decls.extend([ptr_ty_id, var_id, 3u32]);
+        self.annot.extend([hdr(71, 4), var_id, 30, location]); // Location
+        Ok(var_id)
+    }
+
+    /// Lower a `[[stage_in]]` struct parameter: one `Input` variable per LLVM
+    /// struct field, each with a sequential `Location` decoration. Integer
+    /// fields are `Flat`-decorated as Vulkan requires.
+    pub(super) fn add_stage_input_struct(
+        &mut self,
+        name: &str,
+        ty: &Ty,
+        next_location: &mut u32,
+    ) -> Result<Vec<StageField>, String> {
+        let Ty::Struct(fields) = ty else {
+            return Err(format!(
+                "AIR stage_input arg @{name} must be a struct type, got {ty:?}"
+            ));
+        };
+        if fields.is_empty() {
+            return Err(format!("AIR stage_input struct @{name} is empty"));
+        }
+        let mut out = Vec::new();
+        for (i, fty) in fields.iter().enumerate() {
+            if !matches!(fty, Ty::Float(_) | Ty::Int(..) | Ty::Bool | Ty::Vector(..)) {
+                return Err(format!(
+                    "AIR stage_input field {i} of @{name} has unsupported type {fty:?}"
+                ));
+            }
+            let ptr_ty = Ty::Ptr(Box::new(fty.clone()), 1u32); // Input
+            let ptr_ty_id = self.ty_id(&ptr_ty)?;
+            let var_id = self.id();
+            self.decls.push(hdr(59, 4));
+            self.decls.extend([ptr_ty_id, var_id, 1u32]);
+            self.annot
+                .extend([hdr(71, 4), var_id, 30, *next_location]); // Location
+            let interp = if matches!(scalar_int(fty), Some(true)) {
+                // Vulkan requires integer inputs to be Flat.
+                Some(Interp::Flat)
+            } else {
+                None
+            };
+            if let Some(Interp::Flat) = interp {
+                self.annot.extend([hdr(71, 3), var_id, 14]); // Flat
+            }
+            let loc = *next_location;
+            *next_location = loc + 1;
+            out.push(StageField {
+                var_id,
+                ty: fty.clone(),
+                interp,
+            });
+        }
+        Ok(out)
+    }
+
     pub(super) fn add_global(&mut self, g: &Global) -> Result<(), String> {
         let sc = match g.addrspace {
             0 => 6,       // Private
@@ -649,7 +1196,7 @@ impl Emitter {
             return Err(format!("unsupported global type on @{}", g.name));
         }
         let descriptor = sc == 12;
-        self.decorate_layout(&g.ty)?;
+        if descriptor { self.decorate_layout(&g.ty)?; }
         let var_ty = if descriptor {
             let block = Ty::Struct(vec![g.ty.clone()]);
             let block_id = self.ty_id(&block)?;
@@ -841,13 +1388,39 @@ impl Emitter {
                     Some(KernelParamBinding::Buffer { var_id, elem_ty, sc }) => {
                         // Represent as pointer to the runtime-array wrapper so GEP can
                         // emit OpAccessChain %var %0 %index.
-                        Val { id: var_id, ty: Ty::Ptr(Box::new(Ty::RuntimeArray(Box::new(elem_ty))), sc) }
+                        let pointee = if sc == 2 {elem_ty} else {Ty::RuntimeArray(Box::new(elem_ty))};
+                        Val { id: var_id, ty: Ty::Ptr(Box::new(pointee), sc) }
+                    }
+                    Some(KernelParamBinding::Workgroup {var_id,array}) => {
+                        Val {id:var_id, ty:Ty::Ptr(Box::new(array),4)}
                     }
                     Some(KernelParamBinding::ThreadPositionInGrid { var_id, scalar_ty }) => {
                         // Reserve ids; actual load/extract emitted in prelude.
                         let id = self.id();
                         self.kernel_thread_id_setups.push((var_id, id, scalar_ty.clone()));
                         Val { id, ty: scalar_ty }
+                    }
+                    Some(KernelParamBinding::Texture { var_id, .. }) => {
+                        // Image variables are used as values via OpLoad of the
+                        // image type; keep the variable id and mark the type.
+                        Val { id: var_id, ty: p.ty.clone() }
+                    }
+                    Some(KernelParamBinding::Sampler { var_id }) => {
+                        Val { id: var_id, ty: p.ty.clone() }
+                    }
+                    Some(KernelParamBinding::BuiltInInput { var_id, ty }) => {
+                        // Reserve an id; the prelude loads the builtin variable
+                        // into it.
+                        let id = self.id();
+                        self.stage_builtin_setups.push((var_id, id, ty.clone()));
+                        Val { id, ty }
+                    }
+                    Some(KernelParamBinding::StageInput { fields, struct_ty }) => {
+                        // Reserve an id; the prelude loads each field variable
+                        // and reconstructs the struct with OpCompositeConstruct.
+                        let id = self.id();
+                        self.stage_input_setups.push((id, fields, struct_ty.clone()));
+                        Val { id, ty: struct_ty }
                     }
                     None => return Err(format!("missing kernel binding for %{pname}")),
                 };
@@ -935,11 +1508,13 @@ impl Emitter {
         result
     }
 
-    fn into_bytes(self) -> Vec<u8> {
-        let header = [0x0723_0203, 0x0001_0300, 0, self.next_id, 0];
+    fn into_bytes(self, extensions: &[u32]) -> Vec<u8> {
+        let version = if extensions.is_empty() {0x0001_0300} else {0x0001_0400};
+        let header = [0x0723_0203, version, 0, self.next_id, 0];
         header
             .iter()
             .chain(&self.caps)
+            .chain(extensions)
             .chain(&self.mem_model)
             .chain(&self.entry)
             .chain(&self.modes)

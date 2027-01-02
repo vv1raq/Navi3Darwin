@@ -1,4 +1,7 @@
 pub struct Buffer {
+    // Resources recorded by the argument encoder. Never interpret ordinary
+    // setBuffer contents as native handles.
+    pub arguments: Mutex<HashMap<u64, crate::metal::command::Bound>>,
     pub device: *mut VulkanDevice,
     pub handle: vk::Buffer,
     pub memory: vk::DeviceMemory,
@@ -97,6 +100,7 @@ impl Buffer {
                 }
             }
             Ok(Box::new(Self {
+                arguments: Mutex::new(HashMap::new()),
                 device: device_ptr,
                 handle,
                 memory,

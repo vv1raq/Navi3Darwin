@@ -57,6 +57,19 @@ texture sample counts and Vulkan 1.1 validation. It does not compare rendered pi
 
 ## MSL source
 
+Use repeated `--constant INDEX=VALUE` options to set SPIR-V specialization
+defaults for MSL `[[function_constant(INDEX)]]` declarations. The compiler
+checks each value against the declared type (bool, int, uint or float)
+and preserves SpecId decorations. For a shader with a boolean at index 0
+and a float at index 1, run the following command.
+
+```sh
+target/debug/msl2spirv adjust.metal --entry adjust --constant 0=true --constant 1=2.5 --validate -o adjust.spv
+```
+
+The CLI accepts these options for MSL source only. The Rust API exposes
+the same functionality through `msl::compile_with_constants`.
+
 For example, save this as shader.metal.
 
 ```metal
@@ -69,8 +82,44 @@ kernel void twice(device float *a [[buffer(0)]], uint i [[thread_position_in_gri
 
 The compiler processes the translation unit before selecting entries.
 Use --list to inspect stages and descriptor bindings. Output requires one
-selected entry. Validation checks the selected modules for Vulkan 1.1
+selected entry. Validation checks SPIR-V 1.3 modules for Vulkan 1.1
+and SPIR-V 1.4 modules for Vulkan 1.2
 before writing. It does not execute the shader or check device features.
+
+Texture arrays accept a separate integer slice after the spatial coordinate
+for sample, read, write, gather and depth comparison operations. Supply
+gradients for spatial dimensions only.
+
+Quad operations include `quad_broadcast`, `quad_shuffle` and
+`quad_shuffle_xor`. Constant indices use subgroup quad instructions.
+Dynamic indices require subgroup shuffle support. Device support for the
+requested stage and subgroup operations must be checked at runtime.
+
+For textual AIR, stage outputs follow the input parameters in entry
+metadata and correspond to the operands of `air.write_vertex_output` or
+`air.write_fragment_output`. Texture and sampler handles are explicit
+parameters. For `air.threadgroup_pointer`, a positive `air.buffer_size`
+in bytes fixes the array length. Omitting it selects dynamic allocation,
+as with an MSL `threadgroup float *scratch [[threadgroup(2)]]` parameter.
+
+Set each dynamic slot with `setThreadgroupMemoryLength:atIndex:` before
+dispatch. The length must be a positive multiple of the element stride.
+The compute runtime caches variants by local size and array lengths.
+Standalone SPIR-V consumers must specialize SpecId `65536 + index` to
+the element count (bytes divided by the stride reported by `--list`).
+The unspecialized default reserves only one element.
+
+For argument buffers, declare a `constant Args&` parameter with
+`[[buffer(n)]]`. Assign each device pointer, texture or sampler field a
+unique `[[id(i)]]` in the range 0–255. Each field maps to Vulkan binding
+`256 * (n + 1) + i`. Use the plugin argument encoder to populate the
+buffer. Nested groups, resource arrays, inline values and binary
+interoperability with Apple's argument buffer layout are unsupported.
+
+The MSL extension stage tests validate minimal entry declarations for
+SPV_EXT_mesh_shader and SPV_KHR_ray_tracing. Mesh entries without an output
+object use point topology with bounds of one vertex and one primitive.
+These tests do not exercise mesh payloads, geometry output or ray traversal.
 
 This frontend implements a subset of MSL. The tests cover compute, vertex
 and fragment shaders, including selected templates and overloads. Full C++

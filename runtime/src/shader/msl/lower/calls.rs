@@ -284,8 +284,14 @@ impl Compiler {
         let tid = self.ty_id(&ty)?;
         let id = self.id();
         match ty {
-            Ty::Bool => self.decls.extend([hdr(49, 3), tid, id]),
-            Ty::Int(32, _) | Ty::Float(32) => self.decls.extend([hdr(50, 4), tid, id, 0]),
+            Ty::Bool => {
+                let op = if self.spec_defaults.get(&index) == Some(&1) { 48 } else { 49 };
+                self.decls.extend([hdr(op, 3), tid, id]);
+            }
+            Ty::Int(32, _) | Ty::Float(32) => {
+                let bits = self.spec_defaults.get(&index).copied().unwrap_or(0);
+                self.decls.extend([hdr(50, 4), tid, id, bits]);
+            }
             _ => return Err(format!("function constant `{name}` has an unsupported type")),
         }
         self.decorate(id, 1, &[index]); // SpecId

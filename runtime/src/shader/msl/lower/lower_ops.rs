@@ -594,6 +594,13 @@ impl Compiler {
                 }
             }
             Expr::Member(base, name, _) => {
+                if let Expr::Ident(root) = base.as_ref() {
+                    if self.lookup_local(ctx,root).is_none() {
+                        if let Some(value) = ctx.names.get(&format!("{root}.{name}")) {
+                            return Ok(value.clone());
+                        }
+                    }
+                }
                 if Self::is_place_expr(base) {
                     let p = self.eval_place(ctx, base)?;
                     let mp = self.member_place(ctx, p, name)?;
@@ -672,6 +679,13 @@ impl Compiler {
                 Err(format!("`{name}` is not a writable variable"))
             }
             Expr::Member(base, name, _) => {
+                if let Expr::Ident(root) = base.as_ref() {
+                    if self.lookup_local(ctx,root).is_none() {
+                        if let Some(Val::Buf(br)) = ctx.names.get(&format!("{root}.{name}")) {
+                            return Ok(Place::Buf(br.clone()));
+                        }
+                    }
+                }
                 let p = self.eval_place(ctx, base)?;
                 self.member_place(ctx, p, name)
             }

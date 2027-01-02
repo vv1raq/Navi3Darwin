@@ -384,6 +384,20 @@ fn wrapped(body: &str) -> String {
 }
 
 #[test]
+fn extracts_aggregate_fields_and_rejects_bad_indices() {
+    for index in [0, 1] {
+        let ir = wrapped(&format!("define void @main() {{\nentry:\n  %x = extractvalue {{ i32 }} zeroinitializer, {index}\n  ret void\n}}"));
+        let parsed = rdna3::shader::air::parse(&ir, "fragment").unwrap();
+        let result = rdna3::shader::emit::emit(&parsed);
+        if index == 0 {
+            assert!(opcode_list(&result.unwrap()).contains(&81));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
 fn emits_correct_icmp_opcodes() {
     let preds: [(&str, u32); 10] = [
         ("eq", 170),
@@ -786,10 +800,6 @@ fn rejects_tightened_parser_and_emitter_constructs() {
         (
             wrapped("define void @main() {\nentry:\n  %p = alloca i32\n  %q = bitcast ptr %p to ptr addrspace(1)\n  ret void\n}"),
             "unsupported cast target type",
-        ),
-        (
-            wrapped("define void @main() {\nentry:\n  %x = extractvalue { i32 } zeroinitializer, 0\n  ret void\n}"),
-            "unsupported LLVM IR instruction 'extractvalue'",
         ),
         (
             wrapped("define void @main() {\nentry:\n  %x = trunc i8 1 to i32\n  ret void\n}"),

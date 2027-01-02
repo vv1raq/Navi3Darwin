@@ -143,11 +143,31 @@ struct RenderState {
     area: (u32, u32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ResourceKey {
+    Buffer(u32),
+    Texture(u32),
+    Sampler(u32),
+    Argument(u32,u32),
+}
+
+impl ResourceKey {
+    fn for_binding(meta: &BindingMeta) -> Self {
+        let n = meta.msl_index;
+        if let Some(parent) = meta.argument_buffer { return Self::Argument(parent,n); }
+        match meta.kind {
+            BindingKind::StorageBuffer | BindingKind::UniformBuffer => Self::Buffer(n),
+            BindingKind::StorageImage | BindingKind::SampledImage => Self::Texture(n),
+            BindingKind::Sampler => Self::Sampler(n),
+        }
+    }
+}
+
 struct Exec<'a> {
     device: &'a VulkanDevice,
     cmd: vk::CommandBuffer,
     desc_pool: vk::DescriptorPool,
-    bindings: [HashMap<u32, Bound>; 3],
+    bindings: [HashMap<ResourceKey, Bound>; 3],
     render: Option<RenderState>,
     render_pipeline: Option<*mut RenderPipeline>,
     depth_state: Option<*mut DepthStencilState>,
@@ -161,6 +181,7 @@ struct Exec<'a> {
     blend_color: [f32; 4],
     stencil_reference: u32,
     compute_pipeline: Option<*mut ComputePipeline>,
+    threadgroup_bytes: HashMap<u32,u32>,
     in_compute: bool,
     in_blit: bool,
     rt_pipeline: Option<*mut RayTracingPipeline>,
@@ -191,6 +212,7 @@ impl<'a> Exec<'a> {
             blend_color: [0.0; 4],
             stencil_reference: 0,
             compute_pipeline: None,
+            threadgroup_bytes: HashMap::new(),
             in_compute: false,
             in_blit: false,
             rt_pipeline: None,
@@ -260,10 +282,19 @@ impl<'a> Exec<'a> {
                         return Err(format!("invalid buffer stage {stage}"));
                     }
                     let map = &mut self.bindings[*stage as usize];
+                    map.retain(|key,_| !matches!(key, ResourceKey::Argument(parent,_) if parent == index));
                     if (*buffer).is_null() {
-                        map.remove(index);
+                        map.remove(&ResourceKey::Buffer(*index));
                     } else {
-                        map.insert(*index, Bound::Buffer(*buffer, *offset));
+                        map.insert(ResourceKey::Buffer(*index), Bound::Buffer(*buffer, *offset));
+                        let b = unsafe { &**buffer };
+                        let slots = b.arguments.lock().map_err(|_| "argument buffer lock failed")?;
+                        for (&addr, &value) in slots.iter() {
+                            let Some(delta) = addr.checked_sub(*offset) else { continue };
+                            if delta % 32 == 0 && delta / 32 < 256 {
+                                map.insert(ResourceKey::Argument(*index,(delta/32) as u32),value);
+                            }
+                        }
                     }
                 }
                 Command::BindTexture { stage, index, texture } => {
@@ -272,9 +303,9 @@ impl<'a> Exec<'a> {
                     }
                     let map = &mut self.bindings[*stage as usize];
                     if (*texture).is_null() {
-                        map.remove(index);
+                        map.remove(&ResourceKey::Texture(*index));
                     } else {
-                        map.insert(*index, Bound::Texture(*texture));
+                        map.insert(ResourceKey::Texture(*index), Bound::Texture(*texture));
                     }
                 }
                 Command::BindSampler { stage, index, sampler } => {
@@ -283,18 +314,19 @@ impl<'a> Exec<'a> {
                     }
                     let map = &mut self.bindings[*stage as usize];
                     if (*sampler).is_null() {
-                        map.remove(index);
+                        map.remove(&ResourceKey::Sampler(*index));
                     } else {
-                        map.insert(*index, Bound::Sampler(*sampler));
+                        map.insert(ResourceKey::Sampler(*index), Bound::Sampler(*sampler));
                     }
                 }
-                Command::BindArgumentBuffer { stage, index: _index, buffer, offset } => {
+                Command::BindArgumentBuffer { stage, index, buffer, offset } => {
                     if *stage > 2 {
                         return Err(format!("invalid argument buffer stage {stage}"));
                     }
                     if (*buffer).is_null() {
                         return Err("null argument buffer".into());
                     }
+                    self.bindings[*stage as usize].retain(|k,_| !matches!(k,ResourceKey::Argument(parent,_) if parent==index));
                     // Decode Tier 2 argument slots from host-visible buffer contents.
                     // Slot layout (32 bytes): u64 kind, u64 value(handle), u64 offset, u64 length
                     // kind: 0=buffer, 1=texture, 2=sampler, 3=constant bytes inline (no descriptor binding)
@@ -312,7 +344,8 @@ impl<'a> Exec<'a> {
                         let slot_size: u64 = 32;
                         // Read up to 256 slots max for safety.
                         for slot_idx in 0u32..256u32 {
-                            if off + slot_size > total { break; }
+                            if total - off < slot_size { break; }
+                            let slot = ResourceKey::Argument(*index,slot_idx);
                             let p = base.add(off as usize);
                             let mut raw = [0u8; 32];
                             std::ptr::copy_nonoverlapping(p, raw.as_mut_ptr(), 32);
@@ -328,17 +361,17 @@ impl<'a> Exec<'a> {
                                             let buf = &*(value as *mut Buffer);
                                             if end > buf.size { return Err(format!("argument buffer slot {slot_idx} range [{aoff},{end}) exceeds buffer size {}", buf.size)); }
                                         }
-                                        self.bindings[*stage as usize].insert(slot_idx, Bound::Buffer(value as *mut Buffer, aoff));
+                                        self.bindings[*stage as usize].insert(slot, Bound::Buffer(value as *mut Buffer, aoff));
                                     }
                                 }
                                 1 => { // texture
                                     if value != 0 {
-                                        self.bindings[*stage as usize].insert(slot_idx, Bound::Texture(value as *mut Texture));
+                                        self.bindings[*stage as usize].insert(slot, Bound::Texture(value as *mut Texture));
                                     }
                                 }
                                 2 => { // sampler
                                     if value != 0 {
-                                        self.bindings[*stage as usize].insert(slot_idx, Bound::Sampler(value as *mut Sampler));
+                                        self.bindings[*stage as usize].insert(slot, Bound::Sampler(value as *mut Sampler));
                                     }
                                 }
                                 3 => { /* constant bytes inline: no descriptor binding materialized */ }
@@ -387,6 +420,7 @@ impl<'a> Exec<'a> {
                         return Err("cannot begin compute inside a render encoder".into());
                     }
                     self.in_compute = true;
+                    self.threadgroup_bytes.clear();
                     self.compute_pipeline = None;
                     self.bindings[2].clear();
                 }
@@ -411,6 +445,10 @@ impl<'a> Exec<'a> {
                 Command::EndCompute => {
                     self.in_compute = false;
                     self.compute_pipeline = None;
+                }
+                Command::SetThreadgroupMemory { index, bytes } => {
+                    if !self.in_compute { return Err("threadgroup memory outside compute encoder".into()); }
+                    self.threadgroup_bytes.insert(*index,*bytes);
                 }
                 Command::SetComputePipeline(p) => {
                     if (*p).is_null() {
@@ -816,7 +854,7 @@ impl<'a> Exec<'a> {
         &self,
         layout: vk::DescriptorSetLayout,
         bindings_meta: &[BindingMeta],
-        stage_bound: &HashMap<u32, Bound>,
+        stage_bound: &HashMap<ResourceKey, Bound>,
     ) -> Result<vk::DescriptorSet, String> {
         if bindings_meta.is_empty() {
             return Ok(vk::DescriptorSet::null());
@@ -847,7 +885,7 @@ impl<'a> Exec<'a> {
             match meta.kind {
                 BindingKind::UniformBuffer | BindingKind::StorageBuffer => {
                     let bound = stage_bound
-                        .get(&meta.msl_index)
+                        .get(&ResourceKey::for_binding(meta))
                         .ok_or_else(|| format!("missing buffer binding {}", meta.binding))?;
                     let Bound::Buffer(ptr, offset) = *bound else {
                         return Err(format!("binding {} is not a buffer", meta.binding));
@@ -876,7 +914,7 @@ impl<'a> Exec<'a> {
                 }
                 BindingKind::SampledImage | BindingKind::StorageImage => {
                     let bound = stage_bound
-                        .get(&meta.msl_index)
+                        .get(&ResourceKey::for_binding(meta))
                         .ok_or_else(|| format!("missing texture binding {}", meta.binding))?;
                     let Bound::Texture(ptr) = *bound else {
                         return Err(format!("binding {} is not a texture", meta.binding));
@@ -905,7 +943,7 @@ impl<'a> Exec<'a> {
                 }
                 BindingKind::Sampler => {
                     let bound = stage_bound
-                        .get(&meta.msl_index)
+                        .get(&ResourceKey::for_binding(meta))
                         .ok_or_else(|| format!("missing sampler binding {}", meta.binding))?;
                     let Bound::Sampler(ptr) = *bound else {
                         return Err(format!("binding {} is not a sampler", meta.binding));
@@ -1021,7 +1059,7 @@ impl<'a> Exec<'a> {
             // Vertex buffers.
             for vb in &pipeline.vertex_bindings {
                 let bound = self.bindings[0]
-                    .get(&vb.binding)
+                    .get(&ResourceKey::Buffer(vb.binding))
                     .ok_or_else(|| format!("missing vertex buffer binding {}", vb.binding))?;
                 let Bound::Buffer(ptr, offset) = *bound else {
                     return Err(format!("vertex binding {} is not a buffer", vb.binding));
@@ -1211,7 +1249,7 @@ impl<'a> Exec<'a> {
             d.cmd_set_stencil_reference(self.cmd, vk::StencilFaceFlags::FRONT_AND_BACK, self.stencil_reference);
             for vb in &pipeline.vertex_bindings {
                 let bound = self.bindings[0]
-                    .get(&vb.binding)
+                    .get(&ResourceKey::Buffer(vb.binding))
                     .ok_or_else(|| format!("missing vertex buffer binding {}", vb.binding))?;
                 let Bound::Buffer(ptr, offset) = *bound else {
                     return Err(format!("vertex binding {} is not a buffer", vb.binding));
@@ -1319,7 +1357,7 @@ impl<'a> Exec<'a> {
             d.cmd_set_stencil_reference(self.cmd, vk::StencilFaceFlags::FRONT_AND_BACK, self.stencil_reference);
             for vb in &pipeline.vertex_bindings {
                 let bound = self.bindings[0]
-                    .get(&vb.binding)
+                    .get(&ResourceKey::Buffer(vb.binding))
                     .ok_or_else(|| format!("missing vertex buffer binding {}", vb.binding))?;
                 let Bound::Buffer(ptr, offset) = *bound else {
                     return Err(format!("vertex binding {} is not a buffer", vb.binding));
@@ -1383,7 +1421,7 @@ impl<'a> Exec<'a> {
         let pipeline = unsafe { &*pipeline_ptr };
         let local = local.unwrap_or(pipeline.workgroup_size);
         if local.contains(&0) { return Err("invalid indirect workgroup dimensions".into()); }
-        let vk_pipeline = pipeline.get_or_create_pipeline(local)?;
+        let vk_pipeline = pipeline.get_or_create_pipeline(local, &self.threadgroup_bytes)?;
         let d = self.device.device();
         unsafe {
             d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, vk_pipeline);
@@ -1424,7 +1462,7 @@ impl<'a> Exec<'a> {
             }
             local_in
         };
-        let vk_pipeline = pipeline.get_or_create_pipeline(local)?;
+        let vk_pipeline = pipeline.get_or_create_pipeline(local, &self.threadgroup_bytes)?;
         let d = self.device.device();
         if groups[0] == 0 || groups[1] == 0 || groups[2] == 0 {
             return Ok(());
