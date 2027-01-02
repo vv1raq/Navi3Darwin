@@ -176,6 +176,8 @@ int rdna3_vcn_load_firmware(rdna3_core_t* c, rdna3_vcn_t* vcn, rdna3_vcn_fw_type
 
 static int vcn_create_ring(rdna3_core_t* c, rdna3_vcn_t* vcn, rdna3_vcn_ring_id_t ring_id, uint32_t size)
 {
+    if (!c || !vcn || !vcn->gmc || (uint32_t)ring_id >= RDNA3_VCN_RING_COUNT)
+        return RDNA3_E_INVAL;
     if (size < 48 || size % 4) return RDNA3_E_INVAL;
     uint32_t slot = 0;
     uint64_t iova = 0;
@@ -368,6 +370,10 @@ static void vcn_free_session(rdna3_vcn_t* vcn, rdna3_vcn_session_handle_t handle
 static int vcn_queue_packet(rdna3_core_t* c, rdna3_vcn_t* vcn, rdna3_vcn_ring_id_t ring,
                             uint32_t reg, const uint32_t* packet, uint32_t count)
 {
+    /* ring is an enum supplied by callers; validate before indexing the ring
+     * arrays so a malformed selector cannot read arbitrary kernel memory. */
+    if (!c || !vcn || (uint32_t)ring >= RDNA3_VCN_RING_COUNT || !packet || !count)
+        return RDNA3_E_INVAL;
     if (!c->hal.dma_cpu) return RDNA3_E_UNSUPP;
     uint32_t slot = vcn->ring_slots[ring];
     void* opaque = NULL;

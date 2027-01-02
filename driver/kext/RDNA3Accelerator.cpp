@@ -140,6 +140,21 @@ IOReturn RDNA3Accelerator::allocateSharedMemoryLocked(UInt32 type, IOOptionBits 
         }
         return kIOReturnSuccess;
     }
+    // Bound kernel wired memory across all exported surfaces. Replacing a
+    // descriptor can leave old mappings retained by clients, so do not grow
+    // an existing slot while those clients may still hold it.
+    UInt64 otherBytes = 0;
+    for (UInt32 i = 0; i < kSharedMemoryTypeCount; ++i) {
+        if (i == type) continue;
+        if (fSharedMemory[i].size > kMaxTotalSharedMemorySize - otherBytes)
+            return kIOReturnNoResources;
+        otherBytes += fSharedMemory[i].size;
+    }
+    if (alignedSize > kMaxTotalSharedMemorySize - otherBytes)
+        return kIOReturnNoResources;
+    if (slot.memory) {
+        return kIOReturnNoResources;
+    }
 
     IOOptionBits allocOptions = kIOMemoryKernelUserShared | kIODirectionInOut | options;
     IOBufferMemoryDescriptor* buf = IOBufferMemoryDescriptor::inTaskWithOptions(

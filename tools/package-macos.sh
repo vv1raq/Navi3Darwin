@@ -15,6 +15,7 @@ DIST_DIR="${DIST_DIR:-$ROOT/dist}"
 PROFILE="${PROFILE:-dev}"          # dev|prod
 SIGN_IDENTITY="${SIGN_IDENTITY:-}" # '-' for ad-hoc dev, Developer ID for prod
 NOTARY_PROFILE="${NOTARY_PROFILE:-}" # keychain profile for notarytool
+REQUIRE_RELEASE_ARTIFACTS="${REQUIRE_RELEASE_ARTIFACTS:-0}"
 DRY_RUN=0
 
 for arg in "$@"; do
@@ -41,6 +42,10 @@ echo "    profile: $PROFILE"
 echo "    build:   $BUILD_DIR"
 echo "    dist:    $DIST_DIR"
 echo "    dry-run: $DRY_RUN"
+if [[ "$REQUIRE_RELEASE_ARTIFACTS" == 1 && "$(uname -s)" != "Darwin" ]]; then
+  echo "ERROR: release artifact validation requires macOS and Xcode" >&2
+  exit 2
+fi
 
 # 1) Host tests / build checks
 run make -C "$ROOT" test-c
@@ -92,6 +97,7 @@ fi
 
 # Copy kext if present in build products (path depends on local DerivedData/xcodebuild settings)
 KEXT_PATH="$(/usr/bin/find "$HOME/Library/Developer/Xcode/DerivedData" -name 'RDNA3Driver.kext' -type d 2>/dev/null | head -n 1 || true)"
+KEXT_PATH="${KEXT_PATH_OVERRIDE:-$KEXT_PATH}"
 if [[ -n "$KEXT_PATH" ]]; then
   run cp -R "$KEXT_PATH" "$PKG_ROOT/kext/"
   # Verify the built bundle (plist, binary, all firmware blobs, no runtime/tests).
@@ -101,7 +107,20 @@ if [[ -n "$KEXT_PATH" ]]; then
       --device "${KEXT_DEVICE:-0x747E}"
   fi
 else
+  if [[ "$REQUIRE_RELEASE_ARTIFACTS" == 1 ]]; then
+    echo "ERROR: release package is missing RDNA3Driver.kext" >&2
+    exit 1
+  fi
   echo "WARNING: RDNA3Driver.kext not found in DerivedData; package will not contain a KEXT"
+fi
+
+if [[ "$REQUIRE_RELEASE_ARTIFACTS" == 1 ]]; then
+  [[ -d "$PKG_ROOT/metal-plugin/Navi3MetalPlugin.metalplugin" ]] || { echo "ERROR: release package is missing the Metal plugin" >&2; exit 1; }
+  [[ -f "$PKG_ROOT/runtime/rdna3ctl" ]] || { echo "ERROR: release package is missing rdna3ctl" >&2; exit 1; }
+  [[ -f "$PKG_ROOT/runtime/librdna3.a" ]] || { echo "ERROR: release package is missing librdna3.a" >&2; exit 1; }
+  for device in 0x744C 0x747E 0x7480; do
+    run "$ROOT/tools/check-kext-bundle.sh" --kext "$PKG_ROOT/kext/RDNA3Driver.kext" --device "$device"
+  done
 fi
 
 # 5) Sign (explicit identity required for prod)

@@ -12,7 +12,12 @@ export RUSTFLAGS="${RUSTFLAGS:-}"
 META="$BUILD_DIR/build-metadata.txt"
 {
   echo "commit=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
-  echo "date=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
+  if date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ >/dev/null 2>&1; then
+    BUILD_DATE="$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ)"
+  else
+    BUILD_DATE="$(python3 -c 'import datetime, os; print(datetime.datetime.fromtimestamp(int(os.environ["SOURCE_DATE_EPOCH"]), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
+  fi
+  echo "date=$BUILD_DATE"
   echo "source_date_epoch=$SOURCE_DATE_EPOCH"
   echo "uname=$(uname -a 2>/dev/null || echo unknown)"
   echo "cc=${CC:-cc}"

@@ -79,3 +79,14 @@ jobs:
 
       - name: Package dry-run (no signing)
         run: ./tools/package-macos.sh --dry-run
+
+      - name: Strict release package preflight
+        run: ./tools/release-preflight.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Navi3Darwin-release-preflight
+          path: |
+            dist/Navi3Darwin-dev.tar.gz
+            dist/SHA256SUMS
+            dist/release-preflight.txt

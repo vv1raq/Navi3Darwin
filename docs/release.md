@@ -61,10 +61,23 @@ GitHub Actions workflow: `.github/workflows/ci.yml`.
 
 ## Release checklist
 
-1. `make test` (or CI green on all platforms).
-2. Update `docs/support-matrix.md` and `docs/hw-validation-matrix.md`.
-3. Confirm no ABI layout/selector drift (`runtime` proto tests pass).
-4. Build/package with `PROFILE=prod` and sign.
-5. Notarize and staple the distributable container.
-6. Publish release notes with commit hash, supported PCI IDs, known limitations.
-7. Attach test logs and (when available) hardware validation evidence.
+Run `tools/release-preflight.sh` on macOS with Xcode installed. It runs the
+reproducible build and host tests, builds the KEXT/runtime/plugin, rejects a
+package missing any of those payloads, validates the KEXT against Navi 31/32/33
+resource catalogs, and writes `dist/SHA256SUMS` plus `dist/release-preflight.txt`.
+The macOS CI job runs this gate and uploads the package as an artifact.
+
+The preflight proves build and mock-test readiness. It does not claim hardware
+validation. Before calling a hardware path supported, update
+`docs/hw-validation-matrix.md` with dated evidence from that GPU. Current Navi
+31/32/33 hardware rows remain TODO, so release notes must say that bring-up has
+not been validated on physical cards.
+
+After CI is green:
+
+1. Update `docs/support-matrix.md` and `docs/hw-validation-matrix.md` from evidence.
+2. Confirm ABI layout/selector tests pass.
+3. Build a production package with `PROFILE=prod`, sign it with Developer ID,
+   notarize it, and staple the `.pkg`/`.dmg` container.
+4. Publish release notes with commit hash, PCI IDs, known limitations, checksum,
+   and hardware-validation status.

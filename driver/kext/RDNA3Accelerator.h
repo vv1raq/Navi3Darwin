@@ -42,6 +42,7 @@ public:
     static constexpr UInt32 kSharedMemoryTypeCount = 8;
     static constexpr UInt64 kDefaultSharedMemorySize = 0x4000;          // 16 KiB
     static constexpr UInt64 kMaxSharedMemorySize = 64ULL * 1024ULL * 1024ULL;
+    static constexpr UInt64 kMaxTotalSharedMemorySize = 128ULL * 1024ULL * 1024ULL;
     virtual IOReturn createSharedMemory(UInt32 type, IOOptionBits options,
                                         UInt64 size, IOMemoryDescriptor** memory);
     virtual IOReturn getSharedMemory(UInt32 type, IOMemoryDescriptor** memory);
