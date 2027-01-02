@@ -26,16 +26,19 @@ uint32_t rdna3_addrlib_format_bpp(rdna3_surface_format_t fmt, uint32_t* block_w,
 
 static uint64_t level_size(uint32_t w, uint32_t h, uint32_t bw, uint32_t bh, uint32_t bb,
                            uint64_t pitch_align, uint64_t slice_align, uint64_t* out_pitch) {
-    uint32_t bw_count = (w + bw - 1) / bw;
-    uint32_t bh_count = (h + bh - 1) / bh;
+    uint64_t bw_count = ((uint64_t)w + bw - 1) / bw;
+    uint64_t bh_count = ((uint64_t)h + bh - 1) / bh;
     uint64_t pitch = rdna3_addrlib_align_up_u64((uint64_t)bw_count * bb, pitch_align);
-    uint64_t sz = rdna3_addrlib_align_up_u64(pitch * bh_count, slice_align);
+    /* Reserve the full final tile row, even for narrow mip tails. */
+    if (slice_align == 65536) bh_count = rdna3_addrlib_align_up_u64(bh_count, 256);
+    if (bh_count > UINT64_MAX / pitch) return 0;
+    uint64_t sz = pitch * bh_count;
     if (out_pitch) *out_pitch = pitch;
     return sz;
 }
 
 int rdna3_addrlib_compute(const rdna3_surface_desc_t* desc, rdna3_surface_layout_t* out) {
-    if (!desc || !out || desc->width == 0 || desc->height == 0 || desc->depth == 0) return -1;
+    if (!desc || !out || desc->levels > 32 || desc->width == 0 || desc->height == 0 || desc->depth == 0) return -1;
     memset(out, 0, sizeof(*out));
     uint32_t bw=1,bh=1,bb=0,bpp=0;
     bpp = rdna3_addrlib_format_bpp(desc->format, &bw, &bh, &bb);
@@ -52,15 +55,18 @@ int rdna3_addrlib_compute(const rdna3_surface_desc_t* desc, rdna3_surface_layout
         uint32_t h = desc->height >> mip; if (h == 0) h = 1;
         uint64_t pitch = 0;
         uint64_t sz = level_size(w, h, bw, bh, bb, pitch_align, slice_align, &pitch);
+        if (!sz || sz > (UINT64_MAX - total) / desc->depth) return -3;
         if (mip == 0) { out->pitch_bytes = pitch; out->slice_bytes = sz; }
         total += sz * desc->depth;
     }
 
     if (desc->dcc) {
         uint64_t dcc_align = 4096;
+        if (total > UINT64_MAX - (dcc_align - 1)) return -3;
         uint64_t surface_bytes = rdna3_addrlib_align_up_u64(total, dcc_align);
-        uint64_t tiles = (out->slice_bytes + 255) / 256;
+        uint64_t tiles = total / 256;
         uint64_t dcc_size = rdna3_addrlib_align_up_u64(tiles, dcc_align);
+        if (dcc_size > UINT64_MAX - surface_bytes) return -3;
         out->dcc_offset = surface_bytes;
         out->dcc_size = dcc_size;
         total = surface_bytes + dcc_size;
@@ -74,7 +80,11 @@ int rdna3_addrlib_compute(const rdna3_surface_desc_t* desc, rdna3_surface_layout
 
 uint64_t rdna3_addrlib_addr(const rdna3_surface_layout_t* layout, const rdna3_surface_desc_t* desc,
                             uint32_t x, uint32_t y, uint32_t mip) {
-    if (!layout || !desc) return UINT64_MAX;
+    rdna3_surface_layout_t expected;
+    if (!layout || rdna3_addrlib_compute(desc, &expected) ||
+        mip >= (desc->levels ? desc->levels : 1) || layout->size != expected.size ||
+        layout->block_w != expected.block_w || layout->block_h != expected.block_h ||
+        layout->block_bytes != expected.block_bytes) return UINT64_MAX;
     uint32_t bw=layout->block_w, bh=layout->block_h, bb=layout->block_bytes;
     if (bw==0||bh==0||bb==0) return UINT64_MAX;
     uint32_t w = desc->width >> mip; if (w == 0) w = 1;

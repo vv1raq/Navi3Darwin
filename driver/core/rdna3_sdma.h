@@ -22,6 +22,7 @@ struct rdna3_gmc;
 #define RDNA3_SDMA_WB_WPTR_OFF    0x08u
 #define RDNA3_SDMA_WB_FENCE_OFF   0x10u
 #define RDNA3_SDMA_WB_SCRATCH_OFF 0x20u
+#define RDNA3_SDMA_WB_SMOKE_IB_OFF 0x100u
 
 /* SDMA doorbell dword indices (soc21 / sdma_v6_0): engine0=0x100, engine1=0x10A;
  * ring doorbell index is (engine<<1), so 0x200/0x214. Byte offset = index*4. */
@@ -63,7 +64,8 @@ typedef struct {
     uint32_t last_irq_status;
     int32_t  last_err;
     uint8_t  fw_loaded;
-    uint8_t  reserved[3];
+    uint8_t  smoke_ib_pending;
+    uint8_t  reserved[2];
 } rdna3_sdma_ring_t;
 
 /* Backward-compatible alias: original code used ring as queue0. */

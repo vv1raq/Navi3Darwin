@@ -3,7 +3,15 @@
 int rdna3_gfx_ring_init(rdna3_gfx_ring_t* r, rdna3_core_t* c, rdna3_gfx_t* gfx)
 {
     if (!r || !c || !gfx) return RDNA3_E_INVAL;
-    uint32_t wptr = (r->core == c && r->gfx == gfx && gfx->gfx_enabled) ? r->wptr : 0;
+    /* r may be an uninitialized stack object. Rebind active queues from
+     * the producer pointer published to the ring's writeback page. */
+    uint32_t wptr = 0;
+    if (gfx->gfx_enabled) {
+        uint8_t *cpu = NULL, *wb = NULL;
+        int rc = gfx_ring_cpu(c, gfx, &cpu, &wb);
+        if (rc) return rc;
+        wptr = (uint32_t)*(volatile uint64_t*)(wb + RDNA3_GFX_WB_WPTR_OFF);
+    }
     memset(r, 0, sizeof(*r));
     r->core = c;
     r->gfx = gfx;
@@ -105,7 +113,7 @@ int rdna3_gfx_ring_wait_idle(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t
     uint8_t *ring_cpu = NULL, *wb_cpu = NULL;
     int rc = gfx_ring_cpu(c, gfx, &ring_cpu, &wb_cpu);
     if (rc) return rc;
-    for (uint32_t i = 0; i <= timeout_ms; i++) {
+    for (uint64_t i = 0; i <= timeout_ms; i++) {
         uint32_t rptr = *(volatile uint32_t*)(wb_cpu + RDNA3_GFX_WB_RPTR_OFF);
         if (rptr == ring->wptr) return RDNA3_OK;
         c->hal.delay_ms(c->hal.ctx, 1);
@@ -125,19 +133,6 @@ int rdna3_gfx_ring_recover(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t* 
 }
 
 /* ---- minimal PM4 smoke submit (GFX ring) ---- */
-
-#define GFX_PM4_PKT3(op, count) (0xC0000000u | (((uint32_t)(count) & 0x3FFFu) << 16) | (((uint32_t)(op) & 0xFFu) << 8))
-#define GFX_PM4_NOP             0x10u
-#define GFX_PM4_WRITE_DATA      0x37u
-#define GFX_PM4_RELEASE_MEM     0x49u
-#define GFX_PM4_WRITE_DATA_DST_MEM 5u
-/* RELEASE_MEM: event_type=0x14 (CACHE_FLUSH_AND_INV_TS_EVENT) style used by n48n;
- * int_sel/data_sel bits match the existing n48n fence emission. */
-#define GFX_PM4_RELMEM_CNTL     (0x14u | (5u << 8) | (1u << 12) | (1u << 13) | (1u << 21) | (1u << 22) | (3u << 25))
-#define GFX_PM4_RELMEM_DATA64   (2u << 29)
-
-
-
 
 int rdna3_gfx_read_fence(rdna3_core_t* c, rdna3_gfx_t* gfx, uint64_t* fence_out)
 {
@@ -159,19 +154,16 @@ int rdna3_gfx_wait_fence(rdna3_core_t* c, rdna3_gfx_t* gfx, uint64_t value, uint
     int rc = gfx_ring_cpu(c, gfx, &ring_cpu, &wb_cpu);
     if (rc) return rc;
     volatile uint64_t* fence = (volatile uint64_t*)(wb_cpu + RDNA3_GFX_WB_FENCE_OFF);
-    for (uint32_t i = 0; i <= timeout_ms; i++) {
+    for (uint64_t i = 0; i <= timeout_ms; i++) {
         uint64_t v = *fence;
         if (v >= value && value != 0) return RDNA3_OK;
-        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+        if (i < timeout_ms) c->hal.delay_ms(c->hal.ctx, 1);
     }
     gfx->last_error = RDNA3_E_TIMEDOUT;
     gfx->fail_stage = RDNA3_GFX_STAGE_READY;
     gfx_snapshot(c, gfx);
     return RDNA3_E_TIMEDOUT;
 }
-
-#define GFX_PM4_INDIRECT_BUFFER 0x3Fu
-
 
 int rdna3_gfx_submit_ib(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t* ring,
                         uint64_t ib_gpu, uint32_t ib_dw,
@@ -201,11 +193,11 @@ int rdna3_gfx_submit_ib(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t* rin
 
     uint32_t pm4[32];
     uint32_t* p = pm4;
-    p = pm4_push_nop(p, 1);
+    p = pm4_push_nop(p);
     p = pm4_push_indirect_buffer(p, ib_gpu, ib_dw);
     p = pm4_push_release_mem_fence(p, fence_addr, seq);
     while (((uint32_t)(p - pm4) & 7u) != 0)
-        p = pm4_push_nop(p, 1);
+        p = pm4_push_nop(p);
 
     rc = rdna3_gfx_ring_emit(ring, pm4, (uint32_t)(p - pm4));
     if (rc) return rc;
@@ -249,24 +241,24 @@ int rdna3_gfx_smoke_submit(rdna3_core_t* c, rdna3_gfx_t* gfx, rdna3_gfx_ring_t* 
 
     uint32_t pm4[32];
     uint32_t* p = pm4;
-    p = pm4_push_nop(p, 1);
+    p = pm4_push_nop(p);
     p = pm4_push_write_data_u64(p, scratch_addr, scratch_val);
     p = pm4_push_release_mem_fence(p, fence_addr, seq);
     /* pad to 8-dword alignment (harmless NOPs) */
     while (((uint32_t)(p - pm4) & 7u) != 0)
-        p = pm4_push_nop(p, 1);
+        p = pm4_push_nop(p);
 
     rc = rdna3_gfx_ring_emit(ring, pm4, (uint32_t)(p - pm4));
     if (rc) return rc;
 
-    for (uint32_t i = 0; i <= timeout_ms; i++) {
+    for (uint64_t i = 0; i <= timeout_ms; i++) {
         uint64_t v = *fence;
         uint64_t s = *scratch;
         if (v == seq && s == scratch_val) {
             if (fence_out) *fence_out = v;
             return RDNA3_OK;
         }
-        if (c->hal.delay_ms) c->hal.delay_ms(c->hal.ctx, 1);
+        if (i < timeout_ms) c->hal.delay_ms(c->hal.ctx, 1);
     }
 
     /* Snapshot for diagnostics on timeout. */

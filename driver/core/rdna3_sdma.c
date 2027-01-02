@@ -134,6 +134,9 @@ static int sdma_ring_cpu(rdna3_core_t* c, const rdna3_sdma_ring_t* r, uint8_t** 
     void* opaque = NULL;
     int rc = rdna3_dma_get(c, r->ring_slot, &opaque);
     if (rc) return rc;
+    if (!r->ring_size || (r->ring_size & 7u) ||
+        c->dma[r->ring_slot].size < (uint64_t)r->ring_size + RDNA3_SDMA_WB_SIZE)
+        return RDNA3_E_INVAL;
     uint8_t* base = (uint8_t*)c->hal.dma_cpu(c->hal.ctx, opaque);
     if (!base) return RDNA3_E_UNSUPP;
     *ring_cpu = base;
@@ -527,6 +530,7 @@ int rdna3_sdma_stop(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance)
         !(f32 & (1u << SDMA_F32_CNTL_HALT_SHIFT)))
         return RDNA3_E_IO;
     r->enabled = 0;
+    r->smoke_ib_pending = 0;
     r->state = RDNA3_SDMA_Q_IDLE;
     sdma_sync_queue0(sdma, instance);
     return RDNA3_OK;
@@ -924,7 +928,7 @@ int rdna3_sdma_wait_fence(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance
     int rc = sdma_ring_cpu(c, r, &ring_cpu, &wb_cpu);
     if (rc) return rc;
     volatile uint64_t* fence = (volatile uint64_t*)(wb_cpu + RDNA3_SDMA_WB_FENCE_OFF);
-    for (uint32_t i = 0; i <= timeout_ms; i++) {
+    for (uint64_t i = 0; i <= timeout_ms; i++) {
         uint64_t v = *fence;
         if (v == value) return RDNA3_OK;
         c->hal.delay_ms(c->hal.ctx, 1);
@@ -943,7 +947,7 @@ int rdna3_sdma_wait_idle(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
     rdna3_sdma_ring_t* r = sdma_ring_mut(sdma, instance);
     if (!r) return RDNA3_E_NOENT;
     if (!c->hal.delay_ms) return RDNA3_E_UNSUPP;
-    for (uint32_t i = 0; i <= timeout_ms; i++) {
+    for (uint64_t i = 0; i <= timeout_ms; i++) {
         uint32_t rptr = 0;
         int rc = rdna3_sdma_read_rptr(c, sdma, instance, &rptr);
         if (rc) return rc;
@@ -974,6 +978,8 @@ int rdna3_sdma_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
     if (fence_out) *fence_out = 0;
     if (!c || !sdma || !src_gpu || !dst_gpu || bytes == 0) return RDNA3_E_INVAL;
     if ((src_gpu & 3u) || (dst_gpu & 3u)) return RDNA3_E_INVAL;
+    if (src_gpu > UINT64_MAX - (bytes - 1u) || dst_gpu > UINT64_MAX - (bytes - 1u))
+        return RDNA3_E_INVAL;
     rdna3_sdma_ring_t* r = sdma_ring_mut(sdma, instance);
     if (!r) return RDNA3_E_NOENT;
     if (!c->hal.delay_ms) return RDNA3_E_UNSUPP;
@@ -1001,7 +1007,7 @@ int rdna3_sdma_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
     uint64_t dst = dst_gpu;
     while (remaining) {
         uint32_t chunk = remaining;
-        const uint32_t max_chunk = 0x3FFFFFFFu; /* count-1 field */
+        const uint32_t max_chunk = 0x04000000u; /* keep subsequent chunks dword-aligned */
         if (chunk > max_chunk) chunk = max_chunk;
         uint32_t pkt[16];
         uint32_t* p = pkt;
@@ -1061,6 +1067,9 @@ int rdna3_sdma_smoke_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance
 
     volatile uint64_t* fence = (volatile uint64_t*)(wb_cpu + RDNA3_SDMA_WB_FENCE_OFF);
     volatile uint32_t* scratch = (volatile uint32_t*)(wb_cpu + RDNA3_SDMA_WB_SCRATCH_OFF);
+    uint64_t seq = r->next_fence + 1u;
+    if (!seq) seq = 1;
+    r->next_fence = seq;
     *scratch = 0;
     *fence = 0;
     __sync_synchronize();
@@ -1072,7 +1081,7 @@ int rdna3_sdma_smoke_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance
     uint32_t pkt[16];
     uint32_t* p = pkt;
     p = rdna3_sdma_pkt_write(p, scratch_gpu, 0xDEADBEEFu);
-    p = rdna3_sdma_pkt_fence(p, fence_gpu, 1u);
+    p = rdna3_sdma_pkt_fence64(p, fence_gpu, seq);
     /* pad to 8 DW boundary */
     while (((uint32_t)(p - pkt) & 7u) != 0) *p++ = sdma_pkt_header(SDMA_OP_NOP, 0);
 
@@ -1082,10 +1091,11 @@ int rdna3_sdma_smoke_copy(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance
     rc = rdna3_sdma_ring_emit(&emit, pkt, (uint32_t)(p - pkt));
     if (rc) return rc;
 
-    for (uint32_t i = 0; i <= timeout_ms; i++) {
+    for (uint64_t i = 0; i <= timeout_ms; i++) {
         uint64_t fv = *fence;
         uint32_t sv = *scratch;
-        if (fv == 1u && sv == 0xDEADBEEFu) {
+        if (fv == seq && sv == 0xDEADBEEFu) {
+            r->last_fence_completed = fv;
             if (fence_out) *fence_out = fv;
             return RDNA3_OK;
         }
@@ -1102,7 +1112,8 @@ int rdna3_sdma_smoke_ib(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
     if (!c || !sdma) return RDNA3_E_INVAL;
     rdna3_sdma_ring_t* r = sdma_ring_mut(sdma, instance);
     if (!r) return RDNA3_E_NOENT;
-    if (!c->hal.delay_ms || !c->hal.dma_alloc || !c->hal.dma_cpu) return RDNA3_E_UNSUPP;
+    if (r->smoke_ib_pending) return RDNA3_E_BUSY;
+    if (!c->hal.delay_ms || !c->hal.dma_cpu) return RDNA3_E_UNSUPP;
 
     int rc = rdna3_sdma_ring_active(c, sdma, instance);
     if (rc) return rc;
@@ -1113,6 +1124,9 @@ int rdna3_sdma_smoke_ib(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
 
     volatile uint64_t* fence = (volatile uint64_t*)(wb_cpu + RDNA3_SDMA_WB_FENCE_OFF);
     volatile uint32_t* scratch = (volatile uint32_t*)(wb_cpu + RDNA3_SDMA_WB_SCRATCH_OFF);
+    uint64_t seq = r->next_fence + 1u;
+    if (!seq) seq = 1;
+    r->next_fence = seq;
     *scratch = 0;
     *fence = 0;
     __sync_synchronize();
@@ -1121,43 +1135,39 @@ int rdna3_sdma_smoke_ib(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
     uint64_t scratch_gpu = wb_gpu + RDNA3_SDMA_WB_SCRATCH_OFF;
     uint64_t fence_gpu = wb_gpu + RDNA3_SDMA_WB_FENCE_OFF;
 
-    /* Allocate a small IB in DMA memory and submit it via INDIRECT packet. */
-    uint32_t ib_slot = 0; uint64_t ib_iova = 0;
-    rc = rdna3_dma_alloc(c, 256, &ib_slot, &ib_iova);
-    if (rc) return rc;
-    void* ib_opaque = NULL;
-    rc = rdna3_dma_get(c, ib_slot, &ib_opaque);
-    uint8_t* ib_cpu = (!rc && ib_opaque) ? (uint8_t*)c->hal.dma_cpu(c->hal.ctx, ib_opaque) : NULL;
-    if (rc || !ib_cpu) { rdna3_dma_free(c, ib_slot); return rc ? rc : RDNA3_E_UNSUPP; }
-    memset(ib_cpu, 0, 256);
-    uint32_t* ib = (uint32_t*)ib_cpu;
+    /* Keep the IB in the mapped, pinned WB page for the lifetime of the ring.
+     * A timeout does not imply the GPU has stopped reading the packet. */
+    const uint64_t ib_gpu = wb_gpu + RDNA3_SDMA_WB_SMOKE_IB_OFF;
+    uint32_t* ib = (uint32_t*)(wb_cpu + RDNA3_SDMA_WB_SMOKE_IB_OFF);
     uint32_t* ip = ib;
     ip = rdna3_sdma_pkt_write(ip, scratch_gpu, 0xBADC0DEu);
-    ip = rdna3_sdma_pkt_fence(ip, fence_gpu, 2u);
     while (((uint32_t)(ip - ib) & 7u) != 0) *ip++ = sdma_pkt_header(SDMA_OP_NOP, 0);
     uint32_t ib_dw = (uint32_t)(ip - ib);
 
     uint32_t pkt[16];
     uint32_t* p = pkt;
-    p = rdna3_sdma_pkt_indirect(p, ib_iova, ib_dw, 0);
+    p = rdna3_sdma_pkt_indirect(p, ib_gpu, ib_dw, 0);
+    p = rdna3_sdma_pkt_fence64(p, fence_gpu, seq);
     while (((uint32_t)(p - pkt) & 7u) != 0) *p++ = sdma_pkt_header(SDMA_OP_NOP, 0);
 
     rdna3_sdma_emit_t emit;
     rc = rdna3_sdma_emit_init(&emit, c, sdma, instance);
-    if (!rc) rc = rdna3_sdma_ring_emit(&emit, pkt, (uint32_t)(p - pkt));
-    if (rc) { rdna3_dma_free(c, ib_slot); return rc; }
+    if (rc) return rc;
+    r->smoke_ib_pending = 1;
+    rc = rdna3_sdma_ring_emit(&emit, pkt, (uint32_t)(p - pkt));
+    if (rc) return rc; /* doorbell failure can follow publication */
 
-    for (uint32_t i = 0; i <= timeout_ms; i++) {
+    for (uint64_t i = 0; i <= timeout_ms; i++) {
         uint64_t fv = *fence;
         uint32_t sv = *scratch;
-        if (fv == 2u && sv == 0xBADC0DEu) {
+        if (fv == seq && sv == 0xBADC0DEu) {
+            r->last_fence_completed = fv;
             if (fence_out) *fence_out = fv;
-            rdna3_dma_free(c, ib_slot);
+            r->smoke_ib_pending = 0;
             return RDNA3_OK;
         }
         c->hal.delay_ms(c->hal.ctx, 1);
     }
-    rdna3_dma_free(c, ib_slot);
     sdma_note_err(sdma, RDNA3_E_TIMEDOUT);
     return RDNA3_E_TIMEDOUT;
 }
@@ -1237,6 +1247,7 @@ int rdna3_sdma_fill(rdna3_core_t* c, rdna3_sdma_t* sdma, uint32_t instance,
     if (fence_out) *fence_out = 0;
     if (!c || !sdma || !dst_gpu || dword_count == 0) return RDNA3_E_INVAL;
     if (dst_gpu & 3u) return RDNA3_E_INVAL;
+    if (dst_gpu > UINT64_MAX - ((uint64_t)dword_count * 4u - 1u)) return RDNA3_E_INVAL;
     rdna3_sdma_ring_t* r = sdma_ring_mut(sdma, instance);
     if (!r) return RDNA3_E_NOENT;
     if (!c->hal.delay_ms) return RDNA3_E_UNSUPP;

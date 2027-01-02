@@ -322,6 +322,9 @@ static inline int gfx_ring_cpu(rdna3_core_t* c, const rdna3_gfx_t* gfx,
     void* opaque = NULL;
     int rc = rdna3_dma_get(c, gfx->ring_slot, &opaque);
     if (rc) return rc;
+    if (!gfx->ring_size || (gfx->ring_size & 7u) ||
+        c->dma[gfx->ring_slot].size < (uint64_t)gfx->ring_size + RDNA3_GFX_WB_SIZE)
+        return RDNA3_E_INVAL;
     uint8_t* base = (uint8_t*)c->hal.dma_cpu(c->hal.ctx, opaque);
     if (!base) return RDNA3_E_UNSUPP;
     *ring_cpu = base;
@@ -329,18 +332,16 @@ static inline int gfx_ring_cpu(rdna3_core_t* c, const rdna3_gfx_t* gfx,
     return RDNA3_OK;
 }
 
-static inline uint32_t* pm4_push_nop(uint32_t* p, uint32_t body_dwords)
+static inline uint32_t* pm4_push_nop(uint32_t* p)
 {
-    if (body_dwords == 0) return p;
-    *p++ = 0xC0000000u | ((body_dwords - 1u) << 16);
-    for (uint32_t i = 0; i < body_dwords - 1u; i++) *p++ = 0;
+    *p++ = 0xFFFF1000u; /* single-dword PACKET3_NOP */
     return p;
 }
 
 static inline uint32_t* pm4_push_write_data_u64(uint32_t* p, uint64_t addr, uint64_t value)
 {
-    *p++ = 0xC0004600u; /* WRITE_DATA, count=4 */
-    *p++ = (2u << 8) | (5u << 16); /* engine sel mem, WR_CONFIRM, dst=memory 64 */
+    *p++ = 0xC0043700u; /* WRITE_DATA, count=4 */
+    *p++ = (5u << 8) | (1u << 20); /* DST_SEL memory, WR_CONFIRM */
     *p++ = (uint32_t)addr;
     *p++ = (uint32_t)(addr >> 32);
     *p++ = (uint32_t)value;
@@ -351,12 +352,12 @@ static inline uint32_t* pm4_push_write_data_u64(uint32_t* p, uint64_t addr, uint
 static inline uint32_t* pm4_push_release_mem_fence(uint32_t* p, uint64_t addr, uint64_t value)
 {
     *p++ = 0xC0004900u | (6u << 16); /* RELEASE_MEM, count=6 */
-    *p++ = 0x14u | (5u << 8) | (1u << 12) | (1u << 13) | (1u << 21) | (1u << 26);
+    *p++ = 0x14u | (5u << 8) | (1u << 12) | (1u << 13) | (1u << 21) | (1u << 22) | (3u << 25);
+    *p++ = 2u << 29; /* DATA_SEL = 64-bit immediate, before the address */
     *p++ = (uint32_t)addr;
     *p++ = (uint32_t)(addr >> 32);
     *p++ = (uint32_t)value;
     *p++ = (uint32_t)(value >> 32);
-    *p++ = 0;
     *p++ = 0;
     return p;
 }
