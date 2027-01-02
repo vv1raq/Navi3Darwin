@@ -64,7 +64,12 @@ fi
 [[ "$BOOT_ONLY" == 1 || -x "$RUNTIME" ]] || die "runtime is not executable: $RUNTIME"
 
 OUT="$OUT_ROOT/$STAGE"
-mkdir -p "$OUT"
+umask 077
+mkdir -p "$OUT_ROOT"
+# Preserve previous captures when a boot stage is repeated.
+if ! mkdir "$OUT" 2>/dev/null; then
+  OUT=$(mktemp -d "$OUT_ROOT/$STAGE.XXXXXX")
+fi
 
 echo "==> collecting $STAGE into $OUT"
 echo "    runtime: $RUNTIME"
@@ -73,6 +78,7 @@ echo "    runtime: $RUNTIME"
 {
   echo "date: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   echo "stage: $STAGE"
+  echo "boot_session: $(sysctl -n kern.bootsessionuuid 2>/dev/null || echo unknown)"
   echo "hostname: $(hostname)"
   echo "uname: $(uname -a)"
   echo "sw_vers:"
@@ -95,7 +101,8 @@ fi
 {
   awk -f "$ROOT/tools/boot-summary.awk" "$LOG_INPUT" "$OUT/ioreg.txt"
   if [[ -n "$PANIC_FILE" ]]; then
-    awk -f "$ROOT/tools/panic-summary.awk" < "$PANIC_FILE"
+    cp "$PANIC_FILE" "$OUT/previous-boot.panic"
+    awk -f "$ROOT/tools/panic-summary.awk" < "$OUT/previous-boot.panic"
   fi
 } | tee "$OUT/boot-summary.txt"
 if [[ "$BOOT_ONLY" == 1 ]]; then exit 0; fi

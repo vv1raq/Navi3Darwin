@@ -55,7 +55,7 @@ run bash -lc "cd '$ROOT/runtime' && cargo build --release --features accel"
 # 2) Metal plugin (requires macOS SDK; optional in dry-run on non-mac)
 if [[ "$(uname -s)" == "Darwin" ]]; then
   run make -C "$ROOT" test-metal-plugin
-  run make -C "$ROOT" metal-plugin-bundle
+  run make -C "$ROOT" BUILD="$BUILD_DIR" metal-plugin-bundle
 else
   echo "SKIP metal-plugin-bundle: requires macOS"
 fi
@@ -63,7 +63,7 @@ fi
 # 3) KEXT build (macOS/Xcode only; never auto-load)
 if [[ "$(uname -s)" == "Darwin" ]]; then
   run xcodebuild -project "$ROOT/RDNA3Driver.xcodeproj" -scheme RDNA3Driver -configuration Release \
-    CODE_SIGNING_ALLOWED=NO build
+    -derivedDataPath "$BUILD_DIR/DerivedData" CODE_SIGNING_ALLOWED=NO build
 else
   echo "SKIP xcodebuild: requires macOS"
 fi
@@ -77,8 +77,10 @@ run mkdir -p "$PKG_ROOT"/{kext,runtime,metal-plugin,docs,tools}
 # Copy docs/manifests (always safe)
 run cp "$ROOT/README.md" "$ROOT/LICENSE" "$PKG_ROOT/"
 run cp "$ROOT/docs/support-matrix.md" "$ROOT/docs/hw-validation-matrix.md" \
-  "$ROOT/docs/DRIVER.md" "$ROOT/docs/BRINGUP_RX7800XT.md" "$PKG_ROOT/docs/"
-run cp "$ROOT/tools/check-kext-bundle.sh" "$PKG_ROOT/tools/"
+  "$ROOT/docs/DRIVER.md" "$ROOT/docs/BRINGUP_RX7800XT.md" "$ROOT/docs/BRINGUP_RX7900XT.md" \
+  "$ROOT/docs/RECOVERY_RUNBOOK.md" "$PKG_ROOT/docs/"
+run cp "$ROOT/tools/check-kext-bundle.sh" "$ROOT/tools/collect-bringup.sh" \
+  "$ROOT/tools/boot-summary.awk" "$ROOT/tools/panic-summary.awk" "$PKG_ROOT/tools/"
 
 # Copy runtime binary if built
 CARGO_TARGET_DIR="$(cd "$ROOT/runtime" && cargo metadata --format-version 1 --no-deps 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
@@ -95,10 +97,10 @@ if [[ -d "$BUILD_DIR/Navi3MetalPlugin.metalplugin" ]]; then
   run cp -R "$BUILD_DIR/Navi3MetalPlugin.metalplugin" "$PKG_ROOT/metal-plugin/"
 fi
 
-# Copy kext if present in build products (path depends on local DerivedData/xcodebuild settings)
-KEXT_PATH="$(/usr/bin/find "$HOME/Library/Developer/Xcode/DerivedData" -name 'RDNA3Driver.kext' -type d 2>/dev/null | head -n 1 || true)"
+# Only consume products of this build unless explicitly overridden.
+KEXT_PATH="$BUILD_DIR/DerivedData/Build/Products/Release/RDNA3Driver.kext"
 KEXT_PATH="${KEXT_PATH_OVERRIDE:-$KEXT_PATH}"
-if [[ -n "$KEXT_PATH" ]]; then
+if [[ -d "$KEXT_PATH" || "$DRY_RUN" == 1 ]]; then
   run cp -R "$KEXT_PATH" "$PKG_ROOT/kext/"
   # Verify the built bundle (plist, binary, all firmware blobs, no runtime/tests).
   # Dry-run only prints the check; it needs the real bundle present.
@@ -118,7 +120,8 @@ if [[ "$REQUIRE_RELEASE_ARTIFACTS" == 1 ]]; then
   [[ -d "$PKG_ROOT/metal-plugin/Navi3MetalPlugin.metalplugin" ]] || { echo "ERROR: release package is missing the Metal plugin" >&2; exit 1; }
   [[ -f "$PKG_ROOT/runtime/rdna3ctl" ]] || { echo "ERROR: release package is missing rdna3ctl" >&2; exit 1; }
   [[ -f "$PKG_ROOT/runtime/librdna3.a" ]] || { echo "ERROR: release package is missing librdna3.a" >&2; exit 1; }
-  for device in 0x744C 0x747E 0x7480; do
+  run python3 "$ROOT/tools/check-release.py" "$PKG_ROOT"
+  for device in 0x744C 0x747E 0x7480 0x7483; do
     run "$ROOT/tools/check-kext-bundle.sh" --kext "$PKG_ROOT/kext/RDNA3Driver.kext" --device "$device"
   done
 fi
